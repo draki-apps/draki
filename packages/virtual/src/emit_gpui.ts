@@ -170,52 +170,78 @@ function emitGpuiVirtualBlock(
     stmts.push(`let __draki_on_measure = ${measureCb};`);
   }
 
-  const horizLit = horizontal ? "true" : "false";
-  stmts.push(
-    `let __draki_off = draki_plugin_virtual::gpui::scroll_offset_from_handle(&__draki_vscroll, ${horizLit});`,
-    "let __draki_vp_bounds = __draki_vscroll.bounds().size;",
-    `let __draki_vp = if ${horizLit} { f32::from(__draki_vp_bounds.width) } else { f32::from(__draki_vp_bounds.height) };`,
-    "std::thread_local! { static __DRAKI_VSCROLL_LAST: std::cell::RefCell<std::collections::HashMap<String, (f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new()); }",
-    `let __draki_vkey: String = String::from(${scrollKey});`,
-    "let __draki_prev = __DRAKI_VSCROLL_LAST.with(|__slot| __slot.borrow().get(&__draki_vkey).copied());",
-  );
+  stmts.push(`let __draki_vkey: &str = ${scrollKey};`);
 
+  const hasScrollOrViewport = hasScroll || hasViewport;
   let renderedCall = callExpr;
-  if (spec.throttleScroll === false) {
+  if (hasScrollOrViewport) {
+    const horizLit = horizontal ? "true" : "false";
     stmts.push(
-      "let __draki_scroll_changed = __draki_prev.map(|(prev_off, _)| (prev_off - __draki_off).abs() > 0.0_f32).unwrap_or(false);",
-      "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() > 0.0_f32).unwrap_or(false);",
+      `let __draki_off = draki_plugin_virtual::gpui::scroll_offset_from_handle(&__draki_vscroll, ${horizLit});`,
+      "let __draki_vp_bounds = __draki_vscroll.bounds().size;",
+      `let __draki_vp = if ${horizLit} { f32::from(__draki_vp_bounds.width) } else { f32::from(__draki_vp_bounds.height) };`,
+      "std::thread_local! { static __DRAKI_VSCROLL_LAST: std::cell::RefCell<std::collections::HashMap<String, (f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new()); }",
+      "let __draki_prev = __DRAKI_VSCROLL_LAST.with(|__slot| __slot.borrow().get(__draki_vkey).copied());",
     );
-  } else {
-    stmts.push(`let mut __draki_vcfg = ${cfgExpr};`);
-    renderedCall = callExpr.split(cfgExpr).join("__draki_vcfg");
+
+    if (spec.throttleScroll === false) {
+      stmts.push(
+        "let __draki_scroll_changed = __draki_prev.map(|(prev_off, _)| (prev_off - __draki_off).abs() > 0.0_f32).unwrap_or(false);",
+        "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() > 0.0_f32).unwrap_or(false);",
+      );
+    } else {
+      stmts.push(`let mut __draki_vcfg = ${cfgExpr};`);
+      renderedCall = callExpr.split(cfgExpr).join("__draki_vcfg");
+      stmts.push(
+        `__draki_vcfg.count = ${itemsSlice}.len();`,
+        "let __draki_scroll_changed = __draki_prev.map(|(prev_off, prev_vp)| draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)).unwrap_or(false);",
+        "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() >= 0.5_f32).unwrap_or(false);",
+      );
+    }
     stmts.push(
-      `__draki_vcfg.count = ${itemsSlice}.len();`,
-      "let __draki_scroll_changed = __draki_prev.map(|(prev_off, prev_vp)| draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)).unwrap_or(false);",
-      "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() >= 0.5_f32).unwrap_or(false);",
+      "if __draki_prev.is_none() || __draki_scroll_changed || __draki_vp_changed { __DRAKI_VSCROLL_LAST.with(|__slot| { let mut __map = __slot.borrow_mut(); if let Some(__entry) = __map.get_mut(__draki_vkey) { *__entry = (__draki_off, __draki_vp); } else { __map.insert(String::from(__draki_vkey), (__draki_off, __draki_vp)); } }); }",
     );
   }
-  stmts.push(
-    "if __draki_prev.is_none() || __draki_scroll_changed || __draki_vp_changed { __DRAKI_VSCROLL_LAST.with(|__slot| { __slot.borrow_mut().insert(__draki_vkey.clone(), (__draki_off, __draki_vp)); }); }",
-  );
 
   if (hasMeasure) {
     stmts.push(
       "std::thread_local! { static __DRAKI_VMEASURE_SENT: std::cell::RefCell<std::collections::HashMap<String, std::collections::BTreeMap<usize, f32>>> = std::cell::RefCell::new(std::collections::HashMap::new()); }",
       `let __draki_measured = draki_plugin_virtual::gpui::gpui_cached_item_sizes(${elId});`,
-      "let __draki_measure_pairs: Vec<(usize, f32)> = __DRAKI_VMEASURE_SENT.with(|__slot| { let mut map = __slot.borrow_mut(); let prev = map.entry(__draki_vkey.clone()).or_default(); let mut out = Vec::new(); for (idx, size) in &__draki_measured { let changed = prev.get(idx).map(|prev_size| (prev_size - size).abs() >= 0.5_f32).unwrap_or(true); if changed { prev.insert(*idx, *size); out.push((*idx, *size)); } } out });",
+      "let __draki_measure_pairs: Vec<(usize, f32)> = if __draki_measured.is_empty() { Vec::new() } else { __DRAKI_VMEASURE_SENT.with(|__slot| { let mut map = __slot.borrow_mut(); let prev = if let Some(existing) = map.get_mut(__draki_vkey) { existing } else { map.entry(String::from(__draki_vkey)).or_default() }; let mut out = Vec::new(); for (idx, size) in &__draki_measured { let changed = prev.get(idx).map(|prev_size| (prev_size - size).abs() >= 0.5_f32).unwrap_or(true); if changed { if out.is_empty() { out.reserve(__draki_measured.len()); } prev.insert(*idx, *size); out.push((*idx, *size)); } } out }) };",
     );
-  } else {
-    stmts.push("let __draki_measure_pairs: Vec<(usize, f32)> = Vec::new();");
   }
 
+  const condParts: string[] = [];
+  const deferCaptures: string[] = [];
   const calls: string[] = [];
-  if (hasScroll) calls.push("if __draki_scroll_changed { (__draki_on_scroll)(__draki_off, window, cx); }");
-  if (hasViewport) calls.push("if __draki_vp_changed { (__draki_on_vp)(__draki_vp, window, cx); }");
-  if (hasMeasure) calls.push("for __pair in __draki_measure_pairs.iter().copied() { (__draki_on_measure)(__pair, window, cx); }");
-  stmts.push(
-    `if __draki_scroll_changed || __draki_vp_changed || !__draki_measure_pairs.is_empty() { let __draki_scroll_changed = __draki_scroll_changed; let __draki_vp_changed = __draki_vp_changed; let __draki_off = __draki_off; let __draki_vp = __draki_vp; let __draki_measure_pairs = __draki_measure_pairs; window.defer(cx, move |window, cx| { ${calls.join(" ")} }); }`,
-  );
+  if (hasScrollOrViewport) {
+    if (hasScroll) {
+      condParts.push("__draki_scroll_changed");
+      deferCaptures.push(
+        "let __draki_scroll_changed = __draki_scroll_changed;",
+        "let __draki_off = __draki_off;",
+      );
+      calls.push("if __draki_scroll_changed { (__draki_on_scroll)(__draki_off, window, cx); }");
+    }
+    if (hasViewport) {
+      condParts.push("__draki_vp_changed");
+      deferCaptures.push(
+        "let __draki_vp_changed = __draki_vp_changed;",
+        "let __draki_vp = __draki_vp;",
+      );
+      calls.push("if __draki_vp_changed { (__draki_on_vp)(__draki_vp, window, cx); }");
+    }
+  }
+  if (hasMeasure) {
+    condParts.push("!__draki_measure_pairs.is_empty()");
+    deferCaptures.push("let __draki_measure_pairs = __draki_measure_pairs;");
+    calls.push("for __pair in __draki_measure_pairs.iter().copied() { (__draki_on_measure)(__pair, window, cx); }");
+  }
+  if (condParts.length > 0) {
+    stmts.push(
+      `if ${condParts.join(" || ")} { ${deferCaptures.join(" ")} window.defer(cx, move |window, cx| { ${calls.join(" ")} }); }`,
+    );
+  }
   stmts.push(renderedCall);
   return `{ ${stmts.join(" ")} }`;
 }

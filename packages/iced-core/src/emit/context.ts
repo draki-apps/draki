@@ -6,9 +6,11 @@ import {
   type IrExpr,
   type IrNode,
   type PageIrEntry,
+  type RustContractSpec,
 } from "@draki/core";
 import type { AutoMessageCollector } from "../state_emit.ts";
 import type { ViewHoistPool } from "./hoist.ts";
+import type { OutlinedHelperSink } from "./outline.ts";
 
 export type ViewMode =
   | {
@@ -28,6 +30,8 @@ export type ViewMode =
 export interface LoopVarInfo {
   owned: boolean;
   localBorrow: boolean;
+  /** Resolved Rust element type (e.g. `String`, `UiRow`) when statically known. */
+  rustType?: string;
 }
 
 export interface EmitViewContext {
@@ -39,6 +43,8 @@ export interface EmitViewContext {
   uiMsgPath?: string;
   /** Module path owning generated pure-TSX UI state & struct types (e.g. `page_home` or `page_home_ui`). */
   uiModPath?: string;
+  /** Paired Rust `#[draki_model]` contract metadata, if present on this unit. */
+  contract?: RustContractSpec;
   batchMsgCtor?: string;
   mode: ViewMode;
   svgPool?: Map<string, string>;
@@ -63,6 +69,11 @@ export interface EmitViewContext {
   hasAnyShortcuts?: boolean;
   /** True when `<ComboBox>` should be wrapped in `__DrakiComboBoxFocus` for focusable::count(). */
   trackComboBoxFocus?: boolean;
+  /**
+   * Sink for large `<Show>` arms outlined into `#[inline(never)]` helpers sharing the
+   * enclosing view function's parameters. Only set where the view signature is known.
+   */
+  outlinedHelpers?: OutlinedHelperSink;
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;
@@ -100,6 +111,25 @@ export function irNodeHasTag(root: IrNode, tag: string): boolean {
   function visit(n: IrNode): void {
     if (found) return;
     if (n.tag === tag) {
+      found = true;
+      return;
+    }
+    visitChildNodes(n, visit);
+  }
+  visit(root);
+  return found;
+}
+
+/** True when `root` contains a `<Markdown>` widget using `source` / `content` (rather than `items`). */
+export function irNodeHasMarkdownSource(root: IrNode): boolean {
+  let found = false;
+  function visit(n: IrNode): void {
+    if (found) return;
+    if (
+      n.tag === "Markdown" &&
+      !n.props.items &&
+      Boolean(n.props.source ?? n.props.content)
+    ) {
       found = true;
       return;
     }
@@ -332,7 +362,9 @@ export function emitCssTransformParserHelper(): string[] {
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
   for (const [xml, constName] of svgPool.entries()) {
-    lines.push(`const ${constName}: &[u8] = ${JSON.stringify(xml)}.as_bytes();`);
+    lines.push(
+      `static ${constName}: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new(|| iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes()));`,
+    );
   }
   return lines;
 }
@@ -399,12 +431,14 @@ export function collectReferencedFontAssets(roots: readonly IrNode[]): FontFileA
 }
 
 export function internSvg(xml: string, ctx: EmitViewContext): string {
-  if (!ctx.svgPool) return `${JSON.stringify(xml)}.as_bytes()`;
+  if (!ctx.svgPool) {
+    return `iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes())`;
+  }
   const existing = ctx.svgPool.get(xml);
-  if (existing) return existing;
+  if (existing) return `${existing}.clone()`;
   const name = `SVG_ICON_${ctx.svgPool.size}`;
   ctx.svgPool.set(xml, name);
-  return name;
+  return `${name}.clone()`;
 }
 
 export function hasColorTransition(node: IrNode): boolean {

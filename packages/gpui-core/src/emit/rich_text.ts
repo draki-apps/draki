@@ -8,16 +8,92 @@ import {
 import { applyGpuiStyles } from "../style_emit.ts";
 import { emitAppMessageExpr, emitPayloadAppMessageExpr } from "./actions.ts";
 import { allocElementIdExpr, type EmitViewContext } from "./context.ts";
-import { emitOwnedTextChildren } from "./messages.ts";
+import { emitIrExpr, emitStatePathExpr, resolveUiStateField } from "./expr.ts";
+import { STRING_RETURN_OPS } from "../ops_emit.ts";
 import {
+  emitOwnedTextChildren,
+  emitRouteTextExpr,
+  normalizeTextChildren,
+} from "./messages.ts";
+import {
+  assertIdent,
   colorsEqual,
   emitGpuiColor,
   emitGpuiFontWeight,
   escapeRustString,
+  loopItemExpr,
   readBool,
   readColor,
   readString,
 } from "./primitives.ts";
+
+/** Per-binding byte allowance used to pre-size dynamic `<RichText>` buffers. */
+const RICH_TEXT_DYNAMIC_SEGMENT_BYTES = 16;
+
+/**
+ * Returns a borrowed `&str` expression for a dynamic `<RichText>` child whose Rust type is
+ * statically known to be string-like, so it can be `push_str`-ed without allocating.
+ */
+function emitRichTextStrRef(child: IrChild, ctx: EmitViewContext): string | undefined {
+  switch (child.kind) {
+    case "state": {
+      const info = resolveUiStateField(
+        child.path,
+        ctx,
+        child.source,
+        child.index_var,
+        child.key_expr,
+      );
+      const code = emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr);
+      if (info?.fieldKind === "text_editor") return `${code}.text()`;
+      if (info?.fieldKind !== "string") return undefined;
+      return info.isScoped ? code : `AsRef::<str>::as_ref(&${code})`;
+    }
+    case "param":
+      return `params.${assertIdent(child.name, "route param")}`;
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return emitRouteTextExpr(child);
+    case "expr": {
+      if (child.expr.kind !== "op_call" || !STRING_RETURN_OPS.has(child.expr.op)) return undefined;
+      const code = emitIrExpr(child.expr, ctx);
+      if (ctx.hoistPool?.isHoistedIdent(code)) return undefined;
+      return `&${code}`;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** Returns a `Display` expression for a dynamic `<RichText>` child of unknown / non-string type. */
+function emitRichTextDisplayExpr(
+  child: IrChild,
+  tag: "RichText" | "Span",
+  ctx: EmitViewContext,
+): string {
+  switch (child.kind) {
+    case "state":
+      return emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr);
+    case "loop_item":
+      return loopItemExpr(child.var_name, child.path);
+    case "loop_index":
+      return assertIdent(child.var_name, "loop index");
+    case "expr":
+      return emitIrExpr(child.expr, ctx);
+    default:
+      throw new StaticEvalError(`<${tag}> cannot contain nested widget node.`);
+  }
+}
+
+/** Emits `write!(buf, ...)` with plain identifiers inlined (`clippy::uninlined_format_args`). */
+function emitRichTextWrite(displayExpr: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(displayExpr)
+    ? `let _ = write!(__draki_txt, "{${displayExpr}}");`
+    : `let _ = write!(__draki_txt, "{}", ${displayExpr});`;
+}
 
 interface SpanStyleInfo {
   highlightExpr: string | null;
@@ -190,7 +266,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
 
     const baseStyled =
       highlightEntries.length > 0
-        ? `gpui::StyledText::new(${escapeRustString(fullText)}).with_highlights(vec![${highlightEntries.join(", ")}])`
+        ? `gpui::StyledText::new(${escapeRustString(fullText)}).with_highlights([${highlightEntries.join(", ")}])`
         : `gpui::StyledText::new(${escapeRustString(fullText)})`;
 
     if (clickMsgs.length > 0) {
@@ -209,16 +285,45 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   } else {
     const stmts: string[] = [];
     let usesDark = false;
-    let hasHighlights = false;
-    let hasLinks = false;
+    let highlightCount = 0;
+    let linkCount = 0;
+    let staticBytes = 0;
+    let dynamicSegments = 0;
+    let usesFmtWrite = false;
 
-    const emitPushStr = (children: IrChild[], tag: "RichText" | "Span"): string => {
+    const emitPushStr = (rawChildren: IrChild[], tag: "RichText" | "Span"): string => {
+      const children = normalizeTextChildren(rawChildren);
       if (children.length === 0) return "";
-      if (children.length === 1 && children[0]!.kind === "text") {
-        return `__draki_txt.push_str(${escapeRustString(children[0]!.value)});`;
+      if (ctx.tooltipCaptures) {
+        // Tooltip bodies capture owned values up-front; keep the generic owned-text path.
+        for (const c of children) {
+          if (c.kind === "text") staticBytes += Buffer.byteLength(c.value, "utf8");
+          else dynamicSegments++;
+        }
+        if (children.length === 1 && children[0]!.kind === "text") {
+          return `__draki_txt.push_str(${escapeRustString(children[0]!.value)});`;
+        }
+        const textExpr = emitOwnedTextChildren(children, tag, ctx);
+        return `__draki_txt.push_str(AsRef::<str>::as_ref(&(${textExpr})));`;
       }
-      const textExpr = emitOwnedTextChildren(children, tag, ctx);
-      return `__draki_txt.push_str(AsRef::<str>::as_ref(&(${textExpr})));`;
+      const parts: string[] = [];
+      for (const c of children) {
+        if (c.kind === "text") {
+          staticBytes += Buffer.byteLength(c.value, "utf8");
+          parts.push(`__draki_txt.push_str(${escapeRustString(c.value)});`);
+          continue;
+        }
+        dynamicSegments++;
+        const strRef = emitRichTextStrRef(c, ctx);
+        if (strRef) {
+          parts.push(`__draki_txt.push_str(${strRef});`);
+          continue;
+        }
+        const displayExpr = emitRichTextDisplayExpr(c, tag, ctx);
+        usesFmtWrite = true;
+        parts.push(emitRichTextWrite(displayExpr));
+      }
+      return parts.join(" ");
     };
 
     const pieceStmts: string[] = [];
@@ -239,11 +344,11 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
       if (styleInfo.highlightExpr || styleInfo.clickMsgExpr) {
         pieceStmts.push(`{ let __s = __draki_txt.len(); ${pushStmt} let __e = __draki_txt.len(); if __e > __s {`);
         if (styleInfo.highlightExpr) {
-          hasHighlights = true;
+          highlightCount++;
           pieceStmts.push(`__draki_hl.push((__s..__e, ${styleInfo.highlightExpr}));`);
         }
         if (styleInfo.clickMsgExpr) {
-          hasLinks = true;
+          linkCount++;
           pieceStmts.push(`__draki_links.push(__s..__e);`);
           pieceStmts.push(`__draki_msgs.push(${styleInfo.clickMsgExpr});`);
         }
@@ -253,16 +358,23 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
       }
     }
 
+    const hasHighlights = highlightCount > 0;
+    const hasLinks = linkCount > 0;
+    // Pre-size: exact static bytes plus a small per-binding allowance for dynamic segments.
+    const capacity = staticBytes + dynamicSegments * RICH_TEXT_DYNAMIC_SEGMENT_BYTES;
     if (usesDark) stmts.push("let __draki_dark = theme_mode.is_dark();");
-    stmts.push("let mut __draki_txt = String::new();");
+    if (usesFmtWrite) stmts.push("use std::fmt::Write as _;");
+    stmts.push(`let mut __draki_txt = String::with_capacity(${capacity}usize);`);
     if (hasHighlights) {
       stmts.push(
-        "let mut __draki_hl: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();",
+        `let mut __draki_hl: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::with_capacity(${highlightCount}usize);`,
       );
     }
     if (hasLinks) {
-      stmts.push("let mut __draki_links: Vec<std::ops::Range<usize>> = Vec::new();");
-      stmts.push("let mut __draki_msgs: Vec<AppMessage> = Vec::new();");
+      stmts.push(
+        `let mut __draki_links: Vec<std::ops::Range<usize>> = Vec::with_capacity(${linkCount}usize);`,
+      );
+      stmts.push(`let mut __draki_msgs: Vec<AppMessage> = Vec::with_capacity(${linkCount}usize);`);
     }
     stmts.push(...pieceStmts);
 

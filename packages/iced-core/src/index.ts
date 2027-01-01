@@ -23,7 +23,7 @@ export {
   generateAppRouterRs,
   type GenerateAppRouterOptions,
 } from "./router_emit.ts";
-export { formatRustCode } from "./format.ts";
+export { formatRustCode, resetRustfmtCache, rustfmtCacheStats } from "./format.ts";
 export {
   Float,
   Pin,

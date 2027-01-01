@@ -323,3 +323,43 @@ export function emitSvgDataStyleMutations(
     (r) => collectColorOnlyFields(r.dark_props, "Svg"),
   );
 }
+
+/**
+ * Split the mutation statements of a *single* `data-[...]:` rule into what runs when the
+ * condition holds (`whenTrue`) vs. nothing (`whenFalse`), so the `if __draki_dN` branch can be
+ * hoisted outside `.style(...)` and both closures capture nothing (zero-sized -> `Box::new`
+ * performs no heap allocation). Returns `undefined` for any statement shape it cannot split.
+ */
+export function splitSingleRuleDataStmts(
+  stmts: readonly string[],
+  varName: string,
+): string[] | undefined {
+  if (stmts.length === 0) return undefined;
+  const whenTrue: string[] = [];
+  const plain = new RegExp(`^if ${varName} \\{ ([\\s\\S]*) \\}$`);
+  const darkOnly = new RegExp(`^if ${varName} && is_dark \\{ ([\\s\\S]*) \\}$`);
+  for (const stmt of stmts) {
+    const dm = darkOnly.exec(stmt);
+    if (dm) {
+      whenTrue.push(`if is_dark { ${dm[1]} }`);
+      continue;
+    }
+    const pm = plain.exec(stmt);
+    if (!pm) return undefined;
+    whenTrue.push(pm[1]!);
+  }
+  return whenTrue;
+}
+
+/**
+ * `{ let __draki_el = <expr>; if <cond> { __draki_el<styleTrue> } else { __draki_el<styleFalse> } }`
+ * where both `.style(...)` closures are non-capturing.
+ */
+export function emitBranchedStyle(
+  expr: string,
+  condVar: string,
+  styleTrue: string,
+  styleFalse: string,
+): string {
+  return `{ let __draki_el = ${expr}; if ${condVar} { __draki_el${styleTrue} } else { __draki_el${styleFalse} } }`;
+}

@@ -922,12 +922,214 @@ export function emitPayloadAppMessageExpr(
   return buildPayloadAppMessage(val, tag, propName, ctx, payloadExpr, false).msgExpr;
 }
 
-/** Wraps an `AppMessage` expression in a GPUI `.on_click(...)` closure using `cx.entity()`. */
-export function emitGpuiClickClosure(msgExpr: string): string {
+function isStaticLiteralIrExpr(expr: IrExpr): boolean {
+  return (
+    expr.kind === "literal_bool" ||
+    expr.kind === "literal_string" ||
+    expr.kind === "literal_number" ||
+    expr.kind === "literal_string_list"
+  );
+}
+
+/**
+ * Returns `true` when `val` emits an `AppMessage` built only from type paths and literals, so the
+ * message can be constructed lazily inside a `'static` event closure instead of every frame.
+ *
+ * Conservative IR-level check: `useUiState()` actions (`local_action`) and any action whose
+ * arguments read state, loop items, params, or route/theme values return `false`.
+ */
+export function isStaticActionValue(val: IrValue): boolean {
+  switch (val.kind) {
+    case "router_action":
+    case "theme_action":
+    case "route_action":
+      return true;
+    case "contract_action":
+      return (
+        (!val.acceptsPayload || (val.args !== undefined && val.args.length > 0)) &&
+        (val.args ?? []).every(isStaticLiteralIrExpr)
+      );
+    case "combined_action":
+      return val.actions.length > 0 && val.actions.every(isStaticActionValue);
+    default:
+      return false;
+  }
+}
+
+type StaticMsgToken =
+  | { kind: "str" }
+  | { kind: "num" }
+  | { kind: "path"; segs: string[] }
+  | { kind: "punct"; value: string };
+
+const STATIC_MSG_NUMBER_RE =
+  /^[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?(?:_?(?:[iu](?:8|16|32|64|128|size)|f32|f64))?/;
+const STATIC_MSG_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
+const STATIC_MSG_FORBIDDEN_SEGS: ReadonlySet<string> = new Set(["self", "Self", "super"]);
+
+function tokenizeStaticMsgExpr(src: string): StaticMsgToken[] | undefined {
+  const tokens: StaticMsgToken[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === " " || c === "\n" || c === "\t" || c === "\r") {
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
+      if (j >= src.length) return undefined;
+      tokens.push({ kind: "str" });
+      i = j + 1;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      const m = STATIC_MSG_NUMBER_RE.exec(src.slice(i));
+      if (!m) return undefined;
+      tokens.push({ kind: "num" });
+      i += m[0].length;
+      continue;
+    }
+    if (src.startsWith(".to_string()", i)) {
+      tokens.push({ kind: "punct", value: ".to_string()" });
+      i += ".to_string()".length;
+      continue;
+    }
+    if (src.startsWith("vec![", i)) {
+      tokens.push({ kind: "punct", value: "vec![" });
+      i += "vec![".length;
+      continue;
+    }
+    if (c === "(" || c === ")" || c === "," || c === "]" || c === "-") {
+      tokens.push({ kind: "punct", value: c });
+      i++;
+      continue;
+    }
+    const leadingColons = src.startsWith("::", i);
+    const identStart = leadingColons ? i + 2 : i;
+    const first = STATIC_MSG_IDENT_RE.exec(src.slice(identStart));
+    if (!first) return undefined;
+    const segs = leadingColons ? ["", first[0]] : [first[0]];
+    let j = identStart + first[0].length;
+    while (src.startsWith("::", j)) {
+      const seg = STATIC_MSG_IDENT_RE.exec(src.slice(j + 2));
+      if (!seg) return undefined; // turbofish or malformed path
+      segs.push(seg[0]);
+      j += 2 + seg[0].length;
+    }
+    if (segs.some((s) => STATIC_MSG_FORBIDDEN_SEGS.has(s) || s.startsWith("__"))) {
+      return undefined;
+    }
+    tokens.push({ kind: "path", segs });
+    i = j;
+  }
+  return tokens;
+}
+
+function isUpperIdent(seg: string): boolean {
+  return /^[A-Z]/.test(seg);
+}
+
+/**
+ * Returns `true` when `msgExpr` is provably free of borrowed runtime locals: it only contains
+ * enum/struct-variant paths (`a::B::C`), string/number/bool literals, `"..".to_string()`,
+ * `Some(..)`/`None`, `vec![..]`, and `Location::parse("..")`. Any bare lowercase identifier
+ * (`state`, loop items, `params`, `router`, `theme_mode`, `__draki_*` hoists, loop indices),
+ * field access, or method call other than literal `.to_string()` makes it non-static.
+ */
+export function isStaticAppMessageExpr(msgExpr: string): boolean {
+  const tokens = tokenizeStaticMsgExpr(msgExpr);
+  if (!tokens || tokens.length === 0) return false;
+  let pos = 0;
+  const peekPunct = (value: string): boolean => {
+    const t = tokens[pos];
+    return t?.kind === "punct" && t.value === value;
+  };
+  const parseList = (close: string): boolean => {
+    if (peekPunct(close)) {
+      pos++;
+      return true;
+    }
+    for (;;) {
+      if (!parseExpr()) return false;
+      if (peekPunct(",")) {
+        pos++;
+        if (peekPunct(close)) {
+          pos++;
+          return true;
+        }
+        continue;
+      }
+      if (peekPunct(close)) {
+        pos++;
+        return true;
+      }
+      return false;
+    }
+  };
+  const parseExpr = (): boolean => {
+    const t = tokens[pos++];
+    if (!t) return false;
+    if (t.kind === "str") {
+      if (peekPunct(".to_string()")) pos++;
+      return true;
+    }
+    if (t.kind === "num") return true;
+    if (t.kind === "punct") {
+      if (t.value === "-") return tokens[pos++]?.kind === "num";
+      if (t.value === "vec![") return parseList("]");
+      if (t.value === "(") return parseExpr() && peekPunct(")") && ++pos > 0;
+      return false;
+    }
+    const path = t.segs.filter((s) => s !== "").join("::");
+    const last = t.segs[t.segs.length - 1]!;
+    if (peekPunct("(")) {
+      const callable =
+        path === "Some" ||
+        path === "Location::parse" ||
+        (t.segs.length > 1 && isUpperIdent(last));
+      if (!callable) return false;
+      pos++;
+      return parseList(")");
+    }
+    return (
+      path === "None" ||
+      path === "true" ||
+      path === "false" ||
+      (t.segs.length > 1 && isUpperIdent(last))
+    );
+  };
+  return parseExpr() && pos === tokens.length;
+}
+
+/** Options for the GPUI event-closure emitters. */
+export interface GpuiClosureOptions {
+  /**
+   * `true` builds the message inside the closure (caller guarantees `msgExpr` captures no borrowed
+   * locals), `false` forces the eager `let __draki_msg = ..` + `.clone()` form. When omitted, the
+   * emitter builds lazily only when {@link isStaticAppMessageExpr} proves `msgExpr` is static.
+   */
+  lazy?: boolean;
+}
+
+function emitGpuiDispatchClosure(msgExpr: string, opts: GpuiClosureOptions | undefined): string {
+  const lazy = opts?.lazy ?? isStaticAppMessageExpr(msgExpr);
+  if (lazy) {
+    return `{ let __draki_app = cx.entity(); move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } }`;
+  }
   return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
 }
 
+/**
+ * Wraps an `AppMessage` expression in a GPUI `.on_click(...)` closure using `cx.entity()`.
+ * Static messages (see {@link isStaticAppMessageExpr}) are constructed on click instead of per frame.
+ */
+export function emitGpuiClickClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
+  return emitGpuiDispatchClosure(msgExpr, opts);
+}
+
 /** Wraps an `AppMessage` expression in a GPUI `.on_mouse_down(...)` closure. */
-export function emitGpuiMouseDownClosure(msgExpr: string): string {
-  return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
+export function emitGpuiMouseDownClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
+  return emitGpuiDispatchClosure(msgExpr, opts);
 }

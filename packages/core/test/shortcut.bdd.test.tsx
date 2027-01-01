@@ -877,7 +877,8 @@ describe("BDD Feature: 15_in_app_shortcuts.feature (@codegen & tag coverage)", (
           ] as const) {
             const matchSlice = extractRustBlock(rs, "fn match_shortcut(", label);
             assert.ok(
-              matchSlice.includes("if router.current_route::<Route>().is_some()"),
+              matchSlice.includes("if router.current_route::<Route>().is_some()") ||
+                matchSlice.includes("if Route::is_known_pathname(router.pathname())"),
               `${label}: match_shortcut must guard active page matching on unmatched 404 routes`,
             );
             assert.ok(

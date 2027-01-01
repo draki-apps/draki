@@ -40,8 +40,8 @@ import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
 export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   const xml = readString(node.props, "content", "Svg");
   if (!xml) throw new StaticEvalError(`<Svg> requires a static "content" SVG string.`);
-  const bytesExpr = internSvg(xml, ctx);
-  let expr = `iced::widget::svg(iced::widget::svg::Handle::from_memory(${bytesExpr}))`;
+  const handleExpr = internSvg(xml, ctx);
+  let expr = `iced::widget::svg(${handleExpr})`;
   const dyn = node.dynamic_styles;
 
   const width = readLength(node.props, "width", "Svg");

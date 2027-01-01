@@ -367,8 +367,18 @@ function executeStep(world: I18nBddWorld, step: BddStep): void {
       const gpuiRs = formatGpuiRust(generateGpuiAppRs(tree, join(I18N_BDD_DIR, "gpui")));
       assertValidRustSyntax(icedRs, "i18n iced target");
       assertValidRustSyntax(gpuiRs, "i18n gpui target");
-      assert.ok(icedRs.includes("draki_ops::select_str"));
-      assert.ok(gpuiRs.includes("draki_ops::select_str"));
+      // Static-string `select()` lowers to either zero-alloc `if ... { "a" } else { "b" }`
+      // or `draki_ops::select_str(...)`.
+      assert.ok(
+        icedRs.includes("draki_ops::select_str") ||
+          (icedRs.includes('"rtl"') && icedRs.includes('"ltr"')),
+        "expected Iced codegen to emit reactive RTL/LTR selection",
+      );
+      assert.ok(
+        gpuiRs.includes("draki_ops::select_str") ||
+          (gpuiRs.includes('"rtl"') && gpuiRs.includes('"ltr"')),
+        "expected GPUI codegen to emit reactive RTL/LTR selection",
+      );
       return;
     }
 

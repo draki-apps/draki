@@ -63,7 +63,8 @@ function emitGpuiItemsSlice(val: IrValue, ctx: EmitViewContext): string {
     return `&(${emitIrExpr(val.expr, ctx)})[..]`;
   }
   if (val.kind === "string_list") {
-    const items = val.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
+    // Static literals borrow as `&[&'static str]` (slice consumers are generic over `T`).
+    const items = val.values.map(escapeRustString).join(", ");
     return `&[${items}][..]`;
   }
   throw new StaticEvalError(

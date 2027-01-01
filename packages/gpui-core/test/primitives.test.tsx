@@ -192,7 +192,7 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     assert.ok(rust.includes("page_home_msg::Message::SetQuery(val)"));
     assert.ok(
       rust.includes(
-        'gpui_component::switch::Switch::new("glass-toggle").checked(state.dark_glass).label("Frosted Chrome")',
+        'gpui_component::switch::Switch::new("glass-toggle").checked(state.dark_glass).label(gpui::SharedString::new_static("Frosted Chrome"))',
       ),
     );
     assert.ok(rust.includes("page_home_msg::Message::SetDarkGlass(*checked)"));
@@ -476,7 +476,11 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
       mode: { kind: "routed_page", pages: [] },
       idCounter: new ViewIdCounter(),
     });
-    assert.ok(rust.includes("for (index, row) in (state.rows.iter()).enumerate()"));
+    assert.ok(
+      rust.includes(
+        "let __draki_iter = (state.rows.iter()).enumerate(); let mut __rows: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, row) in __draki_iter",
+      ),
+    );
     assert.ok(!rust.includes("for (index, item)"));
     assert.ok(rust.includes("row.name.to_string()"));
     assert.ok(rust.includes("row.status.to_string()"));
@@ -507,17 +511,29 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     };
 
     const dataRust = emitGpuiNode(dataIr, combinedCtx);
-    assert.ok(dataRust.includes("for (index, row) in (state.data.entries.iter()).enumerate()"));
+    assert.ok(
+      dataRust.includes(
+        "let __draki_iter = (state.data.entries.iter()).enumerate(); let mut __rows: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, row) in __draki_iter",
+      ),
+    );
     assert.ok(dataRust.includes("row.title.to_string()"));
 
     const uiRust = emitGpuiNode(uiIr, combinedCtx);
-    assert.ok(uiRust.includes("for (index, row) in (state.ui.entries.iter()).enumerate()"));
+    assert.ok(
+      uiRust.includes(
+        "let __draki_iter = (state.ui.entries.iter()).enumerate(); let mut __rows: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, row) in __draki_iter",
+      ),
+    );
 
     const nestedRust = emitGpuiNode(dataIr, {
       ...combinedCtx,
       loopIndexVars: ["index"],
     });
-    assert.ok(nestedRust.includes("for (index_1, row) in (state.data.entries.iter()).enumerate()"));
+    assert.ok(
+      nestedRust.includes(
+        "let __draki_iter = (state.data.entries.iter()).enumerate(); let mut __rows: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index_1, row) in __draki_iter",
+      ),
+    );
 
     assert.throws(
       () => emitGpuiNode({ tag: "Table", props: {}, children: [] }, combinedCtx),
@@ -668,20 +684,20 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     assert.match(rust, /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
     // Borrowed `.iter()` and `filter_ref(...).into_iter()` loop_item deref once (`*item`), never double-deref (`**item`).
     assert.ok(
-      rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if *item {"),
+      rust.includes("let __draki_iter = (state.data.flags.iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, item) in __draki_iter { __draki_items.push((if *item {"),
       rust,
     );
     assert.ok(
-      rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if draki_ops::not(*item) {"),
+      rust.includes("let __draki_iter = (state.data.flags.iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, item) in __draki_iter { __draki_items.push((if draki_ops::not(*item) {"),
       rust,
     );
     assert.ok(
-      rust.includes(".into_iter()).enumerate() { __draki_items.push((if *item { gpui::div().child(\"BorrowedFilterOn\")"),
+      rust.includes(".into_iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, item) in __draki_iter { __draki_items.push((if *item { gpui::div().child(\"BorrowedFilterOn\")"),
       rust,
     );
     // Owned `.into_iter()` (from `reverse()`) loop_item uses `item` directly without `*`.
     assert.ok(
-      rust.includes("draki_ops::reverse(&state.data.flags).into_iter()).enumerate() { __draki_items.push((if item {"),
+      rust.includes("draki_ops::reverse(&state.data.flags).into_iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, item) in __draki_iter { __draki_items.push((if item {"),
       rust,
     );
     // Struct field loop_item uses `item.done` without `*`.

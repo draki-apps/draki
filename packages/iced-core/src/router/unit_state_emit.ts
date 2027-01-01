@@ -13,6 +13,10 @@ import {
   type TreeAnimAnalysis,
 } from "../emit.ts";
 import type { ViewHoistPool } from "../emit/hoist.ts";
+import {
+  createOutlinedHelperSink,
+  type OutlinedHelperSink,
+} from "../emit/outline.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
 import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
 import { irHasLocalActions, toPosixPath, type RouterEmitCollector } from "./helpers.ts";
@@ -33,6 +37,7 @@ export interface EmitRoutedUnitOptions {
 export interface EmittedRoutedUnit {
   body: string;
   hoistPool: ViewHoistPool;
+  outlinedHelpers: OutlinedHelperSink;
   autoMessages?: AutoMessageCollector;
   anim: TreeAnimAnalysis;
   isCombined: boolean;
@@ -98,6 +103,7 @@ export function emitRoutedUnitViewAndState(
   col.recordTransitionConfig(anim);
 
   const hoistPool = createViewHoistPool(ir.root);
+  const outlinedHelpers = createOutlinedHelperSink(moduleName);
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     ...(combinedFields
@@ -105,6 +111,7 @@ export function emitRoutedUnitViewAndState(
       : isAutoState
         ? { uiModPath: moduleName }
         : {}),
+    ...(contract ? { contract } : {}),
     mode:
       modeKind === "routed_layout"
         ? {
@@ -126,6 +133,7 @@ export function emitRoutedUnitViewAndState(
     motionTracks: col.motionTracks,
     lottiePool: col.lottiePool,
     hoistPool,
+    outlinedHelpers,
     autoMessages,
     devtools: col.devtools,
     hasAnyShortcuts: col.hasAnyShortcuts,
@@ -134,7 +142,7 @@ export function emitRoutedUnitViewAndState(
   const body = emitNode(ir.root, viewCtx);
   const shortcutCheckLines = emitUnitShortcutChecks(
     ir.shortcuts,
-    { ...viewCtx, hoistPool: undefined },
+    { ...viewCtx, hoistPool: undefined, outlinedHelpers: undefined },
     appMsgVariant,
     "                ",
   );
@@ -214,6 +222,7 @@ export function emitRoutedUnitViewAndState(
   return {
     body,
     hoistPool,
+    outlinedHelpers,
     autoMessages,
     anim,
     isCombined,

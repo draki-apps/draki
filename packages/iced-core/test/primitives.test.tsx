@@ -30,6 +30,7 @@ import {
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Float, Pin, VerticalSlider, emitNode, formatRustCode } from "../src/index.ts";
+import { resetRustfmtCache } from "../src/format.ts";
 import { emitUnitMessageExpr } from "../src/emit/actions.ts";
 import { emitIrBoolExpr, emitIrExpr } from "../src/emit/expr.ts";
 import { createViewHoistPool } from "../src/emit/hoist.ts";
@@ -620,11 +621,14 @@ describe("@draki/iced-core Iced-specific primitives", () => {
       rmSync(shimPath, { force: true });
       writeFileSync(shimPath, script, "utf8");
       chmodSync(shimPath, mode);
+      // formatRustCode caches rustfmt availability and results; a new shim means a new binary.
+      resetRustfmtCache();
     };
 
     try {
       // (a) ENOENT: empty PATH dir -> silent fallback
       process.env.PATH = tmpDir;
+      resetRustfmtCache();
       assert.equal(formatRustCode(raw), raw);
       assert.equal(stderrMock.mock.callCount(), 0);
 

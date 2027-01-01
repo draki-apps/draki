@@ -524,6 +524,7 @@ export function emitStateValueExpr(
   source?: StateSource,
   indexVar?: string,
   keyExprCode?: string,
+  keyIsRef = false,
 ): string {
   const scoped = isScopedLocalStateInfo(
     path,
@@ -541,7 +542,7 @@ export function emitStateValueExpr(
         recv,
         scoped.decl,
         scoped.structField,
-        `&${keyExprCode}`,
+        keyIsRef ? keyExprCode : `&${keyExprCode}`,
         scoped.rustFieldPath,
         scoped.structFieldChain,
       );

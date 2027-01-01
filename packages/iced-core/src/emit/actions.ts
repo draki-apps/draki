@@ -17,6 +17,9 @@ import {
   emitIrExpr,
   emitKeyStringExpr,
   emitStateReadExpr,
+  isCopyScalarRustType,
+  isOwnedStringRustType,
+  lookupContractGetterReturnType,
 } from "./expr.ts";
 import { COPY_RETURN_OPS, STRING_RETURN_OPS, USIZE_RETURN_OPS } from "./ops.ts";
 import {
@@ -140,10 +143,11 @@ function emitContractActionArg(
     return `${emitIrExpr(arg, ctx)}.to_string()`;
   }
   const code = emitIrExpr(arg, ctx);
-  if (
-    ctx.hoistPool?.isHoistedIdent(code) &&
-    !(arg.kind === "op_call" && COPY_RETURN_OPS.has(arg.op))
-  ) {
+  const isCopyHoist =
+    (arg.kind === "op_call" && (COPY_RETURN_OPS.has(arg.op) || USIZE_RETURN_OPS.has(arg.op))) ||
+    (arg.kind === "method_call" &&
+      isCopyScalarRustType(lookupContractGetterReturnType(arg.method, ctx)));
+  if (ctx.hoistPool?.isHoistedIdent(code) && !isCopyHoist) {
     return `${code}.clone()`;
   }
   return code;
@@ -350,6 +354,13 @@ function emitRuntimeExprArg(
       return `AsRef::<str>::as_ref(&${loopItemExpr(expr.var_name, expr.path)}).to_string()`;
     }
     if (expr.kind === "op_call" && STRING_RETURN_OPS.has(expr.op)) {
+      const code = emitIrExpr(expr, ctx);
+      return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
+    }
+    if (
+      expr.kind === "method_call" &&
+      isOwnedStringRustType(lookupContractGetterReturnType(expr.method, ctx))
+    ) {
       const code = emitIrExpr(expr, ctx);
       return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
     }
@@ -874,4 +885,29 @@ export function emitPayloadMessageClosure(
   paramName = "v",
 ): string {
   return emitPayloadClosureWithDisabled(val, tag, propName, ctx, { argExpr, paramName });
+}
+
+/** Heap-allocating constructs that make eager per-frame `.on_press(msg)` expensive. */
+const ALLOCATING_MSG_RE =
+  /Location::parse\(|\bvec!\[|Vec::new\(|\.to_string\(\)|\.clone\(\)|String::from\(|\bformat!\(|Box::new\(|\.to_owned\(\)|\bdraki_ops::(?:str_to_lower|str_to_upper|str_trim|str_concat|str_fmt|num_fmt|select_str|unwrap_or_str|filter|map|reverse)\(/;
+
+/**
+ * True when `msgExpr` allocates and is safe to defer into an `Fn() -> Message + 'a` closure:
+ * it must not capture function-local hoisted `__draki_*` bindings or owned / locally-borrowed
+ * `<For>` loop items (which either are non-`Copy` or borrow locals shorter than `'a`).
+ * View-lifetime (`'a`) `Copy` params (`state`, `params`, `router`, `&'a` loop items, `index`)
+ * are safe to capture, while trivial unit/`Copy` variants keep eager `.on_press(msg)`.
+ */
+export function shouldDeferOnPress(msgExpr: string, ctx: EmitViewContext): boolean {
+  if (!ALLOCATING_MSG_RE.test(msgExpr)) return false;
+  if (/__draki_/.test(msgExpr)) return false;
+  if (ctx.loopVars) {
+    for (const [varName, info] of ctx.loopVars) {
+      if (info.owned || info.localBorrow) {
+        const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`\\b${escaped}\\b`).test(msgExpr)) return false;
+      }
+    }
+  }
+  return true;
 }

@@ -13,6 +13,10 @@ import {
   type RouteBoundaryEntry,
   type RouteSegment,
 } from "@draki/core";
+import {
+  finalizeOutlinedView,
+  type OutlinedHelperSink,
+} from "../emit/outline.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import type { TreeAnimAnalysis } from "../emit.ts";
 
@@ -245,6 +249,103 @@ export function emitSegmentMatchCondition(segments: RouteSegment[]): SegmentMatc
   return { cond: checks.join(" && "), extracts, paramExprs };
 }
 
+/**
+ * Emits the zero-allocation `Route::is_known_pathname` body lines. Each page condition mirrors
+ * {@link emitSegmentMatchCondition} exactly, but reads a fixed-size `[&str; N]` prefix buffer,
+ * a segment count, and the index of the last empty segment instead of a collected `Vec<&str>`.
+ */
+export function emitIsKnownPathnameFn(
+  pages: readonly { segments: RouteSegment[] }[],
+): string[] {
+  let bufLen = 0;
+  const conds: string[] = [];
+  for (const page of pages) {
+    const segments = page.segments;
+    const checks: string[] = [];
+    const last = segments[segments.length - 1];
+    if (last && isCatchAllSegment(last)) {
+      const prefixLen = segments.length - 1;
+      if (last.kind === "catch_all") {
+        checks.push(`segment_count > ${prefixLen}`);
+      } else if (prefixLen >= 1) {
+        checks.push(prefixLen === 1 ? "segment_count > 0" : `segment_count >= ${prefixLen}`);
+      }
+      for (let i = 0; i < prefixLen; i++) {
+        const seg = segments[i]!;
+        checks.push(
+          seg.kind === "static"
+            ? `segments[${i}] == ${JSON.stringify(seg.name)}`
+            : `!segments[${i}].is_empty()`,
+        );
+      }
+      bufLen = Math.max(bufLen, prefixLen);
+      checks.push(
+        prefixLen === 0
+          ? "last_empty.is_none()"
+          : `last_empty.is_none_or(|i| i < ${prefixLen})`,
+      );
+    } else {
+      checks.push(`segment_count == ${segments.length}`);
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        checks.push(
+          seg.kind === "static"
+            ? `segments[${i}] == ${JSON.stringify(seg.name)}`
+            : `!segments[${i}].is_empty()`,
+        );
+      }
+      bufLen = Math.max(bufLen, segments.length);
+    }
+    const cond = checks.join(" && ");
+    if (!conds.includes(cond)) conds.push(cond);
+  }
+
+  const joined = conds.join("\n");
+  const needsSegments = joined.includes("segments[");
+  const needsCount = joined.includes("segment_count");
+  const needsLastEmpty = joined.includes("last_empty");
+  const lines = ["    pub fn is_known_pathname(pathname: &str) -> bool {"];
+  if (conds.length === 0) {
+    lines.push("        let _ = pathname;", "        false", "    }");
+    return lines;
+  }
+  lines.push("        let trimmed = pathname.trim_matches('/');");
+  if (needsSegments || needsLastEmpty) {
+    if (needsSegments) lines.push(`        let mut segments: [&str; ${bufLen}] = [""; ${bufLen}];`);
+    if (needsCount) lines.push("        let mut segment_count = 0usize;");
+    if (needsLastEmpty) lines.push("        let mut last_empty: Option<usize> = None;");
+    lines.push(
+      "        if !trimmed.is_empty() {",
+      "            for (i, segment) in trimmed.split('/').enumerate() {",
+    );
+    if (needsSegments) {
+      lines.push(
+        `                if i < ${bufLen} {`,
+        "                    segments[i] = segment;",
+        "                }",
+      );
+    }
+    if (needsLastEmpty) {
+      lines.push(
+        "                if segment.is_empty() {",
+        "                    last_empty = Some(i);",
+        "                }",
+      );
+    }
+    if (needsCount) lines.push("                segment_count = i + 1;");
+    lines.push("            }", "        }");
+  } else {
+    lines.push(
+      "        let segment_count = if trimmed.is_empty() { 0 } else { trimmed.split('/').count() };",
+    );
+  }
+  for (let i = 0; i < conds.length - 1; i++) {
+    lines.push(`        if ${conds[i]!} {`, "            return true;", "        }");
+  }
+  lines.push(`        ${conds[conds.length - 1]!}`, "    }");
+  return lines;
+}
+
 export interface PrefixMatchEmission {
   cond: string | null;
   paramBindings: string[];
@@ -451,6 +552,7 @@ export interface RouterEmitCollector {
   hasAnyShortcuts: boolean;
   trackShortcutInputs: boolean;
   hasAnyComboBox: boolean;
+  hasAnyMarkdownSource: boolean;
   hasDynamicStatefulLayout: boolean;
   allShortcuts: IrShortcutDecl[];
   devtoolsRoutes?: Map<string, DevToolsRouteEntry>;
@@ -489,4 +591,24 @@ export interface RouterEmitCollector {
   motionTracks: Map<string, string>;
   lottiePool: Map<string, string>;
   recordTransitionConfig: (info: TreeAnimAnalysis) => void;
+}
+
+/**
+ * Resolves outlined `<Show>` arm helper calls in `unit.body` against the enclosing view
+ * function's exact `fnParams` + `returnType` and registers the helper definitions.
+ */
+export function finalizeRoutedUnitViewBody(
+  unit: { body: string; outlinedHelpers: OutlinedHelperSink },
+  fnParams: readonly string[],
+  returnType: string,
+  col: RouterEmitCollector,
+): string {
+  const { body, helperDefs } = finalizeOutlinedView(
+    unit.body,
+    unit.outlinedHelpers,
+    fnParams,
+    returnType,
+  );
+  col.viewFns.push(...helperDefs);
+  return body;
 }

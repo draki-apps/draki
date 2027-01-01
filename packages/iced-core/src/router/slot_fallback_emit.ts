@@ -1,6 +1,7 @@
 import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
 import {
   emitPluginDispatchUpdateArm,
+  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -106,17 +107,19 @@ export function emitSlotFallback(
       "    devtools_active: bool,",
     );
   }
+  if (col.hasAnyMarkdownSource) {
+    fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
+  }
+  const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
+  const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
   col.viewFns.push(
     [
-      "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-      col.devtools
-        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
-        : "#[allow(clippy::unnecessary_cast)]",
+      "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
       `fn ${fb.viewFnName}<'a>(`,
       ...fnParams,
-      `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+      `) -> ${returnType} {`,
       ...unit.hoistPool.emitLetStatements("    "),
-      `    (${unit.body}).into()`,
+      `    (${viewBody}).into()`,
       "}",
     ].join("\n"),
   );
@@ -125,9 +128,10 @@ export function emitSlotFallback(
     ? `|event| event.into_app_message(AppMessage::${fb.appMsgVariant})`
     : "|event| event.into_app_message(|()| unreachable!())";
 
-  const fbCallTail = col.devtools
-    ? "router, theme_mode, anim, devtools_hub, devtools_active"
-    : "router, theme_mode, anim";
+  const fbTailArgs = ["router", "theme_mode", "anim"];
+  if (col.devtools) fbTailArgs.push("devtools_hub", "devtools_active");
+  if (col.hasAnyMarkdownSource) fbTailArgs.push("markdown_cache");
+  const fbCallTail = fbTailArgs.join(", ");
   viewArms.push(
     unit.hasState
       ? `        ${enumName}::Default(state) => ${fb.viewFnName}(state, ${fbCallTail}).map(${mapClosure}),`

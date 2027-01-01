@@ -340,7 +340,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(rawCode.includes("gpui_component::progress::Progress::new"));
     assert.ok(rawCode.includes("gpui_component::separator::Separator::horizontal()"));
     assert.ok(rawCode.includes("gpui_component::h_resizable("));
-    assert.ok(rawCode.includes("gpui::svg().data("));
+    assert.ok(rawCode.includes("draki_gpui_core::static_svg("));
     assert.ok(
       rawCode.includes(
         ".flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(&**cx).foreground)",
@@ -1422,7 +1422,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("gpui_component::ActiveTheme::theme(&**cx).mono_font_family.clone()"));
     // "中文 " is 7 UTF-8 bytes (3 + 3 + 1), so "Home" occupies bytes 7..11.
     assert.ok(
-      code.includes('gpui::StyledText::new("中文 Home").with_highlights(vec![(7usize..11usize,'),
+      code.includes('gpui::StyledText::new("中文 Home").with_highlights([(7usize..11usize,'),
       "GPUI static byte offsets must use UTF-8 byte lengths",
     );
     assert.ok(
@@ -1435,7 +1435,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("underline: Some(gpui::UnderlineStyle"));
     assert.ok(code.includes('AppMessage::Router(RouterMessage::Push(Location::parse("/")))'));
     assert.ok(code.includes(".on_click(std::iter::once(7usize..11usize).collect(),"));
-    assert.ok(code.includes("let mut __draki_txt = String::new();"));
+    assert.match(code, /let mut __draki_txt = String::with_capacity\(\d+usize\);/);
     assert.ok(code.includes("state.count"));
     assert.ok(
       code.includes(
@@ -5101,7 +5101,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     assert.ok(code.includes("gpui_component::radio::Radio::new("));
-    assert.ok(code.includes('.label("Paper")'));
+    assert.ok(code.includes('.label(gpui::SharedString::new_static("Paper"))'));
 
     assert.ok(code.includes("draki_gpui_core::DrakiQrCode::new("));
     assert.ok(code.includes(".cell_size(6.0_f32)"));
@@ -5109,7 +5109,11 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!code.includes('format!("QR: {}"'));
 
     // String + custom element Tooltip + delay
-    assert.ok(code.includes("gpui_component::tooltip::Tooltip::new(__tip.clone()).build(window, cx)"));
+    assert.ok(
+      code.includes(
+        'gpui_component::tooltip::Tooltip::new(gpui::SharedString::new_static("Plain tip")).build(window, cx)',
+      ),
+    );
     assert.ok(code.includes("draki_gpui_core::element_tooltip(move |window, cx|"));
     assert.ok(code.includes(".tooltip_show_delay(std::time::Duration::from_millis(300u64))"));
     assert.ok(code.includes(".tooltip_show_delay(std::time::Duration::from_millis(150u64))"));
@@ -5122,7 +5126,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       code,
-      /draki_gpui_core::render_markdown_with_size\([^,]+,\s*"# Inline",\s*15\.0_f32\)/,
+      /draki_gpui_core::render_markdown_with_size\([^,]+,\s*gpui::SharedString::new_static\("# Inline"\),\s*15\.0_f32\)/,
     );
     assert.ok(code.includes(".on_link_click("));
 
@@ -5387,8 +5391,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("self.note.insert(v0, v1);"));
 
     // Nested <For> unique loop variables & loop_item iteration
-    assert.ok(code.includes("for (index, item) in (state.data.projects.iter()).enumerate()"));
-    assert.ok(code.includes("for (index_1, item_1) in (item.tags.iter()).enumerate()"));
+    assert.ok(code.includes("let __draki_iter = (state.data.projects.iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index, item) in __draki_iter"));
+    assert.ok(code.includes("let __draki_iter = (item.tags.iter()).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (index_1, item_1) in __draki_iter"));
     assert.ok(code.includes("item.title"));
     assert.ok(code.includes("item.meta.owner"));
 
@@ -5695,10 +5699,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("pub meta: std::collections::HashMap<String, UiMeta>,"));
 
     // Stable key reads with initial fallbacks
-    assert.ok(code.includes("state.expanded.get(&item.id.to_string()).copied().unwrap_or(false)"));
-    assert.ok(code.includes('state.note.get(&item.id.to_string()).map(|s| s.as_str()).unwrap_or("")'));
-    assert.ok(code.includes('state.meta.get(&item.id.to_string()).map(|s| s.alias.as_str()).unwrap_or("default")'));
-    assert.ok(code.includes("state.meta.get(&item.id.to_string()).map(|s| s.pinned).unwrap_or(false)"));
+    assert.ok(code.includes("state.expanded.get(AsRef::<str>::as_ref(&item.id)).copied().unwrap_or(false)"));
+    assert.ok(code.includes('state.note.get(AsRef::<str>::as_ref(&item.id)).map(|s| s.as_str()).unwrap_or("")'));
+    assert.ok(code.includes('state.meta.get(AsRef::<str>::as_ref(&item.id)).map(|s| s.alias.as_str()).unwrap_or("default")'));
+    assert.ok(code.includes("state.meta.get(AsRef::<str>::as_ref(&item.id)).map(|s| s.pinned).unwrap_or(false)"));
 
     // Keyed setters pre-bind String key outside `'static` closures and clone inside
     assert.ok(code.includes("SetExpanded(String, bool)"));
@@ -5712,12 +5716,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("self.expanded.entry(v0.clone()).or_insert(false)"));
     assert.ok(code.includes("let __entry = self.meta.entry(v0).or_insert_with(||"));
 
-    // Unique loop-safe keyed ElementId & InputHost keys anchored to __draki_key_0 interpolation
-    assert.ok(code.includes("let __draki_key_0 = item.id.to_string();"));
-    assert.match(
-      code,
-      /gpui::SharedString::from\(format!\("page_home_draki_[^"]+",\s*__draki_key_0\)\)/,
-    );
+    // Unique loop-safe keyed ElementId & InputHost keys anchored to __draki_key_0 (zero-format ElementId)
+    assert.ok(code.includes("let __draki_key_0 = gpui::SharedString::new(&item.id);"));
+    assert.match(code, /\(__draki_key_0\.clone\(\), \d+usize\)/);
+    assert.ok(!/gpui::SharedString::from\(format!\("page_home_draki_[^"]+",\s*__draki_key_0\)\)/.test(code));
     assert.match(code, /&format!\("page_home_draki_input_[^"]+",\s*__draki_key_0\)/);
   });
 
@@ -6490,7 +6492,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /draki_ops::map\(&state\.tasks, \|(__u\d+)\| \1\.meta\.views\)/);
 
     // Scoped nested struct read and mutation
-    assert.ok(code.includes('state.cfg.get(&item.id.to_string()).map(|s| s.info.label.as_str()).unwrap_or("Init")'));
+    assert.ok(code.includes('state.cfg.get(AsRef::<str>::as_ref(&item.id)).map(|s| s.info.label.as_str()).unwrap_or("Init")'));
     assert.ok(code.includes("__entry.info.pinned = !__entry.info.pinned;"));
     assert.ok(code.includes('.info.label = "Updated".to_string();'));
 
@@ -7900,7 +7902,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // 1. Unhoisted <For each={model.flags.filter(...)}> uses filter_ref(...).into_iter() with borrowed `*item`
     assert.match(
       viewSection,
-      /for \(index, item\) in \(draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)\)\.enumerate\(\) \{ __draki_items\.push\(\(if \*item \{/,
+      /let __draki_iter = \(draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)\)\.enumerate\(\); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity\(__draki_iter\.size_hint\(\)\.0\); #\[allow\(unused_variables\)\] for \(index, item\) in __draki_iter \{ __draki_items\.push\(\(if \*item \{/,
     );
     // 2. Unhoisted .len() and .isEmpty() use filter_ref
     assert.match(

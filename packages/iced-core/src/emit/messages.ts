@@ -14,7 +14,15 @@ import {
   emitUnitMessageExpr,
 } from "./actions.ts";
 import type { EmitViewContext } from "./context.ts";
-import { emitIrBoolExpr, emitIrExpr, emitStateReadExpr } from "./expr.ts";
+import {
+  emitIrBoolExpr,
+  emitIrBorrowedStrOpExpr,
+  emitIrExpr,
+  emitStateReadExpr,
+  isBorrowedStrRustType,
+  isOwnedStringRustType,
+  lookupContractGetterReturnType,
+} from "./expr.ts";
 import { STRING_RETURN_OPS } from "./ops.ts";
 import {
   assertIdent,
@@ -57,11 +65,42 @@ export function emitRouteTextExpr(
   }
 }
 
+/**
+ * Zero-allocation `'a`-borrowed text for read-only text positions (`text(...)` / `span(...)` args):
+ * - `select_str(cond, arm1, arm2)` with `'a`-borrowable arms -> `if cond { arm1 } else { arm2 }`
+ * - `str_trim(<'a-borrowable string>)` -> `<slice>.trim()`
+ * Returns `undefined` when the op is hoisted or cannot be borrowed for `'a`.
+ */
+function emitBorrowedStrOpFastPath(expr: IrExpr, ctx: EmitViewContext): string | undefined {
+  return emitIrBorrowedStrOpExpr(expr, ctx, false);
+}
+
+/**
+ * Merge adjacent static text children and drop empty ones so `["", {x}]` collapses to the
+ * single-child fast path (no `format!`) and `["a", "b"]` becomes one string literal.
+ */
+export function normalizeTextChildren(children: IrChild[]): IrChild[] {
+  const out: IrChild[] = [];
+  for (const child of children) {
+    if (child.kind === "text") {
+      if (child.value.length === 0) continue;
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "text") {
+        out[out.length - 1] = { ...prev, value: prev.value + child.value };
+        continue;
+      }
+    }
+    out.push(child);
+  }
+  return out;
+}
+
 export function emitTextChildren(
-  children: IrChild[],
+  rawChildren: IrChild[],
   tag: PrimitiveTag,
   ctx: EmitViewContext,
 ): string {
+  const children = normalizeTextChildren(rawChildren);
   if (children.length === 0) return `""`;
   if (children.length === 1) {
     const only = children[0]!;
@@ -84,13 +123,17 @@ export function emitTextChildren(
       return `${assertIdent(only.var_name, "loop index")}.to_string()`;
     }
     if (only.kind === "expr") {
+      const borrowed = emitBorrowedStrOpFastPath(only.expr, ctx);
+      if (borrowed !== undefined) return borrowed;
       const code = emitIrExpr(only.expr, ctx);
-      if (
-        only.expr.kind === "op_call" &&
-        STRING_RETURN_OPS.has(only.expr.op) &&
-        !ctx.hoistPool?.isHoistedIdent(code)
-      ) {
+      const isHoisted = Boolean(ctx.hoistPool?.isHoistedIdent(code));
+      if (only.expr.kind === "op_call" && STRING_RETURN_OPS.has(only.expr.op) && !isHoisted) {
         return code;
+      }
+      if (only.expr.kind === "method_call") {
+        const retType = lookupContractGetterReturnType(only.expr.method, ctx);
+        if (isBorrowedStrRustType(retType)) return code;
+        if (isOwnedStringRustType(retType)) return isHoisted ? `${code}.clone()` : code;
       }
       return `${code}.to_string()`;
     }
@@ -127,7 +170,7 @@ export function emitTextChildren(
       args.push(assertIdent(child.var_name, "loop index"));
     } else if (child.kind === "expr") {
       fmtStr += "{}";
-      args.push(emitIrExpr(child.expr, ctx));
+      args.push(emitIrBorrowedStrOpExpr(child.expr, ctx, true) ?? emitIrExpr(child.expr, ctx));
     } else if (child.kind === "param") {
       fmtStr += "{}";
       args.push(`params.${assertIdent(child.name, "route param")}`);

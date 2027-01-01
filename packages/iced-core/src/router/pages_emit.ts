@@ -10,6 +10,7 @@ import {
   emitPluginDispatchUpdateArm,
   emitRouteToPathnameArm,
   emitSegmentMatchCondition,
+  finalizeRoutedUnitViewBody,
   findNearestBoundary,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
@@ -205,18 +206,20 @@ export function emitPagesCode(
         "    devtools_active: bool,",
       );
     }
+    if (col.hasAnyMarkdownSource) {
+      fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
+    }
+    const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
+    const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
 
     col.viewFns.push(
       [
-        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-        col.devtools
-          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
-          : "#[allow(clippy::unnecessary_cast)]",
+        "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
         `fn ${page.viewFnName}<'a>(`,
         ...fnParams,
-        `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+        `) -> ${returnType} {`,
         ...unit.hoistPool.emitLetStatements("    "),
-        `    (${unit.body}).into()`,
+        `    (${viewBody}).into()`,
         "}",
       ].join("\n"),
     );
@@ -232,6 +235,7 @@ export function emitPagesCode(
     }
     pageCallArgs.push("router", "theme_ctx", "anim");
     if (col.devtools) pageCallArgs.push("devtools_hub", "devtools_active");
+    if (col.hasAnyMarkdownSource) pageCallArgs.push("markdown_cache");
 
     let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
 
@@ -266,13 +270,14 @@ export function emitPagesCode(
       }
       callArgs.push("router", "theme_ctx", "anim");
       if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
+      if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
       callArgs.push(wrapExpr);
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
-        const slotRenderArgs = col.devtools
-          ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub, devtools_active`
-          : `&slots.${sm.fieldName}, router, theme_ctx, anim`;
-        callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
+        const slotArgs = [`&slots.${sm.fieldName}`, "router", "theme_ctx", "anim"];
+        if (col.devtools) slotArgs.push("devtools_hub", "devtools_active");
+        if (col.hasAnyMarkdownSource) slotArgs.push("markdown_cache");
+        callArgs.push(`${sm.renderFnName}(${slotArgs.join(", ")})`);
       }
       wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
     }
@@ -445,6 +450,7 @@ export function emitPagesCode(
     if (page.ir.window_title && page.ir.window_title.length > 0) {
       const titleRaw = emitTextChildren(page.ir.window_title, "Text", {
         ...(unit.isCombined ? { dataReceiver: "state.data", uiReceiver: "state.ui" } : {}),
+        ...(page.contract ? { contract: page.contract } : {}),
         mode: { kind: "routed_page", pages: tree.pages },
         autoMessages: unit.autoMessages,
       });

@@ -15,6 +15,8 @@ function hoistKey(expr: HoistableExpr): string {
 /**
  * CSE hoisting pool: repeated non-loop `method_call` and `draki_ops` (`op_call`)
  * expressions within a single view function are emitted once as `let __draki_cN = ...;`.
+ * Loop-invariant expressions evaluated unconditionally inside a `<For>` body are hoisted
+ * before the loop even when used only once (evaluated once instead of once per item).
  */
 export class ViewHoistPool {
   private readonly eligibleKeys: Set<string>;
@@ -99,54 +101,71 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
   const counts = new Map<string, number>();
   const unconditionalKeys = new Set<string>();
   const ownedKeys = new Set<string>();
+  /** Loop-invariant keys evaluated unconditionally in a `<For>` body render position. */
+  const loopInvariantKeys = new Set<string>();
 
-  function visitExpr(expr: IrExpr, guarded: boolean, readOnly = false): void {
+  function isLoopInvariant(expr: HoistableExpr): boolean {
+    return !exprUsesLoopItem(expr) && !exprUsesLoopIndex(expr) && !exprUsesOpVar(expr);
+  }
+
+  function record(expr: HoistableExpr, guarded: boolean, readOnly: boolean, inLoop: boolean): void {
+    const key = hoistKey(expr);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (!guarded) {
+      unconditionalKeys.add(key);
+      if (inLoop) loopInvariantKeys.add(key);
+    }
+    if (!readOnly) ownedKeys.add(key);
+  }
+
+  /**
+   * `inLoop`: the expression is evaluated once per item of an enclosing `<For>` in a render
+   * (non-closure) position. Sub-expressions of a loop-invariant expression are evaluated only
+   * inside its hoisted initializer, so they are visited with `inLoop = false`.
+   */
+  function visitExpr(expr: IrExpr, guarded: boolean, readOnly = false, inLoop = false): void {
     switch (expr.kind) {
-      case "method_call":
-        for (const a of expr.args) visitExpr(a, guarded, false);
-        if (!exprUsesLoopItem(expr) && !exprUsesLoopIndex(expr) && !exprUsesOpVar(expr)) {
-          const key = hoistKey(expr);
-          counts.set(key, (counts.get(key) ?? 0) + 1);
-          if (!guarded) unconditionalKeys.add(key);
-          if (!readOnly) ownedKeys.add(key);
-        }
+      case "method_call": {
+        const invariant = isLoopInvariant(expr);
+        const argsInLoop = inLoop && !invariant;
+        for (const a of expr.args) visitExpr(a, guarded, false, argsInLoop);
+        if (invariant) record(expr, guarded, readOnly, inLoop);
         break;
-      case "op_call":
+      }
+      case "op_call": {
+        const invariant = isLoopInvariant(expr);
+        const argsInLoop = inLoop && !invariant;
         if (READ_ONLY_LIST_ARG_OPS.has(expr.op)) {
           for (let i = 0; i < expr.args.length; i++) {
-            visitExpr(expr.args[i]!, guarded, i === 0);
+            visitExpr(expr.args[i]!, guarded, i === 0, argsInLoop);
           }
         } else if (expr.op === "filter") {
           for (let i = 0; i < expr.args.length; i++) {
-            visitExpr(expr.args[i]!, guarded, i === 0 ? readOnly : false);
+            visitExpr(expr.args[i]!, guarded, i === 0 ? readOnly : false, argsInLoop);
           }
         } else if (BOOL_LIST_COERCE_OPS.has(expr.op)) {
           for (const a of expr.args) {
-            visitExpr(a, guarded, isListCoerceExpr(a));
+            visitExpr(a, guarded, isListCoerceExpr(a), argsInLoop);
           }
         } else {
-          for (const a of expr.args) visitExpr(a, guarded, false);
+          for (const a of expr.args) visitExpr(a, guarded, false, argsInLoop);
         }
-        if (!exprUsesLoopItem(expr) && !exprUsesLoopIndex(expr) && !exprUsesOpVar(expr)) {
-          const key = hoistKey(expr);
-          counts.set(key, (counts.get(key) ?? 0) + 1);
-          if (!guarded) unconditionalKeys.add(key);
-          if (!readOnly) ownedKeys.add(key);
-        }
+        if (invariant) record(expr, guarded, readOnly, inLoop);
         break;
+      }
       case "state":
-        if (expr.key_expr) visitExpr(expr.key_expr, guarded, false);
+        if (expr.key_expr) visitExpr(expr.key_expr, guarded, false, inLoop);
         break;
       case "literal_struct":
-        for (const v of Object.values(expr.fields)) visitExpr(v, guarded, false);
+        for (const v of Object.values(expr.fields)) visitExpr(v, guarded, false, inLoop);
         break;
       case "literal_struct_list":
         for (const row of expr.items) {
-          for (const v of Object.values(row)) visitExpr(v, guarded, false);
+          for (const v of Object.values(row)) visitExpr(v, guarded, false, inLoop);
         }
         break;
       case "op_lambda":
-        visitExpr(expr.body, guarded, false);
+        visitExpr(expr.body, guarded, false, inLoop);
         break;
       default:
         break;
@@ -185,7 +204,13 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
-  function visitNode(n: IrNode, guarded: boolean): void {
+  /**
+   * `inLoop`: `n` is rendered once per item of an enclosing `<For>`. Only plain render
+   * positions propagate it (props, attrs, styles, children); action closures, node-valued
+   * props (tooltips, popovers, fallbacks) and table / chart / pane specs reset it, since they
+   * may be emitted inside closures or evaluated lazily.
+   */
+  function visitNode(n: IrNode, guarded: boolean, inLoop = false): void {
     const isShow = n.tag === "Show";
     const isFor = n.tag === "For";
     for (const [k, val] of Object.entries(n.props)) {
@@ -194,9 +219,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
         const propReadOnly =
           (isFor && k === "each") ||
           (isShow && k === "when" && isListCoerceExpr(val.expr));
-        visitExpr(val.expr, propGuarded, propReadOnly);
+        visitExpr(val.expr, propGuarded, propReadOnly, inLoop);
       } else if (val.kind === "state") {
-        if (val.key_expr) visitExpr(val.key_expr, propGuarded, false);
+        if (val.key_expr) visitExpr(val.key_expr, propGuarded, false, inLoop);
       } else if (val.kind === "node") {
         visitNode(val.node, propGuarded);
       } else if (val.kind === "contract_action") {
@@ -241,45 +266,55 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     if (n.attrs) {
       for (const [k, val] of Object.entries(n.attrs)) {
         if (k in n.props || dataStyleAttrKeys?.has(k)) continue;
-        if (val.kind === "expr") visitExpr(val.expr, guarded, false);
-        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr, guarded, false);
+        if (val.kind === "expr") visitExpr(val.expr, guarded, false, inLoop);
+        else if (val.kind === "state" && val.key_expr) {
+          visitExpr(val.key_expr, guarded, false, inLoop);
+        }
       }
     }
     if (n.data_styles) {
       for (const rule of n.data_styles) {
         if (rule.cond.kind === "expr") {
-          visitExpr(rule.cond.expr, guarded, isListCoerceExpr(rule.cond.expr));
+          visitExpr(rule.cond.expr, guarded, isListCoerceExpr(rule.cond.expr), inLoop);
         } else if (rule.cond.kind === "state" && rule.cond.key_expr) {
-          visitExpr(rule.cond.key_expr, guarded, false);
+          visitExpr(rule.cond.key_expr, guarded, false, inLoop);
         }
       }
     }
     if (n.dynamic_styles) {
       for (const val of Object.values(n.dynamic_styles)) {
-        if (val.kind === "expr") visitExpr(val.expr, guarded, false);
-        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr, guarded, false);
+        if (val.kind === "expr") visitExpr(val.expr, guarded, false, inLoop);
+        else if (val.kind === "state" && val.key_expr) {
+          visitExpr(val.key_expr, guarded, false, inLoop);
+        }
       }
     }
     if (n.dynamic_dark_styles) {
       for (const val of Object.values(n.dynamic_dark_styles)) {
-        if (val.kind === "expr") visitExpr(val.expr, guarded, false);
-        else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr, guarded, false);
+        if (val.kind === "expr") visitExpr(val.expr, guarded, false, inLoop);
+        else if (val.kind === "state" && val.key_expr) {
+          visitExpr(val.key_expr, guarded, false, inLoop);
+        }
       }
     }
     if (n.dynamic_states) {
       for (const stateMap of Object.values(n.dynamic_states)) {
         if (!stateMap) continue;
         for (const val of Object.values(stateMap)) {
-          if (val.kind === "expr") visitExpr(val.expr, guarded, false);
-          else if (val.kind === "state" && val.key_expr) visitExpr(val.key_expr, guarded, false);
+          if (val.kind === "expr") visitExpr(val.expr, guarded, false, inLoop);
+          else if (val.kind === "state" && val.key_expr) {
+            visitExpr(val.key_expr, guarded, false, inLoop);
+          }
         }
       }
     }
     const childGuarded = guarded || isShow;
+    const childInLoop = inLoop || isFor;
     for (const child of n.children) {
-      if (child.kind === "expr") visitExpr(child.expr, childGuarded, false);
-      else if (child.kind === "state" && child.key_expr) visitExpr(child.key_expr, childGuarded, false);
-      else if (child.kind === "node") visitNode(child.node, childGuarded);
+      if (child.kind === "expr") visitExpr(child.expr, childGuarded, false, childInLoop);
+      else if (child.kind === "state" && child.key_expr) {
+        visitExpr(child.key_expr, childGuarded, false, childInLoop);
+      } else if (child.kind === "node") visitNode(child.node, childGuarded, childInLoop);
     }
   }
 
@@ -287,7 +322,9 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
 
   const eligible = new Set<string>();
   for (const [key, count] of counts.entries()) {
-    if (count >= 2 && unconditionalKeys.has(key)) eligible.add(key);
+    if ((count >= 2 && unconditionalKeys.has(key)) || loopInvariantKeys.has(key)) {
+      eligible.add(key);
+    }
   }
   return new ViewHoistPool(eligible, ownedKeys);
 }

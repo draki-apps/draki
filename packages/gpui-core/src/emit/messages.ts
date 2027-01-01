@@ -72,15 +72,53 @@ export function emitRouteTextExpr(
   }
 }
 
+/** `gpui::SharedString` for the active theme name without allocating (`ThemeMode::as_str` is `&'static str`). */
+const THEME_NAME_SHARED_STRING = "gpui::SharedString::new_static(theme_mode.as_str())";
+
 /**
- * Emits an owned `String` or `&'static str` expression suitable for GPUI `.child(...)`
- * or `SharedString::from(...)` (never a borrowed non-`'static` `&str`).
+ * Drops empty static text children and merges adjacent static text children so single-child
+ * fast paths (`"..."`, `SharedString::new(...)`) apply to e.g. `{""}{state.name}`.
+ */
+export function normalizeTextChildren(children: readonly IrChild[]): IrChild[] {
+  const out: IrChild[] = [];
+  for (const child of children) {
+    if (child.kind === "text") {
+      if (child.value.length === 0) continue;
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "text") {
+        out[out.length - 1] = { ...prev, value: prev.value + child.value };
+        continue;
+      }
+    }
+    out.push(child);
+  }
+  return out;
+}
+
+/**
+ * Returns a `&str` expression for a UI-state binding statically known to be a `String` field
+ * (or scoped string lookup), or `undefined` when the field type is unknown / non-string.
+ */
+function emitKnownStringStateRef(
+  child: Extract<IrChild, { kind: "state" }>,
+  ctx: EmitViewContext,
+): string | undefined {
+  const info = resolveUiStateField(child.path, ctx, child.source, child.index_var, child.key_expr);
+  if (info?.fieldKind !== "string") return undefined;
+  const code = emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr);
+  return info.isScoped ? code : `AsRef::<str>::as_ref(&${code})`;
+}
+
+/**
+ * Emits an owned `String`, `gpui::SharedString`, or `&'static str` expression suitable for GPUI
+ * `.child(...)` or `SharedString::from(...)` (never a borrowed non-`'static` `&str`).
  */
 export function emitOwnedTextChildren(
-  children: IrChild[],
+  rawChildren: IrChild[],
   tag: PrimitiveTag,
   ctx: EmitViewContext,
 ): string {
+  const children = normalizeTextChildren(rawChildren);
   if (children.length === 0) return `""`;
   if (ctx.tooltipCaptures) {
     const needsCapture = children.some(
@@ -98,6 +136,8 @@ export function emitOwnedTextChildren(
     const only = children[0]!;
     if (only.kind === "text") return escapeRustString(only.value);
     if (only.kind === "state") {
+      const strRef = emitKnownStringStateRef(only, ctx);
+      if (strRef) return `gpui::SharedString::new(${strRef})`;
       return `${emitStatePathExpr(only.path, ctx, only.source, only.index_var, only.key_expr)}.to_string()`;
     }
     if (only.kind === "loop_item") {
@@ -118,16 +158,16 @@ export function emitOwnedTextChildren(
       return `${code}.to_string()`;
     }
     if (only.kind === "param") {
-      return `params.${assertIdent(only.name, "route param")}.to_string()`;
+      return `gpui::SharedString::new(params.${assertIdent(only.name, "route param")})`;
     }
+    if (only.kind === "theme_name") return THEME_NAME_SHARED_STRING;
     if (
       only.kind === "route_pathname" ||
       only.kind === "route_hash" ||
       only.kind === "route_query" ||
-      only.kind === "route_error_message" ||
-      only.kind === "theme_name"
+      only.kind === "route_error_message"
     ) {
-      return `${emitRouteTextExpr(only)}.to_string()`;
+      return `gpui::SharedString::new(${emitRouteTextExpr(only)})`;
     }
     throw new StaticEvalError(`<${tag}> cannot contain nested widget node.`);
   }
@@ -291,6 +331,26 @@ export function emitOwnedStringExpr(
     return captureTooltipValue(ctx, `(${outerExpr}).to_string()`, true);
   }
   return `${emitAsStrExpr(val, ctx, fallback)}.to_string()`;
+}
+
+/**
+ * Emits a `gpui::SharedString` expression for string props consumed as `impl Into<SharedString>`
+ * (or `impl Into<Text>`): static literals / theme names use the zero-alloc
+ * `SharedString::new_static`, dynamic bindings use `SharedString::new(&str)` (one inline-or-Arc
+ * copy instead of `to_string()` + `String -> SharedString` conversion).
+ */
+export function emitSharedStringExpr(
+  val: IrValue | undefined,
+  ctx: EmitViewContext,
+  fallback = `""`,
+): string {
+  if (!val) return `gpui::SharedString::new_static(${fallback})`;
+  if (val.kind === "string") {
+    return `gpui::SharedString::new_static(${escapeRustString(val.value)})`;
+  }
+  if (val.kind === "theme_name") return THEME_NAME_SHARED_STRING;
+  if (ctx.tooltipCaptures) return emitOwnedStringExpr(val, ctx, fallback);
+  return `gpui::SharedString::new(${emitAsStrExpr(val, ctx, fallback)})`;
 }
 
 export function emitFloatValueExpr(

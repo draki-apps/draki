@@ -4,6 +4,7 @@ import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitPrefixMatchCondition,
+  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   paramLocalIdent,
   sortScopedNotFoundEntries,
@@ -115,7 +116,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
         } else {
           if (matchingPages.length === 0) {
             helperBodyLines.push(
-              "        if Route::match_pathname(pathname).is_some() {",
+              "        if Route::is_known_pathname(pathname) {",
               "            return None;",
               "        }",
             );
@@ -240,6 +241,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
         ...(unit.isCombined
           ? { dataReceiver: `${layoutRecv}.data`, uiReceiver: `${layoutRecv}.ui` }
           : { dataReceiver: layoutRecv, uiReceiver: layoutRecv }),
+        ...(layout.contract ? { contract: layout.contract } : {}),
         mode: { kind: "routed_layout", pages: tree.pages },
         autoMessages: unit.autoMessages,
       });
@@ -360,7 +362,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
                 col.updateArms.push(
                   [
                     `            AppMessage::${layout.appMsgVariant}(__draki_msg) => {`,
-                    "                if self.router.current_route::<Route>().is_none() {",
+                    "                if !Route::is_known_pathname(self.router.pathname()) {",
                     ...emitNfBlock("                    "),
                     "                } else {",
                     "                    iced::Task::none()",
@@ -422,21 +424,21 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
             "    devtools_active: bool,",
           ]
         : []),
+      ...(col.hasAnyMarkdownSource ? ["    markdown_cache: &'a __DrakiMarkdownCache,"] : []),
       "    children: iced::Element<'a, AppMessage>,",
       ...layout.slotNames.map((slotName) => `    ${slotName}: iced::Element<'a, AppMessage>,`),
     );
+    const returnType = "iced::Element<'a, AppMessage>";
+    const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
 
     col.viewFns.push(
       [
-        "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
-        col.devtools
-          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
-          : "#[allow(clippy::unnecessary_cast)]",
+        "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
         `fn ${layout.viewFnName}<'a>(`,
         ...fnParams,
-        ") -> iced::Element<'a, AppMessage> {",
+        `) -> ${returnType} {`,
         ...unit.hoistPool.emitLetStatements("    "),
-        `    (${unit.body}).into()`,
+        `    (${viewBody}).into()`,
         "}",
       ].join("\n"),
     );

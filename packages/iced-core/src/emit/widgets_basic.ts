@@ -13,8 +13,10 @@ import {
   type NodeEmitter,
 } from "./context.ts";
 import {
+  emitBranchedStyle,
   emitDataStyleConds,
   emitTextDataStyleMutations,
+  splitSingleRuleDataStmts,
 } from "./data_style.ts";
 import {
   emitDynamicFixedLength,
@@ -31,12 +33,14 @@ import {
   exprUsesLoopIndex,
   exprUsesLoopItem,
   isFilterOpCall,
+  resolveListExprElementRustType,
 } from "./expr.ts";
 import {
   emitPayloadMessageClosure,
   emitShowCondition,
   emitTextChildren,
 } from "./messages.ts";
+import { outlineShowArmBody, shouldOutlineShowArm } from "./outline.ts";
 import {
   assertIdent, colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength,
   emitPadding, emitTextAlign, emitTextWrapping, emitVerticalAlign,
@@ -264,8 +268,10 @@ export function emitForIterExpr(
   let iterPrefix: string;
   let itemOwned = false;
   let itemLocalBorrow = false;
+  let itemRustType: string | undefined;
 
   if (each.kind === "expr" && isFilterOpCall(each.expr)) {
+    itemRustType = resolveListExprElementRustType(each.expr, ctx);
     // Read-only iteration: borrow matching elements (`Vec<&'a T>`) instead of
     // cloning them, unless the source is an unhoisted temporary (E0716 risk).
     const filtered = emitReadOnlyFilterExpr(each.expr, ctx, false);
@@ -286,6 +292,7 @@ export function emitForIterExpr(
       itemOwned = true;
     }
   } else if (each.kind === "expr") {
+    itemRustType = resolveListExprElementRustType(each.expr, ctx);
     const exprCode = emitIrExpr(each.expr, ctx);
     const isHoisted = Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
     iterPrefix = isHoisted
@@ -296,10 +303,24 @@ export function emitForIterExpr(
     itemOwned = !isHoisted;
     itemLocalBorrow = isHoisted;
   } else if (each.kind === "loop_item") {
+    itemRustType = resolveListExprElementRustType(
+      { kind: "loop_item", var_name: each.var_name, path: each.path },
+      ctx,
+    );
     iterPrefix = `${loopItemExpr(each.var_name, each.path)}.iter()`;
     const parentInfo = getLoopVarInfo(each.var_name, ctx);
     itemLocalBorrow = parentInfo.owned || parentInfo.localBorrow;
   } else {
+    itemRustType = resolveListExprElementRustType(
+      {
+        kind: "state",
+        path: each.path,
+        ...(each.source ? { source: each.source } : {}),
+        ...(each.index_var ? { index_var: each.index_var } : {}),
+        ...(each.key_expr ? { key_expr: each.key_expr } : {}),
+      },
+      ctx,
+    );
     iterPrefix = `${emitStateReadExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
   }
 
@@ -314,7 +335,11 @@ export function emitForIterExpr(
   }
 
   const nextLoopVars = new Map(ctx.loopVars);
-  nextLoopVars.set(itemVar, { owned: itemOwned, localBorrow: itemLocalBorrow });
+  nextLoopVars.set(itemVar, {
+    owned: itemOwned,
+    localBorrow: itemLocalBorrow,
+    ...(itemRustType ? { rustType: itemRustType } : {}),
+  });
   const innerCtx: EmitViewContext = {
     ...ctx,
     loopItemOwned: itemOwned,
@@ -343,6 +368,55 @@ export function emitForIterExpr(
   return `${iterPrefix}.map(|${itemPat}| iced::Element::from(${bodyExpr}))`;
 }
 
+interface UnwoundShowChain {
+  arms: Array<{ cond: string; children: IrChild[] }>;
+  terminalFallback: IrNode | undefined;
+}
+
+function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
+  const arms: Array<{ cond: string; children: IrChild[] }> = [];
+  let cur: IrNode = show;
+  let terminalFallback: IrNode | undefined;
+  while (true) {
+    arms.push({ cond: emitShowCondition(cur, ctx), children: cur.children });
+    const fb = cur.props.fallback;
+    if (!fb || fb.kind !== "node") {
+      terminalFallback = undefined;
+      break;
+    }
+    if (fb.node.tag === "Show") {
+      cur = fb.node;
+      continue;
+    }
+    terminalFallback = fb.node;
+    break;
+  }
+  return { arms, terminalFallback };
+}
+
+function isSingleForArm(children: readonly IrChild[]): IrNode | undefined {
+  if (children.length === 1 && children[0]?.kind === "node" && children[0].node.tag === "For") {
+    return children[0].node;
+  }
+  return undefined;
+}
+
+/**
+ * Emits a `<Show>` arm body (an `iced::Element<'a, ...>` expression) and, when the arm is
+ * large and self-contained, outlines it into a `#[inline(never)]` helper so a long `<Show>`
+ * chain does not inflate the enclosing view function's Debug stack frame.
+ */
+function emitMaybeOutlinedElementArm(
+  children: readonly IrChild[],
+  totalArms: number,
+  ctx: EmitViewContext,
+  emitElement: () => string,
+): string {
+  const body = emitElement();
+  if (!shouldOutlineShowArm(children, totalArms, ctx)) return body;
+  return outlineShowArmBody(body, ctx) ?? body;
+}
+
 export function appendCollectionChildren(
   children: IrChild[],
   parentTag: PrimitiveTag,
@@ -352,34 +426,88 @@ export function appendCollectionChildren(
   let out = "";
   for (const child of children) {
     if (child.kind === "node" && child.node.tag === "Show") {
-      const show = child.node;
-      const cond = emitShowCondition(show, ctx);
-      const thenIsFor =
-        show.children.length === 1 &&
-        show.children[0]?.kind === "node" &&
-        show.children[0].node.tag === "For";
-      const fallback = show.props.fallback;
-      const elseIsFor = fallback?.kind === "node" && fallback.node.tag === "For";
+      const { arms, terminalFallback } = unwindShowChain(child.node, ctx);
+      const totalArms = arms.length + (terminalFallback ? 1 : 0);
+      const hasForArm =
+        arms.some((arm) => isSingleForArm(arm.children) !== undefined) ||
+        terminalFallback?.tag === "For";
 
-      if (thenIsFor || elseIsFor) {
-        const thenVec = thenIsFor
-          ? `${emitForIterExpr((show.children[0] as { kind: "node"; node: IrNode }).node, ctx, emitNode)}.collect::<Vec<_>>()`
-          : show.children.length === 0
-            ? "Vec::new()"
-            : `vec![${show.children.map((c) => `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`).join(", ")}]`;
-        const elseVec = elseIsFor
-          ? `${emitForIterExpr(fallback.node, ctx, emitNode)}.collect::<Vec<_>>()`
-          : fallback && fallback.kind === "node"
-            ? `vec![iced::Element::from(${emitNode(fallback.node, ctx)})]`
-            : "Vec::new()";
-        out += `.extend(if ${cond} { ${thenVec} } else { ${elseVec} })`;
-      } else if (fallback && fallback.kind === "node") {
-        const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
-        const elseExpr = emitNode(fallback.node, ctx);
-        out += `.push(if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) })`;
+      if (hasForArm) {
+        const emitArmVec = (armChildren: readonly IrChild[]): string => {
+          const forNode = isSingleForArm(armChildren);
+          if (forNode) return `${emitForIterExpr(forNode, ctx, emitNode)}.collect::<Vec<_>>()`;
+          if (armChildren.length === 0) return "Vec::new()";
+          return `vec![${armChildren
+            .map((c) =>
+              emitMaybeOutlinedElementArm([c], totalArms, ctx, () =>
+                `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`,
+              ),
+            )
+            .join(", ")}]`;
+        };
+        const branchExpr = arms
+          .map(
+            (arm, idx) =>
+              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`,
+          )
+          .join(" ");
+        const elseVec = !terminalFallback
+          ? "Vec::new()"
+          : terminalFallback.tag === "For"
+            ? `${emitForIterExpr(terminalFallback, ctx, emitNode)}.collect::<Vec<_>>()`
+            : `vec![${emitMaybeOutlinedElementArm(
+                [{ kind: "node", node: terminalFallback }],
+                totalArms,
+                ctx,
+                () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
+              )}]`;
+        out += `.extend(${branchExpr} else { ${elseVec} })`;
+      } else if (terminalFallback && arms.every((arm) => arm.children.length > 0)) {
+        const branchExpr = arms
+          .map(
+            (arm, idx) =>
+              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedElementArm(
+                arm.children,
+                totalArms,
+                ctx,
+                () =>
+                  `iced::Element::from(${emitSingleOrColumnChildren(arm.children, "Show", ctx, emitNode)})`,
+              )} }`,
+          )
+          .join(" ");
+        const elseExpr = emitMaybeOutlinedElementArm(
+          [{ kind: "node", node: terminalFallback }],
+          totalArms,
+          ctx,
+          () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
+        );
+        out += `.push(${branchExpr} else { ${elseExpr} })`;
       } else {
-        const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
-        out += `.extend(if ${cond} { Some(iced::Element::from(${thenExpr})) } else { None })`;
+        const emitArmOpt = (armChildren: IrChild[]): string => {
+          if (armChildren.length === 0) return "None";
+          return `Some(${emitMaybeOutlinedElementArm(
+            armChildren,
+            totalArms,
+            ctx,
+            () =>
+              `iced::Element::from(${emitSingleOrColumnChildren(armChildren, "Show", ctx, emitNode)})`,
+          )})`;
+        };
+        const branchExpr = arms
+          .map(
+            (arm, idx) =>
+              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`,
+          )
+          .join(" ");
+        const elseOpt = terminalFallback
+          ? `Some(${emitMaybeOutlinedElementArm(
+              [{ kind: "node", node: terminalFallback }],
+              totalArms,
+              ctx,
+              () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
+            )})`
+          : "None";
+        out += `.extend(${branchExpr} else { ${elseOpt} })`;
       }
     } else if (child.kind === "node" && child.node.tag === "For") {
       out += `.extend(${emitForIterExpr(child.node, ctx, emitNode)})`;
@@ -395,14 +523,29 @@ export function emitShowStandalone(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const cond = emitShowCondition(node, ctx);
-  const thenExpr = emitSingleOrColumnChildren(node.children, "Show", ctx, emitNode);
-  const fallback = node.props.fallback;
-  if (fallback && fallback.kind === "node") {
-    const elseExpr = emitNode(fallback.node, ctx);
-    return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) }`;
-  }
-  return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::widget::Space::new().into() }`;
+  const { arms, terminalFallback } = unwindShowChain(node, ctx);
+  const totalArms = arms.length + (terminalFallback ? 1 : 0);
+  const branchExpr = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedElementArm(
+          arm.children,
+          totalArms,
+          ctx,
+          () =>
+            `iced::Element::from(${emitSingleOrColumnChildren(arm.children, "Show", ctx, emitNode)})`,
+        )} }`,
+    )
+    .join(" ");
+  const elseExpr = terminalFallback
+    ? emitMaybeOutlinedElementArm(
+        [{ kind: "node", node: terminalFallback }],
+        totalArms,
+        ctx,
+        () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
+      )
+    : "iced::widget::Space::new().into()";
+  return `${branchExpr} else { ${elseExpr} }`;
 }
 
 export function emitStack(
@@ -533,20 +676,35 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
+    let styleInit: string;
     if (colorTransition && color && darkColor) {
-      lines.push(
-        `let mut style = iced::widget::text::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) };`,
-      );
+      styleInit = `iced::widget::text::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) }`;
     } else if (darkColor) {
       const lightOpt = color ? `Some(${emitColor(color)})` : "None";
-      lines.push(
-        `let mut style = iced::widget::text::Style { color: if is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } };`,
-      );
+      styleInit = `iced::widget::text::Style { color: if is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } }`;
     } else if (color) {
-      lines.push(`let mut style = iced::widget::text::Style { color: Some(${emitColor(color)}) };`);
+      styleInit = `iced::widget::text::Style { color: Some(${emitColor(color)}) }`;
     } else {
-      lines.push("let mut style = iced::widget::text::Style::default();");
+      styleInit = "iced::widget::text::Style::default()";
     }
+    const singleRuleTrue =
+      dataRules.length === 1 &&
+      dataMut &&
+      !colorTransition &&
+      !pulse &&
+      !dynText.hasAny &&
+      !dynDarkText.hasAny &&
+      !textOpCascade
+        ? splitSingleRuleDataStmts(dataMut.stmts, dataConds!.vars[0]!)
+        : undefined;
+    if (singleRuleTrue) {
+      // Branch outside `.style(...)`: both closures capture nothing (ZST, no `Box::new` heap alloc).
+      const isDarkLine = needsIsDark ? "let is_dark = theme.extended_palette().is_dark; " : "";
+      const styleTrue = `.style(|${themeParam}| { ${isDarkLine}let mut style = ${styleInit}; ${singleRuleTrue.join(" ")} style })`;
+      const styleFalse = `.style(|${themeParam}| { ${isDarkLine}${styleInit} })`;
+      expr = emitBranchedStyle(expr, dataConds!.vars[0]!, styleTrue, styleFalse);
+    } else {
+    lines.push(`let mut style = ${styleInit};`);
     if (dataMut) lines.push(...dataMut.stmts);
     lines.push(...dynText.colorStmts);
     if (dynDarkText.colorStmts.length > 0) {
@@ -560,6 +718,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     }
     lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    }
   } else if (colorTransition && color && darkColor) {
     const cExpr = pulse
       ? `draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t).scale_alpha(anim.pulse())`

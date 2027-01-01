@@ -18,7 +18,7 @@ import {
   irNodeHasDynamicTransformString,
   type TreeAnimAnalysis,
 } from "./emit.ts";
-import { irNodeHasTag } from "./emit/context.ts";
+import { irNodeHasMarkdownSource, irNodeHasTag } from "./emit/context.ts";
 import { assertIdent } from "./emit/primitives.ts";
 import {
   emitMotionCurveConstants,
@@ -109,6 +109,7 @@ export function generateAppRouterRs(
     ...(tree.errorEntries ?? []).map((b) => b.ir.root),
   ];
   const hasAnyComboBox = trackShortcutInputs && allIrRoots.some((r) => irNodeHasTag(r, "ComboBox"));
+  const hasAnyMarkdownSource = allIrRoots.some((r) => irNodeHasMarkdownSource(r));
   const hasAnyDynamicColor = allIrRoots.some((r) => irNodeHasDynamicColor(r));
   const hasAnyDynamicTransformString = allIrRoots.some((r) => irNodeHasDynamicTransformString(r));
 
@@ -118,6 +119,7 @@ export function generateAppRouterRs(
     hasAnyShortcuts,
     trackShortcutInputs,
     hasAnyComboBox,
+    hasAnyMarkdownSource,
     hasDynamicStatefulLayout: false,
     allShortcuts,
     devtoolsRoutes,
@@ -219,7 +221,7 @@ export function generateAppRouterRs(
   const animCheckExprs: string[] = ["self.theme_anim.is_animating(self.now)"];
   if (col.animatedPagePatterns.length > 0) {
     animCheckExprs.push(
-      `(self.router.current_route::<Route>().is_some() && matches!(&self.page, ${col.animatedPagePatterns.join(" | ")}))`,
+      `(Route::is_known_pathname(self.router.pathname()) && matches!(&self.page, ${col.animatedPagePatterns.join(" | ")}))`,
     );
   }
   for (const sm of slotMeta) {
@@ -230,7 +232,7 @@ export function generateAppRouterRs(
     }
   }
   if (boundaries.hasAnimatedNotFound) {
-    animCheckExprs.push("self.router.current_route::<Route>().is_none()");
+    animCheckExprs.push("!Route::is_known_pathname(self.router.pathname())");
   }
   if (boundaries.hasAnimatedError) {
     animCheckExprs.push("self.router.error().is_some()");
@@ -270,6 +272,7 @@ export function generateAppRouterRs(
     ...col.paramsStructs,
     "",
     ...emitRouterAndThemeRuntime({
+      pages: tree.pages,
       routeVariants: col.routeVariants,
       routeMatchBlocks: col.routeMatchBlocks,
       routeToPathArms: col.routeToPathArms,
@@ -404,6 +407,7 @@ export function generateAppRouterRs(
     ...emitAppStructAndImpl({
       hasAnySlot,
       hasBoundaryState,
+      hasAnyMarkdownSource,
       hasDynamicStatefulLayout: col.hasDynamicStatefulLayout,
       initialUrl,
       initialFallbackState,

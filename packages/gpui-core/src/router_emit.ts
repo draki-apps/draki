@@ -41,6 +41,11 @@ import {
   emitSvgPoolConstants,
 } from "./emit.ts";
 import type { ViewHoistPool } from "./emit/hoist.ts";
+import {
+  createOutlinedHelperSink,
+  finalizeOutlinedView,
+  type OutlinedHelperSink,
+} from "./emit/outline.ts";
 import { assertIdent } from "./emit/primitives.ts";
 import {
   AutoMessageCollector,
@@ -278,6 +283,93 @@ function emitPrefixMatchCondition(segments: RouteSegment[]): {
   return { cond: checks.join(" && "), paramBindings };
 }
 
+/**
+ * Emits the zero-allocation `Route::is_known_pathname` body lines. Each page condition mirrors
+ * {@link emitSegmentMatchCondition} exactly, but reads a fixed-size `[&str; N]` prefix buffer,
+ * a segment count, and the index of the last empty segment instead of a collected `Vec<&str>`.
+ */
+function emitIsKnownPathnameFn(pages: readonly { segments: RouteSegment[] }[]): string[] {
+  let bufLen = 0;
+  const conds: string[] = [];
+  for (const page of pages) {
+    const segments = page.segments;
+    const checks: string[] = [];
+    const last = segments[segments.length - 1];
+    if (last && isCatchAllSegment(last)) {
+      const prefixLen = segments.length - 1;
+      if (last.kind === "catch_all") {
+        checks.push(`segment_count > ${prefixLen}`);
+      } else if (prefixLen >= 1) {
+        checks.push(prefixLen === 1 ? "segment_count > 0" : `segment_count >= ${prefixLen}`);
+      }
+      for (let i = 0; i < prefixLen; i++) {
+        const seg = segments[i]!;
+        checks.push(
+          seg.kind === "static"
+            ? `segments[${i}] == ${JSON.stringify(seg.name)}`
+            : `!segments[${i}].is_empty()`,
+        );
+      }
+      bufLen = Math.max(bufLen, prefixLen);
+      checks.push(
+        prefixLen === 0
+          ? "last_empty.is_none()"
+          : `last_empty.is_none_or(|i| i < ${prefixLen})`,
+      );
+    } else {
+      checks.push(`segment_count == ${segments.length}`);
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        checks.push(
+          seg.kind === "static"
+            ? `segments[${i}] == ${JSON.stringify(seg.name)}`
+            : `!segments[${i}].is_empty()`,
+        );
+      }
+      bufLen = Math.max(bufLen, segments.length);
+    }
+    const cond = checks.join(" && ");
+    if (!conds.includes(cond)) conds.push(cond);
+  }
+
+  const joined = conds.join("\n");
+  const needsSegments = joined.includes("segments[");
+  const needsCount = joined.includes("segment_count");
+  const needsLastEmpty = joined.includes("last_empty");
+  const lines = ["    pub fn is_known_pathname(pathname: &str) -> bool {"];
+  if (conds.length === 0) {
+    lines.push("        let _ = pathname;", "        false", "    }");
+    return lines;
+  }
+  lines.push("        let trimmed = pathname.trim_matches('/');");
+  if (needsSegments || needsLastEmpty) {
+    if (needsSegments) lines.push(`        let mut segments: [&str; ${bufLen}] = [""; ${bufLen}];`);
+    if (needsCount) lines.push("        let mut segment_count = 0usize;");
+    if (needsLastEmpty) lines.push("        let mut last_empty: Option<usize> = None;");
+    lines.push(
+      "        if !trimmed.is_empty() {",
+      "            for (i, segment) in trimmed.split('/').enumerate() {",
+    );
+    if (needsSegments) {
+      lines.push(`                if i < ${bufLen} {`, "                    segments[i] = segment;", "                }");
+    }
+    if (needsLastEmpty) {
+      lines.push("                if segment.is_empty() {", "                    last_empty = Some(i);", "                }");
+    }
+    if (needsCount) lines.push("                segment_count = i + 1;");
+    lines.push("            }", "        }");
+  } else {
+    lines.push(
+      "        let segment_count = if trimmed.is_empty() { 0 } else { trimmed.split('/').count() };",
+    );
+  }
+  for (let i = 0; i < conds.length - 1; i++) {
+    lines.push(`        if ${conds[i]!} {`, "            return true;", "        }");
+  }
+  lines.push(`        ${conds[conds.length - 1]!}`, "    }");
+  return lines;
+}
+
 function emitRouteToPathnameArm(
   page: Pick<PageIrEntry, "segments" | "variantName" | "params">,
 ): string {
@@ -390,6 +482,8 @@ function formatParamTupleExpr(exprs: readonly string[]): string {
 interface EmittedUnit {
   body: string;
   hoistPool: ViewHoistPool;
+  /** Large `<Show>` arms outlined into `#[inline(never)]` helpers sharing the view signature. */
+  outlinedHelpers: OutlinedHelperSink;
   autoMessages?: AutoMessageCollector;
   isCombined: boolean;
   stateModName: string;
@@ -507,6 +601,7 @@ function emitUnit(
         : undefined;
 
   const hoistPool = createViewHoistPool(ir.root);
+  const outlinedHelpers = createOutlinedHelperSink(moduleName);
   const uiStateModPath = combinedFields
     ? combinedFields.uiModName
     : isAutoState
@@ -535,11 +630,12 @@ function emitUnit(
     idCounter: new ViewIdCounter(moduleName),
     unitScope: moduleName,
     devtools: col.devtools,
+    outlinedHelpers,
   };
   const body = emitGpuiNode(ir.root, viewCtx);
   const shortcutCheckLines = emitGpuiUnitShortcutChecks(
     ir.shortcuts,
-    { ...viewCtx, hoistPool: undefined },
+    { ...viewCtx, hoistPool: undefined, outlinedHelpers: undefined },
     "                ",
   );
 
@@ -601,6 +697,7 @@ function emitUnit(
   return {
     body,
     hoistPool,
+    outlinedHelpers,
     autoMessages,
     isCombined,
     stateModName,
@@ -615,6 +712,20 @@ function emitUnit(
     updateNeedsPathname,
     shortcutCheckLines,
   };
+}
+
+/**
+ * Resolves outlined `<Show>` arm helper calls in `unit.body` against the enclosing view
+ * function's exact `fnParams` and registers the helper definitions alongside the view.
+ */
+function finalizeUnitViewBody(
+  unit: EmittedUnit,
+  fnParams: readonly string[],
+  col: Collector,
+): string {
+  const { body, helperDefs } = finalizeOutlinedView(unit.body, unit.outlinedHelpers, fnParams);
+  col.viewFns.push(...helperDefs);
+  return body;
 }
 
 interface EmittedSlot {
@@ -789,7 +900,7 @@ function emitParallelSlot(
         ...fnParams,
         ") -> gpui::AnyElement {",
         ...unit.hoistPool.emitLetStatements("    "),
-        `    ${unit.body}`,
+        `    ${finalizeUnitViewBody(unit, fnParams, col)}`,
         "}",
       ].join("\n"),
     );
@@ -910,7 +1021,7 @@ function emitParallelSlot(
         ...fnParams,
         ") -> gpui::AnyElement {",
         ...unit.hoistPool.emitLetStatements("    "),
-        `    ${unit.body}`,
+        `    ${finalizeUnitViewBody(unit, fnParams, col)}`,
         "}",
       ].join("\n"),
     );
@@ -1141,7 +1252,7 @@ function emitGpuiBoundaryUnit(
       ...fnParams,
       ") -> gpui::AnyElement {",
       ...unit.hoistPool.emitLetStatements("    "),
-      `    ${unit.body}`,
+      `    ${finalizeUnitViewBody(unit, fnParams, col)}`,
       "}",
     ].join("\n"),
   );
@@ -1747,7 +1858,7 @@ export function generateGpuiAppRs(
         ...fnParams,
         ") -> gpui::AnyElement {",
         ...unit.hoistPool.emitLetStatements("    "),
-        `    ${unit.body}`,
+        `    ${finalizeUnitViewBody(unit, fnParams, col)}`,
         "}",
       ].join("\n"),
     );
@@ -2085,7 +2196,7 @@ export function generateGpuiAppRs(
         ...fnParams,
         ") -> gpui::AnyElement {",
         ...unit.hoistPool.emitLetStatements("    "),
-        `    ${unit.body}`,
+        `    ${finalizeUnitViewBody(unit, fnParams, col)}`,
         "}",
       ].join("\n"),
     );
@@ -2456,6 +2567,12 @@ export function generateGpuiAppRs(
       ? `${JSON.stringify(windowTitle)}.to_string()`
       : '"Draki App".to_string()';
   const defaultTitleExpr = col.defaultTitleExpr ?? fallbackTitleExpr;
+  // Without per-page title arms, `title()` always yields `defaultTitleExpr`; when that is a plain
+  // string literal, `render()` compares against it directly instead of allocating a `String`.
+  const staticTitleLiteral =
+    col.titleArms.length === 0
+      ? /^\(?("(?:[^"\\]|\\.)*")\)?\.to_string\(\)$/.exec(defaultTitleExpr)?.[1]
+      : undefined;
   const notFoundTitleExpr =
     rootNotFound?.entry.ir.window_title && rootNotFound.entry.ir.window_title.length > 0
       ? (() => {
@@ -2551,6 +2668,8 @@ export function generateGpuiAppRs(
     ...col.routeMatchBlocks,
     "        None",
     "    }",
+    "",
+    ...emitIsKnownPathnameFn(tree.pages),
     "",
     "    pub fn to_pathname(&self) -> String {",
     "        match self {",
@@ -2837,7 +2956,7 @@ export function generateGpuiAppRs(
     "        let theme_mode = self.theme_context();",
     ...(col.titleArms.length > 0
       ? [
-          "        if router.current_route::<Route>().is_none() {",
+          "        if !Route::is_known_pathname(router.pathname()) {",
           `            return ${notFoundTitleExpr};`,
           "        }",
           "        match &self.page {",
@@ -4240,11 +4359,30 @@ export function generateGpuiAppRs(
     "impl gpui::Render for App {",
     "    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {",
     "        self.inputs.begin_frame();",
-    "        let next_title = self.title();",
-    "        if next_title != self.last_title {",
-    "            window.set_window_title(&next_title);",
-    "            self.last_title = next_title;",
-    "        }",
+    ...(staticTitleLiteral !== undefined
+      ? [
+          "        match self.title_override.as_deref() {",
+          "            Some(title) => {",
+          "                if title != self.last_title {",
+          "                    window.set_window_title(title);",
+          "                    self.last_title = title.to_string();",
+          "                }",
+          "            }",
+          "            None => {",
+          `                if self.last_title != ${staticTitleLiteral} {`,
+          `                    window.set_window_title(${staticTitleLiteral});`,
+          `                    self.last_title = ${staticTitleLiteral}.to_string();`,
+          "                }",
+          "            }",
+          "        }",
+        ]
+      : [
+          "        let next_title = self.title();",
+          "        if next_title != self.last_title {",
+          "            window.set_window_title(&next_title);",
+          "            self.last_title = next_title;",
+          "        }",
+        ]),
     "        let theme_ctx = self.state.theme_context();",
     "        let router = &self.state.router;",
     "        let layouts = &self.state.layouts;",
@@ -4260,7 +4398,7 @@ export function generateGpuiAppRs(
     ...(hasBoundaryState
       ? ["        let _ = (layouts, boundaries, slots);"]
       : ["        let _ = (layouts, slots);"]),
-    "        let root_el = if router.current_route::<Route>().is_none() {",
+    "        let root_el = if !Route::is_known_pathname(router.pathname()) {",
     `            render_not_found(router, theme_ctx, layouts, ${hasBoundaryState ? "boundaries, " : ""}slots, inputs, window, cx${devtools ? ", devtools_hub, devtools_active" : ""})`,
     "        } else {",
     "            match &self.state.page {",

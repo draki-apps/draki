@@ -21,12 +21,13 @@ import {
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
-import { emitIrExpr, emitStatePathExpr } from "./expr.ts";
+import { emitIrExpr, emitStatePathExpr, resolveUiStateField } from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
   emitFloatValueExpr,
   emitOwnedStringExpr,
+  emitSharedStringExpr,
 } from "./messages.ts";
 import {
   escapeRustString,
@@ -159,7 +160,7 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
 
   let expr = `gpui_component::switch::Switch::new(${idExpr}).checked(${checkedExpr})`;
   if (node.props.label) {
-    expr += `.label(${emitOwnedStringExpr(node.props.label, ctx)})`;
+    expr += `.label(${emitSharedStringExpr(node.props.label, ctx)})`;
   }
   if (node.props.disabled) {
     expr += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
@@ -191,7 +192,7 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
 
   let expr = `gpui_component::checkbox::Checkbox::new(${idExpr}).checked(${checkedExpr})`;
   if (node.props.label) {
-    expr += `.label(${emitOwnedStringExpr(node.props.label, ctx)})`;
+    expr += `.label(${emitSharedStringExpr(node.props.label, ctx)})`;
   }
   if (node.props.disabled) {
     expr += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
@@ -287,7 +288,7 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
 
   let expr = `gpui_component::radio::Radio::new(${idExpr}).checked(${checkedExpr})`;
   if (node.props.label) {
-    expr += `.label(${emitOwnedStringExpr(node.props.label, ctx)})`;
+    expr += `.label(${emitSharedStringExpr(node.props.label, ctx)})`;
   }
   if (node.props.disabled) {
     expr += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
@@ -313,25 +314,64 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
-function emitSelectOptionsVecExpr(
+const SELECT_BORROWABLE_VALUE_KINDS: ReadonlySet<IrValue["kind"]> = new Set<IrValue["kind"]>([
+  "string",
+  "state",
+  "loop_item",
+  "param",
+  "route_pathname",
+  "route_hash",
+  "route_query",
+  "route_error_message",
+  "theme_name",
+]);
+
+/**
+ * Emits the `let __draki_opts: &[String] = ...;` statement(s) for `inputs.ensure_select`
+ * (`options: &[String]`), borrowing existing `Vec<String>` state and interning static literal
+ * lists in a function-local `LazyLock` so no per-frame `Vec<String>` is allocated.
+ */
+function emitSelectOptionsStmts(
   optionsVal: IrValue | undefined,
   ctx: EmitViewContext,
 ): string {
-  if (!optionsVal) return "Vec::new()";
+  const borrowOwned = (vecExpr: string): string =>
+    `let __draki_opts_owned: Vec<String> = ${vecExpr}; let __draki_opts: &[String] = &__draki_opts_owned;`;
+  if (!optionsVal) return "let __draki_opts: &[String] = &[];";
   if (optionsVal.kind === "string_list") {
+    if (optionsVal.values.length === 0) return "let __draki_opts: &[String] = &[];";
     const items = optionsVal.values.map((s) => `${escapeRustString(s)}.to_string()`).join(", ");
-    return `vec![${items}]`;
+    return `static __DRAKI_OPTS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec![${items}]); let __draki_opts: &[String] = &__DRAKI_OPTS;`;
   }
   if (optionsVal.kind === "state") {
-    return `${emitStatePathExpr(optionsVal.path, ctx, optionsVal.source, optionsVal.index_var, optionsVal.key_expr)}.iter().map(|s| s.to_string()).collect()`;
+    const code = emitStatePathExpr(
+      optionsVal.path,
+      ctx,
+      optionsVal.source,
+      optionsVal.index_var,
+      optionsVal.key_expr,
+    );
+    const info = resolveUiStateField(
+      optionsVal.path,
+      ctx,
+      optionsVal.source,
+      optionsVal.index_var,
+      optionsVal.key_expr,
+    );
+    if (info?.fieldKind === "string_list") {
+      return `let __draki_opts: &[String] = &(${code})[..];`;
+    }
+    return borrowOwned(`${code}.iter().map(|s| s.to_string()).collect()`);
   }
   if (optionsVal.kind === "loop_item") {
-    return `${loopItemExpr(optionsVal.var_name, optionsVal.path)}.iter().map(|s| s.to_string()).collect()`;
+    return borrowOwned(
+      `${loopItemExpr(optionsVal.var_name, optionsVal.path)}.iter().map(|s| s.to_string()).collect()`,
+    );
   }
   if (optionsVal.kind === "expr") {
-    return `(${emitIrExpr(optionsVal.expr, ctx)}).iter().map(|s| s.to_string()).collect()`;
+    return borrowOwned(`(${emitIrExpr(optionsVal.expr, ctx)}).iter().map(|s| s.to_string()).collect()`);
   }
-  return "Vec::new()";
+  return "let __draki_opts: &[String] = &[];";
 }
 
 function emitSelectControl(
@@ -345,13 +385,18 @@ function emitSelectControl(
   const optionsVal = searchable
     ? (node.props.options ?? node.props.state)
     : node.props.options;
-  const optionsVecExpr = emitSelectOptionsVecExpr(optionsVal, ctx);
+  const optionsStmts = emitSelectOptionsStmts(optionsVal, ctx);
 
   let selectedInit = "";
   let selectedArg = "None";
   if (node.props.value) {
-    const valOwned = emitOwnedStringExpr(node.props.value, ctx);
-    selectedInit = ` let __draki_selected_val = ${valOwned}; let __draki_selected_ref: &str = AsRef::<str>::as_ref(&__draki_selected_val); let __draki_selected = if __draki_selected_ref.is_empty() && !__draki_opts.iter().any(|o| o.is_empty()) { None } else { Some(__draki_selected_ref) };`;
+    // Place-expression bindings borrow directly; computed expressions may yield temporaries
+    // that must outlive the `&str`, so they stay owned.
+    const borrowsPlace = SELECT_BORROWABLE_VALUE_KINDS.has(node.props.value.kind);
+    const selectedBinding = borrowsPlace
+      ? `let __draki_selected_ref: &str = ${emitAsStrExpr(node.props.value, ctx)};`
+      : `let __draki_selected_val = ${emitOwnedStringExpr(node.props.value, ctx)}; let __draki_selected_ref: &str = AsRef::<str>::as_ref(&__draki_selected_val);`;
+    selectedInit = ` ${selectedBinding} let __draki_selected = if __draki_selected_ref.is_empty() && !__draki_opts.iter().any(|o| o.is_empty()) { None } else { Some(__draki_selected_ref) };`;
     selectedArg = "__draki_selected";
   }
 
@@ -392,7 +437,7 @@ function emitSelectControl(
     .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
     .join("");
 
-  return `{ let __draki_opts: Vec<String> = ${optionsVecExpr};${selectedInit} let __draki_select_state = inputs.ensure_select(${keyExpr}, &__draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb});${aliasStmt} ${styled}.into_any_element() }`;
+  return `{ ${optionsStmts}${selectedInit} let __draki_select_state = inputs.ensure_select(${keyExpr}, __draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb});${aliasStmt} ${styled}.into_any_element() }`;
 }
 
 export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
@@ -431,6 +476,10 @@ export function emitTooltip(
         ? `{ ${captures.map((c) => `let ${c.name} = ${c.init};`).join(" ")} draki_gpui_core::element_tooltip(move |window, cx| ${contentEl}) }`
         : `draki_gpui_core::element_tooltip(move |window, cx| ${contentEl})`;
     return `gpui::div().id(${idExpr}).tooltip(${tooltipFactory})${delayChain}.child(${child}).into_any_element()`;
+  }
+
+  if (content.kind === "string") {
+    return `gpui::div().id(${idExpr}).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(gpui::SharedString::new_static(${escapeRustString(content.value)})).build(window, cx))${delayChain}.child(${child}).into_any_element()`;
   }
 
   const tipStr = emitOwnedStringExpr(content, ctx);
@@ -472,15 +521,55 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
+function svgNeedsTransformation(node: IrNode): boolean {
+  const animate = node.props.animate;
+  const animated =
+    animate !== undefined && !(animate.kind === "string" && animate.value === "none");
+  return (
+    animated ||
+    node.props.rotate !== undefined ||
+    node.dynamic_styles?.rotate !== undefined ||
+    node.dark?.props?.animate !== undefined ||
+    node.dark?.props?.rotate !== undefined
+  );
+}
+
+/** 64-bit FNV-1a hex digest used to key non-pooled inline SVG bytes uniquely. */
+function fnv1a64Hex(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const byte of Buffer.from(input, "utf8")) {
+    hash ^= BigInt(byte);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/**
+ * Static GPUI SVG cache key: unique per distinct SVG. Pooled `SVG_ICON_N` consts map to
+ * `__draki_svg_N`; non-pooled inline bytes are keyed by a content digest.
+ */
+function staticSvgCacheKey(constName: string, xml: string): string {
+  const pooled = /^SVG_ICON_(\d+)$/.exec(constName);
+  return pooled ? `__draki_svg_${pooled[1]!}` : `__draki_svg_x${fnv1a64Hex(xml)}`;
+}
+
 export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   const xml = readString(node.props, "content", "Svg");
   if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
   const constName = internSvg(xml, ctx);
   const themeArg = ctx.tooltipCaptures ? "cx" : "&**cx";
-  // GPUI 0.3 `Svg::paint` silently skips painting when `style.text.color` is `None`.
-  // Default to the active theme foreground and prevent flex-row squishing; explicit
+  // `DrakiStaticSvg` paints with an identity transform, so spinning / rotated icons keep the
+  // `gpui::svg()` element (which supports `with_transformation`). Static icons use the
+  // zero-copy `static_svg` element: no per-frame SipHash, `format!` cache key, or `Arc` copy.
+  const elementExpr = svgNeedsTransformation(node)
+    ? `gpui::svg().data(${constName})`
+    : `draki_gpui_core::static_svg(gpui::SharedString::new_static(${escapeRustString(staticSvgCacheKey(constName, xml))}), ${constName})`;
+  // GPUI 0.3 `Svg::paint` (and `DrakiStaticSvg`) silently skip painting when `style.text.color`
+  // is `None`. Default to the active theme foreground and prevent flex-row squishing; explicit
   // `text-*` utilities applied afterward override `.text_color(...)`.
-  const base = `gpui::svg().data(${constName}).flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(${themeArg}).foreground)`;
+  const base = `${elementExpr}.flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(${themeArg}).foreground)`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
@@ -488,16 +577,26 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
   const idExpr = allocElementIdExpr("md", explicitId, ctx, node.debug?.uid);
   let sourceExpr: string;
+  const items = node.props.items;
   if (node.props.source) {
-    sourceExpr = emitOwnedStringExpr(node.props.source, ctx);
-  } else if (node.props.items?.kind === "state") {
+    sourceExpr = emitSharedStringExpr(node.props.source, ctx);
+  } else if (items?.kind === "state") {
+    const itemsInfo = resolveUiStateField(
+      items.path,
+      ctx,
+      items.source,
+      items.index_var,
+      items.key_expr,
+    );
     sourceExpr = ctx.tooltipCaptures
-      ? emitOwnedStringExpr(node.props.items, ctx)
-      : `${emitStatePathExpr(node.props.items.path, ctx, node.props.items.source, node.props.items.index_var, node.props.items.key_expr)}.clone()`;
+      ? emitOwnedStringExpr(items, ctx)
+      : itemsInfo?.fieldKind === "string" || itemsInfo?.fieldKind === "text_editor"
+        ? emitSharedStringExpr(items, ctx)
+        : `${emitStatePathExpr(items.path, ctx, items.source, items.index_var, items.key_expr)}.clone()`;
   } else if (node.props.content?.kind === "string") {
-    sourceExpr = escapeRustString(node.props.content.value);
+    sourceExpr = emitSharedStringExpr(node.props.content, ctx);
   } else {
-    sourceExpr = `""`;
+    sourceExpr = "gpui::SharedString::new_static(\"\")";
   }
 
   const size = readNumber(node.props, "size", node.tag);
@@ -622,7 +721,7 @@ export function emitTable(
       return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
     });
     const iter = `${emitStatePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`;
-    rowsExpr = `{ let mut __rows: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, row) in (${iter}).enumerate() { __rows.push(gpui::div().flex().flex_row().w_full().border_b(gpui::px(1.0_f32)).border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) })${cells.map((c) => `.child(${c})`).join("")}.into_any_element()); } __rows }`;
+    rowsExpr = `{ let __draki_iter = (${iter}).enumerate(); let mut __rows: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (${idxVar}, row) in __draki_iter { __rows.push(gpui::div().flex().flex_row().w_full().border_b(gpui::px(1.0_f32)).border_color(if theme_mode.is_dark() { draki_gpui_core::rgba_f32(255, 255, 255, 0.06_f32) } else { draki_gpui_core::rgba_f32(24, 24, 27, 0.06_f32) })${cells.map((c) => `.child(${c})`).join("")}.into_any_element()); } __rows }`;
   } else {
     const count = spec.static_row_count ?? 0;
     const rows: string[] = [];

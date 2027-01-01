@@ -207,6 +207,10 @@ export function resolveUiStructModPrefix(ctx: EmitViewContext): string | undefin
   return undefined;
 }
 
+/**
+ * Emits a state field read. `keyStrExpr`, when given, is a borrowed `&str` Rust expression
+ * used directly as the `scoped_by_key` `HashMap<String, _>::get` argument.
+ */
 export function statePathExpr(
   path: string[],
   ctx: EmitViewContext,
@@ -233,7 +237,7 @@ export function statePathExpr(
     if (decl && (useKey || useIdx)) {
       const mapBase = `${recv}.${segments[0]!}`;
       const lookupArg = useKey
-        ? `&${keyStrExpr!}`
+        ? keyStrExpr!
         : `&${assertIdent(indexVar!, "loop index")}`;
 
       if (path.length === 1) {

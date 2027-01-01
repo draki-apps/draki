@@ -76,7 +76,7 @@ export function emitTable(
 
     let viewClosure: string;
     if (spec.rows_state) {
-      const cellExpr = emitNode(col.cell!, ctx);
+      const cellExpr = emitNode(col.cell!, { ...ctx, outlinedHelpers: undefined });
       viewClosure = `|row| iced::Element::from(${cellExpr})`;
     } else {
       const cells = col.static_cells ?? [];

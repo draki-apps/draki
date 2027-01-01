@@ -4,6 +4,7 @@ import { DEFAULT_ICED_FONT_EXPR } from "../emit/primitives.ts";
 export interface AppEmitParams {
   hasAnySlot: boolean;
   hasBoundaryState: boolean;
+  hasAnyMarkdownSource: boolean;
   hasDynamicStatefulLayout: boolean;
   initialUrl: string;
   initialFallbackState: string;
@@ -78,6 +79,99 @@ function emitDefaultWindowConfigLines(cfg?: DrakiWindowConfig): string[] {
     ...fields,
     "                ..HostWindowConfig::default()",
     "            },",
+  ];
+}
+
+function emitMarkdownCacheHelpers(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "struct __DrakiMarkdownSlice(*mut [iced::widget::markdown::Item]);",
+    "",
+    "// SAFETY: `__DrakiMarkdownSlice` uniquely owns its heap-allocated `[Item]` slice,",
+    "// matching `Box<[iced::widget::markdown::Item]>` (`Item: Send`).",
+    "unsafe impl Send for __DrakiMarkdownSlice {}",
+    "",
+    "impl Drop for __DrakiMarkdownSlice {",
+    "    fn drop(&mut self) {",
+    "        // SAFETY: `self.0` was allocated via `Box::into_raw` in `__DrakiMarkdownSlice::parse`",
+    "        // and is freed at most once when no shared view borrow `'a` can exist.",
+    "        unsafe {",
+    "            drop(Box::from_raw(self.0));",
+    "        }",
+    "    }",
+    "}",
+    "",
+    "impl __DrakiMarkdownSlice {",
+    "    fn parse(source: &str) -> Self {",
+    "        let items: Vec<iced::widget::markdown::Item> =",
+    "            iced::widget::markdown::parse(source).collect();",
+    "        Self(Box::into_raw(items.into_boxed_slice()))",
+    "    }",
+    "}",
+    "",
+    "#[derive(Default)]",
+    "struct __DrakiMarkdownEntries {",
+    "    map: std::collections::HashMap<String, (__DrakiMarkdownSlice, u64)>,",
+    "    retired: Vec<__DrakiMarkdownSlice>,",
+    "    tick: u64,",
+    "}",
+    "",
+    "#[derive(Default)]",
+    "#[allow(dead_code)]",
+    "struct __DrakiMarkdownCache {",
+    "    entries: std::cell::RefCell<__DrakiMarkdownEntries>,",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "impl __DrakiMarkdownCache {",
+    "    const MAX_ENTRIES: usize = 64;",
+    "",
+    "    fn get(&self, source: &str) -> &[iced::widget::markdown::Item] {",
+    "        {",
+    "            let mut entries = self.entries.borrow_mut();",
+    "            entries.tick = entries.tick.wrapping_add(1);",
+    "            let tick = entries.tick;",
+    "            if let Some((slice, last_used)) = entries.map.get_mut(source) {",
+    "                *last_used = tick;",
+    "                let ptr: *const [iced::widget::markdown::Item] = slice.0;",
+    "                drop(entries);",
+    "                // SAFETY: `ptr` points to a heap slice owned by `self` (either in `map` or",
+    "                // moved to `retired` on eviction) that is never mutated or freed until",
+    "                // `reclaim(&mut self)` or `Drop`, neither of which can overlap `&self`.",
+    "                return unsafe { &*ptr };",
+    "            }",
+    "        }",
+    "        let parsed = __DrakiMarkdownSlice::parse(source);",
+    "        let mut entries = self.entries.borrow_mut();",
+    "        let tick = entries.tick;",
+    "        if let Some((slice, last_used)) = entries.map.get_mut(source) {",
+    "            *last_used = tick;",
+    "            let ptr: *const [iced::widget::markdown::Item] = slice.0;",
+    "            drop(entries);",
+    "            return unsafe { &*ptr };",
+    "        }",
+    "        if entries.map.len() >= Self::MAX_ENTRIES",
+    "            && let Some(evict_key) = entries",
+    "                .map",
+    "                .iter()",
+    "                .min_by_key(|(_, (_, last_used))| *last_used)",
+    "                .map(|(k, _)| k.clone())",
+    "            && let Some((evicted, _)) = entries.map.remove(&evict_key)",
+    "        {",
+    "            entries.retired.push(evicted);",
+    "        }",
+    "        let ptr: *const [iced::widget::markdown::Item] = parsed.0;",
+    "        entries.map.insert(source.to_owned(), (parsed, tick));",
+    "        drop(entries);",
+    "        // SAFETY: `parsed` is owned by `self.entries` until `&mut self` (`reclaim` / `Drop`).",
+    "        unsafe { &*ptr }",
+    "    }",
+    "",
+    "    fn reclaim(&mut self) {",
+    "        self.entries.get_mut().retired.clear();",
+    "    }",
+    "}",
+    "",
   ];
 }
 
@@ -738,6 +832,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     : [];
 
   const applyMessageBodyLines = [
+    ...(p.hasAnyMarkdownSource ? ["        self.markdown_cache.reclaim();"] : []),
     "        match message {",
     "            AppMessage::Router(router_msg) => {",
     "                let prev_pathname = self.router.pathname().to_string();",
@@ -1048,6 +1143,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
   ];
 
   return [
+    ...(p.hasAnyMarkdownSource ? emitMarkdownCacheHelpers() : []),
     ...emitLifecycleHelpers(p.windowConfig),
     ...(p.trackShortcutInputs
       ? [
@@ -1098,6 +1194,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    window_labels: std::collections::BTreeMap<String, iced::window::Id>,",
     "    ready_windows: std::collections::BTreeSet<iced::window::Id>,",
     "    active_update_window: Option<iced::window::Id>,",
+    ...(p.hasAnyMarkdownSource ? ["    markdown_cache: __DrakiMarkdownCache,"] : []),
     ...(p.devtools
       ? [
           "    devtools: draki_iced_core::devtools::IcedDevTools,",
@@ -1187,6 +1284,9 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "            window_labels: std::collections::BTreeMap::new(),",
     "            ready_windows: std::collections::BTreeSet::new(),",
     "            active_update_window: None,",
+    ...(p.hasAnyMarkdownSource
+      ? ["            markdown_cache: __DrakiMarkdownCache::default(),"]
+      : []),
     ...(p.devtools
       ? [
           "            devtools,",
@@ -1236,7 +1336,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            return;",
           "        }",
           "        let (matched_route, active_layouts, active_slots) =",
-          "            if self.router.current_route::<Route>().is_some() {",
+          "            if Route::is_known_pathname(self.router.pathname()) {",
           "                self.devtools_route_meta()",
           "            } else {",
           "                (None, Vec::new(), Vec::new())",
@@ -1607,7 +1707,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    pub fn boot() -> (Self, iced::Task<AppMessage>) {",
     "        let mut app = Self::default();",
     "        let initial_path = app.router.pathname().to_string();",
-    "        let page_mount = if app.router.current_route::<Route>().is_some() {",
+    "        let page_mount = if Route::is_known_pathname(&initial_path) {",
     "            app.page.on_mount(&initial_path)",
     "        } else {",
     "            iced::Task::none()",
@@ -1652,7 +1752,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    ) -> String {",
     ...(p.titleArms.length > 0
       ? [
-          "        if router.current_route::<Route>().is_none() {",
+          "        if !Route::is_known_pathname(router.pathname()) {",
           `            return ${computeTitleDefaultExpr};`,
           "        }",
           "        match page {",
@@ -1717,7 +1817,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "    ) -> Option<AppMessage> {",
           "        let router = &self.router;",
           "        let theme_mode = self.theme_context();",
-          "        if router.current_route::<Route>().is_some() {",
+          "        if Route::is_known_pathname(router.pathname()) {",
           "            match &self.page {",
           ...p.shortcutMatchArms,
           "                _ => {}",
@@ -2113,6 +2213,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "        devtools_active: bool,",
         ]
       : []),
+    ...(p.hasAnyMarkdownSource ? ["        markdown_cache: &'a __DrakiMarkdownCache,"] : []),
     "    ) -> iced::Element<'a, AppMessage> {",
     ...p.notFoundRenderBody,
     "    }",
@@ -2132,8 +2233,9 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "        devtools_active: bool,",
         ]
       : []),
+    ...(p.hasAnyMarkdownSource ? ["        markdown_cache: &'a __DrakiMarkdownCache,"] : []),
     "    ) -> iced::Element<'a, AppMessage> {",
-    "        if router.current_route::<Route>().is_none() {",
+    "        if !Route::is_known_pathname(router.pathname()) {",
     "            return Self::render_not_found(",
     "                router,",
     "                layouts,",
@@ -2142,6 +2244,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                theme_ctx,",
     "                anim,",
     ...(p.devtools ? ["                devtools_hub,", "                devtools_active,"] : []),
+    ...(p.hasAnyMarkdownSource ? ["                markdown_cache,"] : []),
     "            );",
     "        }",
     "        match page {",
@@ -2166,6 +2269,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            anim,",
           "            devtools_hub,",
           "            devtools_active,",
+          ...(p.hasAnyMarkdownSource ? ["            &self.markdown_cache,"] : []),
           "        );",
           "        if devtools_active {",
           "            draki_iced_core::devtools::wrap_frame_bounds_scope_synced(",
@@ -2189,6 +2293,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "            &self.page,",
           "            theme_ctx,",
           "            anim,",
+          ...(p.hasAnyMarkdownSource ? ["            &self.markdown_cache,"] : []),
           "        )",
         ]),
     "    }",
@@ -2213,6 +2318,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "                anim,",
           "                devtools_hub,",
           "                devtools_active,",
+          ...(p.hasAnyMarkdownSource ? ["                &self.markdown_cache,"] : []),
           "            )",
           "            .map(move |msg| AppMessage::WindowMessage(window, Box::new(msg)));",
           "            if devtools_active {",
@@ -2238,6 +2344,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "                &sec.page,",
           "                theme_ctx,",
           "                anim,",
+          ...(p.hasAnyMarkdownSource ? ["                &self.markdown_cache,"] : []),
           "            )",
           "            .map(move |msg| AppMessage::WindowMessage(window, Box::new(msg)))",
         ]),

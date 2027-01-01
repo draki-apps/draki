@@ -1,4 +1,8 @@
+import type { RouteSegment } from "@draki/core";
+import { emitIsKnownPathnameFn } from "./helpers.ts";
+
 export interface RouterRuntimeEmitParams {
+  pages: readonly { segments: RouteSegment[] }[];
   routeVariants: string[];
   routeMatchBlocks: string[];
   routeToPathArms: string[];
@@ -13,6 +17,7 @@ export interface RouterRuntimeEmitParams {
  * the app-specific `Route` enum (`impl DrakiRoute`), and `AppMessage`.
  */
 export function emitRouterAndThemeRuntime({
+  pages,
   routeVariants,
   routeMatchBlocks,
   routeToPathArms,
@@ -85,6 +90,8 @@ export function emitRouterAndThemeRuntime({
     ...routeMatchBlocks,
     "        None",
     "    }",
+    "",
+    ...emitIsKnownPathnameFn(pages),
     "",
     "    pub fn to_pathname(&self) -> String {",
     "        match self {",

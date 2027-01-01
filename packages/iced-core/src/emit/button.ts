@@ -6,6 +6,7 @@ import {
   type IrValue,
   type PrimitiveTag,
 } from "@draki/core";
+import { shouldDeferOnPress } from "./actions.ts";
 import {
   hasColorTransition,
   isPulseAnimated,
@@ -15,7 +16,9 @@ import {
 import {
   emitButtonDataStyleMutations,
   emitButtonStateDataMutations,
+  emitBranchedStyle,
   emitDataStyleConds,
+  splitSingleRuleDataStmts,
 } from "./data_style.ts";
 import {
   emitBoxDynamicStyleInfo,
@@ -88,7 +91,9 @@ function emitButtonLike(
   if (onPressExpr) {
     const disabled = node.props.disabled;
     if (!disabled || (disabled.kind === "boolean" && !disabled.value)) {
-      expr += `.on_press(${onPressExpr})`;
+      expr += shouldDeferOnPress(onPressExpr, ctx)
+        ? `.on_press_with(move || ${onPressExpr})`
+        : `.on_press(${onPressExpr})`;
     } else if (disabled.kind === "boolean" && disabled.value) {
       // Omitting `.on_press` puts the iced button in its disabled state.
     } else {
@@ -281,6 +286,7 @@ function emitButtonLike(
         pulse || colorTransition || hasDataStyles || hasDynStyle ? "move " : "";
 
       const lines: string[] = [];
+      let styleHandled = false;
       if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
 
       let baseExprStmt: string;
@@ -356,7 +362,27 @@ function emitButtonLike(
           lines.push(baseExprStmt);
         }
       } else {
-        if (hasBaseMut) {
+        const singleRuleTrue =
+          dataRules.length === 1 &&
+          baseData &&
+          hasBaseData &&
+          dynBox.baseStmts.length === 0 &&
+          dynDarkBox.baseStmts.length === 0 &&
+          compiledArms.length === 0 &&
+          !pulse &&
+          !opCascadeStmt &&
+          !colorTransition
+            ? splitSingleRuleDataStmts(baseData.stmts, dataConds!.vars[0]!)
+            : undefined;
+        if (singleRuleTrue) {
+          // Branch outside `.style(...)`: both closures capture nothing (ZST, no `Box::new` heap alloc).
+          const isDarkLine = needsIsDark ? "let is_dark = theme.extended_palette().is_dark; " : "";
+          const styleParams = `${themeParam}, ${statusParam}`;
+          const styleTrue = `.style(|${styleParams}| { ${isDarkLine}let mut base = ${baseExprStmt}; ${singleRuleTrue.join(" ")} base })`;
+          const styleFalse = `.style(|${styleParams}| { ${isDarkLine}${baseExprStmt} })`;
+          expr = emitBranchedStyle(expr, dataConds!.vars[0]!, styleTrue, styleFalse);
+          styleHandled = true;
+        } else if (hasBaseMut) {
           const mutStmts = [
             ...(baseData?.stmts ?? []),
             ...dynBox.baseStmts,
@@ -387,7 +413,9 @@ function emitButtonLike(
         }
       }
 
-      expr += `.style(${closurePrefix}|${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
+      if (!styleHandled) {
+        expr += `.style(${closurePrefix}|${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
+      }
     }
   }
 

@@ -7,6 +7,7 @@ import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitSegmentMatchCondition,
+  finalizeRoutedUnitViewBody,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
   paramLocalIdent,
@@ -189,18 +190,20 @@ export function emitParallelSlotCode(
         "    devtools_active: bool,",
       );
     }
+    if (col.hasAnyMarkdownSource) {
+      fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
+    }
+    const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
+    const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
 
     col.viewFns.push(
       [
-        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
-        col.devtools
-          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
-          : "#[allow(clippy::unnecessary_cast)]",
+        "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
         `fn ${page.viewFnName}<'a>(`,
         ...fnParams,
-        `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+        `) -> ${returnType} {`,
         ...unit.hoistPool.emitLetStatements("    "),
-        `    (${unit.body}).into()`,
+        `    (${viewBody}).into()`,
         "}",
       ].join("\n"),
     );
@@ -219,6 +222,7 @@ export function emitParallelSlotCode(
     }
     callArgs.push("router", "theme_mode", "anim");
     if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
+    if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
 
     const patParamBindings = page.params
       .map((p) => `${stateVariantParamField(p, unit.hasState)}: ${paramLocalIdent(p)}`)
@@ -307,11 +311,22 @@ export function emitParallelSlotCode(
     "}",
   ].join("\n");
 
-  const renderFnSig = col.devtools
-    ? `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock, devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub, devtools_active: bool) -> iced::Element<'a, AppMessage> {`
-    : `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock) -> iced::Element<'a, AppMessage> {`;
+  const renderParams = [
+    `slot: &'a ${enumName}`,
+    "router: &'a Router",
+    "theme_mode: ThemeContext",
+    "anim: AnimClock",
+    ...(col.devtools
+      ? [
+          "devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub",
+          "devtools_active: bool",
+        ]
+      : []),
+    ...(col.hasAnyMarkdownSource ? ["markdown_cache: &'a __DrakiMarkdownCache"] : []),
+  ];
+  const renderFnSig = `fn ${renderFnName}<'a>(${renderParams.join(", ")}) -> iced::Element<'a, AppMessage> {`;
   const renderFnDef = [
-    "#[allow(unused_variables)]",
+    "#[allow(unused_variables, clippy::too_many_arguments)]",
     renderFnSig,
     "    match slot {",
     ...viewArms,

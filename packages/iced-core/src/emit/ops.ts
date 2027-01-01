@@ -2,6 +2,7 @@ import { toSnakeCase, type IrExpr, type LocalStateDecl } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
   assertIdent,
+  escapeRustString,
   formatFloat,
   getLoopVarInfo,
   isScopedLocalStateInfo,
@@ -97,6 +98,168 @@ function isBorrowedScalar(arg: IrExpr, ctx: EmitViewContext): boolean {
 
 function formatF64(n: number): string {
   return Number.isInteger(n) ? `${n}.0_f64` : `${n}_f64`;
+}
+
+/** Whether `code` contains top-level whitespace (binary operators, `as`, `if`, ...) and needs parens under `&`. */
+function needsParensUnderRef(code: string): boolean {
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (inStr) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    else if (depth === 0 && /\s/.test(ch)) return true;
+  }
+  return false;
+}
+
+function asStrRef(code: string): string {
+  return `AsRef::<str>::as_ref(&${needsParensUnderRef(code) ? `(${code})` : code})`;
+}
+
+/**
+ * Emits a borrowed `&str` Rust expression for a string-valued IR expression (zero allocations),
+ * or `null` when no borrowed form is available.
+ *
+ * When `allowTemp` is `false`, only `'static` literals and view-lifetime (`'a`) places are
+ * borrowed, so the result may escape into `iced::widget::text(...)` (`Cow<'a, str>`) or be
+ * returned from an `if` arm without dangling in Rust 2024.
+ */
+function emitStrSlice(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): string | null {
+  switch (arg.kind) {
+    case "literal_string":
+      return escapeRustString(arg.value);
+    case "param":
+      return `params.${assertIdent(arg.name, "route param")}`;
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return cb.emitExpr(arg, ctx);
+    case "state": {
+      const scoped = isScopedLocalStateInfo(
+        arg.path,
+        ctx,
+        arg.source,
+        arg.index_var,
+        arg.key_expr,
+      );
+      if (scoped) {
+        const effKind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+        if (effKind !== "string") return null;
+        if (scoped.mode === "key") {
+          // Only borrow when the key lookup itself does not borrow a temporary (or allowTemp is true).
+          const k = scoped.keyExpr;
+          const keyIsViewRef =
+            k.kind === "literal_string" ||
+            k.kind === "param" ||
+            k.kind === "route_pathname" ||
+            k.kind === "route_hash" ||
+            k.kind === "route_query" ||
+            k.kind === "route_error_message" ||
+            k.kind === "theme_name" ||
+            (k.kind === "loop_item" &&
+              !getLoopVarInfo(k.var_name, ctx).owned &&
+              !getLoopVarInfo(k.var_name, ctx).localBorrow);
+          if (!allowTemp && !keyIsViewRef) return null;
+        }
+        return cb.emitStateRead(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
+      }
+      const decl = cb.lookupDecl(arg.path, ctx, arg.source);
+      if (decl?.kind === "text_editor") {
+        if (ctx.autoMessages && arg.path.length === 1) {
+          const cacheField = ctx.autoMessages.markTextEditorCached(arg.path[0]!);
+          return `${ctx.uiReceiver ?? "state"}.${cacheField}.as_str()`;
+        }
+        return allowTemp ? asStrRef(`${statePathExpr(arg.path, ctx, arg.source)}.text()`) : null;
+      }
+      return asStrRef(statePathExpr(arg.path, ctx, arg.source));
+    }
+    case "loop_item": {
+      const info = getLoopVarInfo(arg.var_name, ctx);
+      if (!allowTemp && (info.owned || info.localBorrow)) return null;
+      return asStrRef(loopItemExpr(arg.var_name, arg.path));
+    }
+    case "op_var":
+      return allowTemp ? asStrRef(emitOpVarExpr(arg, false)) : null;
+    case "op_call": {
+      if (!ctx.hoistPool?.isEligible(arg)) {
+        const fast = emitBorrowedStrOp(arg, ctx, cb, allowTemp);
+        if (fast !== null) return fast;
+        if (arg.op === "str_trim" || arg.op === "select_str") {
+          return allowTemp ? asStrRef(cb.emitExpr(arg, ctx)) : null;
+        }
+      }
+      if (!allowTemp) return null;
+      return STRING_RETURN_OPS.has(arg.op) ? asStrRef(cb.emitExpr(arg, ctx)) : null;
+    }
+    case "method_call":
+      return allowTemp ? asStrRef(cb.emitExpr(arg, ctx)) : null;
+    default:
+      return null;
+  }
+}
+
+/** Borrowed (`&str`, zero-allocation) forms of `str_trim` / `select_str`, or `null`. */
+export function emitBorrowedStrOp(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): string | null {
+  if (expr.op === "str_trim" && expr.args.length === 1) {
+    const inner = emitStrSlice(expr.args[0]!, ctx, cb, allowTemp);
+    if (inner === null) return null;
+    return `${inner.startsWith("if ") ? `(${inner})` : inner}.trim()`;
+  }
+  if (expr.op === "select_str" && expr.args.length === 3) {
+    const whenTrue = emitStrSlice(expr.args[1]!, ctx, cb, false);
+    if (whenTrue === null) return null;
+    const whenFalse = emitStrSlice(expr.args[2]!, ctx, cb, false);
+    if (whenFalse === null) return null;
+    if (whenTrue === whenFalse) return whenTrue;
+    return `if ${cb.emitBool(expr.args[0]!, ctx)} { ${whenTrue} } else { ${whenFalse} }`;
+  }
+  return null;
+}
+
+/** `draki_ops` operators whose string parameters are `impl AsRef<str>` (or `impl Display`). */
+const STR_PARAM_OPS: ReadonlySet<string> = new Set([
+  "str_eq",
+  "str_ne",
+  "str_contains",
+  "str_contains_ci",
+  "str_eq_ci",
+  "str_starts_with_ci",
+  "str_to_lower",
+  "str_to_upper",
+  "str_is_empty",
+  "str_len",
+  "str_concat",
+]);
+
+function emitStrRefArg(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_call" && !ctx.hoistPool?.isEligible(arg)) {
+    const fast = emitBorrowedStrOp(arg, ctx, cb, true);
+    if (fast !== null) return fast;
+  }
+  return emitRefArg(arg, ctx, cb);
 }
 
 function emitRefArg(
@@ -265,8 +428,8 @@ function emitOpCallArgs(
     case "select_str":
       return [
         cb.emitBool(args[0]!, ctx),
-        emitRefArg(args[1]!, ctx, cb),
-        emitRefArg(args[2]!, ctx, cb),
+        emitStrRefArg(args[1]!, ctx, cb),
+        emitStrRefArg(args[2]!, ctx, cb),
       ];
     case "select":
       return [
@@ -287,12 +450,12 @@ function emitOpCallArgs(
     case "num_rem":
       return args.map((a) => emitF64Arg(a, ctx, cb));
     case "num_fmt":
-      return [emitF32Arg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
+      return [emitF32Arg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
     case "str_fmt":
       return [
-        emitRefArg(args[0]!, ctx, cb),
-        emitRefArg(args[1]!, ctx, cb),
-        emitRefArg(args[2]!, ctx, cb),
+        emitStrRefArg(args[0]!, ctx, cb),
+        emitStrRefArg(args[1]!, ctx, cb),
+        emitStrRefArg(args[2]!, ctx, cb),
       ];
     case "get":
       return [emitRefArg(args[0]!, ctx, cb), emitUsizeArg(args[1]!, ctx, cb)];
@@ -301,7 +464,7 @@ function emitOpCallArgs(
       return [emitOptRefArg(args[0]!, ctx, cb)];
     case "unwrap_or_str":
     case "opt_str_eq":
-      return [emitOptValArg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
+      return [emitOptValArg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
     case "filter":
     case "find":
     case "any":
@@ -317,7 +480,9 @@ function emitOpCallArgs(
         cb.emitExpr(args[2]!, ctx),
       ];
     default:
-      return args.map((a) => emitRefArg(a, ctx, cb));
+      return STR_PARAM_OPS.has(op)
+        ? args.map((a) => emitStrRefArg(a, ctx, cb))
+        : args.map((a) => emitRefArg(a, ctx, cb));
   }
 }
 
@@ -330,6 +495,10 @@ export function emitOpCall(
   const build = () => {
     const readOnly = emitReadOnlyFilterConsumer(opIdent, expr.args, ctx, cb);
     if (readOnly !== undefined) return readOnly;
+    if (opIdent === "str_trim") {
+      const slice = emitBorrowedStrOp(expr, ctx, cb, true);
+      if (slice !== null) return `String::from(${slice})`;
+    }
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;
   };

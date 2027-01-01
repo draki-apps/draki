@@ -33,7 +33,7 @@ import {
 import {
   emitIrExpr,
   emitIrReadOnlyFilter,
-  emitKeyStringExpr,
+  emitKeySharedStringExpr,
   emitStatePathExpr,
   resolveUiStateField,
 } from "./expr.ts";
@@ -42,6 +42,7 @@ import {
   emitOwnedTextChildren,
   emitShowCondition,
 } from "./messages.ts";
+import { outlineShowArmBody, shouldOutlineShowArm } from "./outline.ts";
 import {
   assertIdent,
   escapeRustString,
@@ -195,10 +196,10 @@ export function emitForVecExpr(
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
   const keyBindStmt =
     keyVar && keyIrExpr && bodyExpr.includes(keyVar)
-      ? `let ${keyVar} = ${emitKeyStringExpr(keyIrExpr, innerCtx)}; `
+      ? `let ${keyVar} = ${emitKeySharedStringExpr(keyIrExpr, innerCtx)}; `
       : "";
 
-  return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { ${keyBindStmt}__draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
+  return `{ let __draki_iter = (${iterExpr}).enumerate(); let mut __draki_items: Vec<gpui::AnyElement> = Vec::with_capacity(__draki_iter.size_hint().0); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in __draki_iter { ${keyBindStmt}__draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
 }
 
 function isUnmountOnExitMotion(node: IrNode): boolean {
@@ -266,12 +267,30 @@ function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
   return { arms, terminalFallback };
 }
 
+/**
+ * Emits a `<Show>` arm body (a `gpui::AnyElement` expression) and, when the arm is large
+ * and self-contained, outlines it into a `#[inline(never)]` helper so a long `<Show>` chain
+ * does not inflate the enclosing view function's stack frame (Debug builds reserve a slot
+ * for every arm's temporaries, which overflowed 8 MiB main-thread stacks in practice).
+ */
+function emitMaybeOutlinedArm(
+  children: IrChild[],
+  totalArms: number,
+  ctx: EmitViewContext,
+  emit: () => string,
+): string {
+  const body = emit();
+  if (!shouldOutlineShowArm(children, totalArms, ctx)) return body;
+  return outlineShowArmBody(body, ctx) ?? body;
+}
+
 function emitShowVecExpr(
   show: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
   const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const totalArms = arms.length + (terminalFallback ? 1 : 0);
   const emitArmVec = (children: IrChild[]): string => {
     if (children.length === 0) return "Vec::new()";
     if (children.length === 1 && children[0]?.kind === "node") {
@@ -287,7 +306,11 @@ function emitShowVecExpr(
         return `${emitMotionOptionExpr(only, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
       }
     }
-    return `vec![${children.map((c) => emitChildElement(c, "Show", ctx, emitNode)).join(", ")}]`;
+    return `vec![${children
+      .map((c) =>
+        emitMaybeOutlinedArm([c], totalArms, ctx, () => emitChildElement(c, "Show", ctx, emitNode)),
+      )
+      .join(", ")}]`;
   };
   let out = arms
     .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`)
@@ -299,7 +322,8 @@ function emitShowVecExpr(
     } else if (isUnmountOnExitMotion(terminalFallback)) {
       elseVec = `${emitMotionOptionExpr(terminalFallback, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
     } else {
-      elseVec = `vec![${emitNode(terminalFallback, ctx)}]`;
+      const fb = terminalFallback;
+      elseVec = `vec![${emitMaybeOutlinedArm([{ kind: "node", node: fb }], totalArms, ctx, () => emitNode(fb, ctx))}]`;
     }
   }
   out += ` else { ${elseVec} }`;
@@ -312,6 +336,7 @@ function emitShowOptionExpr(
   emitNode: NodeEmitter,
 ): string {
   const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const totalArms = arms.length + (terminalFallback ? 1 : 0);
   const emitArmOpt = (children: IrChild[]): string => {
     if (children.length === 0) return "None";
     if (children.length === 1 && children[0]?.kind === "node") {
@@ -323,7 +348,7 @@ function emitShowOptionExpr(
         return emitMotionOptionExpr(only, ctx, emitNode);
       }
     }
-    return `Some(${emitSingleOrColElement(children, "Show", ctx, emitNode)})`;
+    return `Some(${emitMaybeOutlinedArm(children, totalArms, ctx, () => emitSingleOrColElement(children, "Show", ctx, emitNode))})`;
   };
   let out = arms
     .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`)
@@ -332,7 +357,7 @@ function emitShowOptionExpr(
     ? "None"
     : isUnmountOnExitMotion(terminalFallback)
       ? emitMotionOptionExpr(terminalFallback, ctx, emitNode)
-      : `Some(${emitNode(terminalFallback, ctx)})`;
+      : `Some(${emitMaybeOutlinedArm([{ kind: "node", node: terminalFallback }], totalArms, ctx, () => emitNode(terminalFallback, ctx))})`;
   out += ` else { ${elseOpt} }`;
   return out;
 }
@@ -343,14 +368,17 @@ function emitShowFullExpr(
   emitNode: NodeEmitter,
 ): string {
   const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const totalArms = arms.length + (terminalFallback ? 1 : 0);
   let out = arms
     .map(
       (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitSingleOrColElement(arm.children, "Show", ctx, emitNode)} }`,
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedArm(arm.children, totalArms, ctx, () => emitSingleOrColElement(arm.children, "Show", ctx, emitNode))} }`,
     )
     .join(" ");
   const elseEl = terminalFallback
-    ? emitNode(terminalFallback, ctx)
+    ? emitMaybeOutlinedArm([{ kind: "node", node: terminalFallback }], totalArms, ctx, () =>
+        emitNode(terminalFallback, ctx),
+      )
     : "gpui::div().into_any_element()";
   out += ` else { ${elseEl} }`;
   return out;

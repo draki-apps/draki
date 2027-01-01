@@ -9,7 +9,9 @@ import {
   emitButtonDataStyleMutations,
   emitButtonStateDataMutations,
   emitContainerDataStyleMutations,
+  emitBranchedStyle,
   emitDataStyleConds,
+  splitSingleRuleDataStmts,
 } from "./data_style.ts";
 import {
   emitBoxDynamicStyleInfo,
@@ -517,6 +519,16 @@ export function emitContainer(
     const styleInit = darkStyle
       ? `{ let base = ${baseInit}; if is_dark { ${darkStyle} } else { base } }`
       : baseInit;
+    const singleRuleTrue =
+      dataRules.length === 1 && dataMut && !hasDynStyle && !pulse && !opCascadeStmt
+        ? splitSingleRuleDataStmts(dataMut.stmts, dataConds!.vars[0]!)
+        : undefined;
+    if (singleRuleTrue) {
+      const isDarkLine = needsIsDark ? "let is_dark = theme.extended_palette().is_dark; " : "";
+      const styleTrue = `.style(|${themeParam}| { ${isDarkLine}let mut style = ${styleInit}; ${singleRuleTrue.join(" ")} style })`;
+      const styleFalse = `.style(|${themeParam}| { ${isDarkLine}${styleInit} })`;
+      expr = emitBranchedStyle(expr, dataConds!.vars[0]!, styleTrue, styleFalse);
+    } else {
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
     lines.push(`let mut style = ${styleInit};`);
@@ -529,6 +541,7 @@ export function emitContainer(
     if (pulse) lines.push(pulseApply);
     lines.push("style");
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    }
   } else if (pulse) {
     const styleInit = darkStyle
       ? `{ let base = ${baseStyle ?? "iced::widget::container::Style::default()"}; if theme.extended_palette().is_dark { ${darkStyle} } else { base } }`

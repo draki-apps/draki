@@ -1,7 +1,12 @@
 import { StaticEvalError, toSnakeCase, type IrNode } from "@draki/core";
 import type { EmitViewContext, NodeEmitter } from "./context.ts";
 import { emitDynamicFixedLength, emitDynamicPixels, wrapWithPreludeLets } from "./dynamic_style.ts";
-import { emitKeyStringExpr, emitStateReadExpr } from "./expr.ts";
+import {
+  emitIrBorrowedStrOpExpr,
+  emitIrExpr,
+  emitKeyRefExpr,
+  emitStateReadExpr,
+} from "./expr.ts";
 import {
   emitAsStrExpr,
   emitBoolExpr,
@@ -74,6 +79,39 @@ export function emitTooltip(
   return expr;
 }
 
+function isPlaceOrLiteralMarkdownExpr(expr: import("@draki/core").IrExpr): boolean {
+  return (
+    expr.kind === "literal_string" ||
+    expr.kind === "state" ||
+    expr.kind === "param" ||
+    expr.kind === "route_pathname" ||
+    expr.kind === "route_hash" ||
+    expr.kind === "route_query" ||
+    expr.kind === "route_error_message" ||
+    expr.kind === "theme_name"
+  );
+}
+
+function emitMarkdownSourceBindings(
+  sourceProp: NonNullable<IrNode["props"][string]>,
+  ctx: EmitViewContext,
+): string[] {
+  if (sourceProp.kind !== "expr") {
+    return [`let __draki_md_source: &str = ${emitAsStrExpr(sourceProp, ctx, `""`, true)};`];
+  }
+  const borrowed = emitIrBorrowedStrOpExpr(sourceProp.expr, ctx, false);
+  if (borrowed !== undefined) {
+    return [`let __draki_md_source: &str = ${borrowed};`];
+  }
+  if (isPlaceOrLiteralMarkdownExpr(sourceProp.expr)) {
+    return [`let __draki_md_source: &str = ${emitAsStrExpr(sourceProp, ctx, `""`, true)};`];
+  }
+  return [
+    `let __draki_md_owned = ${emitIrExpr(sourceProp.expr, ctx)};`,
+    "let __draki_md_source: &str = AsRef::<str>::as_ref(&__draki_md_owned);",
+  ];
+}
+
 export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   const size = readNumber(node.props, "size", "Markdown");
   const themeExpr = "to_iced_theme(theme_mode.mode)";
@@ -101,28 +139,14 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
     );
   }
 
-  const srcExpr = emitAsStrExpr(sourceProp, ctx, `""`, true);
   const resolvedSettings =
     size !== undefined
       ? settingsExpr
       : `iced::widget::markdown::Settings::from(${themeExpr})`;
   return [
     "{",
-    "fn __draki_cached_md_items(source: &str) -> &'static [iced::widget::markdown::Item] {",
-    "    use std::sync::{Mutex, OnceLock};",
-    "    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, &'static [iced::widget::markdown::Item]>>> = OnceLock::new();",
-    "    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));",
-    "    let mut map = cache.lock().unwrap_or_else(|err| err.into_inner());",
-    "    if let Some(items) = map.get(source) {",
-    "        return *items;",
-    "    }",
-    "    let parsed: Vec<iced::widget::markdown::Item> = iced::widget::markdown::parse(source).collect();",
-    "    let leaked: &'static [iced::widget::markdown::Item] = Box::leak(parsed.into_boxed_slice());",
-    "    map.insert(source.to_string(), leaked);",
-    "    leaked",
-    "}",
-    `let __draki_md_source: &str = ${srcExpr};`,
-    `iced::widget::markdown::view(__draki_cached_md_items(__draki_md_source), ${resolvedSettings}).map(${mapExpr})`,
+    ...emitMarkdownSourceBindings(sourceProp, ctx),
+    `iced::widget::markdown::view(markdown_cache.get(__draki_md_source), ${resolvedSettings}).map(${mapExpr})`,
     "}",
   ].join("\n");
 }
@@ -368,7 +392,7 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
       const base = statePathExpr([scoped.decl.id], ctx, node.props.value.source);
       const keyRef =
         scoped.mode === "key"
-          ? `&${emitKeyStringExpr(scoped.keyExpr, ctx)}`
+          ? emitKeyRefExpr(scoped.keyExpr, ctx)
           : `&${assertIdent(scoped.indexVar, "loop index")}`;
       if (scoped.structField) {
         const rf =

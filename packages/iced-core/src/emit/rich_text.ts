@@ -194,9 +194,11 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   );
 
   const hasLinks = linkArms.length > 0;
+  // `[Span; N]: AsRef<[Span]>` keeps the span list on the stack (0 heap allocations).
+  const spanList = spans.length === 0 ? "vec![]" : `[${spans.join(", ")}]`;
   let expr = hasLinks
-    ? `iced::widget::rich_text(vec![${spans.join(", ")}])`
-    : `iced::widget::rich_text::<(), _, _, _>(vec![${spans.join(", ")}])`;
+    ? `iced::widget::rich_text(${spanList})`
+    : `iced::widget::rich_text::<(), _, _, _>(${spanList})`;
 
   const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "RichText");
@@ -292,7 +294,7 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   if (readBool(node.props, "underline", "Text") === true) spanExpr += ".underline(true)";
   if (readBool(node.props, "strikethrough", "Text") === true) spanExpr += ".strikethrough(true)";
 
-  let expr = `iced::widget::rich_text::<(), _, _, _>(vec![${spanExpr}])`;
+  let expr = `iced::widget::rich_text::<(), _, _, _>([${spanExpr}])`;
   const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "Text");
   if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;

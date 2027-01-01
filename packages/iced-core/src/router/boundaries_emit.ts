@@ -7,6 +7,7 @@ import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitPrefixMatchCondition,
+  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   paramLocalIdent,
   sortNotFoundEntries,
@@ -177,17 +178,19 @@ function emitBoundaryUnit(
       "    devtools_active: bool,",
     );
   }
+  if (col.hasAnyMarkdownSource) {
+    fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
+  }
+  const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
+  const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
   col.viewFns.push(
     [
-      "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args)]",
-      col.devtools
-        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
-        : "#[allow(clippy::unnecessary_cast)]",
+      "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
       `fn ${entry.viewFnName}<'a>(`,
       ...fnParams,
-      `) -> iced::Element<'a, RouteEvent<${msgType}>> {`,
+      `) -> ${returnType} {`,
       ...unit.hoistPool.emitLetStatements("    "),
-      `    (${unit.body}).into()`,
+      `    (${viewBody}).into()`,
       "}",
     ].join("\n"),
   );
@@ -216,6 +219,7 @@ export function emitBoundaryCallExpr(
   }
   callArgs.push("router", "theme_ctx", "anim");
   if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
+  if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
 
   const mapClosure = hasMsg
     ? `|event| event.into_app_message(AppMessage::${entry.appMsgVariant})`
@@ -244,13 +248,14 @@ function wrapInLayouts(
     }
     callArgs.push("router", "theme_ctx", "anim");
     if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
+    if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
     callArgs.push(wrapExpr);
     for (const slotIdx of layout.parallelSlotIndices) {
       const sm = slotMeta[slotIdx]!;
-      const slotRenderArgs = col.devtools
-        ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub, devtools_active`
-        : `&slots.${sm.fieldName}, router, theme_ctx, anim`;
-      callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
+      const slotArgs = [`&slots.${sm.fieldName}`, "router", "theme_ctx", "anim"];
+      if (col.devtools) slotArgs.push("devtools_hub", "devtools_active");
+      if (col.hasAnyMarkdownSource) slotArgs.push("markdown_cache");
+      callArgs.push(`${sm.renderFnName}(${slotArgs.join(", ")})`);
     }
     wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
   }

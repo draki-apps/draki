@@ -363,8 +363,11 @@ describe("@draki/iced-core codegen", () => {
     };
 
     const code = emitSinglePageApp(doc);
-    assert.match(code, /const SVG_ICON_0: &\[u8\]/);
-    assert.match(code, /iced::widget::svg::Handle::from_memory\(SVG_ICON_0\)/);
+    assert.match(
+      code,
+      /static SVG_ICON_0: std::sync::LazyLock<iced::widget::svg::Handle>/,
+    );
+    assert.match(code, /iced::widget::svg\(SVG_ICON_0\.clone\(\)\)/);
     assert.match(code, /anim\.spin_radians\(\)/);
     assert.match(code, /anim\.bounce_offset\(\)/);
     assert.match(code, /anim\.pulse\(\)/);
@@ -2050,7 +2053,8 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.equal(code.match(/draki_ops::filter_ref\(/g)?.length, 1);
     assert.doesNotMatch(code, /draki_ops::filter\(/);
-    assert.match(code, /draki_ops::select_str\(\s*state\.data\.dirty,\s*"Unsaved",\s*"Saved",?\s*\)/);
+    // Static-arm select_str is emitted as a zero-alloc borrowed `if`.
+    assert.match(code, /if\s+state\.data\.dirty\s*\{\s*"Unsaved"\s*\}\s*else\s*\{\s*"Saved"\s*\}/);
     assert.match(code, /draki_ops::is_empty\(&__draki_c0\)/);
     assert.match(code, /__draki_c0\s*\.iter\(\)/);
   });
@@ -3126,7 +3130,7 @@ describe("@draki/iced-core codegen", () => {
     // Decorated <Text strikethrough> lowers via emitDecoratedTextAsRich
     assert.match(
       code,
-      /iced::widget::rich_text::<\(\), _, _, _>\(\s*vec!\[\s*iced::widget::span\("Deprecated"\)\s*\.strikethrough\(true\),?\s*\],?\s*\)/,
+      /iced::widget::rich_text::<\(\), _, _, _>\(\s*\[\s*iced::widget::span\("Deprecated"\)\s*\.strikethrough\(true\),?\s*\],?\s*\)/,
     );
   });
 
@@ -3920,7 +3924,7 @@ describe("@draki/iced-core codegen", () => {
     // Boundary local state & useRoute() controls
     assert.ok(code.includes("pub boundaries: BoundaryStates"));
     assert.match(code, /self\s*\.boundaries\s*\.error_docs\s*\.update\(/);
-    assert.ok(code.includes("router.current_route::<Route>().is_none()"));
+    assert.ok(code.includes("!Route::is_known_pathname(router.pathname())"));
     assert.ok(code.includes('router.error().unwrap_or("")'));
     assert.ok(code.includes("router.is_loading()"));
     assert.match(code, /RouteEvent::Router\(\s*RouterMessage::ClearError\s*\)/);
@@ -6740,15 +6744,15 @@ describe("@draki/iced-core codegen", () => {
       assert.match(compact, /AppMessage::Batch\(msgs\) =>/);
       assert.match(
         compact,
-        /RouteEvent::Batch\(\s*vec!\[[^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Ui\([^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Data\([^\]]*RouteEvent::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*RouteEvent::Router\(\s*RouterMessage::ClearError,?\s*\)[^\]]*RouteEvent::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
+        /RouteEvent::Batch\(\s*vec!\[[^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Ui\([^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Data\([^\]]*RouteEvent::Router\(\s*RouterMessage::Push\(\s*Location::parse\(\s*"\/docs",?\s*\),?\s*\),?\s*\)[^\]]*RouteEvent::Router\(\s*RouterMessage::ClearError,?\s*\)[^\]]*RouteEvent::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
       assert.match(
         compact,
-        /AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::LayoutRoot\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
+        /AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::LayoutRoot\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\(\s*"\/docs",?\s*\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
       assert.match(
         compact,
-        /KeyCode::KeyS, false, false,?\s*\)\s*\.matches_event\(event, input_focused\)\s*\{\s*return Some\(\s*AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Ui\([^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Data\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
+        /KeyCode::KeyS, false, false,?\s*\)\s*\.matches_event\(event, input_focused\)\s*\{\s*return Some\(\s*AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Ui\([^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Data\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\(\s*"\/docs",?\s*\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
       assert.match(compact, /\.into_app_message\(AppMessage::PageHome\)/);
     }
@@ -6860,7 +6864,7 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /let __draki_md_source: &str = AsRef::<str>::as_ref\(&state\.ui\.md_src\);/);
     assert.match(
       code,
-      /iced::widget::markdown::view\(\s*__draki_cached_md_items\(\s*__draki_md_source\s*\),[\s\S]*?\.map\(\s*(?:move\s+)?\|v\|[\s\S]*?SetMdSrc\(\s*v\s*\)/,
+      /iced::widget::markdown::view\(\s*markdown_cache\.get\(\s*__draki_md_source\s*\),[\s\S]*?\.map\(\s*(?:move\s+)?\|v\|[\s\S]*?SetMdSrc\(\s*v\s*\)/,
     );
     assert.match(code, /iced::widget::markdown::parse\(source\)/);
     assert.match(

@@ -408,6 +408,40 @@ function emitInteractiveStateClosure(
   return `move |mut s| {\n${body.join("\n")}\ns\n}`;
 }
 
+/**
+ * Returns the boolean guard under which an interaction-state refinement has any effect when it
+ * is composed only of conditional (`dark:` / `data-[...]:`) methods, or `null` when it applies
+ * unconditionally (base `hover:` utilities or dynamic state styles). Guarding avoids registering
+ * a no-op `.hover(...)` (extra hitbox + hover-change refreshes) in the inactive branch.
+ */
+function emitConditionalStateGuard(
+  stateKey: InteractionState,
+  node: IrNode,
+  dataVars: readonly string[],
+  dynamicBodyStmts: readonly string[] = [],
+): string | null {
+  const lightMethods = emitVisualMethods(node.states?.[stateKey], node.tag);
+  if (lightMethods.length > 0 || dynamicBodyStmts.length > 0) return null;
+  const darkMethods = emitVisualMethods(node.dark?.states?.[stateKey], node.tag);
+  const terms: string[] = [];
+  if (darkMethods.length > 0) terms.push("__draki_dark");
+  const rules = node.data_styles ?? [];
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i]!;
+    const hasLight = emitVisualMethods(r.states?.[stateKey], node.tag).length > 0;
+    const hasDark = emitVisualMethods(r.dark_states?.[stateKey], node.tag).length > 0;
+    if (hasLight) {
+      terms.push(dataVars[i]!);
+    } else if (hasDark && darkMethods.length === 0) {
+      // `data && dark` is absorbed by a plain `dark` term (keeps `clippy::nonminimal_bool` quiet).
+      terms.push(`(${dataVars[i]!} && __draki_dark)`);
+    }
+  }
+  if (terms.length === 0) return null;
+  if (terms.length === 1) return terms[0]!.replace(/^\((.*)\)$/, "$1");
+  return terms.join(" || ");
+}
+
 /** Emits the compact `#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`/`transparent` parser used by dynamic inline color styles. */
 export function emitDynamicHexColorHelper(): string[] {
   return [
@@ -1040,7 +1074,12 @@ export function applyGpuiStyles(
     }
   }
   if (hoverClosure) {
-    stmts.push(`__el = __el.hover(${hoverClosure});`);
+    const hoverGuard = emitConditionalStateGuard("hovered", node, dataVars, hoverDynStmts);
+    stmts.push(
+      hoverGuard
+        ? `if ${hoverGuard} { __el = __el.hover(${hoverClosure}); }`
+        : `__el = __el.hover(${hoverClosure});`,
+    );
   }
   if (activeClosure) {
     stmts.push(`__el = __el.active(${activeClosure});`);

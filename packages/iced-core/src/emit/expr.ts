@@ -9,6 +9,7 @@ import {
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
+  emitBorrowedStrOp,
   emitOpCall,
   emitOpVarExpr,
   emitReadOnlyFilter,
@@ -31,8 +32,10 @@ import {
   isScopedLocalStateInfo,
   lookupEffectiveLocalStateKind,
   lookupLocalStateDecl,
+  lookupLocalStateInfo,
   loopItemExpr,
   statePathExpr,
+  structFieldRustType,
   type StateSource,
 } from "./primitives.ts";
 
@@ -110,6 +113,162 @@ function emitRouteExpr(
   }
 }
 
+export function lookupContractGetterReturnType(
+  method: string,
+  ctx: EmitViewContext,
+): string | undefined {
+  const snake = toSnakeCase(method);
+  return ctx.contract?.methods.find(
+    (m) => m.kind === "getter" && (m.name === method || m.name === snake),
+  )?.returnRustType;
+}
+
+export function isOwnedStringRustType(rustType: string | undefined): boolean {
+  if (!rustType) return false;
+  const t = rustType.trim();
+  return t === "String" || t === "std::string::String" || t === "alloc::string::String";
+}
+
+export function isBorrowedStrRustType(rustType: string | undefined): boolean {
+  return rustType !== undefined && /^&(?:'\w+\s+)?str$/.test(rustType.trim());
+}
+
+export function isStringOrStrRustType(rustType: string | undefined): boolean {
+  return isOwnedStringRustType(rustType) || isBorrowedStrRustType(rustType);
+}
+
+export function isCopyScalarRustType(rustType: string | undefined): boolean {
+  if (!rustType) return false;
+  return /^(?:bool|char|f32|f64|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|\(\)|&(?:'\w+\s+)?str)$/.test(
+    rustType.trim(),
+  );
+}
+
+function extractVecInnerRustType(rustType: string | undefined): string | undefined {
+  if (!rustType) return undefined;
+  const t = rustType.trim();
+  const vecMatch = /^(?:std::vec::|alloc::vec::)?Vec<([\s\S]+)>$/.exec(t);
+  if (vecMatch) return vecMatch[1]!.trim();
+  const sliceMatch = /^&(?:'\w+\s+)?\[([\s\S]+)\]$/.exec(t);
+  if (sliceMatch) return sliceMatch[1]!.trim();
+  return undefined;
+}
+
+function resolveStructPathRustType(
+  baseRustType: string,
+  path: readonly string[],
+  ctx: EmitViewContext,
+): string | undefined {
+  let cur = baseRustType.trim();
+  for (const seg of path) {
+    const clean = cur.replace(/^&(?:'\w+\s+)?/, "").trim();
+    const bare = clean.split("::").pop()!;
+    const snakeSeg = toSnakeCase(seg);
+    const contractStruct = ctx.contract?.structs?.find(
+      (s) => s.name === clean || s.name === bare,
+    );
+    if (contractStruct) {
+      const cf = contractStruct.fields.find((f) => f.name === seg || f.name === snakeSeg);
+      if (!cf) return undefined;
+      cur = cf.rustType;
+      continue;
+    }
+    const uiFields = findStructFieldsByName(ctx.autoMessages?.decls, bare);
+    if (uiFields) {
+      const uf = uiFields.find(
+        (f) => f.rust_name === seg || f.rust_name === snakeSeg || f.name === seg,
+      );
+      if (!uf) return undefined;
+      cur = structFieldRustType(uf.kind, uf.struct_name);
+      continue;
+    }
+    return undefined;
+  }
+  return cur;
+}
+
+export function resolveStateExprRustType(
+  path: readonly string[],
+  ctx: EmitViewContext,
+  source?: StateSource,
+): string | undefined {
+  const info = lookupLocalStateInfo([...path], ctx, source);
+  if (info) {
+    if (info.structField) {
+      return structFieldRustType(info.structField.kind, info.structField.struct_name);
+    }
+    const d = info.decl;
+    switch (d.kind) {
+      case "bool":
+        return "bool";
+      case "int":
+        return "i32";
+      case "float":
+        return "f32";
+      case "string":
+      case "text_editor":
+        return "String";
+      case "string_list":
+        return "Vec<String>";
+      case "struct":
+        return d.struct_name;
+      case "struct_list":
+        return `Vec<${d.struct_name}>`;
+      default:
+        return undefined;
+    }
+  }
+  if (source !== "ui" && ctx.contract && path.length > 0) {
+    const rootSeg = path[0]!;
+    const rootSnake = toSnakeCase(rootSeg);
+    const cf = ctx.contract.fields.find((f) => f.name === rootSeg || f.name === rootSnake);
+    if (cf) {
+      return path.length === 1
+        ? cf.rustType
+        : resolveStructPathRustType(cf.rustType, path.slice(1), ctx);
+    }
+  }
+  return undefined;
+}
+
+export function resolveLoopItemRustType(
+  varName: string,
+  path: readonly string[],
+  ctx: EmitViewContext,
+): string | undefined {
+  const base = ctx.loopVars?.get(varName)?.rustType;
+  if (!base) return undefined;
+  return path.length === 0 ? base : resolveStructPathRustType(base, path, ctx);
+}
+
+export function resolveListExprElementRustType(
+  expr: IrExpr,
+  ctx: EmitViewContext,
+): string | undefined {
+  switch (expr.kind) {
+    case "state":
+      return extractVecInnerRustType(resolveStateExprRustType(expr.path, ctx, expr.source));
+    case "loop_item":
+      return extractVecInnerRustType(resolveLoopItemRustType(expr.var_name, expr.path, ctx));
+    case "literal_string_list":
+      return "String";
+    case "literal_struct_list":
+      return expr.struct_name;
+    case "method_call":
+      return extractVecInnerRustType(lookupContractGetterReturnType(expr.method, ctx));
+    case "op_call":
+      if (
+        (expr.op === "filter" || expr.op === "reverse") &&
+        expr.args[0]
+      ) {
+        return resolveListExprElementRustType(expr.args[0], ctx);
+      }
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
 export function emitKeyStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
   switch (keyExpr.kind) {
     case "literal_string":
@@ -137,8 +296,72 @@ export function emitKeyStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string
       }
       return `format!("{}", ${code})`;
     }
+    case "method_call": {
+      const code = emitIrExpr(keyExpr, ctx);
+      if (isOwnedStringRustType(lookupContractGetterReturnType(keyExpr.method, ctx))) {
+        return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.clone()` : code;
+      }
+      return `format!("{}", ${code})`;
+    }
     default:
       return `format!("{}", ${emitIrExpr(keyExpr, ctx)})`;
+  }
+}
+
+/**
+ * Borrowed key expression for `HashMap<String, T>::get(...)`: never allocates for
+ * string literals, route params, `String`-typed loop items / state fields, or route text.
+ * Numeric/bool/index keys and computed ops still need an owned `String`, so they are emitted
+ * as `&<owned>`.
+ */
+export function emitKeyRefExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
+  switch (keyExpr.kind) {
+    case "literal_string":
+      return escapeRustString(keyExpr.value);
+    case "param":
+      return `params.${assertIdent(keyExpr.name, "route param")}`;
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return emitIrExpr(keyExpr, ctx);
+    case "loop_item":
+      if (isStringOrStrRustType(resolveLoopItemRustType(keyExpr.var_name, keyExpr.path, ctx))) {
+        return `AsRef::<str>::as_ref(&${loopItemExpr(keyExpr.var_name, keyExpr.path)})`;
+      }
+      return `&${emitKeyStringExpr(keyExpr, ctx)}`;
+    case "state": {
+      const scoped = isScopedLocalStateInfo(
+        keyExpr.path,
+        ctx,
+        keyExpr.source,
+        keyExpr.index_var,
+        keyExpr.key_expr,
+      );
+      if (scoped) {
+        const effKind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+        if (effKind === "string") {
+          return emitStateReadExpr(
+            keyExpr.path,
+            ctx,
+            keyExpr.source,
+            keyExpr.index_var,
+            keyExpr.key_expr,
+          );
+        }
+      } else if (isStringOrStrRustType(resolveStateExprRustType(keyExpr.path, ctx, keyExpr.source))) {
+        const decl = lookupLocalStateDecl(keyExpr.path, ctx, keyExpr.source);
+        if (decl?.kind === "text_editor" && ctx.autoMessages) {
+          const cacheField = ctx.autoMessages.markTextEditorCached(decl.id);
+          return `${ctx.uiReceiver ?? "state"}.${cacheField}.as_str()`;
+        }
+        return `AsRef::<str>::as_ref(&${statePathExpr(keyExpr.path, ctx, keyExpr.source)})`;
+      }
+      return `&${emitKeyStringExpr(keyExpr, ctx)}`;
+    }
+    default:
+      return `&${emitKeyStringExpr(keyExpr, ctx)}`;
   }
 }
 
@@ -149,8 +372,8 @@ export function emitStateReadExpr(
   indexVar?: string,
   keyExpr?: IrExpr,
 ): string {
-  const keyCode = keyExpr ? emitKeyStringExpr(keyExpr, ctx) : undefined;
-  return emitStateValueExpr(path, ctx, source, indexVar, keyCode);
+  const keyCode = keyExpr ? emitKeyRefExpr(keyExpr, ctx) : undefined;
+  return emitStateValueExpr(path, ctx, source, indexVar, keyCode, true);
 }
 
 function qualifyExprStructName(structName: string, ctx: EmitViewContext): string {
@@ -336,6 +559,20 @@ function opEmitCallbacks(): OpEmitCallbacks {
     emitStateRead: emitStateReadExpr,
     lookupDecl: lookupStateDecl,
   };
+}
+
+/**
+ * Emits a zero-allocation borrowed `&str` expression for a non-hoisted `str_trim` /
+ * `select_str` op call. When `allowTemp` is `false`, only `'static` and view-lifetime (`'a`)
+ * borrows are returned so the slice may be passed to `iced::widget::text(...)` / `span(...)`.
+ */
+export function emitIrBorrowedStrOpExpr(
+  expr: IrExpr,
+  ctx: EmitViewContext,
+  allowTemp: boolean,
+): string | undefined {
+  if (expr.kind !== "op_call" || ctx.hoistPool?.isEligible(expr)) return undefined;
+  return emitBorrowedStrOp(expr, ctx, opEmitCallbacks(), allowTemp) ?? undefined;
 }
 
 /**

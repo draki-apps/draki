@@ -1,4 +1,4 @@
-import type { IrNode } from "@draki/core";
+import type { IrNode, IrValue } from "@draki/core";
 import { StaticEvalError } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import { emitDynamicFixedLength, emitDynamicPixels, wrapWithPreludeLets } from "./dynamic_style.ts";
@@ -21,6 +21,7 @@ import {
   formatFloat,
   formatIntOrFloat,
   isScopedLocalStateInfo,
+  lookupLocalStateDecl,
   readLength,
   readNumber,
   readPadding,
@@ -222,9 +223,7 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     )
       ? emitStateReadExpr(opts.path, ctx, opts.source, opts.index_var, opts.key_expr)
       : `&${statePathExpr(opts.path, ctx, opts.source)}[..]`;
-    selectedExpr = node.props.value
-      ? `Some(${emitAsStrExpr(node.props.value, ctx)}.to_string())`
-      : "None";
+    selectedExpr = node.props.value ? emitSelectedOwnedOption(node.props.value, ctx) : "None";
     handlerExpr = isStaticDisabled
       ? `|_| ${noopMsgExpr(ctx)}`
       : emitPayloadClosureWithDisabled(handlerProp, "Select", "onChange", ctx, {
@@ -250,6 +249,23 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
   }
   return expr;
+}
+
+/**
+ * `pick_list` over `&[String]` needs `Option<impl Borrow<String>>`: borrow an unscoped
+ * `String` state field (`Some(&state.x)`) instead of allocating `.to_string()` each frame.
+ */
+function emitSelectedOwnedOption(value: IrValue, ctx: EmitViewContext): string {
+  if (
+    value.kind === "state" &&
+    !isScopedLocalStateInfo(value.path, ctx, value.source, value.index_var, value.key_expr)
+  ) {
+    const decl = lookupLocalStateDecl(value.path, ctx, value.source);
+    if (decl === undefined || decl.kind === "string") {
+      return `Some(&${statePathExpr(value.path, ctx, value.source)})`;
+    }
+  }
+  return `Some(${emitAsStrExpr(value, ctx)}.to_string())`;
 }
 
 export function emitRadio(node: IrNode, ctx: EmitViewContext): string {

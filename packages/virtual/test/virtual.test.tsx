@@ -2860,4 +2860,191 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       layoutViewSection,
     );
   });
+
+  test("anti-regression: GPUI virtual emitters borrow &str vkey and Iced throttled emitters avoid unconditional VirtualWindowConfig/BTreeMap deep-clones", async (t: TestContext) => {
+    const [{ iced }, { gpui }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+    ]);
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "State",
+      messageName: "Message",
+      enums: [],
+      fields: [
+        { name: "rows", rustType: "Vec<RowItem>", tsType: "readonly { name: string }[]" },
+        { name: "cards", rustType: "Vec<String>", tsType: "readonly string[]" },
+        {
+          name: "row_heights",
+          rustType: "std::collections::BTreeMap<usize, f32>",
+          tsType: "Readonly<Record<number, number>>",
+        },
+      ],
+      methods: [
+        {
+          name: "item_measured",
+          kind: "action",
+          params: [{ name: "measurement", rustType: "(usize, f32)", tsType: "unknown" }],
+        },
+      ],
+    };
+
+    interface RowItem {
+      name: string;
+    }
+
+    const onItemMeasured = createContractAction<[measurement: unknown]>("ItemMeasured", {
+      payload: true,
+    });
+
+    const doc: IrDocument = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<{
+        rows: readonly RowItem[];
+        cards: readonly string[];
+        rowHeights: Readonly<Record<number, number>>;
+      }>(contract);
+
+      const root = validateAndLowerNode(
+        <Column style={{ width: "100%", height: "100%" }}>
+          <VirtualList
+            id="perf-list-sticky"
+            items={model.rows}
+            estimateSize={40}
+            height={360}
+            stickyIndices={[0, 25]}
+            throttleScroll={true}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+          <VirtualGrid
+            id="perf-grid-resp"
+            items={model.cards}
+            lanes={3}
+            estimateSize={96}
+            height="100%"
+          >
+            {(card) => <Text>{card}</Text>}
+          </VirtualGrid>
+          <VirtualTable
+            id="perf-table-cache"
+            items={model.rows}
+            estimateRowHeight={38}
+            headerHeight={40}
+            height="100%"
+            measureItems={true}
+            columns={[{ id: "name", header: "Name", cell: (r) => r.name }]}
+          />
+          <VirtualList
+            id="perf-list-measured"
+            items={model.rows}
+            estimateSize={44}
+            height="100%"
+            stickyIndices={[0]}
+            measuredSizes={model.rowHeights}
+            onMeasureItem={onItemMeasured}
+            renderItem={(row) => <Text>{row.name}</Text>}
+          />
+        </Column>,
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/virtual-perf-guard/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual-perf-guard/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          contract,
+          ir: doc,
+        },
+      ],
+    };
+
+    const assertRustfmtValid = (code: string, label: string) => {
+      const res = spawnSync("rustfmt", ["--edition", "2024", "--emit", "stdout"], {
+        input: code,
+        encoding: "utf8",
+      });
+      if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(`rustfmt not installed; skipped syntax validation for ${label}`);
+        return;
+      }
+      assert.equal(res.status, 0, `${label} failed rustfmt:\n${res.stderr ?? ""}\n--- CODE ---\n${code}`);
+    };
+
+    // --- GPUI zero-alloc steady-state vkey borrow ---
+    const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      gpui({ outDir: "out", format: false }).emitAppRouter(tree, {
+        projectDir: "/virtual-perf-guard",
+      }),
+    );
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assertRustfmtValid(gpuiRust, "GPUI perf anti-regression");
+
+    assert.ok(!gpuiRust.includes("let __draki_vkey: String = String::from("), gpuiRust);
+    assert.ok(!gpuiRust.includes("__draki_vkey.clone()"), gpuiRust);
+    assert.ok(!gpuiRust.includes(".get(&__draki_vkey)"), gpuiRust);
+
+    const vkeyDeclCount = gpuiRust.match(/let __draki_vkey: &str = /g)?.length ?? 0;
+    assert.equal(vkeyDeclCount, 4, gpuiRust);
+    const borrowLookupCount =
+      gpuiRust.match(/__slot\.borrow\(\)\.get\(__draki_vkey\)\.copied\(\)/g)?.length ?? 0;
+    assert.equal(borrowLookupCount, 4, gpuiRust);
+    const inPlaceUpdateCount =
+      gpuiRust.match(/if let Some\(__entry\) = __map\.get_mut\(__draki_vkey\)/g)?.length ?? 0;
+    assert.equal(inPlaceUpdateCount, 4, gpuiRust);
+    assert.ok(
+      gpuiRust.includes("if __draki_measured.is_empty() { Vec::new() }"),
+      gpuiRust,
+    );
+    assert.ok(
+      gpuiRust.includes("if let Some(existing) = map.get_mut(__draki_vkey)"),
+      gpuiRust,
+    );
+
+    // --- Iced zero-deep-clone check config ---
+    const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
+      iced({ outDir: "out", format: false }).emitAppRouter(tree, {
+        projectDir: "/virtual-perf-guard",
+      }),
+    );
+    const icedRust = String(icedFiles[0]!.content);
+    assertRustfmtValid(icedRust, "Iced perf anti-regression");
+
+    assert.ok(!icedRust.includes("let __draki_vcfg_check = __draki_vcfg.clone();"), icedRust);
+
+    const emptyCheckCount =
+      icedRust.match(
+        /let __draki_vcfg_check = draki_plugin_virtual::VirtualWindowConfig \{ sticky_indices: Vec::new\(\), measured_sizes: std::collections::BTreeMap::new\(\), \.\.__draki_vcfg \};/g,
+      )?.length ?? 0;
+    assert.equal(emptyCheckCount, 3, icedRust);
+
+    assert.ok(
+      icedRust.includes("let __draki_vcache_check = std::rc::Rc::clone(&__draki_vcache);"),
+      icedRust,
+    );
+    assert.ok(
+      icedRust.includes(
+        "let __draki_vcfg_check = draki_plugin_virtual::VirtualWindowConfig { sticky_indices: Vec::new(), measured_sizes: __draki_vcfg.measured_sizes.clone(), ..__draki_vcfg };",
+      ),
+      icedRust,
+    );
+  });
 });

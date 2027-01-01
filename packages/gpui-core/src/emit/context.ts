@@ -8,6 +8,7 @@ import {
   type RustContractSpec,
 } from "@draki/core";
 import type { ViewHoistPool } from "./hoist.ts";
+import type { OutlinedHelperSink } from "./outline.ts";
 import type { AutoMessageCollector } from "../state_emit.ts";
 
 export type ViewMode =
@@ -88,6 +89,11 @@ export interface EmitViewContext {
   tooltipCaptures?: Array<{ name: string; init: string }>;
   /** Whether DevTools debug IDs and live style override hooks are emitted into views. */
   devtools?: boolean;
+  /**
+   * Sink for large `<Show>` arms outlined into `#[inline(never)]` helpers sharing the
+   * enclosing view function's parameters. Only set where the view signature is known.
+   */
+  outlinedHelpers?: OutlinedHelperSink;
 }
 
 /** Returns whether loop variable `varName` is owned (by value) vs borrowed (`&T`) in `ctx`. */
@@ -188,6 +194,16 @@ export function wrapDevToolsStyleExpr(
   return expr;
 }
 
+/** Deterministic 31-bit FNV-1a site discriminator for `base` (fits `usize` on 32-bit targets). */
+function elementSiteId(base: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < base.length; i += 1) {
+    hash ^= base.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) & 0x7fffffff;
+}
+
 /** Allocates a Rust expression implementing `Into<gpui::ElementId>` that is unique across siblings and `<For>` iterations. */
 export function allocElementIdExpr(
   prefix: string,
@@ -212,6 +228,21 @@ export function allocElementIdExpr(
   }
   if (vars.length === 1 && !hasKeyVar) {
     return `(${JSON.stringify(base)}, ${vars[0]!})`;
+  }
+  if (!useDebugId && vars.length === 2 && !hasKeyVar) {
+    // Zero-alloc `ElementId::NamedInteger`: pack both loop indices into one `u64`.
+    return `(${JSON.stringify(base)}, ((${vars[0]!} as u64) << 32) | ((${vars[1]!} as u32) as u64))`;
+  }
+  if (!useDebugId && vars.length === 1 && hasKeyVar) {
+    // Zero-format `ElementId::NamedInteger(key, site)`: the per-site integer keeps IDs of
+    // different elements sharing one `<For key>` distinct without `format!`.
+    const expr = `(${vars[0]!}.clone(), ${elementSiteId(base)}usize)`;
+    if (ctx.tooltipCaptures) {
+      const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+      ctx.tooltipCaptures.push({ name, init: expr });
+      return `${name}.clone()`;
+    }
+    return expr;
   }
   const escapedBase = base.replace(/\{/g, "{{").replace(/\}/g, "}}");
   const fmt = useDebugId

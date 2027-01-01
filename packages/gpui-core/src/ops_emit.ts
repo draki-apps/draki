@@ -8,6 +8,7 @@ import {
 import { isLoopItemOwned, type EmitViewContext } from "./emit/context.ts";
 import {
   assertIdent,
+  escapeRustString,
   formatFloat,
   loopItemExpr,
   resolveNestedStructField,
@@ -123,6 +124,129 @@ function isBorrowedScalar(arg: IrExpr, ctx: EmitViewContext): boolean {
 
 function formatF64(n: number): string {
   return Number.isInteger(n) ? `${n}.0_f64` : `${n}_f64`;
+}
+
+/** Pure field-path expressions (`state.a.b`, `item`, `__draki_c0`) are places, never temporaries. */
+const PLACE_EXPR_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+
+/** Whether `code` contains top-level whitespace (binary operators, `as`, `if`, ...) and needs parens under `&`. */
+function needsParensUnderRef(code: string): boolean {
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (inStr) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    else if (depth === 0 && /\s/.test(ch)) return true;
+  }
+  return false;
+}
+
+function asStrRef(code: string): string {
+  return `AsRef::<str>::as_ref(&${needsParensUnderRef(code) ? `(${code})` : code})`;
+}
+
+/**
+ * Emits a borrowed `&str` Rust expression for a string-valued IR expression (zero allocations),
+ * or `null` when no borrowed form is available.
+ *
+ * `allowTemp` permits borrowing temporaries (valid only when the result is consumed within the
+ * enclosing statement, e.g. as a function argument). Without it, only `'static` literals and
+ * places are borrowed, so the result may be returned from an `if` arm (Rust 2024 drops block
+ * tail temporaries at the end of the block).
+ */
+function emitStrSlice(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): string | null {
+  if (arg.kind === "literal_string") return escapeRustString(arg.value);
+  if (arg.kind === "op_call" && !ctx.hoistPool?.isEligible(arg)) {
+    const fast = emitBorrowedStrOp(arg, ctx, cb, allowTemp);
+    if (fast !== null) return fast;
+    if (arg.op === "str_trim" || arg.op === "select_str") {
+      if (!allowTemp) return null;
+    }
+  }
+  const code = cb.emitExpr(arg, ctx);
+  if (PLACE_EXPR_RE.test(code)) return asStrRef(code);
+  return allowTemp ? asStrRef(code) : null;
+}
+
+/** Borrowed (`&str`, zero-allocation) forms of `str_trim` / `select_str`, or `null`. */
+function emitBorrowedStrOp(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): string | null {
+  if (expr.op === "str_trim" && expr.args.length === 1) {
+    const inner = emitStrSlice(expr.args[0]!, ctx, cb, allowTemp);
+    if (inner === null) return null;
+    return `${inner.startsWith("if ") ? `(${inner})` : inner}.trim()`;
+  }
+  if (expr.op === "select_str" && expr.args.length === 3) {
+    const whenTrue = emitStrSlice(expr.args[1]!, ctx, cb, false);
+    if (whenTrue === null) return null;
+    const whenFalse = emitStrSlice(expr.args[2]!, ctx, cb, false);
+    if (whenFalse === null) return null;
+    if (whenTrue === whenFalse) return whenTrue;
+    return `if ${cb.emitBool(expr.args[0]!, ctx)} { ${whenTrue} } else { ${whenFalse} }`;
+  }
+  return null;
+}
+
+/**
+ * Emits a zero-allocation borrowed `&str` expression for a non-hoisted `str_trim` /
+ * `select_str` op call, for consumers that accept `&str` / `impl Display` / `impl AsRef<str>`
+ * within the current statement (e.g. `format!` arguments, `AsRef::<str>::as_ref(...)` props).
+ * Returns `undefined` when the op has no borrowed form (callers fall back to {@link emitOpCall}).
+ */
+export function emitBorrowedStrExpr(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string | undefined {
+  if (ctx.hoistPool?.isEligible(expr)) return undefined;
+  return emitBorrowedStrOp(expr, ctx, cb, true) ?? undefined;
+}
+
+/** `draki_ops` operators whose string parameters are `impl AsRef<str>` (or `impl Display`). */
+const STR_PARAM_OPS: ReadonlySet<string> = new Set([
+  "str_eq",
+  "str_ne",
+  "str_contains",
+  "str_contains_ci",
+  "str_eq_ci",
+  "str_starts_with_ci",
+  "str_to_lower",
+  "str_to_upper",
+  "str_is_empty",
+  "str_len",
+  "str_concat",
+]);
+
+/**
+ * Like {@link emitRefArg} for a parameter typed `impl AsRef<str>` / `impl Display`: nested
+ * `str_trim` / `select_str` calls are emitted as borrowed `&str` (zero allocations).
+ */
+function emitStrRefArg(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_call" && !ctx.hoistPool?.isEligible(arg)) {
+    const fast = emitBorrowedStrOp(arg, ctx, cb, true);
+    if (fast !== null) return fast;
+  }
+  return emitRefArg(arg, ctx, cb);
 }
 
 function emitRefArg(
@@ -297,8 +421,8 @@ function emitOpCallArgs(
     case "select_str":
       return [
         cb.emitBool(args[0]!, ctx),
-        emitRefArg(args[1]!, ctx, cb),
-        emitRefArg(args[2]!, ctx, cb),
+        emitStrRefArg(args[1]!, ctx, cb),
+        emitStrRefArg(args[2]!, ctx, cb),
       ];
     case "select":
       return [
@@ -319,12 +443,12 @@ function emitOpCallArgs(
     case "num_rem":
       return args.map((a) => emitF64Arg(a, ctx, cb));
     case "num_fmt":
-      return [emitF32Arg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
+      return [emitF32Arg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
     case "str_fmt":
       return [
-        emitRefArg(args[0]!, ctx, cb),
-        emitRefArg(args[1]!, ctx, cb),
-        emitRefArg(args[2]!, ctx, cb),
+        emitStrRefArg(args[0]!, ctx, cb),
+        emitStrRefArg(args[1]!, ctx, cb),
+        emitStrRefArg(args[2]!, ctx, cb),
       ];
     case "get":
       return [emitRefArg(args[0]!, ctx, cb), emitUsizeArg(args[1]!, ctx, cb)];
@@ -333,7 +457,7 @@ function emitOpCallArgs(
       return [emitOptRefArg(args[0]!, ctx, cb)];
     case "unwrap_or_str":
     case "opt_str_eq":
-      return [emitOptValArg(args[0]!, ctx, cb), emitRefArg(args[1]!, ctx, cb)];
+      return [emitOptValArg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
     case "filter":
     case "find":
     case "any":
@@ -349,7 +473,9 @@ function emitOpCallArgs(
         cb.emitExpr(args[2]!, ctx),
       ];
     default:
-      return args.map((a) => emitRefArg(a, ctx, cb));
+      return STR_PARAM_OPS.has(op)
+        ? args.map((a) => emitStrRefArg(a, ctx, cb))
+        : args.map((a) => emitRefArg(a, ctx, cb));
   }
 }
 
@@ -535,6 +661,14 @@ export function emitOpCall(
       }
       const listArg = res.isHoisted ? `&${res.code}` : res.code;
       return `draki_ops::${opIdent}(${listArg}, ${emitPredLambdaArg(expr.args[1]!, ctx, cb)})`;
+    }
+    if (opIdent === "str_trim") {
+      // Owned position: keep the `String` result type, but build it from the borrowed
+      // slice (`String::from(x.trim())`, one allocation) instead of a `draki_ops` call.
+      // Owned `select_str` keeps `draki_ops::select_str` (same single allocation); its
+      // zero-allocation `if c { "A" } else { "B" }` form is used in `&str` positions.
+      const slice = emitBorrowedStrOp(expr, ctx, cb, true);
+      if (slice !== null) return `String::from(${slice})`;
     }
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;

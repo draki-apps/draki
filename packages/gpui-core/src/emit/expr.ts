@@ -19,6 +19,7 @@ import {
   type BorrowedFilterResult,
   type OpEmitCallbacks,
 } from "../ops_emit.ts";
+import { resolveLoopItemRustType } from "./actions.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import {
   assertIdent,
@@ -165,6 +166,46 @@ export function emitKeyStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string
   return `format!("{}", ${code})`;
 }
 
+function isStringRustType(rustType: string | undefined): boolean {
+  return rustType !== undefined && /^(?:&(?:'\w+\s+)?)?(?:String|str)$/.test(rustType.trim());
+}
+
+/**
+ * Emits a borrowed key (`&str`, or `&String` for computed keys) for a `scoped_by_key` lookup,
+ * avoiding the `String` allocation of {@link emitKeyStringExpr} for string literals and
+ * `String`-typed loop item fields (`HashMap<String, _>::get` accepts `&str` via `Borrow<str>`).
+ */
+export function emitKeyStrRefExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
+  if (keyExpr.kind === "literal_string") {
+    return escapeRustString(keyExpr.value);
+  }
+  if (
+    keyExpr.kind === "loop_item" &&
+    isStringRustType(resolveLoopItemRustType(keyExpr.var_name, keyExpr.path, ctx))
+  ) {
+    return `AsRef::<str>::as_ref(&${loopItemExpr(keyExpr.var_name, keyExpr.path)})`;
+  }
+  return `&${emitKeyStringExpr(keyExpr, ctx)}`;
+}
+
+/**
+ * Emits a `gpui::SharedString` key for keyed `<For key={...}>` element IDs: `new_static` for
+ * literals, `SharedString::new(&str)` (inline, 0 allocs for <= 23 bytes) for string-typed
+ * loop items, else a conversion of the owned key `String`.
+ */
+export function emitKeySharedStringExpr(keyExpr: IrExpr, ctx: EmitViewContext): string {
+  if (keyExpr.kind === "literal_string") {
+    return `gpui::SharedString::new_static(${escapeRustString(keyExpr.value)})`;
+  }
+  if (
+    keyExpr.kind === "loop_item" &&
+    isStringRustType(resolveLoopItemRustType(keyExpr.var_name, keyExpr.path, ctx))
+  ) {
+    return `gpui::SharedString::new(&${loopItemExpr(keyExpr.var_name, keyExpr.path)})`;
+  }
+  return `gpui::SharedString::from(${emitKeyStringExpr(keyExpr, ctx)})`;
+}
+
 /** Emits a state field expression supporting unscoped, `scoped_by_index`, and `scoped_by_key` decls. */
 export function emitStatePathExpr(
   path: string[],
@@ -173,8 +214,8 @@ export function emitStatePathExpr(
   indexVar?: string,
   keyExpr?: IrExpr,
 ): string {
-  const keyStrExpr = keyExpr ? emitKeyStringExpr(keyExpr, ctx) : undefined;
-  return statePathExpr(path, ctx, source, indexVar, keyStrExpr);
+  const keyStrRefExpr = keyExpr ? emitKeyStrRefExpr(keyExpr, ctx) : undefined;
+  return statePathExpr(path, ctx, source, indexVar, keyStrRefExpr);
 }
 
 function emitRouteExpr(
