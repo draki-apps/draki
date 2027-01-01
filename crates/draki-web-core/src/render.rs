@@ -372,14 +372,14 @@ fn build_vnode<M: Clone>(
     }
 
     let mut merged_dark = merged_style.dark.as_deref().cloned();
-    if let Some(node_dark) = &node.dark_style {
+    if let Some(node_dark) = node.dark_style.as_deref() {
         match &mut merged_dark {
             Some(existing) => existing.merge_from(node_dark),
             None => merged_dark = Some(node_dark.clone()),
         }
     }
     let mut merged_hover = merged_style.hover.as_deref().cloned();
-    if let Some(node_hover) = &node.hover_style {
+    if let Some(node_hover) = node.hover_style.as_deref() {
         match &mut merged_hover {
             Some(existing) => existing.merge_from(node_hover),
             None => merged_hover = Some(node_hover.clone()),
@@ -405,8 +405,8 @@ fn build_vnode<M: Clone>(
         &draki_id,
         merged_dark.as_ref(),
         merged_hover.as_ref(),
-        node.active_style.as_ref(),
-        node.focus_style.as_ref(),
+        node.active_style.as_deref(),
+        node.focus_style.as_deref(),
     );
 
     if handlers.any() {
@@ -980,11 +980,17 @@ fn build_vnode<M: Clone>(
             width,
             height,
         } => {
-            let svg_markup = crate::chart::render_static_chart_svg(
+            let chart_debug_id = node
+                .attrs
+                .get("data-draki-node-id")
+                .or(node.test_id.as_ref())
+                .map(String::as_str);
+            let svg_markup = crate::chart::render_static_chart_svg_with_debug_id(
                 spec,
                 *width,
                 *height,
                 ctx.theme.is_dark(),
+                chart_debug_id,
             );
             let chart_label = spec
                 .x_axis

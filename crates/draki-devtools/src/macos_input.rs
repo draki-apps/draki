@@ -210,6 +210,8 @@ fn ascii_char_to_mac_keycode(ch: char) -> (u16, char, bool) {
         ' ' => (0x31, ' ', false),
         '`' => (0x32, '`', false),
         '~' => (0x32, '`', true),
+        '\n' | '\r' => (0x24, '\r', false),
+        '\t' => (0x30, '\t', false),
         other => (0x00, other, other.is_uppercase()),
     }
 }
@@ -652,11 +654,23 @@ mod appkit {
 
     const NS_NOT_FOUND: usize = usize::MAX;
 
+    unsafe fn is_winit_view(ns_view: *mut AnyObject) -> bool {
+        if ns_view.is_null() {
+            return false;
+        }
+        unsafe { (*ns_view).class().name().to_string_lossy().contains("Winit") }
+    }
+
     unsafe fn dispatch_insert_text(ns_view: *mut AnyObject, text: &str) {
         if text.is_empty() {
             return;
         }
-        if let Some(ns_text) = unsafe { make_ns_string(text) } {
+        // Winit's `WinitView::insertText:replacementRange:` ignores calls unless IME marked text
+        // is already active, so Winit views must receive synthetic `keyDown:`/`keyUp:` events
+        // carrying the UTF-8 characters (which `WinitView::key_down` forwards into `KeyboardInput`).
+        if !(unsafe { is_winit_view(ns_view) })
+            && let Some(ns_text) = unsafe { make_ns_string(text) }
+        {
             let replace_sel = objc2::sel!(insertText:replacementRange:);
             let responds_replace: Bool =
                 unsafe { msg_send![ns_view, respondsToSelector: replace_sel] };

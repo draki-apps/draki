@@ -45,7 +45,8 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   let expr = `iced::widget::text_input(${placeholder}, ${value})`;
 
   const explicitId = readString(node.props, "id", "Input");
-  if (explicitId) expr += `.id(iced::widget::Id::new(${escapeRustString(explicitId)}))`;
+  const focusId = explicitId ?? (ctx.devtools ? node.debug?.testId : undefined);
+  if (focusId) expr += `.id(iced::widget::Id::new(${escapeRustString(focusId)}))`;
 
   const disabled = node.props.disabled;
   const onChange = node.props.on_change;

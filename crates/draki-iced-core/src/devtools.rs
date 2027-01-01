@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use draki_devtools::{
     DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
-    parse_hex_rgba,
+    PointerButton, parse_hex_rgba, parse_pointer_button,
 };
-use draki_runtime::{Location, RouterMessage, ThemeMessage};
+use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 
 const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -179,17 +179,23 @@ impl IcedDevTools {
     }
 
     /// Returns a 25ms polling [`iced::Subscription`] that triggers `make()` while the embedded
-    /// DevTools server, test recorder, or live pointer overlay is active, or
-    /// [`iced::Subscription::none()`] when all are inactive.
+    /// DevTools server, test recorder, live pointer overlay, or on-demand screenshot request is
+    /// active, or [`iced::Subscription::none()`] when all are inactive.
     ///
-    /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, and
-    /// terminates its background ticker immediately when the subscription drops.
+    /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, registers
+    /// a [`draki_devtools::LivePollerGuard`] so `POST /api/command?await_frame=true` waits for
+    /// post-drain frame commits, and terminates its background ticker immediately on drop.
     pub fn poll_subscription<M: Send + 'static>(&self, make: fn() -> M) -> iced::Subscription<M> {
-        if !self.is_server_active() && !self.hub.is_recording() && !self.hub.is_overlay_enabled() {
+        if !self.is_server_active()
+            && !self.hub.is_recording()
+            && !self.hub.is_overlay_enabled()
+            && !self.hub.has_pending_screenshot_requests()
+        {
             return iced::Subscription::none();
         }
         let key = TickSubKey {
             id: Arc::as_ptr(&self.hub) as usize,
+            hub: Arc::clone(&self.hub),
             make,
         };
         iced::Subscription::run_with(key, tick_poll_stream)
@@ -201,7 +207,32 @@ impl IcedDevTools {
 pub enum IcedDevToolsPoll {
     Router(RouterMessage),
     Theme(ThemeMessage),
-    Input(DevToolsInputEvent),
+    Input {
+        event: DevToolsInputEvent,
+        window_label: Option<String>,
+        test_id: Option<String>,
+    },
+    FocusWindow {
+        label: String,
+    },
+    CloseWindow {
+        label: String,
+    },
+    FocusInput {
+        id: String,
+        window_label: Option<String>,
+    },
+    ClickNode {
+        test_id: String,
+        button: PointerButton,
+        window_label: Option<String>,
+    },
+    TypeInto {
+        test_id: String,
+        text: String,
+        clear: bool,
+        window_label: Option<String>,
+    },
     Refresh,
 }
 
@@ -229,7 +260,40 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
             "toggle" => IcedDevToolsPoll::Theme(ThemeMessage::Toggle),
             _ => IcedDevToolsPoll::Refresh,
         },
-        DevToolsCommand::InjectInput { event, .. } => IcedDevToolsPoll::Input(event),
+        DevToolsCommand::InjectInput {
+            event,
+            window_label,
+            test_id,
+        } => IcedDevToolsPoll::Input {
+            event,
+            window_label,
+            test_id,
+        },
+        DevToolsCommand::FocusWindow { label } => IcedDevToolsPoll::FocusWindow { label },
+        DevToolsCommand::CloseWindow { label } => IcedDevToolsPoll::CloseWindow { label },
+        DevToolsCommand::FocusInput { id, window_label } => {
+            IcedDevToolsPoll::FocusInput { id, window_label }
+        }
+        DevToolsCommand::ClickNode {
+            test_id,
+            button,
+            window_label,
+        } => IcedDevToolsPoll::ClickNode {
+            test_id,
+            button: parse_pointer_button(button.as_deref()),
+            window_label,
+        },
+        DevToolsCommand::TypeInto {
+            test_id,
+            text,
+            clear,
+            window_label,
+        } => IcedDevToolsPoll::TypeInto {
+            test_id,
+            text,
+            clear: clear.unwrap_or(true),
+            window_label,
+        },
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }
@@ -247,12 +311,7 @@ pub fn map_command(cmd: DevToolsCommand) -> IcedDevToolsPoll {
         | DevToolsCommand::RecordStop
         | DevToolsCommand::RecordClear
         | DevToolsCommand::RecordToggleOverlay { .. }
-        | DevToolsCommand::RecordExport { .. }
-        | DevToolsCommand::FocusWindow { .. }
-        | DevToolsCommand::CloseWindow { .. }
-        | DevToolsCommand::FocusInput { .. }
-        | DevToolsCommand::ClickNode { .. }
-        | DevToolsCommand::TypeInto { .. } => IcedDevToolsPoll::Refresh,
+        | DevToolsCommand::RecordExport { .. } => IcedDevToolsPoll::Refresh,
     }
 }
 
@@ -339,6 +398,7 @@ pub fn subscription<M: Send + 'static>(
 
 struct TickSubKey<M: 'static> {
     id: usize,
+    hub: Arc<DevToolsHub>,
     make: fn() -> M,
 }
 
@@ -353,10 +413,12 @@ fn tick_poll_stream<M: Send + 'static>(
     key: &TickSubKey<M>,
 ) -> impl iced::futures::Stream<Item = M> + Send + use<M> {
     let make = key.make;
+    let hub = Arc::clone(&key.hub);
     let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(1);
     let _ = std::thread::Builder::new()
         .name("draki-iced-devtools-tick".to_string())
         .spawn(move || {
+            let _poller_guard = hub.register_live_poller();
             loop {
                 std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
                 if tx.is_closed() {
@@ -536,10 +598,20 @@ pub fn wrap_frame_bounds_scope<'a, M: 'a>(
     element: iced::Element<'a, M>,
     hub: &'a DevToolsHub,
 ) -> iced::Element<'a, M> {
+    wrap_frame_bounds_scope_for_window(element, hub, PRIMARY_WINDOW_LABEL)
+}
+
+/// Scopes atomic per-frame live node-bounds reporting (`GET /api/nodes`) for a named window.
+pub fn wrap_frame_bounds_scope_for_window<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    hub: &'a DevToolsHub,
+    window_label: &'a str,
+) -> iced::Element<'a, M> {
     iced::Element::new(FrameBoundsScope {
         content: element,
         hub,
         sync: None,
+        window_label,
         view_hub_gen: hub.visual_generation(),
     })
 }
@@ -551,10 +623,22 @@ pub fn wrap_frame_bounds_scope_synced<'a, M: 'a>(
     hub: &'a DevToolsHub,
     sync: &'a IcedSurfaceSync,
 ) -> iced::Element<'a, M> {
+    wrap_frame_bounds_scope_synced_for_window(element, hub, sync, PRIMARY_WINDOW_LABEL)
+}
+
+/// Scopes atomic per-frame live node-bounds reporting (`GET /api/nodes`) AND [`IcedSurfaceSync`]
+/// draw-epoch synchronization around a named Iced window root view.
+pub fn wrap_frame_bounds_scope_synced_for_window<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    hub: &'a DevToolsHub,
+    sync: &'a IcedSurfaceSync,
+    window_label: &'a str,
+) -> iced::Element<'a, M> {
     iced::Element::new(FrameBoundsScope {
         content: element,
         hub,
         sync: Some(sync),
+        window_label,
         view_hub_gen: hub.visual_generation(),
     })
 }
@@ -602,6 +686,7 @@ struct FrameBoundsScope<'a, M> {
     content: iced::Element<'a, M>,
     hub: &'a DevToolsHub,
     sync: Option<&'a IcedSurfaceSync>,
+    window_label: &'a str,
     view_hub_gen: u64,
 }
 
@@ -734,7 +819,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
         viewport: &iced::Rectangle,
     ) {
         let bounds = layout.bounds();
-        self.hub.begin_frame_nodes(bounds.width, bounds.height);
+        self.hub
+            .begin_frame_nodes_for(self.window_label, bounds.width, bounds.height);
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -744,7 +830,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             cursor,
             viewport,
         );
-        self.hub.commit_frame_nodes();
+        self.hub.commit_frame_nodes_for(self.window_label);
         let state = tree.state.downcast_ref::<FrameBoundsScopeState>();
         state
             .last_drawn_layout_hash
@@ -1029,6 +1115,74 @@ mod tests {
                 draw_cursor: Some(true),
             }),
             IcedDevToolsPoll::Refresh
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::InjectInput {
+                event: DevToolsInputEvent::InsertText {
+                    text: "hello".into(),
+                },
+                window_label: Some("inspector".into()),
+                test_id: Some("search".into()),
+            }),
+            IcedDevToolsPoll::Input {
+                event: DevToolsInputEvent::InsertText {
+                    text: "hello".into(),
+                },
+                window_label: Some("inspector".into()),
+                test_id: Some("search".into()),
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::FocusWindow {
+                label: "inspector".into(),
+            }),
+            IcedDevToolsPoll::FocusWindow {
+                label: "inspector".into(),
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::CloseWindow {
+                label: "notes".into(),
+            }),
+            IcedDevToolsPoll::CloseWindow {
+                label: "notes".into(),
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::FocusInput {
+                id: "email".into(),
+                window_label: Some("main".into()),
+            }),
+            IcedDevToolsPoll::FocusInput {
+                id: "email".into(),
+                window_label: Some("main".into()),
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ClickNode {
+                test_id: "save-btn".into(),
+                button: Some("right".into()),
+                window_label: Some("inspector".into()),
+            }),
+            IcedDevToolsPoll::ClickNode {
+                test_id: "save-btn".into(),
+                button: PointerButton::Right,
+                window_label: Some("inspector".into()),
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::TypeInto {
+                test_id: "search-input".into(),
+                text: "简体中文 rust!".into(),
+                clear: None,
+                window_label: None,
+            }),
+            IcedDevToolsPoll::TypeInto {
+                test_id: "search-input".into(),
+                text: "简体中文 rust!".into(),
+                clear: true,
+                window_label: None,
+            }
         );
     }
 

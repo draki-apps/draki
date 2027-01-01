@@ -20,9 +20,17 @@ from draki_bdd.artifacts import (  # noqa: E402
     ScenarioRecord,
     generate_review_html,
 )
-from draki_bdd.driver import DrakiAppDriver, cleanup_registered_drivers  # noqa: E402
+from draki_bdd.drivers import (  # noqa: E402
+    BaseAppDriver,
+    DevToolsScreen,
+    MultiWindowAppDriver,
+    MultiWindowScreen,
+    NativeAppDriver,
+    WebAppDriver,
+    cleanup_registered_drivers,
+    cleanup_registered_web_drivers,
+)
 from draki_bdd.status_tracker import update_status_file  # noqa: E402
-from draki_bdd.web_driver import WebShowcaseDriver, cleanup_registered_web_drivers  # noqa: E402
 
 
 def _force_cleanup(*_args) -> None:
@@ -54,6 +62,7 @@ def before_all(context) -> None:
 
 def before_scenario(context, scenario) -> None:
     feature_rel = _feature_rel_path(scenario.feature.filename)
+    tags = set(scenario.tags) | set(scenario.feature.tags)
     context.feature_rel = feature_rel
     context.scenario_started_at = time.monotonic()
     context.scenario_artifacts = ScenarioArtifacts(
@@ -62,16 +71,31 @@ def before_scenario(context, scenario) -> None:
         scenario=scenario.name,
         engine=context.engine,
     )
-    if context.engine == "web":
-        context.app = WebShowcaseDriver(
-            dist_dir=config.default_web_dist_dir(),
-            log_path=context.scenario_artifacts.log_path(),
-        )
-    else:
-        context.app = DrakiAppDriver(
+    if "multi-window" in tags:
+        mw_driver = MultiWindowAppDriver(
             engine=context.engine,
             log_path=context.scenario_artifacts.log_path(),
         )
+        context.app = mw_driver
+        context.mw_screen = MultiWindowScreen(mw_driver)
+        context.devtools_screen = DevToolsScreen(mw_driver)
+    elif context.engine == "web":
+        web_driver = WebAppDriver(
+            dist_dir=config.default_web_dist_dir(),
+            log_path=context.scenario_artifacts.log_path(),
+        )
+        context.app = web_driver
+        context.mw_screen = None
+        context.devtools_screen = DevToolsScreen(web_driver)
+    else:
+        native_driver = NativeAppDriver(
+            engine=context.engine,
+            log_path=context.scenario_artifacts.log_path(),
+        )
+        context.app = native_driver
+        context.mw_screen = None
+        context.devtools_screen = DevToolsScreen(native_driver)
+
     context.last_snapshot = None
     context.measured_width = None
     context.measured_y = None
@@ -81,7 +105,7 @@ def after_scenario(context, scenario) -> None:
     passed = scenario.status == "passed"
     duration_s = time.monotonic() - getattr(context, "scenario_started_at", time.monotonic())
     artifacts: ScenarioArtifacts = context.scenario_artifacts
-    app: DrakiAppDriver | WebShowcaseDriver | None = getattr(context, "app", None)
+    app: BaseAppDriver | None = getattr(context, "app", None)
 
     artifacts.drop_previous()
     video_path = artifacts.video_path(passed=passed)

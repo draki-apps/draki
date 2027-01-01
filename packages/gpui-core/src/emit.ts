@@ -143,7 +143,8 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
         createGpuiEmitHelpers(ctx, emitGpuiNode),
       );
       if (pluginExpr !== undefined) {
-        return pluginExpr;
+        expr = pluginExpr;
+        break;
       }
       throw new StaticEvalError(
         `Primitive <${node.tag}> is not supported by @draki/gpui-core. ` +

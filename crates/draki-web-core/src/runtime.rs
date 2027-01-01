@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use draki_runtime::{
     AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_COMMAND_CAPACITY, DrakiPlugin,
-    EngineKind, HostWindowConfig, PluginError, PluginEvent, PluginMetadata, SystemEvent,
-    SystemEventListener, TargetPlatform, ThemeMode, WindowCommand, WindowHandleRef,
-    WindowOpenOptions,
+    EngineKind, HostWindowConfig, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent, PluginMetadata,
+    Router, RouterMessage, SystemEvent, SystemEventListener, TargetPlatform, ThemeMode,
+    ThemePreference, WindowCommand, WindowHandleRef, WindowOpenOptions,
 };
 use draki_runtime::shortcut::ShortcutKeyEvent;
 
@@ -148,6 +148,49 @@ pub trait WebApplication {
         ThemeMode::Dark
     }
 
+    /// Returns the user theme preference (defaults to matching [`Self::theme_mode`]).
+    fn theme_preference(&self) -> ThemePreference {
+        if self.theme_mode().is_dark() {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        }
+    }
+
+    /// Optional embedded DevTools manifest JSON generated at compile time.
+    fn devtools_manifest_json(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional router reference exposed to DevTools snapshots.
+    fn devtools_router(&self) -> Option<&Router> {
+        None
+    }
+
+    /// Optional `(matched_route, active_layouts, active_slots)` metadata for DevTools.
+    fn devtools_route_meta(&self) -> (Option<String>, Vec<String>, Vec<String>) {
+        (None, Vec::new(), Vec::new())
+    }
+
+    /// Optional `(page_state_debug, layouts_state_debug, slots_state_debug)` strings for DevTools.
+    fn devtools_state_debug(&self) -> (String, String, String) {
+        (String::new(), String::new(), String::new())
+    }
+
+    /// Optional router command handler invoked by DevTools (`RouterPush`/`Replace`/`Back`/`Forward`/`Jump`).
+    fn on_devtools_router(&mut self, msg: RouterMessage) -> WebEffect<Self::Message> {
+        match msg {
+            RouterMessage::Push(loc) => self.on_host_command(AppCommand::Navigate(loc)),
+            RouterMessage::Replace(loc) => self.on_host_command(AppCommand::Replace(loc)),
+            RouterMessage::Back => self.on_host_command(AppCommand::Back),
+            RouterMessage::Forward => self.on_host_command(AppCommand::Forward),
+            RouterMessage::Jump(_)
+            | RouterMessage::SetLoading(_)
+            | RouterMessage::SetError(_)
+            | RouterMessage::ClearError => WebEffect::None,
+        }
+    }
+
     /// Optional current route pathname used for browser URL synchronization.
     fn pathname(&self) -> Option<&str> {
         None
@@ -188,6 +231,7 @@ pub struct WebAppConfig {
     pub use_hash_routing: bool,
     pub sync_system_theme: bool,
     pub hydrate: bool,
+    pub devtools: bool,
     pub event_capacity: usize,
 }
 
@@ -202,6 +246,7 @@ impl Default for WebAppConfig {
             use_hash_routing: false,
             sync_system_theme: true,
             hydrate: true,
+            devtools: false,
             event_capacity: DEFAULT_WEB_EVENT_CAPACITY,
         }
     }
@@ -249,6 +294,8 @@ pub struct WebController<A: WebApplication> {
     combobox_bindings: BTreeMap<String, ComboboxBinding>,
     #[cfg(feature = "motion")]
     motion: crate::motion::WebMotionManager,
+    #[cfg(feature = "devtools")]
+    devtools: Option<crate::devtools::WebDevTools>,
     lottie: WebLottieManager,
     clipboard: Option<String>,
     focused_id: Option<String>,
@@ -293,6 +340,14 @@ impl<A: WebApplication> WebController<A> {
         };
         let app_title = app.title();
         let initial_title = config.title.clone().unwrap_or_else(|| app_title.clone());
+        #[cfg(feature = "devtools")]
+        let devtools = match (config.devtools, app.devtools_manifest_json()) {
+            (_, Some(manifest_json)) => {
+                Some(crate::devtools::WebDevTools::new(&initial_title, manifest_json))
+            }
+            (true, None) => Some(crate::devtools::WebDevTools::new(&initial_title, "{}")),
+            (false, None) => None,
+        };
         Self {
             app,
             config,
@@ -303,6 +358,8 @@ impl<A: WebApplication> WebController<A> {
             combobox_bindings: BTreeMap::new(),
             #[cfg(feature = "motion")]
             motion: crate::motion::WebMotionManager::new(),
+            #[cfg(feature = "devtools")]
+            devtools,
             lottie: WebLottieManager::new(),
             clipboard: None,
             focused_id: None,
@@ -484,6 +541,17 @@ impl<A: WebApplication> WebController<A> {
             self.combobox_bindings = bindings;
         }
 
+        #[cfg(feature = "devtools")]
+        if let Some(ref dt) = self.devtools {
+            let dt_css = crate::devtools::build_devtools_css(dt.hub());
+            if !dt_css.is_empty() {
+                if !self.rendered.scoped_css.is_empty() {
+                    self.rendered.scoped_css.push('\n');
+                }
+                self.rendered.scoped_css.push_str(&dt_css);
+            }
+        }
+
         self.apply_pending_headless_focus();
 
         self.has_rendered = true;
@@ -514,9 +582,234 @@ impl<A: WebApplication> WebController<A> {
             self.emit_web_event(&WebEvent::Navigated(url));
         }
 
+        #[cfg(feature = "devtools")]
+        self.sync_devtools_hub();
+
         self.emit_web_event(&WebEvent::Rendered {
             element_count: self.rendered.elements.len(),
         });
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_hub(&self) -> Option<&Arc<draki_devtools::DevToolsHub>> {
+        self.devtools.as_ref().map(crate::devtools::WebDevTools::hub)
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(crate) fn sync_devtools_hub(&self) {
+        let Some(ref dt) = self.devtools else {
+            return;
+        };
+        let hub = dt.hub();
+        if let Some(router) = self.app.devtools_router() {
+            let (matched, layouts, slots) = self.app.devtools_route_meta();
+            hub.update_router(router, matched, layouts, slots);
+        }
+        hub.update_theme(self.app.theme_mode(), self.app.theme_preference());
+        let (page_dbg, layouts_dbg, slots_dbg) = self.app.devtools_state_debug();
+        let focused_label = hub.focused_window_label();
+        hub.upsert_window_info(draki_devtools::LiveWindowInfo {
+            label: PRIMARY_WINDOW_LABEL.to_string(),
+            title: self.current_title.clone(),
+            route: self
+                .app
+                .current_url()
+                .unwrap_or_else(|| "/".to_string()),
+            visible: true,
+            focused: focused_label.as_deref() == Some(PRIMARY_WINDOW_LABEL)
+                || focused_label.is_none(),
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            frame_seq: 0,
+            page_state_debug: page_dbg.clone(),
+        });
+        for (label, opts) in &self.secondary_windows {
+            hub.upsert_window_info(draki_devtools::LiveWindowInfo {
+                label: label.clone(),
+                title: opts.title.clone().unwrap_or_else(|| label.clone()),
+                route: opts.route.clone(),
+                visible: true,
+                focused: focused_label.as_deref() == Some(label.as_str()),
+                viewport_width: opts.width,
+                viewport_height: opts.height,
+                frame_seq: 0,
+                page_state_debug: String::new(),
+            });
+        }
+        hub.update_state(page_dbg, layouts_dbg, slots_dbg);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::devtools::collect_headless_live_nodes(&self.rendered, hub);
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn apply_devtools_command(
+        &mut self,
+        cmd: draki_devtools::DevToolsCommand,
+    ) -> Option<draki_devtools::DevToolsSnapshot> {
+        let hub = Arc::clone(self.devtools.as_ref()?.hub());
+        let _ = hub.apply_command(cmd);
+        let drained = hub.drain_commands();
+        for pending in drained {
+            match crate::devtools::map_command(pending) {
+                crate::devtools::WebDevToolsAction::Router(rm) => {
+                    let fx = self.app.on_devtools_router(rm);
+                    self.enqueue_effect(fx);
+                }
+                crate::devtools::WebDevToolsAction::Theme(tm) => {
+                    self.handle_host_command(AppCommand::Theme(tm));
+                }
+                crate::devtools::WebDevToolsAction::FocusWindow { label } => {
+                    hub.set_focused_window_label(&label);
+                }
+                crate::devtools::WebDevToolsAction::CloseWindow { label } => {
+                    if label != PRIMARY_WINDOW_LABEL {
+                        self.secondary_windows.remove(&label);
+                        hub.clear_window_nodes(&label);
+                    }
+                }
+                crate::devtools::WebDevToolsAction::FocusInput { id, .. } => {
+                    self.enqueue_effect(WebEffect::Focus(id));
+                }
+                crate::devtools::WebDevToolsAction::ClickNode { test_id, .. } => {
+                    let _ = self.click(&test_id);
+                }
+                crate::devtools::WebDevToolsAction::TypeInto {
+                    test_id,
+                    text,
+                    clear,
+                    ..
+                } => {
+                    self.enqueue_effect(WebEffect::Focus(test_id.clone()));
+                    let next_value = if clear {
+                        text
+                    } else {
+                        let prev = self
+                            .rendered
+                            .find_by_test_id(&test_id)
+                            .or_else(|| self.rendered.find_by_id(&test_id))
+                            .and_then(|el| {
+                                el.attrs
+                                    .get("value")
+                                    .cloned()
+                                    .or_else(|| Some(el.text_content.clone()))
+                            })
+                            .unwrap_or_default();
+                        format!("{prev}{text}")
+                    };
+                    let _ = self.input(&test_id, next_value);
+                }
+                crate::devtools::WebDevToolsAction::Input { event, test_id, .. } => {
+                    self.apply_devtools_input_event(&hub, event, test_id.as_deref());
+                }
+                crate::devtools::WebDevToolsAction::Refresh => {}
+            }
+        }
+        self.render();
+        Some(hub.snapshot())
+    }
+
+    #[cfg(feature = "devtools")]
+    fn apply_devtools_input_event(
+        &mut self,
+        hub: &draki_devtools::DevToolsHub,
+        event: draki_devtools::DevToolsInputEvent,
+        test_id: Option<&str>,
+    ) {
+        match event {
+            draki_devtools::DevToolsInputEvent::MouseMove { x, y } => {
+                hub.record_pointer_move(x, y);
+                if let Some(tid) = test_id {
+                    let _ = self.mouse_enter(tid);
+                }
+            }
+            draki_devtools::DevToolsInputEvent::MouseDown { x, y, button } => {
+                hub.record_pointer_down(x, y, button, test_id.map(str::to_string));
+                if let Some(tid) = test_id {
+                    let _ = self.pointer_down(
+                        tid,
+                        WebPointerEvent {
+                            x,
+                            y,
+                            button: match button {
+                                draki_devtools::PointerButton::Middle => 1,
+                                draki_devtools::PointerButton::Right => 2,
+                                _ => 0,
+                            },
+                        },
+                    );
+                }
+            }
+            draki_devtools::DevToolsInputEvent::MouseUp { x, y, button } => {
+                hub.record_pointer_up(x, y, button);
+                if let Some(tid) = test_id {
+                    let _ = self.pointer_up(
+                        tid,
+                        WebPointerEvent {
+                            x,
+                            y,
+                            button: match button {
+                                draki_devtools::PointerButton::Middle => 1,
+                                draki_devtools::PointerButton::Right => 2,
+                                _ => 0,
+                            },
+                        },
+                    );
+                    if matches!(button, draki_devtools::PointerButton::Left) {
+                        let _ = self.click(tid);
+                    }
+                }
+            }
+            draki_devtools::DevToolsInputEvent::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                hub.record_pointer_scroll(x, y, delta_x, delta_y);
+                if let Some(tid) = test_id {
+                    let _ = self.scroll(tid, (-delta_y).max(0.0));
+                }
+            }
+            draki_devtools::DevToolsInputEvent::KeyDown {
+                key,
+                modifiers,
+                text,
+            } => {
+                hub.record_key_down(key.clone(), modifiers.clone());
+                let target = test_id.map(str::to_string).or_else(|| self.focused_id.clone());
+                if let Some(tid) = target {
+                    let lower_mods: Vec<String> =
+                        modifiers.iter().map(|m| m.to_ascii_lowercase()).collect();
+                    let _ = self.key_down(
+                        &tid,
+                        WebKeyEvent {
+                            key: text.unwrap_or(key),
+                            ctrl: lower_mods.iter().any(|m| m == "ctrl" || m == "control"),
+                            shift: lower_mods.iter().any(|m| m == "shift"),
+                            alt: lower_mods.iter().any(|m| m == "alt" || m == "opt"),
+                            meta: lower_mods
+                                .iter()
+                                .any(|m| m == "cmd" || m == "meta" || m == "super"),
+                        },
+                    );
+                }
+            }
+            draki_devtools::DevToolsInputEvent::KeyUp { key, .. } => {
+                hub.record_key_up(key);
+            }
+            draki_devtools::DevToolsInputEvent::InsertText { text } => {
+                let target = test_id.map(str::to_string).or_else(|| self.focused_id.clone());
+                if let Some(tid) = target {
+                    let prev = self
+                        .rendered
+                        .find_by_test_id(&tid)
+                        .or_else(|| self.rendered.find_by_id(&tid))
+                        .and_then(|el| el.attrs.get("value").cloned())
+                        .unwrap_or_default();
+                    let _ = self.input(&tid, format!("{prev}{text}"));
+                }
+            }
+        }
     }
 
     /// Dispatches a message to `app.update`, executes returned effects, and re-renders.
@@ -1696,6 +1989,11 @@ impl<A: WebApplication> WebAppBuilder<A> {
         self
     }
 
+    pub fn devtools(mut self, enabled: bool) -> Self {
+        self.config.devtools = enabled;
+        self
+    }
+
     pub fn event_capacity(mut self, capacity: usize) -> Self {
         self.config.event_capacity = capacity.max(1);
         self
@@ -2032,6 +2330,34 @@ impl<A: WebApplication> WebTestDriver<A> {
     pub fn pump(&mut self) {
         self.controller.pump_channels();
         self.controller.render();
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_hub(&self) -> Option<&Arc<draki_devtools::DevToolsHub>> {
+        self.controller.devtools_hub()
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_snapshot(&self) -> Option<draki_devtools::DevToolsSnapshot> {
+        self.controller.devtools_hub().map(|h| h.snapshot())
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_nodes(&self) -> Option<draki_devtools::LiveNodesSnapshot> {
+        self.controller.devtools_hub().map(|h| h.live_nodes())
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_windows(&self) -> Option<draki_devtools::LiveWindowsSnapshot> {
+        self.controller.devtools_hub().map(|h| h.live_windows())
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn devtools_command(
+        &mut self,
+        cmd: draki_devtools::DevToolsCommand,
+    ) -> Option<draki_devtools::DevToolsSnapshot> {
+        self.controller.apply_devtools_command(cmd)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

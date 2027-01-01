@@ -395,6 +395,7 @@ interface Collector {
   shortcutMatchArms: string[];
   updateArms: string[];
   viewArms: string[];
+  devtoolsRouteMetaArms: string[];
   titleArms: string[];
   defaultTitleExpr?: string;
   viewFns: string[];
@@ -967,13 +968,14 @@ export function generateWebAppRs(
   }
 
   let devtoolsManifestJson: string | undefined;
+  let devtoolsManifest: ReturnType<typeof collectDevToolsManifest> | undefined;
   if (devtools) {
     assignDebugNodeIds(tree);
-    const manifest = collectDevToolsManifest(tree, {
+    devtoolsManifest = collectDevToolsManifest(tree, {
       engine: "web",
       ...(config.projectDir ? { projectDir: config.projectDir } : {}),
     });
-    devtoolsManifestJson = stringifyDevtoolsManifest(manifest);
+    devtoolsManifestJson = stringifyDevtoolsManifest(devtoolsManifest);
   }
 
   const allShortcuts = [
@@ -1017,6 +1019,7 @@ export function generateWebAppRs(
     shortcutMatchArms: [],
     updateArms: [],
     viewArms: [],
+    devtoolsRouteMetaArms: [],
     titleArms: [],
     viewFns: [],
   };
@@ -1504,7 +1507,8 @@ export function generateWebAppRs(
     col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
   }
 
-  for (const page of tree.pages) {
+  for (let pageIdx = 0; pageIdx < tree.pages.length; pageIdx++) {
+    const page = tree.pages[pageIdx]!;
     const variantIdent = assertIdent(page.variantName, "route variant");
     const appMsgVariant = assertIdent(page.appMsgVariant, "AppMessage variant");
     const viewFnName = assertIdent(page.viewFnName, "page view fn");
@@ -1698,6 +1702,33 @@ export function generateWebAppRs(
           ? `PageState::${variantIdent}(_)`
           : `PageState::${variantIdent} { .. }`;
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
+    if (devtoolsManifest) {
+      const routeEntry = devtoolsManifest.routes[pageIdx];
+      const pattern = routeEntry?.pattern ?? "/";
+      const layoutExpr =
+        routeEntry && routeEntry.layoutIds.length > 0
+          ? `vec![${routeEntry.layoutIds.map((id) => `${JSON.stringify(id)}.to_string()`).join(", ")}]`
+          : "Vec::new()";
+      const slotExprItems: string[] = [];
+      for (const layoutIdx of page.layoutIndices) {
+        const layout = tree.layouts[layoutIdx];
+        if (!layout) continue;
+        for (const slotIdx of layout.parallelSlotIndices) {
+          const slot = tree.parallelSlots[slotIdx];
+          const sm = slotMeta[slotIdx];
+          if (slot && sm) {
+            slotExprItems.push(
+              `format!("{}={}", ${JSON.stringify(slot.name)}, self.state.slots.${sm.fieldName}.route_key())`,
+            );
+          }
+        }
+      }
+      const slotExpr =
+        slotExprItems.length > 0 ? `vec![${slotExprItems.join(", ")}]` : "Vec::new()";
+      col.devtoolsRouteMetaArms.push(
+        `            ${wildcardPat} => (Some(${JSON.stringify(pattern)}.to_string()), ${layoutExpr}, ${slotExpr}),`,
+      );
+    }
 
     if (col.hasAnyShortcuts) {
       const armBody: string[] = [];
@@ -2596,6 +2627,43 @@ export function generateWebAppRs(
     "    fn theme_mode(&self) -> ThemeMode {",
     "        self.state.theme_mode",
     "    }",
+    "",
+    "    fn theme_preference(&self) -> ThemePreference {",
+    "        self.state.theme_pref",
+    "    }",
+    ...(devtools
+      ? [
+          "",
+          "    fn devtools_manifest_json(&self) -> Option<&'static str> {",
+          "        Some(DRAKI_DEVTOOLS_MANIFEST_JSON)",
+          "    }",
+          "",
+          "    fn devtools_router(&self) -> Option<&Router> {",
+          "        Some(&self.state.router)",
+          "    }",
+          "",
+          "    fn devtools_route_meta(&self) -> (Option<String>, Vec<String>, Vec<String>) {",
+          "        if self.state.router.current_route::<Route>().is_none() {",
+          "            return (None, Vec::new(), Vec::new());",
+          "        }",
+          "        match &self.state.page {",
+          ...col.devtoolsRouteMetaArms,
+          "        }",
+          "    }",
+          "",
+          "    fn devtools_state_debug(&self) -> (String, String, String) {",
+          "        (",
+          '            format!("{:#?}", self.state.page),',
+          '            format!("{:#?}", self.state.layouts),',
+          '            format!("{:#?}", self.state.slots),',
+          "        )",
+          "    }",
+          "",
+          "    fn on_devtools_router(&mut self, msg: RouterMessage) -> draki_web_core::WebEffect<AppMessage> {",
+          "        self.state.apply(AppMessage::Router(msg))",
+          "    }",
+        ]
+      : []),
     "",
     "    fn sync_system_theme(&mut self, mode: ThemeMode) -> draki_web_core::WebEffect<AppMessage> {",
     "        self.state.sync_system_theme(mode);",

@@ -168,6 +168,12 @@ Feature: Core Rendering Engines (Iced, GPUI, and Web)
     When render_document_html wraps a tree containing hover/focus styles and malicious XSS payloads in title, text, and mount_id
     Then scoped CSS contains :hover and :focus rules and all HTML/script/style-closing injections are escaped
 
+  @web-rs-devtools
+  Scenario: Drive WebDevTools snapshots, live nodes, windows, style overrides, layout explain, and high-level commands
+    Given a mounted WebTestDriver with DevTools enabled for an interactive WebApplication
+    When DevTools commands toggle layout_explain, apply style overrides, click_node, focus_input, and type_into
+    Then WebTestDriver exposes matching DevTools snapshot, live nodes, windows, scoped override CSS, and updated UI state
+
   @web-ts
   Scenario: Lower all 4 Web primitives with ARIA and data attributes and reject invalid props
     Given the Tailwind style plugin is active for Web tests

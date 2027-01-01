@@ -156,7 +156,11 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
                 }
             }
         }
-        Engine::Web => {}
+        Engine::Web => {
+            if spec.devtools {
+                features.push("draki-web-core/devtools");
+            }
+        }
     }
 
     if !features.is_empty() {
@@ -227,7 +231,13 @@ pub fn format_debug_banner(
 ) -> String {
     let mut out = format!("[draki] Debug & DevTools ({engine})\n");
     if let Some(port) = devtools_port {
-        out.push_str(&format!("  • Draki DevTools:  http://127.0.0.1:{port}\n"));
+        if matches!(engine, Engine::Web) {
+            out.push_str(
+                "  • Draki DevTools:  window.__drakiDevTools (browser WASM DevTools bridge)\n",
+            );
+        } else {
+            out.push_str(&format!("  • Draki DevTools:  http://127.0.0.1:{port}\n"));
+        }
     }
 
     match engine {
@@ -1351,6 +1361,33 @@ mod tests {
                 "draki-gpui-core/inspector"
             ]
         );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Web,
+                devtools: false,
+                ..base_iced
+            }),
+            vec!["run"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                engine: Engine::Web,
+                devtools: true,
+                ..base_iced
+            }),
+            vec!["run", "--features", "draki-web-core/devtools"]
+        );
+        assert_eq!(
+            build_cargo_debug_args(&CargoDebugArgs {
+                subcommand: "build",
+                engine: Engine::Web,
+                release: true,
+                devtools: true,
+                iced_debug: true,
+                time_travel: true,
+            }),
+            vec!["build", "--release", "--features", "draki-web-core/devtools"]
+        );
     }
 
     #[test]
@@ -1611,6 +1648,14 @@ mod tests {
         assert!(iced_tt_banner.contains("F12"));
         assert!(iced_tt_banner.contains("iced/time-travel"));
         assert!(!iced_tt_banner.contains("iced/debug"));
+
+        let web_banner = format_debug_banner(Engine::Web, Some(9229), false, false);
+        assert!(web_banner.contains("window.__drakiDevTools"));
+        assert!(!web_banner.contains("http://127.0.0.1:9229"));
+
+        let web_no_dt = format_debug_banner(Engine::Web, None, true, true);
+        assert!(!web_no_dt.contains("window.__drakiDevTools"));
+        assert!(web_no_dt.contains("only apply to Iced and were ignored"));
     }
 
     #[test]

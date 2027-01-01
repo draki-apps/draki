@@ -283,24 +283,36 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
   "web-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
 };
 
-function isShowcaseFeature(rel: string): boolean {
-  const parsed = parseGherkinFeature(readFileSync(join(REPO_ROOT, rel), "utf8"));
-  return parsed.tags.includes("@showcase");
+function featureTags(rel: string): string[] {
+  return parseGherkinFeature(readFileSync(join(REPO_ROOT, rel), "utf8")).tags;
+}
+
+function isLiveE2eFeature(rel: string): boolean {
+  const tags = featureTags(rel);
+  return tags.includes("@showcase") || tags.includes("@multi-window");
 }
 
 describe("Draki workspace-wide BDD coverage completeness audit", () => {
   test("every .feature file in the repository parses strictly cleanly and no headless spec is orphaned", () => {
     const bddFeatures = collectFeatureFiles("tests/bdd/features");
-    const showcaseFeatures = bddFeatures.filter(isShowcaseFeature);
+    const showcaseFeatures = bddFeatures.filter(isLiveE2eFeature);
     const headlessFeatures = [
-      ...bddFeatures.filter((rel) => !isShowcaseFeature(rel)),
+      ...bddFeatures.filter((rel) => !isLiveE2eFeature(rel)),
       ...collectFeatureFiles("tests/bdd/specs"),
       ...collectFeatureFiles("plugins"),
       ...collectFeatureFiles("packages"),
     ];
     assert.ok(
-      showcaseFeatures.includes("tests/bdd/features/16_web_showcase_e2e.feature"),
+      featureTags("tests/bdd/features/16_web_showcase_e2e.feature").includes("@showcase"),
       "Expected tests/bdd/features/16_web_showcase_e2e.feature to carry @showcase tag",
+    );
+    assert.ok(
+      featureTags("tests/bdd/features/17_devtools_cross_backend.feature").includes("@showcase"),
+      "Expected tests/bdd/features/17_devtools_cross_backend.feature to carry @showcase tag",
+    );
+    assert.ok(
+      featureTags("tests/bdd/features/18_multi_window_devtools.feature").includes("@multi-window"),
+      "Expected tests/bdd/features/18_multi_window_devtools.feature to carry @multi-window tag",
     );
     const allFeatureFiles = [
       ...showcaseFeatures,
@@ -415,7 +427,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
 
   test("headless specs in tests/bdd/features/ carry @headless and CI runs feature-gated Rust BDD suites", () => {
     const headlessFeatureFiles = collectFeatureFiles("tests/bdd/features").filter(
-      (rel) => !isShowcaseFeature(rel),
+      (rel) => !isLiveE2eFeature(rel),
     );
     assert.ok(
       headlessFeatureFiles.length >= 6,

@@ -16,6 +16,17 @@ REPO_ROOT = BDD_ROOT.parents[1]
 DOCKER_IMAGE = os.environ.get("DRAKI_BDD_IMAGE", "draki-bdd:latest")
 
 
+def _resolve_python() -> str:
+    venv_py = (
+        BDD_ROOT / ".venv" / "Scripts" / "python.exe"
+        if platform.system() == "Windows"
+        else BDD_ROOT / ".venv" / "bin" / "python"
+    )
+    if venv_py.is_file():
+        return str(venv_py)
+    return sys.executable
+
+
 def _build_behave_env(engine: str) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
@@ -27,36 +38,79 @@ def _build_behave_env(engine: str) -> dict[str, str]:
     return env
 
 
-def run_host_codegen(engine: str) -> None:
-    """Compile TSX -> Rust with --devtools enabled for the target native showcase example."""
-    example_dir = "showcase-iced" if engine == "iced" else "showcase-gpui"
-    cfg = REPO_ROOT / "examples" / example_dir / "draki.json"
-    if not cfg.is_file():
-        raise FileNotFoundError(f"Showcase config not found: {cfg}")
-    cmd = [
-        "cargo",
-        "run",
-        "-p",
-        "draki-cli",
-        "--bin",
-        "draki",
-        "--",
-        "build",
-        "--codegen-only",
-        "--devtools",
-        "--config",
-        str(cfg),
+def _suite_behave_tags(suite: str, engine: str) -> list[str]:
+    if suite == "multi-window":
+        return [
+            "--tags=multi-window",
+            f"--tags={engine}",
+            f"--tags=-skip-{engine}",
+            "--tags=-skip",
+        ]
+    if suite == "devtools":
+        return [
+            "--tags=devtools",
+            f"--tags={engine}",
+            f"--tags=-skip-{engine}",
+            "--tags=-skip",
+        ]
+    if suite == "all":
+        return [
+            "--tags=showcase,multi-window",
+            f"--tags={engine}",
+            f"--tags=-skip-{engine}",
+            "--tags=-skip",
+        ]
+    return [
+        "--tags=showcase",
+        f"--tags={engine}",
+        f"--tags=-skip-{engine}",
+        "--tags=-skip",
     ]
-    print(f"[draki-bdd] Codegen ({engine}): {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+
+
+def _target_examples(suite: str, engine: str) -> list[str]:
+    if engine == "web":
+        return ["showcase-web"]
+    if suite == "multi-window":
+        return [f"multi-window-{engine}"]
+    if suite in ("all", "devtools"):
+        return [f"showcase-{engine}", f"multi-window-{engine}"]
+    return [f"showcase-{engine}"]
+
+
+def run_host_codegen(engine: str, *, suite: str = "showcase") -> None:
+    """Compile TSX -> Rust with --devtools enabled for the target native example(s)."""
+    for example_dir in _target_examples(suite, engine):
+        cfg = REPO_ROOT / "examples" / example_dir / "draki.json"
+        if not cfg.is_file():
+            raise FileNotFoundError(f"Example config not found: {cfg}")
+        cmd = [
+            "cargo",
+            "run",
+            "-p",
+            "draki-cli",
+            "--bin",
+            "draki",
+            "--",
+            "build",
+            "--codegen-only",
+            "--devtools",
+            "--config",
+            str(cfg),
+        ]
+        print(f"[draki-bdd] Codegen ({example_dir}): {' '.join(cmd)}", flush=True)
+        subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
 
 def run_web(
     *,
     build: bool,
+    suite: str,
     behave_args: list[str],
 ) -> int:
     """Build (optional) and run headless Playwright Web WASM Behave scenarios natively."""
+    if suite == "multi-window":
+        raise ValueError("multi-window suite applies only to native engines (iced, gpui)")
     if build:
         build_script = REPO_ROOT / "scripts" / "build-web-showcase.sh"
         if not build_script.is_file():
@@ -66,13 +120,10 @@ def run_web(
 
     env = _build_behave_env("web")
     behave_cmd = [
-        sys.executable,
+        _resolve_python(),
         "-m",
         "behave",
-        "--tags=showcase",
-        "--tags=web",
-        "--tags=-skip-web",
-        "--tags=-skip",
+        *_suite_behave_tags(suite, "web"),
         *behave_args,
     ]
     print(f"[draki-bdd] Running web suite ({platform.system()}): {' '.join(behave_cmd)}", flush=True)
@@ -83,30 +134,30 @@ def run_native(
     *,
     engine: str,
     build: bool,
+    suite: str,
     behave_args: list[str],
 ) -> int:
     """Build (optional) and run Behave natively on Linux, macOS, or Windows."""
     if engine == "web":
-        return run_web(build=build, behave_args=behave_args)
+        return run_web(build=build, suite=suite, behave_args=behave_args)
 
-    pkg = "showcase-iced" if engine == "iced" else "showcase-gpui"
+    packages = _target_examples(suite, engine)
     if build:
-        cmd = ["cargo", "build", "-p", pkg]
+        cmd = ["cargo", "build"]
+        for pkg in packages:
+            cmd += ["-p", pkg]
         if engine == "iced":
             cmd += ["--features", "draki-iced-core/devtools"]
-        print(f"[draki-bdd] Building {pkg} natively ({platform.system()})...", flush=True)
+        print(f"[draki-bdd] Building {', '.join(packages)} natively ({platform.system()})...", flush=True)
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
     env = _build_behave_env(engine)
 
     behave_cmd = [
-        sys.executable,
+        _resolve_python(),
         "-m",
         "behave",
-        "--tags=showcase",
-        f"--tags={engine}",
-        f"--tags=-skip-{engine}",
-        "--tags=-skip",
+        *_suite_behave_tags(suite, engine),
         *behave_args,
     ]
 
@@ -124,23 +175,24 @@ def run_in_docker(
     *,
     engine: str,
     build: bool,
+    suite: str,
     behave_args: list[str],
 ) -> int:
-    pkg = "showcase-iced" if engine == "iced" else "showcase-gpui"
+    packages = _target_examples(suite, engine)
     cargo_features = ["--features", "draki-iced-core/devtools"] if engine == "iced" else []
 
     inner_cmds: list[str] = ["set -euo pipefail"]
     if build:
-        build_cmd = ["cargo", "build", "-p", pkg, *cargo_features]
-        inner_cmds.append(f"echo '[draki-bdd] Building {pkg} inside Linux container...'")
+        build_cmd = ["cargo", "build"]
+        for pkg in packages:
+            build_cmd += ["-p", pkg]
+        build_cmd += cargo_features
+        inner_cmds.append(f"echo '[draki-bdd] Building {', '.join(packages)} inside Linux container...'")
         inner_cmds.append(shlex.join(build_cmd))
 
     full_behave = [
         "behave",
-        "--tags=showcase",
-        f"--tags={engine}",
-        f"--tags=-skip-{engine}",
-        "--tags=-skip",
+        *_suite_behave_tags(suite, engine),
         *behave_args,
     ]
     inner_cmds.append("cd /workspace/tests/bdd")
@@ -186,6 +238,12 @@ def run_in_docker(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Draki BDD suite for Iced, GPUI, or Web.")
     parser.add_argument("--engine", choices=["iced", "gpui", "web"], required=True)
+    parser.add_argument(
+        "--suite",
+        choices=["showcase", "devtools", "multi-window", "all"],
+        default="showcase",
+        help="BDD suite selector (default: showcase)",
+    )
     parser.add_argument("--skip-codegen", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument(
@@ -201,18 +259,28 @@ def main() -> int:
     args, behave_args = parser.parse_known_args()
 
     if args.engine == "web":
-        return run_web(build=not args.skip_build, behave_args=behave_args)
+        return run_web(build=not args.skip_build, suite=args.suite, behave_args=behave_args)
 
     if not args.skip_codegen:
-        run_host_codegen(args.engine)
+        run_host_codegen(args.engine, suite=args.suite)
 
     is_ci = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
     use_native = args.native or (not args.docker and (is_ci or platform.system() == "Windows"))
 
     if use_native:
-        return run_native(engine=args.engine, build=not args.skip_build, behave_args=behave_args)
+        return run_native(
+            engine=args.engine,
+            build=not args.skip_build,
+            suite=args.suite,
+            behave_args=behave_args,
+        )
 
-    return run_in_docker(engine=args.engine, build=not args.skip_build, behave_args=behave_args)
+    return run_in_docker(
+        engine=args.engine,
+        build=not args.skip_build,
+        suite=args.suite,
+        behave_args=behave_args,
+    )
 
 
 if __name__ == "__main__":

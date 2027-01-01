@@ -1,33 +1,101 @@
+# Draki BDD harness. Commands resolve via .venv/bin on PATH.
 set shell := ["bash", "-euo", "pipefail", "-c"]
+set working-directory := "."
+
+venv_bin := ".venv/bin"
+export PATH := venv_bin + x':${PATH}'
+export PYTHONPATH := "src"
+
+python_bin := `bash -c 'if [ -n "${DRAKI_BDD_PYTHON:-}" ] && "$DRAKI_BDD_PYTHON" -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then echo "$DRAKI_BDD_PYTHON"; exit 0; fi
+for c in "$HOME/.local/share/mise/installs/python/latest/bin/python3" "$HOME/.local/share/mise/installs/python/"*/bin/python3; do
+  [ -x "$c" ] || continue
+  if "$c" -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then echo "$c"; exit 0; fi
+done
+if python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then command -v python3; exit 0; fi
+echo python3'`
+
+venv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    py="{{ python_bin }}"
+    echo "[draki-bdd] using python: $py"
+    "$py" -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+    if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c "import behave, requests, playwright, PIL" 2>/dev/null; then
+      rm -rf .venv
+      "$py" -m venv .venv
+    fi
+    "{{ venv_bin }}/pip" install --upgrade pip
+    "{{ venv_bin }}/pip" install -e ".[dev]"
+    "{{ venv_bin }}/playwright" install chromium
+    "{{ venv_bin }}/python" -c "import behave, requests, playwright, PIL; print('[draki-bdd] venv ok', flush=True)"
+
+ensure-venv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -x .venv/bin/python ]] && .venv/bin/python -c "import behave, requests, playwright, PIL" 2>/dev/null; then
+      exit 0
+    fi
+    echo "[draki-bdd] .venv missing or incomplete; bootstrapping via venv"
+    just --justfile "{{ source_file() }}" venv
 
 docker-image:
     docker build -t draki-bdd:latest docker
 
-test-iced *args:
-    python3 scripts/run_bdd.py --engine iced {{ args }}
+list-scenarios *args: ensure-venv
+    python scripts/list_scenarios.py {{ args }}
 
-test-gpui *args:
-    python3 scripts/run_bdd.py --engine gpui {{ args }}
+test-iced *args: ensure-venv
+    python scripts/run_bdd.py --engine iced {{ args }}
 
-test-web *args:
-    python3 scripts/run_bdd.py --engine web {{ args }}
+test-gpui *args: ensure-venv
+    python scripts/run_bdd.py --engine gpui {{ args }}
 
-test: test-iced test-gpui test-web
+test-web *args: ensure-venv
+    python scripts/run_bdd.py --engine web {{ args }}
 
-test-one-iced scenario:
-    python3 scripts/run_bdd.py --engine iced "{{ scenario }}"
+test-devtools-iced *args: ensure-venv
+    python scripts/run_bdd.py --engine iced --suite devtools {{ args }}
 
-test-one-gpui scenario:
-    python3 scripts/run_bdd.py --engine gpui "{{ scenario }}"
+test-devtools-gpui *args: ensure-venv
+    python scripts/run_bdd.py --engine gpui --suite devtools {{ args }}
 
-test-one-web scenario:
-    python3 scripts/run_bdd.py --engine web "{{ scenario }}"
+test-devtools-web *args: ensure-venv
+    python scripts/run_bdd.py --engine web --suite devtools {{ args }}
 
-review:
-    PYTHONPATH=src python3 -c "from pathlib import Path; from draki_bdd.artifacts import generate_review_html; print(generate_review_html(Path('.tmp')))"
+test-devtools *args: ensure-venv
+    python scripts/run_bdd.py --engine iced --suite devtools {{ args }}
+    python scripts/run_bdd.py --engine gpui --suite devtools {{ args }}
+    python scripts/run_bdd.py --engine web --suite devtools {{ args }}
 
-unit:
-    PYTHONPATH=src python3 -m unittest discover -s tests -v
+test-multi-window-iced *args: ensure-venv
+    python scripts/run_bdd.py --engine iced --suite multi-window {{ args }}
 
-lint: unit
-    docker run --rm -v "{{ justfile_directory() }}:/bdd" --entrypoint bash draki-bdd:latest -c "cd /bdd && ruff check features scripts src tests"
+test-multi-window-gpui *args: ensure-venv
+    python scripts/run_bdd.py --engine gpui --suite multi-window {{ args }}
+
+test-multi-window *args: ensure-venv
+    python scripts/run_bdd.py --engine iced --suite multi-window {{ args }}
+    python scripts/run_bdd.py --engine gpui --suite multi-window {{ args }}
+
+test *args: ensure-venv
+    python scripts/run_bdd.py --engine iced --suite all {{ args }}
+    python scripts/run_bdd.py --engine gpui --suite all {{ args }}
+    python scripts/run_bdd.py --engine web {{ args }}
+
+test-one-iced scenario *args: ensure-venv
+    python scripts/run_bdd.py --engine iced {{ args }} "{{ scenario }}"
+
+test-one-gpui scenario *args: ensure-venv
+    python scripts/run_bdd.py --engine gpui {{ args }} "{{ scenario }}"
+
+test-one-web scenario *args: ensure-venv
+    python scripts/run_bdd.py --engine web {{ args }} "{{ scenario }}"
+
+review: ensure-venv
+    python -c "from pathlib import Path; from draki_bdd.artifacts import generate_review_html; print(generate_review_html(Path('.tmp')))"
+
+unit: ensure-venv
+    python -m unittest discover -s tests -v
+
+lint: ensure-venv unit
+    python -m ruff check features scripts src tests

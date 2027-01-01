@@ -638,7 +638,7 @@ class HarnessUnitTests(unittest.TestCase):
         driver = DrakiAppDriver(engine="iced", platform_backend=MacOSBackend())
         seq_client = SequenceClient(sequence)
         driver.client = seq_client  # type: ignore[assignment]
-        with mock.patch("draki_bdd.driver.time.sleep"):
+        with mock.patch("draki_bdd.drivers.native.time.sleep"):
             driver.wait_until_layout_stable(
                 timeout=2.0,
                 min_wait=0.0,
@@ -650,7 +650,7 @@ class HarnessUnitTests(unittest.TestCase):
         # Without require_frame_advance (e.g. idle GPUI), constant frame_seq still settles cleanly.
         idle_client = SequenceClient([make_res(25, 236.0)] * 4)
         driver.client = idle_client  # type: ignore[assignment]
-        with mock.patch("draki_bdd.driver.time.sleep"):
+        with mock.patch("draki_bdd.drivers.native.time.sleep"):
             driver.wait_until_layout_stable(
                 timeout=2.0,
                 min_wait=0.0,

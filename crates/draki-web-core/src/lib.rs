@@ -8,6 +8,8 @@
 
 #[cfg(feature = "chart")]
 pub mod chart;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 #[cfg(target_arch = "wasm32")]
 pub mod dom;
 pub mod error;
@@ -28,12 +30,19 @@ pub mod vdom;
 
 #[cfg(feature = "chart")]
 pub use draki_chart;
+#[cfg(feature = "devtools")]
+pub use draki_devtools;
 #[cfg(feature = "motion")]
 pub use draki_motion;
 pub use draki_runtime;
 
 #[cfg(feature = "chart")]
-pub use chart::{render_chart_svg, render_static_chart_svg};
+pub use chart::{
+    render_chart_svg, render_chart_svg_with_debug_id, render_static_chart_svg,
+    render_static_chart_svg_with_debug_id,
+};
+#[cfg(feature = "devtools")]
+pub use devtools::{WebDevTools, WebDevToolsAction};
 pub use error::WebError;
 pub use lottie::{
     WebLottieManager, WebLottieProgram, WebLottieShape, WebLottieSpec, render_lottie_frame_svg,

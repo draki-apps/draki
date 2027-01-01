@@ -55,7 +55,7 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
-      const devtools = options.devtools ?? ctx.devtools ?? false;
+      const devtools = options.devtools ?? Boolean(ctx.devtools);
       const raw = generateAppRouterRs(tree, absOutDir, options.defaultTheme ?? "dark", {
         devtools,
         projectDir: ctx.projectDir,

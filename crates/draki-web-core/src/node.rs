@@ -370,10 +370,10 @@ pub struct WebNode<M> {
     pub test_id: Option<String>,
     pub classes: Vec<String>,
     pub style: WebStyle,
-    pub hover_style: Option<WebStyle>,
-    pub active_style: Option<WebStyle>,
-    pub focus_style: Option<WebStyle>,
-    pub dark_style: Option<WebStyle>,
+    pub hover_style: Option<Box<WebStyle>>,
+    pub active_style: Option<Box<WebStyle>>,
+    pub focus_style: Option<Box<WebStyle>>,
+    pub dark_style: Option<Box<WebStyle>>,
     pub attrs: BTreeMap<String, String>,
     pub handlers: WebHandlers<M>,
 }
@@ -424,7 +424,7 @@ impl<M> WebNode<M> {
     pub fn hover_style(mut self, style: WebStyle) -> Self {
         match &mut self.hover_style {
             Some(existing) => existing.merge_from(&style),
-            None => self.hover_style = Some(style),
+            None => self.hover_style = Some(Box::new(style)),
         }
         self
     }
@@ -432,7 +432,7 @@ impl<M> WebNode<M> {
     pub fn active_style(mut self, style: WebStyle) -> Self {
         match &mut self.active_style {
             Some(existing) => existing.merge_from(&style),
-            None => self.active_style = Some(style),
+            None => self.active_style = Some(Box::new(style)),
         }
         self
     }
@@ -440,7 +440,7 @@ impl<M> WebNode<M> {
     pub fn focus_style(mut self, style: WebStyle) -> Self {
         match &mut self.focus_style {
             Some(existing) => existing.merge_from(&style),
-            None => self.focus_style = Some(style),
+            None => self.focus_style = Some(Box::new(style)),
         }
         self
     }
@@ -448,7 +448,7 @@ impl<M> WebNode<M> {
     pub fn dark_style(mut self, style: WebStyle) -> Self {
         match &mut self.dark_style {
             Some(existing) => existing.merge_from(&style),
-            None => self.dark_style = Some(style),
+            None => self.dark_style = Some(Box::new(style)),
         }
         self
     }

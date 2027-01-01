@@ -117,6 +117,7 @@ struct LiveNodesStore {
 }
 
 const MAX_DRAINED_CMD_FRAMES: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_SCREENSHOT_REQUESTS: usize = 16;
 
 /// On-demand screenshot request dispatched to a live window poller.

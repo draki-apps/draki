@@ -3,6 +3,7 @@
   "appDir": "./app",
   "outDir": "./src/generated",
   "defaultTheme": "dark",
+  "devtools": true,
   "plugins": ["@draki/tailwind", "@draki/virtual"],
   "window": {
     "title": "Draki Web/WASM Showcase"

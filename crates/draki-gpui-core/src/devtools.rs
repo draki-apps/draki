@@ -107,9 +107,41 @@ struct ActiveDevToolsSlot {
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
 }
 
+struct SharedDevToolsLease {
+    session: Option<DevToolsSession>,
+    active_hub: Arc<DevToolsHub>,
+    capturer: Arc<crate::recorder::GpuiFrameCapturer>,
+}
+
+impl Drop for SharedDevToolsLease {
+    fn drop(&mut self) {
+        self.capturer.stop();
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(slots) = ACTIVE_DEVTOOLS.get() {
+            let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+            guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &self.active_hub));
+        }
+    }
+}
+
 static ACTIVE_DEVTOOLS: OnceLock<RwLock<Vec<ActiveDevToolsSlot>>> = OnceLock::new();
 static SHARED_HTTP_HUB: Mutex<Weak<DevToolsHub>> = Mutex::new(Weak::new());
 static SHARED_CAPTURER: Mutex<Weak<crate::recorder::GpuiFrameCapturer>> = Mutex::new(Weak::new());
+static SHARED_LEASE: Mutex<Weak<SharedDevToolsLease>> = Mutex::new(Weak::new());
+
+fn register_shared_lease(lease: &Arc<SharedDevToolsLease>) {
+    let mut guard = SHARED_LEASE.lock().expect("SHARED_LEASE lock poisoned");
+    *guard = Arc::downgrade(lease);
+}
+
+fn shared_lease() -> Option<Arc<SharedDevToolsLease>> {
+    SHARED_LEASE
+        .lock()
+        .expect("SHARED_LEASE lock poisoned")
+        .upgrade()
+}
 
 /// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
 pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
@@ -397,19 +429,17 @@ pub fn resolve_node_meta_from_id_path<'a>(
 /// an in-memory [`DevToolsHub`] registered for the native GPUI Inspector, and a lazy background
 /// window frame capturer for test recording.
 pub struct GpuiDevTools {
-    session: Option<DevToolsSession>,
-    active_hub: Arc<DevToolsHub>,
+    lease: Arc<SharedDevToolsLease>,
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
-    capturer: Arc<crate::recorder::GpuiFrameCapturer>,
     owns_hub: bool,
 }
 
 impl GpuiDevTools {
-    /// Initializes GPUI DevTools. Starts the embedded HTTP+WebSocket server only when
-    /// `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set, while always populating the in-memory
-    /// hub and global inspector registry.
-    pub fn new(app_title: &str, manifest_json: &str) -> Self {
-        let session = DevToolsSession::start_from_env("gpui", app_title, manifest_json);
+    fn from_session(
+        session: Option<DevToolsSession>,
+        app_title: &str,
+        manifest_json: &str,
+    ) -> Self {
         let active_hub = match &session {
             Some(sess) => Arc::clone(sess.hub()),
             None => DevToolsHub::new("gpui", app_title, manifest_json),
@@ -422,58 +452,62 @@ impl GpuiDevTools {
             app_title,
         ));
         register_shared_capturer(&capturer);
-        Self {
+        let lease = Arc::new(SharedDevToolsLease {
             session,
             active_hub,
-            node_index,
             capturer,
+        });
+        register_shared_lease(&lease);
+        Self {
+            lease,
+            node_index,
             owns_hub: true,
         }
+    }
+
+    /// Initializes GPUI DevTools. Starts the embedded HTTP+WebSocket server only when
+    /// `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set, while always populating the in-memory
+    /// hub and global inspector registry.
+    pub fn new(app_title: &str, manifest_json: &str) -> Self {
+        let session = DevToolsSession::start_from_env("gpui", app_title, manifest_json);
+        Self::from_session(session, app_title, manifest_json)
     }
 
     /// Initializes GPUI DevTools with an explicit HTTP+WebSocket server bound to `port`
     /// (`0` selects an ephemeral port).
     pub fn start_on_port(port: u16, app_title: &str, manifest_json: &str) -> io::Result<Self> {
         let session = DevToolsSession::start_on_port(port, "gpui", app_title, manifest_json)?;
-        let active_hub = Arc::clone(session.hub());
-        let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
-        register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
-        register_shared_http_hub(&active_hub);
-        let capturer = Arc::new(crate::recorder::GpuiFrameCapturer::new(
-            Arc::clone(&active_hub),
-            app_title,
-        ));
-        register_shared_capturer(&capturer);
-        Ok(Self {
-            session: Some(session),
-            active_hub,
-            node_index,
-            capturer,
-            owns_hub: true,
-        })
+        Ok(Self::from_session(Some(session), app_title, manifest_json))
     }
 
-    /// Attaches a secondary window to the process-wide shared [`DevToolsHub`] and
-    /// [`crate::recorder::GpuiFrameCapturer`] without starting a duplicate HTTP/WebSocket server.
+    /// Attaches a secondary window to the process-wide shared [`DevToolsHub`],
+    /// [`DevToolsSession`] lease, and [`crate::recorder::GpuiFrameCapturer`] without starting a
+    /// duplicate HTTP/WebSocket server.
     ///
-    /// Dropping an attached secondary handle never stops the shared capturer or unregisters the
-    /// primary hub from the inspector stack.
+    /// Primary and secondary windows co-own the shared session lease via RAII `Arc`: closing
+    /// either window keeps DevTools alive until the last window attached to the lease closes
+    /// (required for `ClosePolicy::ExitWhenAllClosed`).
     pub fn attach_shared(app_title: &str, manifest_json: &str) -> Self {
-        let active_hub =
-            shared_http_hub().unwrap_or_else(|| DevToolsHub::new("gpui", app_title, manifest_json));
-        let node_index = active_node_index()
-            .unwrap_or_else(|| Arc::new(parse_node_debug_index(&active_hub.manifest())));
-        let capturer = shared_capturer().unwrap_or_else(|| {
-            Arc::new(crate::recorder::GpuiFrameCapturer::new(
-                Arc::clone(&active_hub),
-                app_title,
-            ))
+        let lease = shared_lease().unwrap_or_else(|| {
+            let active_hub = shared_http_hub()
+                .unwrap_or_else(|| DevToolsHub::new("gpui", app_title, manifest_json));
+            let capturer = shared_capturer().unwrap_or_else(|| {
+                Arc::new(crate::recorder::GpuiFrameCapturer::new(
+                    Arc::clone(&active_hub),
+                    app_title,
+                ))
+            });
+            Arc::new(SharedDevToolsLease {
+                session: None,
+                active_hub,
+                capturer,
+            })
         });
+        let node_index = active_node_index()
+            .unwrap_or_else(|| Arc::new(parse_node_debug_index(&lease.active_hub.manifest())));
         Self {
-            session: None,
-            active_hub,
+            lease,
             node_index,
-            capturer,
             owns_hub: false,
         }
     }
@@ -484,7 +518,7 @@ impl GpuiDevTools {
         if window.is_window_active() {
             return true;
         }
-        match self.active_hub.focused_window_label() {
+        match self.lease.active_hub.focused_window_label() {
             Some(focused) => focused == window_label,
             None => window_label == PRIMARY_WINDOW_LABEL,
         }
@@ -493,8 +527,8 @@ impl GpuiDevTools {
     /// Synchronizes the background window frame capturer with the current recording state and
     /// active window title.
     pub fn sync_recorder(&self, window_title: &str) {
-        self.capturer.set_window_title(window_title);
-        self.capturer.sync();
+        self.lease.capturer.set_window_title(window_title);
+        self.lease.capturer.sync();
     }
 
     /// Updates the shared capture target (label, title, X11 window ID, bounds) when this window
@@ -506,17 +540,18 @@ impl GpuiDevTools {
         window_title: &str,
     ) {
         if self.should_capture_window(window, window_label) {
-            self.capturer
+            self.lease
+                .capturer
                 .update_capture_target_from_window(window, window_label, window_title);
         }
-        self.capturer.sync();
+        self.lease.capturer.sync();
     }
 
     /// Captures a zero-permission GPU framebuffer frame directly from GPUI's Metal/D3D11 scene
     /// when `devtools-capture` is enabled on macOS/Windows and recording is active, and pumps
     /// occluded frames on all 3 OSes.
     pub fn capture_gpu_frame_if_due(&self, window: &mut Window) -> bool {
-        self.capturer.capture_window_frame_if_due(window)
+        self.lease.capturer.capture_window_frame_if_due(window)
     }
 
     /// Multi-window counterpart to [`Self::capture_gpu_frame_if_due`]: captures frames from
@@ -530,7 +565,8 @@ impl GpuiDevTools {
         if !self.should_capture_window(window, window_label) {
             return false;
         }
-        self.capturer
+        self.lease
+            .capturer
             .capture_window_frame_for_label_if_due(window, window_label)
     }
 
@@ -543,16 +579,19 @@ impl GpuiDevTools {
         window_title: &str,
     ) {
         let requests = self
+            .lease
             .active_hub
             .drain_screenshot_requests_for_window(window_label);
         if requests.is_empty() {
             return;
         }
         let result = self
+            .lease
             .capturer
             .capture_window_png_now(window, window_label, window_title);
         if let Ok(ref png) = result {
-            self.active_hub
+            self.lease
+                .active_hub
                 .set_window_screenshot_png(window_label, png.clone());
         }
         for req in requests {
@@ -563,18 +602,22 @@ impl GpuiDevTools {
     /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
     #[inline]
     pub fn hub(&self) -> &Arc<DevToolsHub> {
-        &self.active_hub
+        &self.lease.active_hub
     }
 
     /// Returns the running HTTP+WebSocket [`DevToolsSession`] if Web DevTools is active.
     #[inline]
     pub fn session(&self) -> Option<&DevToolsSession> {
-        self.session.as_ref()
+        if self.owns_hub {
+            self.lease.session.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Returns the local HTTP URL of the embedded Web DevTools server, if started.
     pub fn url(&self) -> Option<String> {
-        self.session.as_ref().map(DevToolsSession::url)
+        self.lease.session.as_ref().map(DevToolsSession::url)
     }
 
     /// Looks up static TSX debug metadata by Draki node ID in O(1).
@@ -588,22 +631,6 @@ impl GpuiDevTools {
     #[inline]
     pub fn node_index(&self) -> &Arc<HashMap<String, NodeDebugMeta>> {
         &self.node_index
-    }
-}
-
-impl Drop for GpuiDevTools {
-    fn drop(&mut self) {
-        if !self.owns_hub {
-            return;
-        }
-        self.capturer.stop();
-        if std::thread::panicking() {
-            return;
-        }
-        if let Some(slots) = ACTIVE_DEVTOOLS.get() {
-            let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
-            guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &self.active_hub));
-        }
     }
 }
 
@@ -937,7 +964,7 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
         } => GpuiDevToolsAction::TypeInto {
             test_id,
             text,
-            clear: clear.unwrap_or(false),
+            clear: clear.unwrap_or(true),
         },
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
@@ -970,19 +997,30 @@ mod tests {
 
     struct ActiveHubGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
+    fn clear_all_shared_slots() {
+        clear_active_hub();
+        *SHARED_HTTP_HUB
+            .lock()
+            .expect("SHARED_HTTP_HUB lock poisoned") = Weak::new();
+        *SHARED_CAPTURER
+            .lock()
+            .expect("SHARED_CAPTURER lock poisoned") = Weak::new();
+        *SHARED_LEASE.lock().expect("SHARED_LEASE lock poisoned") = Weak::new();
+    }
+
     impl ActiveHubGuard {
         fn acquire() -> Self {
             let guard = GLOBAL_SLOT_LOCK
                 .lock()
                 .expect("GLOBAL_SLOT_LOCK mutex poisoned");
-            clear_active_hub();
+            clear_all_shared_slots();
             Self(guard)
         }
     }
 
     impl Drop for ActiveHubGuard {
         fn drop(&mut self) {
-            clear_active_hub();
+            clear_all_shared_slots();
         }
     }
 
@@ -1247,16 +1285,40 @@ mod tests {
             }
         );
         assert_eq!(
+            map_command(DevToolsCommand::ClickNode {
+                test_id: "save-btn".into(),
+                button: None,
+                window_label: None,
+            }),
+            GpuiDevToolsAction::ClickNode {
+                test_id: "save-btn".into(),
+                button: PointerButton::Left,
+            }
+        );
+        assert_eq!(
             map_command(DevToolsCommand::TypeInto {
                 test_id: "search".into(),
                 text: "简体中文".into(),
-                clear: Some(true),
+                clear: None,
                 window_label: None,
             }),
             GpuiDevToolsAction::TypeInto {
                 test_id: "search".into(),
                 text: "简体中文".into(),
                 clear: true,
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::TypeInto {
+                test_id: "search".into(),
+                text: " append".into(),
+                clear: Some(false),
+                window_label: None,
+            }),
+            GpuiDevToolsAction::TypeInto {
+                test_id: "search".into(),
+                text: " append".into(),
+                clear: false,
             }
         );
     }
@@ -1336,7 +1398,8 @@ mod tests {
                 "children": []
             }]
         }"#;
-        let primary = GpuiDevTools::new("Primary Window", SAMPLE_MANIFEST);
+        let primary = GpuiDevTools::start_on_port(0, "Primary Window", SAMPLE_MANIFEST)
+            .expect("start primary devtools");
         assert!(
             active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())),
             "primary hub should be active"
@@ -1348,7 +1411,9 @@ mod tests {
             "primary manifest index should be active"
         );
         {
-            let secondary = GpuiDevTools::new("Secondary Window", secondary_manifest);
+            let secondary =
+                GpuiDevTools::start_on_port(0, "Secondary Window", secondary_manifest)
+                    .expect("start secondary devtools");
             assert!(
                 active_hub().is_some_and(|h| Arc::ptr_eq(&h, secondary.hub())),
                 "secondary hub should become top of stack"
@@ -1392,7 +1457,8 @@ mod tests {
     #[test]
     fn shared_http_hub_merges_window_nodes_and_routes_input_by_label() {
         let _guard = ActiveHubGuard::acquire();
-        let primary = GpuiDevTools::new("Primary", SAMPLE_MANIFEST);
+        let primary = GpuiDevTools::start_on_port(0, "Primary", SAMPLE_MANIFEST)
+            .expect("start primary devtools");
         let hub = shared_http_hub().expect("primary http hub");
         assert!(Arc::ptr_eq(&hub, primary.hub()));
 
@@ -1467,13 +1533,21 @@ mod tests {
             let secondary = GpuiDevTools::attach_shared("Settings", SAMPLE_MANIFEST);
             assert!(secondary.session().is_none());
             assert!(Arc::ptr_eq(secondary.hub(), primary.hub()));
-            assert!(Arc::ptr_eq(&secondary.capturer, &primary.capturer));
+            assert!(Arc::ptr_eq(&secondary.lease.capturer, &primary.lease.capturer));
         }
 
         // Dropping secondary must keep primary registered and active.
         assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
         assert!(global_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
+
+        // Closing primary while a secondary window remains open (ExitWhenAllClosed) must keep
+        // the shared HTTP DevTools server and hub alive until the secondary also drops.
+        let surviving_secondary = GpuiDevTools::attach_shared("Inspector", SAMPLE_MANIFEST);
+        let shared_url = primary.url().expect("primary devtools URL");
         drop(primary);
+        assert_eq!(surviving_secondary.url().as_deref(), Some(shared_url.as_str()));
+        assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, surviving_secondary.hub())));
+        drop(surviving_secondary);
         assert!(active_hub().is_none());
     }
 }

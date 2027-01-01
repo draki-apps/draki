@@ -516,3 +516,116 @@ fn bdd_web_scenarios() {
     let executed = run_feature_with_tag::<WebWorld>(&feature, "@web-rs", exec_web_step);
     assert_eq!(executed, 5);
 }
+
+#[cfg(feature = "devtools")]
+#[test]
+fn bdd_web_devtools_scenarios() {
+    use draki_web_core::draki_devtools::{DevToolsCommand, StyleOverride};
+
+    #[derive(Default)]
+    struct DevToolsWorld {
+        driver: Option<WebTestDriver<InteractiveApp>>,
+    }
+
+    let path = resolve_workspace_file(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/bdd/specs/core_engines_iced_gpui_web.feature",
+    );
+    let feature = parse_feature_file(path);
+    let executed = run_feature_with_tag::<DevToolsWorld>(&feature, "@web-rs-devtools", |w, step| {
+        match step.text.as_str() {
+            "a mounted WebTestDriver with DevTools enabled for an interactive WebApplication" => {
+                let driver = WebAppBuilder::new(InteractiveApp::new())
+                    .target_platform(TargetPlatform::Wasm)
+                    .devtools(true)
+                    .into_driver()
+                    .expect("mount devtools driver");
+                w.driver = Some(driver);
+            }
+            "DevTools commands toggle layout_explain, apply style overrides, click_node, focus_input, and type_into" => {
+                let driver = w.driver.as_mut().expect("driver");
+                driver
+                    .devtools_command(DevToolsCommand::ToggleLayoutExplain { enabled: true })
+                    .expect("layout explain");
+                driver
+                    .devtools_command(DevToolsCommand::SetStyleOverride {
+                        node_id: "count-label".into(),
+                        patch: StyleOverride {
+                            bg: Some("#1e293b".into()),
+                            ..Default::default()
+                        },
+                    })
+                    .expect("style override");
+                driver
+                    .devtools_command(DevToolsCommand::ClickNode {
+                        test_id: "inc-btn".into(),
+                        button: None,
+                        window_label: Some("main".into()),
+                    })
+                    .expect("click_node");
+                driver
+                    .devtools_command(DevToolsCommand::FocusInput {
+                        id: "search-input".into(),
+                        window_label: None,
+                    })
+                    .expect("focus_input");
+                // Verify FocusInput takes effect independently before TypeInto runs.
+                assert_eq!(driver.focused_id(), Some("search-input"));
+                driver
+                    .devtools_command(DevToolsCommand::TypeInto {
+                        test_id: "search-input".into(),
+                        text: "stale-prefix".into(),
+                        clear: Some(true),
+                        window_label: None,
+                    })
+                    .expect("seed text");
+                driver
+                    .devtools_command(DevToolsCommand::TypeInto {
+                        test_id: "search-input".into(),
+                        text: "+tail".into(),
+                        clear: Some(false),
+                        window_label: None,
+                    })
+                    .expect("append text");
+                assert_eq!(driver.app().query, "stale-prefix+tail");
+                driver
+                    .devtools_command(DevToolsCommand::TypeInto {
+                        test_id: "search-input".into(),
+                        text: "你好 web".into(),
+                        clear: None,
+                        window_label: None,
+                    })
+                    .expect("default clear replace");
+            }
+            "WebTestDriver exposes matching DevTools snapshot, live nodes, windows, scoped override CSS, and updated UI state" => {
+                let driver = w.driver.as_ref().expect("driver");
+                let snap = driver.devtools_snapshot().expect("snapshot");
+                assert_eq!(snap.engine, "web");
+                assert!(snap.layout_explain);
+                assert_eq!(
+                    snap.style_overrides
+                        .get("count-label")
+                        .and_then(|ov| ov.bg.as_deref()),
+                    Some("#1e293b")
+                );
+                let wins = driver.devtools_windows().expect("windows");
+                assert_eq!(wins.focused_window.as_deref(), Some("main"));
+                assert_eq!(wins.windows.len(), 1);
+                assert_eq!(wins.windows[0].label, "main");
+                let nodes = driver.devtools_nodes().expect("nodes");
+                assert!(nodes.frame_seq >= 1);
+                assert!(nodes.nodes.iter().any(|n| n.test_id.as_deref() == Some("count-label")));
+                assert!(driver.scoped_css().contains("background-color: #1e293b !important;"));
+                assert!(driver.scoped_css().contains("outline: 1px solid rgba(56, 189, 248, 0.35)"));
+                assert_eq!(driver.app().count, 1);
+                assert_eq!(driver.app().query, "你好 web");
+                assert_eq!(driver.focused_id(), Some("search-input"));
+            }
+            other => panic!(
+                "Unrecognized @web-rs-devtools step (line {}): {other}",
+                step.line
+            ),
+        }
+    });
+    assert_eq!(executed, 1);
+}

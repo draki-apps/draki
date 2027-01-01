@@ -654,17 +654,96 @@ fn bdd_iced_devtools_scenarios() {
                             fps: Some(15),
                             show_overlay: Some(true),
                         }),
+                        map_command(DevToolsCommand::FocusWindow {
+                            label: "inspector".into(),
+                        }),
+                        map_command(DevToolsCommand::CloseWindow {
+                            label: "notes".into(),
+                        }),
+                        map_command(DevToolsCommand::FocusInput {
+                            id: "search".into(),
+                            window_label: None,
+                        }),
+                        map_command(DevToolsCommand::ClickNode {
+                            test_id: "save-btn".into(),
+                            button: Some("right".into()),
+                            window_label: Some("main".into()),
+                        }),
+                        map_command(DevToolsCommand::TypeInto {
+                            test_id: "search".into(),
+                            text: "hello".into(),
+                            clear: None,
+                            window_label: None,
+                        }),
+                        map_command(DevToolsCommand::ClickNode {
+                            test_id: "default-btn".into(),
+                            button: None,
+                            window_label: None,
+                        }),
                     ];
                 }
                 "every DevToolsCommand translates into the expected IcedDevToolsPoll variant" => {
+                    use draki_iced_core::draki_devtools::PointerButton;
+
                     assert_eq!(
                         w.mapped[0],
                         IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse("/docs")))
                     );
                     assert_eq!(w.mapped[1], IcedDevToolsPoll::Router(RouterMessage::Back));
                     assert_eq!(w.mapped[2], IcedDevToolsPoll::Theme(ThemeMessage::SetLight));
-                    assert!(matches!(w.mapped[3], IcedDevToolsPoll::Input(_)));
+                    assert_eq!(
+                        w.mapped[3],
+                        IcedDevToolsPoll::Input {
+                            event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
+                            window_label: None,
+                            test_id: None,
+                        }
+                    );
                     assert_eq!(w.mapped[4], IcedDevToolsPoll::Refresh);
+                    assert_eq!(
+                        w.mapped[5],
+                        IcedDevToolsPoll::FocusWindow {
+                            label: "inspector".into(),
+                        }
+                    );
+                    assert_eq!(
+                        w.mapped[6],
+                        IcedDevToolsPoll::CloseWindow {
+                            label: "notes".into(),
+                        }
+                    );
+                    assert_eq!(
+                        w.mapped[7],
+                        IcedDevToolsPoll::FocusInput {
+                            id: "search".into(),
+                            window_label: None,
+                        }
+                    );
+                    assert_eq!(
+                        w.mapped[8],
+                        IcedDevToolsPoll::ClickNode {
+                            test_id: "save-btn".into(),
+                            button: PointerButton::Right,
+                            window_label: Some("main".into()),
+                        }
+                    );
+                    assert_eq!(
+                        w.mapped[9],
+                        IcedDevToolsPoll::TypeInto {
+                            test_id: "search".into(),
+                            text: "hello".into(),
+                            clear: true,
+                            window_label: None,
+                        }
+                    );
+                    assert_eq!(
+                        w.mapped[10],
+                        IcedDevToolsPoll::ClickNode {
+                            test_id: "default-btn".into(),
+                            button: PointerButton::Left,
+                            window_label: None,
+                        }
+                    );
                 }
                 other => panic!(
                     "Unrecognized @iced-rs-devtools step (line {}): {other}",

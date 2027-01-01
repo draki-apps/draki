@@ -9,6 +9,6 @@ publish = false
 gpui = "=0.3.0"
 gpui-component = "1.1"
 draki-runtime = { path = "../../crates/draki-runtime" }
-draki-gpui-core = { path = "../../crates/draki-gpui-core" }
+draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["devtools-capture"] }
 draki-plugin-multi-window = { path = "../../plugins/draki-plugin-multi-window" }
 serde_json = "1"

@@ -98,16 +98,24 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
     { axisMode: "none", hoverable: true },
   );
 
+  const testIdAlias =
+    ctx.devtools && node.debug?.testId && node.debug.testId !== explicitId
+      ? node.debug.testId
+      : undefined;
+  const focusAliasStmts = [explicitId, testIdAlias]
+    .filter((alias): alias is string => Boolean(alias))
+    .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
+    .join("");
+
   if (onFocus || onBlur) {
     const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
-    return `{ let __draki_input_state = inputs.ensure_input_with_events(${keyExpr}, ${rawIdExpr}, ${valueExpr}, ${placeholderExpr}, ${maskedExpr}, window, cx, ${onChangeCb}, ${onSubmitCb}, ${onFocusCb}, ${onBlurCb}); ${wrapped}.into_any_element() }`;
+    const extraAliasStmt = testIdAlias
+      ? ` inputs.register_focus_alias(${escapeRustString(testIdAlias)}, ${keyExpr});`
+      : "";
+    return `{ let __draki_input_state = inputs.ensure_input_with_events(${keyExpr}, ${rawIdExpr}, ${valueExpr}, ${placeholderExpr}, ${maskedExpr}, window, cx, ${onChangeCb}, ${onSubmitCb}, ${onFocusCb}, ${onBlurCb});${extraAliasStmt} ${wrapped}.into_any_element() }`;
   }
 
-  const aliasStmt = explicitId
-    ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
-    : "";
-
-  return `{ let __draki_input_state = inputs.ensure_input(${keyExpr}, ${valueExpr}, ${placeholderExpr}, ${maskedExpr}, window, cx, ${onChangeCb}, ${onSubmitCb});${aliasStmt} ${wrapped}.into_any_element() }`;
+  return `{ let __draki_input_state = inputs.ensure_input(${keyExpr}, ${valueExpr}, ${placeholderExpr}, ${maskedExpr}, window, cx, ${onChangeCb}, ${onSubmitCb});${focusAliasStmts} ${wrapped}.into_any_element() }`;
 }
 
 export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
@@ -129,9 +137,15 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
     ctx,
     { axisMode: "none", hoverable: true },
   );
-  const aliasStmt = explicitId
-    ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
-    : "";
+  const aliasStmt = [
+    explicitId,
+    ctx.devtools && node.debug?.testId && node.debug.testId !== explicitId
+      ? node.debug.testId
+      : undefined,
+  ]
+    .filter((alias): alias is string => Boolean(alias))
+    .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
+    .join("");
 
   return `{ let __draki_textarea_state = inputs.ensure_textarea(${keyExpr}, ${valueExpr}, ${placeholderExpr}, window, cx, ${onChangeCb});${aliasStmt} ${wrapped}.into_any_element() }`;
 }
@@ -249,9 +263,15 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   let sliderChain = "gpui_component::slider::Slider::new(&__draki_slider_state)";
   if (disabledExpr) sliderChain += `.disabled(${disabledExpr})`;
   const styled = applyGpuiStyles(sliderChain, node, ctx, { axisMode: "none" });
-  const aliasStmt = explicitId
-    ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
-    : "";
+  const aliasStmt = [
+    explicitId,
+    ctx.devtools && node.debug?.testId && node.debug.testId !== explicitId
+      ? node.debug.testId
+      : undefined,
+  ]
+    .filter((alias): alias is string => Boolean(alias))
+    .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
+    .join("");
 
   return `{ let __draki_slider_state = inputs.ensure_slider(${keyExpr}, ${formatFloat(min)}, ${formatFloat(max)}, ${formatFloat(step)}, ${valExpr}, window, cx, ${onChangeCb});${aliasStmt} ${styled}.into_any_element() }`;
 }
@@ -362,9 +382,15 @@ function emitSelectControl(
     selectChain += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
   }
   const styled = applyGpuiStyles(selectChain, node, ctx, { axisMode: "none" });
-  const aliasStmt = explicitId
-    ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
-    : "";
+  const aliasStmt = [
+    explicitId,
+    ctx.devtools && node.debug?.testId && node.debug.testId !== explicitId
+      ? node.debug.testId
+      : undefined,
+  ]
+    .filter((alias): alias is string => Boolean(alias))
+    .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
+    .join("");
 
   return `{ let __draki_opts: Vec<String> = ${optionsVecExpr};${selectedInit} let __draki_select_state = inputs.ensure_select(${keyExpr}, &__draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb});${aliasStmt} ${styled}.into_any_element() }`;
 }

@@ -85,8 +85,10 @@ def update_status_file(
     features_dir = features_dir or (config.BDD_ROOT / "features")
     existing = parse_existing_statuses(status_path)
     all_discovered = discover_scenarios(features_dir)
-    showcase_only = [item for item in all_discovered if "showcase" in item[2]]
-    discovered = showcase_only if showcase_only else all_discovered
+    live_e2e = [
+        item for item in all_discovered if ("showcase" in item[2] or "multi-window" in item[2])
+    ]
+    discovered = live_e2e if live_e2e else all_discovered
 
     today = datetime.date.today().isoformat()
     active_counts: dict[str, int] = {eng: 0 for eng in ENGINES}

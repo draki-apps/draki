@@ -1,14 +1,14 @@
 # Draki BDD Tracker
 
-Last updated: 2026-12-31
+Last updated: 2027-01-01
 
-Latest run: web run (6/6 passed)
+Latest run: gpui run (7/7 passed)
 
 Stable key: **feature path + scenario name** (line numbers omitted).
 
 Legend: `[x]` passed · `[ ]` failing · `[?]` tagged, not run yet · `-` not tagged for engine
 
-Scenarios: 20 total · iced 13 active · gpui 13 active · web 6 active
+Scenarios: 27 total · iced 20 active · gpui 20 active · web 9 active
 
 | #   | Feature | Scenario | iced | gpui | web |
 | --- | ------- | -------- | ---- | ---- | --- |
@@ -32,3 +32,10 @@ Scenarios: 20 total · iced 13 active · gpui 13 active · web 6 active
 | 18  | `features/16_web_showcase_e2e.feature` | Markdown link interception, draggable PaneGrid splitters, and syntax-highlighted TextEditor work live | - | - | [x] |
 | 19  | `features/16_web_showcase_e2e.feature` | Auto-measured VirtualList windows 200 variable-height items and reacts to scroll and ResizeObserver | - | - | [x] |
 | 20  | `features/16_web_showcase_e2e.feature` | SSR Hydration attaches live WASM reactivity to pre-rendered DOM nodes in place | - | - | [x] |
+| 21  | `features/17_devtools_cross_backend.feature` | DevTools health, windows, live nodes, and on-demand PNG screenshot are consistent across backends | [x] | [x] | [x] |
+| 22  | `features/17_devtools_cross_backend.feature` | DevTools theme, layout explain, style overrides, element selection, and animation debug stay consistent across backends | [x] | [x] | [x] |
+| 23  | `features/17_devtools_cross_backend.feature` | DevTools high-level click_node, focus_input, and type_into drive real UI state across backends | [x] | [x] | [x] |
+| 24  | `features/18_multi_window_devtools.feature` | Multi-window DevTools tracks open windows, isolates per-window nodes, and serves per-window screenshots | [x] | [x] | - |
+| 25  | `features/18_multi_window_devtools.feature` | Multi-window DevTools focus_window, secondary click_node, navigation, rename, and close_window work identically | [x] | [x] | - |
+| 26  | `features/18_multi_window_devtools.feature` | ExitOnPrimaryClose terminates cleanly when main window is closed via DevTools close_window | [x] | [x] | - |
+| 27  | `features/18_multi_window_devtools.feature` | ExitWhenAllClosed keeps secondary window alive until closed via DevTools close_window | [x] | [x] | - |

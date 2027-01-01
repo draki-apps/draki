@@ -4,7 +4,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use draki_devtools::{DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PointerButton};
+use draki_devtools::{
+    DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PendingScreenshotRequest,
+    PointerButton,
+};
 use iced::widget::canvas;
 
 const SCROLL_LINE_PIXELS: f32 = 24.0;
@@ -626,10 +629,9 @@ pub fn capture_checked_frame_task<M: Send + 'static>(
     }
 }
 
-/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`,
-/// downsampling HiDPI captures to logical viewport dimensions so recorded pointer coordinates
-/// align 1:1 with video pixels across Retina macOS and scaled Windows displays.
-pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
+/// Downsamples an [`iced::window::Screenshot`] to logical pixels when HiDPI scaling is active,
+/// returning `(width, height, rgba_bytes)`.
+fn logical_screenshot_rgba(shot: &iced::window::Screenshot) -> (u32, u32, Vec<u8>) {
     if shot.scale_factor.is_finite() && shot.scale_factor > 1.01 {
         let dst_w = ((shot.size.width as f32) / shot.scale_factor)
             .round()
@@ -644,40 +646,137 @@ pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
             dst_w,
             dst_h,
         ) {
-            hub.record_frame_rgba(dst_w, dst_h, &scaled);
-            return;
+            return (dst_w, dst_h, scaled);
         }
     }
-    hub.record_frame_rgba(shot.size.width, shot.size.height, &shot.rgba);
+    (shot.size.width, shot.size.height, shot.rgba.to_vec())
 }
 
-/// Dispatches a synthetic [`DevToolsInputEvent`] to our own application window on macOS using
-/// sanctioned in-process AppKit `NSView` delivery (zero Accessibility TCC required).
-/// No-op on Linux and Windows where the external OS input backend drives native events.
-#[cfg(target_os = "macos")]
-pub fn inject_input_task<M: Send + 'static>(
-    primary_window: Option<iced::window::Id>,
-    event: DevToolsInputEvent,
+/// Encodes an [`iced::window::Screenshot`] to logical-dimension PNG bytes for on-demand
+/// `GET /api/screenshot` responses.
+pub fn encode_screenshot_png(shot: &iced::window::Screenshot) -> Result<Vec<u8>, String> {
+    let (w, h, rgba) = logical_screenshot_rgba(shot);
+    draki_devtools::encode_rgba_to_png(w, h, &rgba)
+}
+
+/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`,
+/// downsampling HiDPI captures to logical viewport dimensions so recorded pointer coordinates
+/// align 1:1 with video pixels across Retina macOS and scaled Windows displays.
+pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
+    let (w, h, rgba) = logical_screenshot_rgba(shot);
+    hub.record_frame_rgba(w, h, &rgba);
+}
+
+/// Fulfills pending on-demand `GET /api/screenshot` requests targeting `window_label` using a
+/// single zero-permission GPU framebuffer capture via [`iced::window::screenshot`].
+pub fn fulfill_screenshot_requests_task<M: Send + 'static>(
+    window_id: Option<iced::window::Id>,
+    requests: Vec<PendingScreenshotRequest>,
+    hub: Arc<DevToolsHub>,
+    window_label: String,
     map_noop: fn() -> M,
 ) -> iced::Task<M> {
-    let run_on = move |id: iced::window::Id| {
-        let ev = event.clone();
-        iced::window::run(id, move |win| {
-            if let Ok(handle) = win.window_handle()
-                && let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw()
-            {
-                // SAFETY: `appkit.ns_view` is our own live NSView returned by winit on the main thread.
-                unsafe {
-                    draki_devtools::macos_input::dispatch_input_to_ns_view_async(
-                        appkit.ns_view.as_ptr(),
-                        ev,
-                    );
-                }
+    if requests.is_empty() {
+        return iced::Task::none();
+    }
+    let Some(id) = window_id else {
+        for req in requests {
+            req.respond(Err(format!("window `{window_label}` is not open")));
+        }
+        return iced::Task::none();
+    };
+    let reqs = Arc::new(std::sync::Mutex::new(Some(requests)));
+    iced::window::screenshot(id).map(move |shot| {
+        let encoded = encode_screenshot_png(&shot);
+        if let Ok(ref png) = encoded {
+            hub.set_window_screenshot_png(&window_label, png.clone());
+        }
+        if let Some(pending) = reqs
+            .lock()
+            .expect("iced screenshot requests mutex poisoned")
+            .take()
+        {
+            for req in pending {
+                req.respond(encoded.clone());
             }
+        }
+        map_noop()
+    })
+}
+
+/// Expands a high-level click into atomic `MouseMove -> MouseDown -> MouseUp` input events.
+pub fn build_click_events(x: f32, y: f32, button: PointerButton) -> Vec<DevToolsInputEvent> {
+    if !x.is_finite() || !y.is_finite() {
+        return Vec::new();
+    }
+    vec![
+        DevToolsInputEvent::MouseMove { x, y },
+        DevToolsInputEvent::MouseDown { x, y, button },
+        DevToolsInputEvent::MouseUp { x, y, button },
+    ]
+}
+
+/// Expands a high-level `TypeInto` operation into atomic click, optional select-all + backspace,
+/// and UTF-8 `InsertText` input events.
+pub fn build_type_into_events(
+    click_pos: Option<(f32, f32)>,
+    text: String,
+    clear: bool,
+) -> Vec<DevToolsInputEvent> {
+    let mut events = Vec::new();
+    if let Some((x, y)) = click_pos {
+        events.extend(build_click_events(x, y, PointerButton::Left));
+    }
+    if clear {
+        let select_all_mod = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        events.push(DevToolsInputEvent::KeyDown {
+            key: "a".to_string(),
+            modifiers: vec![select_all_mod.to_string()],
+            text: None,
+        });
+        events.push(DevToolsInputEvent::KeyUp {
+            key: "a".to_string(),
+            modifiers: vec![select_all_mod.to_string()],
+        });
+        events.push(DevToolsInputEvent::KeyDown {
+            key: "backspace".to_string(),
+            modifiers: Vec::new(),
+            text: None,
+        });
+        events.push(DevToolsInputEvent::KeyUp {
+            key: "backspace".to_string(),
+            modifiers: Vec::new(),
+        });
+    }
+    if !text.is_empty() {
+        events.push(DevToolsInputEvent::InsertText { text });
+    }
+    events
+}
+
+/// Dispatches an ordered sequence of synthetic [`DevToolsInputEvent`]s directly to the specified
+/// Iced application window across macOS (`NSView`), Windows (`PostMessageW`), and Linux X11
+/// (`XSendEvent`).
+pub fn inject_input_sequence_task<M: Send + 'static>(
+    target_window: Option<iced::window::Id>,
+    events: Vec<DevToolsInputEvent>,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    if events.is_empty() {
+        return iced::Task::none();
+    }
+    let run_on = move |id: iced::window::Id| {
+        let batch = events.clone();
+        iced::window::run(id, move |win| {
+            dispatch_window_input_sequence(win, batch);
         })
         .map(move |()| map_noop())
     };
-    match primary_window {
+    match target_window {
         Some(id) => run_on(id),
         None => iced::window::oldest().then(move |opt| match opt {
             Some(id) => run_on(id),
@@ -686,14 +785,659 @@ pub fn inject_input_task<M: Send + 'static>(
     }
 }
 
-/// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
-#[cfg(not(target_os = "macos"))]
+/// Dispatches a single synthetic [`DevToolsInputEvent`] to `target_window` (or the oldest open
+/// window when `None`) across macOS, Windows, and Linux X11.
 pub fn inject_input_task<M: Send + 'static>(
-    _primary_window: Option<iced::window::Id>,
-    _event: DevToolsInputEvent,
-    _map_noop: fn() -> M,
+    target_window: Option<iced::window::Id>,
+    event: DevToolsInputEvent,
+    map_noop: fn() -> M,
 ) -> iced::Task<M> {
-    iced::Task::none()
+    inject_input_sequence_task(target_window, vec![event], map_noop)
+}
+
+/// Resolves `test_id` within `window_label` from `hub` and clicks its center in-process.
+pub fn inject_click_node_task<M: Send + 'static>(
+    target_window: Option<iced::window::Id>,
+    hub: &DevToolsHub,
+    window_label: Option<&str>,
+    test_id: &str,
+    button: PointerButton,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    let Some((_, x, y)) = hub.resolve_click_node(test_id, window_label) else {
+        return iced::Task::none();
+    };
+    inject_input_sequence_task(target_window, build_click_events(x, y, button), map_noop)
+}
+
+/// Parameters for [`inject_type_into_task`].
+#[derive(Debug, Clone)]
+pub struct TypeIntoRequest<'a> {
+    pub window_label: Option<&'a str>,
+    pub test_id: &'a str,
+    pub text: String,
+    pub clear: bool,
+}
+
+/// Focuses `req.test_id` (via both widget `Id` operation and bounds center click when available),
+/// optionally clears its content, and injects UTF-8 `req.text` in-process.
+pub fn inject_type_into_task<M: Send + 'static>(
+    target_window: Option<iced::window::Id>,
+    hub: &DevToolsHub,
+    req: TypeIntoRequest<'_>,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    let click_pos = hub
+        .resolve_click_node(req.test_id, req.window_label)
+        .map(|(_, x, y)| (x, y));
+    let focus_win_task = match target_window {
+        Some(id) => iced::window::gain_focus(id),
+        None => iced::Task::none(),
+    };
+    let focus_widget_task =
+        iced::widget::operation::focus(iced::widget::Id::from(req.test_id.to_string()));
+    let events = build_type_into_events(click_pos, req.text, req.clear);
+    let inject_task = inject_input_sequence_task(target_window, events, map_noop);
+    iced::Task::batch([focus_win_task, focus_widget_task]).chain(inject_task)
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_window_input_sequence(win: &dyn iced::window::Window, events: Vec<DevToolsInputEvent>) {
+    if let Ok(handle) = win.window_handle()
+        && let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw()
+    {
+        for ev in events {
+            // SAFETY: `appkit.ns_view` is our own live NSView returned by winit on the main thread.
+            unsafe {
+                draki_devtools::macos_input::dispatch_input_to_ns_view_async(
+                    appkit.ns_view.as_ptr(),
+                    ev,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn dispatch_window_input_sequence(win: &dyn iced::window::Window, events: Vec<DevToolsInputEvent>) {
+    if let Ok(handle) = win.window_handle()
+        && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+        let scale = win32_window_scale(hwnd);
+        for ev in events {
+            win32_dispatch_input(hwnd, scale, &ev);
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn dispatch_window_input_sequence(win: &dyn iced::window::Window, events: Vec<DevToolsInputEvent>) {
+    let (Ok(wh), Ok(dh)) = (win.window_handle(), win.display_handle()) else {
+        return;
+    };
+    if let (
+        raw_window_handle::RawWindowHandle::Xlib(xlib),
+        raw_window_handle::RawDisplayHandle::Xlib(xdisp),
+    ) = (wh.as_raw(), dh.as_raw())
+        && let Some(display_ptr) = xdisp.display
+    {
+        x11_input::dispatch_sequence(display_ptr.as_ptr(), xlib.window, &events);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+fn dispatch_window_input_sequence(
+    _win: &dyn iced::window::Window,
+    _events: Vec<DevToolsInputEvent>,
+) {
+}
+
+/// Resolves a key name into a Win32 virtual key code (kept cross-platform for unit testing).
+pub fn resolve_win32_vk_code(key: &str) -> Option<u16> {
+    let low = key.trim().to_ascii_lowercase();
+    let vk = match low.as_str() {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "return" | "enter" => 0x0D,
+        "shift" => 0x10,
+        "ctrl" | "control" => 0x11,
+        "alt" | "opt" | "option" => 0x12,
+        "escape" | "esc" => 0x1B,
+        "space" => 0x20,
+        "pageup" | "prior" => 0x21,
+        "pagedown" | "next" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" | "arrowleft" => 0x25,
+        "up" | "arrowup" => 0x26,
+        "right" | "arrowright" => 0x27,
+        "down" | "arrowdown" => 0x28,
+        "delete" => 0x2E,
+        "cmd" | "command" | "meta" | "super" | "win" => 0x5B,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => {
+            let mut chars = low.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            if ch.is_ascii_lowercase() {
+                return Some(ch.to_ascii_uppercase() as u16);
+            }
+            if ch.is_ascii_digit() {
+                return Some(ch as u16);
+            }
+            if ch == ' ' {
+                return Some(0x20);
+            }
+            return None;
+        }
+    };
+    Some(vk)
+}
+
+#[cfg(target_os = "windows")]
+fn win32_window_scale(hwnd: *mut std::ffi::c_void) -> f32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi > 0 {
+        dpi as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_dispatch_input(hwnd: *mut std::ffi::c_void, scale: f32, event: &DevToolsInputEvent) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize)
+            -> i32;
+    }
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+    let pack_xy = |x: f32, y: f32| -> isize {
+        let px = (x * scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16 as u16;
+        let py = (y * scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16 as u16;
+        (((py as u32) << 16) | (px as u32)) as isize
+    };
+
+    unsafe {
+        match event {
+            DevToolsInputEvent::MouseMove { x, y } if x.is_finite() && y.is_finite() => {
+                let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, pack_xy(*x, *y));
+            }
+            DevToolsInputEvent::MouseDown { x, y, button } if x.is_finite() && y.is_finite() => {
+                let (msg, wparam) = match button {
+                    PointerButton::Right => (WM_RBUTTONDOWN, 0x0002usize),
+                    PointerButton::Middle => (WM_MBUTTONDOWN, 0x0010usize),
+                    PointerButton::Left | PointerButton::Other => (WM_LBUTTONDOWN, 0x0001usize),
+                };
+                let _ = PostMessageW(hwnd, msg, wparam, pack_xy(*x, *y));
+            }
+            DevToolsInputEvent::MouseUp { x, y, button } if x.is_finite() && y.is_finite() => {
+                let msg = match button {
+                    PointerButton::Right => WM_RBUTTONUP,
+                    PointerButton::Middle => WM_MBUTTONUP,
+                    PointerButton::Left | PointerButton::Other => WM_LBUTTONUP,
+                };
+                let _ = PostMessageW(hwnd, msg, 0, pack_xy(*x, *y));
+            }
+            DevToolsInputEvent::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } if x.is_finite() && y.is_finite() && delta_x.is_finite() && delta_y.is_finite() => {
+                let lparam = pack_xy(*x, *y);
+                if delta_y.abs() > f32::EPSILON {
+                    let wheel = (delta_y * 40.0).round().clamp(-32000.0, 32000.0) as i16 as u16;
+                    let _ = PostMessageW(hwnd, WM_MOUSEWHEEL, (wheel as usize) << 16, lparam);
+                }
+                if delta_x.abs() > f32::EPSILON {
+                    let wheel = (delta_x * 40.0).round().clamp(-32000.0, 32000.0) as i16 as u16;
+                    let _ = PostMessageW(hwnd, WM_MOUSEHWHEEL, (wheel as usize) << 16, lparam);
+                }
+            }
+            DevToolsInputEvent::KeyDown {
+                key,
+                modifiers,
+                text,
+            } => {
+                for m in modifiers {
+                    if let Some(vk) = resolve_win32_vk_code(m) {
+                        let _ = PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 1);
+                    }
+                }
+                if let Some(vk) = resolve_win32_vk_code(key) {
+                    let _ = PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 1);
+                }
+                let has_ctrl_meta = modifiers.iter().any(|m| {
+                    matches!(
+                        m.trim().to_ascii_lowercase().as_str(),
+                        "ctrl" | "control" | "alt" | "cmd" | "meta" | "super"
+                    )
+                });
+                if !has_ctrl_meta && let Some(s) = text {
+                    for unit in s.encode_utf16() {
+                        let _ = PostMessageW(hwnd, WM_CHAR, unit as usize, 1);
+                    }
+                }
+            }
+            DevToolsInputEvent::KeyUp { key, modifiers } => {
+                if let Some(vk) = resolve_win32_vk_code(key) {
+                    let _ = PostMessageW(hwnd, WM_KEYUP, vk as usize, 0xC000_0001u32 as isize);
+                }
+                for m in modifiers.iter().rev() {
+                    if let Some(vk) = resolve_win32_vk_code(m) {
+                        let _ = PostMessageW(hwnd, WM_KEYUP, vk as usize, 0xC000_0001u32 as isize);
+                    }
+                }
+            }
+            DevToolsInputEvent::InsertText { text } => {
+                for unit in text.encode_utf16() {
+                    let _ = PostMessageW(hwnd, WM_CHAR, unit as usize, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_input {
+    use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+
+    use draki_devtools::{DevToolsInputEvent, PointerButton};
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_NOLOAD: c_int = 4;
+    const KEY_PRESS: c_int = 2;
+    const KEY_RELEASE: c_int = 3;
+    const BUTTON_PRESS: c_int = 4;
+    const BUTTON_RELEASE: c_int = 5;
+    const MOTION_NOTIFY: c_int = 6;
+    const KEY_PRESS_MASK: c_long = 1 << 0;
+    const KEY_RELEASE_MASK: c_long = 1 << 1;
+    const BUTTON_PRESS_MASK: c_long = 1 << 2;
+    const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+    const POINTER_MOTION_MASK: c_long = 1 << 6;
+    const SHIFT_MASK: c_uint = 1 << 0;
+    const CONTROL_MASK: c_uint = 1 << 2;
+    const MOD1_MASK: c_uint = 1 << 3;
+    const MOD4_MASK: c_uint = 1 << 6;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XButtonEvent {
+        event_type: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        window: c_ulong,
+        root: c_ulong,
+        subwindow: c_ulong,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        button: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XMotionEvent {
+        event_type: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        window: c_ulong,
+        root: c_ulong,
+        subwindow: c_ulong,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        is_hint: c_char,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XKeyEvent {
+        event_type: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        window: c_ulong,
+        root: c_ulong,
+        subwindow: c_ulong,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        keycode: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    union XEventPad {
+        button: XButtonEvent,
+        motion: XMotionEvent,
+        key: XKeyEvent,
+        pad: [c_long; 24],
+    }
+
+    type XSendEventFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut XEventPad) -> c_int;
+    type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XStringToKeysymFn = unsafe extern "C" fn(*const c_char) -> c_ulong;
+    type XKeysymToKeycodeFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> u8;
+
+    struct X11Api {
+        display: *mut c_void,
+        window: c_ulong,
+        root: c_ulong,
+        send_event: XSendEventFn,
+        flush: XFlushFn,
+        string_to_keysym: XStringToKeysymFn,
+        keysym_to_keycode: XKeysymToKeycodeFn,
+    }
+
+    impl X11Api {
+        fn load(display: *mut c_void, window: c_ulong) -> Option<Self> {
+            let handle = unsafe {
+                let mut h = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+                if h.is_null() {
+                    h = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+                }
+                h
+            };
+            if handle.is_null() {
+                return None;
+            }
+            let send_ptr = unsafe { dlsym(handle, c"XSendEvent".as_ptr()) };
+            let flush_ptr = unsafe { dlsym(handle, c"XFlush".as_ptr()) };
+            let root_ptr = unsafe { dlsym(handle, c"XDefaultRootWindow".as_ptr()) };
+            let str_keysym_ptr = unsafe { dlsym(handle, c"XStringToKeysym".as_ptr()) };
+            let keysym_code_ptr = unsafe { dlsym(handle, c"XKeysymToKeycode".as_ptr()) };
+            if send_ptr.is_null()
+                || flush_ptr.is_null()
+                || root_ptr.is_null()
+                || str_keysym_ptr.is_null()
+                || keysym_code_ptr.is_null()
+            {
+                return None;
+            }
+            let default_root: XDefaultRootWindowFn = unsafe { std::mem::transmute(root_ptr) };
+            let root = unsafe { default_root(display) };
+            Some(Self {
+                display,
+                window,
+                root,
+                send_event: unsafe { std::mem::transmute(send_ptr) },
+                flush: unsafe { std::mem::transmute(flush_ptr) },
+                string_to_keysym: unsafe { std::mem::transmute(str_keysym_ptr) },
+                keysym_to_keycode: unsafe { std::mem::transmute(keysym_code_ptr) },
+            })
+        }
+
+        fn send_motion(&self, x: f32, y: f32) {
+            let mut ev = XEventPad { pad: [0; 24] };
+            let (ix, iy) = (x.round() as c_int, y.round() as c_int);
+            ev.motion = XMotionEvent {
+                event_type: MOTION_NOTIFY,
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: self.window,
+                root: self.root,
+                subwindow: 0,
+                time: 0,
+                x: ix,
+                y: iy,
+                x_root: ix,
+                y_root: iy,
+                state: 0,
+                is_hint: 0,
+                same_screen: 1,
+            };
+            unsafe {
+                let _ = (self.send_event)(self.display, self.window, 1, POINTER_MOTION_MASK, &mut ev);
+            }
+        }
+
+        fn send_button(&self, x: f32, y: f32, button: c_uint, is_down: bool) {
+            let mut ev = XEventPad { pad: [0; 24] };
+            let (ix, iy) = (x.round() as c_int, y.round() as c_int);
+            ev.button = XButtonEvent {
+                event_type: if is_down { BUTTON_PRESS } else { BUTTON_RELEASE },
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: self.window,
+                root: self.root,
+                subwindow: 0,
+                time: 0,
+                x: ix,
+                y: iy,
+                x_root: ix,
+                y_root: iy,
+                state: 0,
+                button,
+                same_screen: 1,
+            };
+            let mask = if is_down {
+                BUTTON_PRESS_MASK
+            } else {
+                BUTTON_RELEASE_MASK
+            };
+            unsafe {
+                let _ = (self.send_event)(self.display, self.window, 1, mask, &mut ev);
+            }
+        }
+
+        fn resolve_keysym(&self, key: &str) -> (c_ulong, c_uint) {
+            let trimmed = key.trim();
+            let sym_name = match trimmed.to_ascii_lowercase().as_str() {
+                "backspace" => "BackSpace",
+                "return" | "enter" => "Return",
+                "tab" => "Tab",
+                "escape" | "esc" => "Escape",
+                "space" => "space",
+                "delete" => "Delete",
+                "left" | "arrowleft" => "Left",
+                "right" | "arrowright" => "Right",
+                "up" | "arrowup" => "Up",
+                "down" | "arrowdown" => "Down",
+                "home" => "Home",
+                "end" => "End",
+                "pageup" => "Page_Up",
+                "pagedown" => "Page_Down",
+                _ => trimmed,
+            };
+            let mut chars = sym_name.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let shift = if ch.is_ascii_uppercase() {
+                    SHIFT_MASK
+                } else {
+                    0
+                };
+                if ch == ' ' {
+                    return (unsafe { (self.string_to_keysym)(c"space".as_ptr()) }, shift);
+                }
+                if ch.is_ascii()
+                    && let Ok(cs) = CString::new(ch.to_string())
+                {
+                    let sym = unsafe { (self.string_to_keysym)(cs.as_ptr()) };
+                    if sym != 0 {
+                        return (sym, shift);
+                    }
+                }
+                // X11 Unicode keysym encoding: 0x0100_0000 | Unicode scalar value.
+                return (0x0100_0000 | (ch as c_ulong), shift);
+            }
+            let sym = CString::new(sym_name)
+                .map(|cs| unsafe { (self.string_to_keysym)(cs.as_ptr()) })
+                .unwrap_or(0);
+            (sym, 0)
+        }
+
+        fn send_key(&self, sym: c_ulong, state: c_uint, is_down: bool) {
+            if sym == 0 {
+                return;
+            }
+            let code = unsafe { (self.keysym_to_keycode)(self.display, sym) };
+            if code == 0 {
+                return;
+            }
+            let mut ev = XEventPad { pad: [0; 24] };
+            ev.key = XKeyEvent {
+                event_type: if is_down { KEY_PRESS } else { KEY_RELEASE },
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: self.window,
+                root: self.root,
+                subwindow: 0,
+                time: 0,
+                x: 1,
+                y: 1,
+                x_root: 1,
+                y_root: 1,
+                state,
+                keycode: c_uint::from(code),
+                same_screen: 1,
+            };
+            let mask = if is_down {
+                KEY_PRESS_MASK
+            } else {
+                KEY_RELEASE_MASK
+            };
+            unsafe {
+                let _ = (self.send_event)(self.display, self.window, 1, mask, &mut ev);
+            }
+        }
+
+        fn dispatch_event(&self, event: &DevToolsInputEvent) {
+            match event {
+                DevToolsInputEvent::MouseMove { x, y } if x.is_finite() && y.is_finite() => {
+                    self.send_motion(*x, *y);
+                }
+                DevToolsInputEvent::MouseDown { x, y, button }
+                | DevToolsInputEvent::MouseUp { x, y, button }
+                    if x.is_finite() && y.is_finite() =>
+                {
+                    let is_down = matches!(event, DevToolsInputEvent::MouseDown { .. });
+                    let btn = match button {
+                        PointerButton::Middle => 2,
+                        PointerButton::Right => 3,
+                        PointerButton::Left | PointerButton::Other => 1,
+                    };
+                    self.send_button(*x, *y, btn, is_down);
+                }
+                DevToolsInputEvent::Scroll {
+                    x,
+                    y,
+                    delta_y,
+                    ..
+                } if x.is_finite() && y.is_finite() && delta_y.is_finite() => {
+                    let btn = if *delta_y < 0.0 { 5 } else { 4 };
+                    let ticks = delta_y.abs().round().clamp(1.0, 10.0) as usize;
+                    for _ in 0..ticks {
+                        self.send_button(*x, *y, btn, true);
+                        self.send_button(*x, *y, btn, false);
+                    }
+                }
+                DevToolsInputEvent::KeyDown { key, modifiers, .. } => {
+                    let (sym, shift) = self.resolve_keysym(key);
+                    self.send_key(sym, parse_modifiers(modifiers) | shift, true);
+                }
+                DevToolsInputEvent::KeyUp { key, modifiers } => {
+                    let (sym, shift) = self.resolve_keysym(key);
+                    self.send_key(sym, parse_modifiers(modifiers) | shift, false);
+                }
+                DevToolsInputEvent::InsertText { text } => {
+                    for ch in text.chars() {
+                        let s = ch.to_string();
+                        let (sym, shift) = self.resolve_keysym(&s);
+                        self.send_key(sym, shift, true);
+                        self.send_key(sym, shift, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_modifiers(mods: &[String]) -> c_uint {
+        let mut mask = 0u32;
+        for m in mods {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "shift" => mask |= SHIFT_MASK,
+                "ctrl" | "control" => mask |= CONTROL_MASK,
+                "alt" | "opt" | "option" => mask |= MOD1_MASK,
+                "cmd" | "command" | "meta" | "super" => mask |= MOD4_MASK,
+                _ => {}
+            }
+        }
+        mask
+    }
+
+    pub(super) fn dispatch_sequence(
+        display: *mut c_void,
+        window: c_ulong,
+        events: &[DevToolsInputEvent],
+    ) {
+        let Some(api) = X11Api::load(display, window) else {
+            return;
+        };
+        for event in events {
+            api.dispatch_event(event);
+        }
+        unsafe {
+            let _ = (api.flush)(api.display);
+        }
+    }
 }
 
 /// Returns `true` when enough time has elapsed since `last_capture` to capture the next frame at
@@ -1331,10 +2075,133 @@ mod tests {
             DevToolsInputEvent::MouseMove { x: 10.0, y: 20.0 },
             || (),
         );
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "windows", unix)) {
             assert!(inject_task.units() >= 1);
         } else {
             assert_eq!(inject_task.units(), 0);
         }
+    }
+
+    #[test]
+    fn encode_screenshot_png_and_input_builders_are_consistent() {
+        let rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let shot = iced::window::Screenshot::new(rgba.clone(), iced::Size::new(2, 1), 1.0);
+        let png = encode_screenshot_png(&shot).expect("valid PNG bytes");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let (w, h, decoded) = decode_png_to_rgba(&png).expect("decode PNG");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(decoded, rgba);
+
+        assert_eq!(
+            build_click_events(12.5, 34.5, PointerButton::Left),
+            vec![
+                DevToolsInputEvent::MouseMove { x: 12.5, y: 34.5 },
+                DevToolsInputEvent::MouseDown {
+                    x: 12.5,
+                    y: 34.5,
+                    button: PointerButton::Left,
+                },
+                DevToolsInputEvent::MouseUp {
+                    x: 12.5,
+                    y: 34.5,
+                    button: PointerButton::Left,
+                },
+            ]
+        );
+        assert!(build_click_events(f32::NAN, 34.5, PointerButton::Left).is_empty());
+        assert!(build_click_events(12.5, f32::INFINITY, PointerButton::Left).is_empty());
+
+        let expected_mod = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        assert_eq!(
+            build_type_into_events(Some((10.0, 20.0)), "你好 Draki 123".to_string(), true),
+            vec![
+                DevToolsInputEvent::MouseMove { x: 10.0, y: 20.0 },
+                DevToolsInputEvent::MouseDown {
+                    x: 10.0,
+                    y: 20.0,
+                    button: PointerButton::Left,
+                },
+                DevToolsInputEvent::MouseUp {
+                    x: 10.0,
+                    y: 20.0,
+                    button: PointerButton::Left,
+                },
+                DevToolsInputEvent::KeyDown {
+                    key: "a".into(),
+                    modifiers: vec![expected_mod.into()],
+                    text: None,
+                },
+                DevToolsInputEvent::KeyUp {
+                    key: "a".into(),
+                    modifiers: vec![expected_mod.into()],
+                },
+                DevToolsInputEvent::KeyDown {
+                    key: "backspace".into(),
+                    modifiers: Vec::new(),
+                    text: None,
+                },
+                DevToolsInputEvent::KeyUp {
+                    key: "backspace".into(),
+                    modifiers: Vec::new(),
+                },
+                DevToolsInputEvent::InsertText {
+                    text: "你好 Draki 123".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            build_type_into_events(None, "hello".to_string(), false),
+            vec![DevToolsInputEvent::InsertText {
+                text: "hello".into(),
+            }]
+        );
+        assert!(build_type_into_events(None, String::new(), false).is_empty());
+        assert_eq!(build_type_into_events(None, String::new(), true).len(), 4);
+
+        assert_eq!(resolve_win32_vk_code("Enter"), Some(0x0D));
+        assert_eq!(resolve_win32_vk_code("Backspace"), Some(0x08));
+        assert_eq!(resolve_win32_vk_code("a"), Some(b'A' as u16));
+        assert_eq!(resolve_win32_vk_code("7"), Some(b'7' as u16));
+        assert_eq!(resolve_win32_vk_code("unknown-key"), None);
+
+        // On-demand screenshot request with no pending requests is a no-op task.
+        let hub = DevToolsHub::new("iced", "Empty Screenshot Test", "{}");
+        let empty_task: iced::Task<()> = fulfill_screenshot_requests_task(
+            None,
+            Vec::new(),
+            Arc::clone(&hub),
+            "main".to_string(),
+            || (),
+        );
+        assert_eq!(empty_task.units(), 0);
+
+        // Pending screenshot request targeting an unopened window must fail fast, never hang.
+        let _poller = hub.register_live_poller();
+        hub.begin_frame_nodes_for("ghost", 100.0, 100.0);
+        hub.commit_frame_nodes_for("ghost");
+        let hub_bg = Arc::clone(&hub);
+        let waiter = std::thread::spawn(move || {
+            hub_bg.request_screenshot(Some("ghost"), Duration::from_secs(2))
+        });
+        let reqs = loop {
+            let drained = hub.drain_screenshot_requests_for_window("ghost");
+            if !drained.is_empty() {
+                break drained;
+            }
+            std::thread::yield_now();
+        };
+        let fail_task: iced::Task<()> = fulfill_screenshot_requests_task(
+            None,
+            reqs,
+            Arc::clone(&hub),
+            "ghost".to_string(),
+            || (),
+        );
+        assert_eq!(fail_task.units(), 0);
+        assert!(waiter.join().expect("waiter thread").is_err());
     }
 }

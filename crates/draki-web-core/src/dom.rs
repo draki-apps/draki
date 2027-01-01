@@ -183,12 +183,22 @@ struct BrowserMount<A: WebApplication + 'static> {
     raf_id: Option<i32>,
     last_raf_ts: Option<f64>,
     raf_closure: Option<Closure<dyn FnMut(f64)>>,
+    #[cfg(feature = "devtools")]
+    devtools_closures: Vec<Box<dyn Any>>,
 }
 
 impl<A: WebApplication + 'static> Drop for BrowserMount<A> {
     fn drop(&mut self) {
         if let Some(id) = self.raf_id.take() {
             let _ = self.window.cancel_animation_frame(id);
+        }
+        #[cfg(feature = "devtools")]
+        {
+            let _ = js_sys::Reflect::delete_property(
+                &self.window,
+                &JsValue::from_str("__drakiDevTools"),
+            );
+            self.devtools_closures.clear();
         }
         self.live_tree = None;
         self.window_guards.clear();
@@ -371,6 +381,9 @@ impl<A: WebApplication + 'static> BrowserMount<A> {
         if !plan.pending_dom_effects.is_empty() {
             execute_dom_effects(&plan.document, &plan.root, &plan.pending_dom_effects);
         }
+
+        #[cfg(feature = "devtools")]
+        sync_dom_devtools_bounds(mount);
 
         if plan.needs_raf {
             Self::schedule_raf(mount);
@@ -1608,6 +1621,8 @@ pub fn mount_web_app<A: WebApplication + 'static>(
         raf_id: None,
         last_raf_ts: None,
         raf_closure: None,
+        #[cfg(feature = "devtools")]
+        devtools_closures: Vec::new(),
     }));
 
     // Install async wake before mount/theme/navigate so startup Spawn/ClipboardRead effects wake the DOM.
@@ -1774,10 +1789,231 @@ pub fn mount_web_app<A: WebApplication + 'static>(
 
     mount.borrow_mut().window_guards = window_guards;
     BrowserMount::sync_dom(&mount, false);
+    #[cfg(feature = "devtools")]
+    install_browser_devtools_bridge(&mount);
     ACTIVE_MOUNT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(mount));
     });
     Ok(())
+}
+
+#[cfg(feature = "devtools")]
+fn read_browser_viewport(window: &Window) -> (f32, f32) {
+    let w = window
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1280.0) as f32;
+    let h = window
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(900.0) as f32;
+    (w.max(1.0), h.max(1.0))
+}
+
+#[cfg(feature = "devtools")]
+fn sync_dom_devtools_bounds<A: WebApplication + 'static>(mount: &Rc<RefCell<BrowserMount<A>>>) {
+    let (window, root, hub, title, route, page_debug) = {
+        let Ok(inner) = mount.try_borrow() else {
+            return;
+        };
+        let Some(hub) = inner.controller.devtools_hub() else {
+            return;
+        };
+        let (page_dbg, _, _) = inner.controller.app().devtools_state_debug();
+        (
+            inner.window.clone(),
+            inner.root.clone(),
+            std::sync::Arc::clone(hub),
+            inner.controller.title().to_string(),
+            inner
+                .controller
+                .current_url()
+                .unwrap_or_else(|| "/".to_string()),
+            page_dbg,
+        )
+    };
+
+    let (vw, vh) = read_browser_viewport(&window);
+    hub.begin_frame_nodes_for(draki_runtime::PRIMARY_WINDOW_LABEL, vw, vh);
+    if let Ok(list) = root.query_selector_all("[data-testid], [data-draki-node-id]") {
+        let len = list.length();
+        for idx in 0..len {
+            let Some(node) = list.item(idx) else {
+                continue;
+            };
+            let Ok(el) = node.dyn_into::<Element>() else {
+                continue;
+            };
+            let test_id = el.get_attribute("data-testid").filter(|s| !s.is_empty());
+            let node_id = el
+                .get_attribute("data-draki-node-id")
+                .filter(|s| !s.is_empty())
+                .or_else(|| test_id.clone())
+                .unwrap_or_else(|| format!("dom:{idx}"));
+            let rect = el.get_bounding_client_rect();
+            let text = if let Some(inp) = el.dyn_ref::<HtmlInputElement>() {
+                Some(inp.value())
+            } else if let Some(ta) = el.dyn_ref::<HtmlTextAreaElement>() {
+                Some(ta.value())
+            } else if let Some(sel) = el.dyn_ref::<HtmlSelectElement>() {
+                Some(sel.value())
+            } else {
+                el.text_content()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            };
+            hub.record_node_bounds(draki_devtools::LiveNodeBounds {
+                node_id,
+                test_id,
+                tag: Some(el.tag_name().to_ascii_lowercase()),
+                text,
+                window_label: draki_runtime::PRIMARY_WINDOW_LABEL.to_string(),
+                x: rect.x() as f32,
+                y: rect.y() as f32,
+                width: rect.width() as f32,
+                height: rect.height() as f32,
+            });
+        }
+    }
+    hub.commit_frame_nodes_for(draki_runtime::PRIMARY_WINDOW_LABEL);
+    hub.upsert_window_info(draki_devtools::LiveWindowInfo {
+        label: draki_runtime::PRIMARY_WINDOW_LABEL.to_string(),
+        title,
+        route,
+        visible: true,
+        focused: true,
+        viewport_width: vw,
+        viewport_height: vh,
+        frame_seq: 0,
+        page_state_debug: page_debug,
+    });
+}
+
+#[cfg(feature = "devtools")]
+fn install_browser_devtools_bridge<A: WebApplication + 'static>(
+    mount: &Rc<RefCell<BrowserMount<A>>>,
+) {
+    let (window, has_devtools) = {
+        let inner = mount.borrow();
+        (inner.window.clone(), inner.controller.devtools_hub().is_some())
+    };
+    if !has_devtools {
+        return;
+    }
+
+    let bridge = js_sys::Object::new();
+    let mut closures: Vec<Box<dyn Any>> = Vec::new();
+
+    fn register_json_getter(
+        bridge: &js_sys::Object,
+        closures: &mut Vec<Box<dyn Any>>,
+        name: &str,
+        handler: impl FnMut() -> String + 'static,
+    ) {
+        let cb = Closure::wrap(Box::new(handler) as Box<dyn FnMut() -> String>);
+        let _ = js_sys::Reflect::set(bridge, &JsValue::from_str(name), cb.as_ref());
+        closures.push(Box::new(cb));
+    }
+
+    register_json_getter(&bridge, &mut closures, "health", || {
+        serde_json::json!({
+            "ok": true,
+            "engine": crate::runtime::WEB_ENGINE_NAME,
+            "port": 0,
+        })
+        .to_string()
+    });
+
+    let weak_snap = Rc::downgrade(mount);
+    register_json_getter(&bridge, &mut closures, "snapshot", move || {
+        let Some(live) = weak_snap.upgrade() else {
+            return "{}".to_string();
+        };
+        let inner = live.borrow();
+        inner
+            .controller
+            .devtools_hub()
+            .and_then(|hub| serde_json::to_string(&hub.snapshot()).ok())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+
+    let weak_nodes = Rc::downgrade(mount);
+    register_json_getter(&bridge, &mut closures, "nodes", move || {
+        let Some(live) = weak_nodes.upgrade() else {
+            return "{}".to_string();
+        };
+        sync_dom_devtools_bounds(&live);
+        let inner = live.borrow();
+        inner
+            .controller
+            .devtools_hub()
+            .and_then(|hub| serde_json::to_string(&hub.live_nodes()).ok())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+
+    let weak_windows = Rc::downgrade(mount);
+    register_json_getter(&bridge, &mut closures, "windows", move || {
+        let Some(live) = weak_windows.upgrade() else {
+            return "{}".to_string();
+        };
+        sync_dom_devtools_bounds(&live);
+        let inner = live.borrow();
+        inner
+            .controller
+            .devtools_hub()
+            .and_then(|hub| serde_json::to_string(&hub.live_windows()).ok())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+
+    let weak_trace = Rc::downgrade(mount);
+    register_json_getter(&bridge, &mut closures, "trace", move || {
+        let Some(live) = weak_trace.upgrade() else {
+            return "{}".to_string();
+        };
+        let inner = live.borrow();
+        inner
+            .controller
+            .devtools_hub()
+            .and_then(|hub| serde_json::to_string(&hub.export_trace_bundle()).ok())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+
+    let weak_cmd = Rc::downgrade(mount);
+    let cmd_cb = Closure::wrap(Box::new(move |cmd_json: String| -> Result<String, JsValue> {
+        let Some(live) = weak_cmd.upgrade() else {
+            return Err(JsValue::from_str("Draki Web app is no longer mounted"));
+        };
+        let cmd: draki_devtools::DevToolsCommand = serde_json::from_str(&cmd_json)
+            .map_err(|err| JsValue::from_str(&format!("invalid DevToolsCommand: {err}")))?;
+        {
+            let mut inner = live.borrow_mut();
+            let _ = inner.controller.apply_devtools_command(cmd);
+        }
+        BrowserMount::sync_dom(&live, true);
+        sync_dom_devtools_bounds(&live);
+        let inner = live.borrow();
+        let snap_json = inner
+            .controller
+            .devtools_hub()
+            .and_then(|hub| serde_json::to_string(&hub.snapshot()).ok())
+            .unwrap_or_else(|| "{}".to_string());
+        Ok(snap_json)
+    }) as Box<dyn FnMut(String) -> Result<String, JsValue>>);
+    let _ = js_sys::Reflect::set(
+        &bridge,
+        &JsValue::from_str("command"),
+        cmd_cb.as_ref(),
+    );
+    closures.push(Box::new(cmd_cb));
+
+    let _ = js_sys::Reflect::set(
+        &window,
+        &JsValue::from_str("__drakiDevTools"),
+        &bridge,
+    );
+    mount.borrow_mut().devtools_closures = closures;
 }
 
 /// Best-effort browser clipboard write helper invoked by `WebEffect::ClipboardWrite`.

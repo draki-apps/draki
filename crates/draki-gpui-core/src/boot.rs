@@ -1403,6 +1403,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             if !is_main {
                 return;
             }
+            release_devtools_window(PRIMARY_WINDOW_LABEL);
             // Release the lifecycle mutex before `cx.quit()`. `WindowClosed` runs first so
             // plugins (menu) can detach cached native views before shutdown tears them down.
             if let Some(lc) = close_lifecycle.upgrade() {

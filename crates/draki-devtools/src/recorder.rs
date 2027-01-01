@@ -607,6 +607,7 @@ impl RecorderStore {
         self.config.output_dir.clone()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn latest_frame_png_base64(&self) -> Option<String> {
         self.frames.back().map(|f| f.png_base64.clone())
     }

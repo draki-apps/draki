@@ -49,7 +49,7 @@ export function web(options: WebTargetOptions = {}): DrakiTarget {
     emitAppRouter(tree: AppIrTree, ctx: EmitContext): GeneratedFile[] {
       const absOutDir = resolve(ctx.projectDir, options.outDir ?? "./src/generated");
       const fileName = options.fileName ?? "mod.rs";
-      const devtools = options.devtools ?? ctx.devtools ?? false;
+      const devtools = options.devtools ?? Boolean(ctx.devtools);
       const raw = generateWebAppRs(tree, absOutDir, {
         defaultTheme: options.defaultTheme ?? "dark",
         window: options.window,

@@ -54,6 +54,19 @@ def default_binary_path(engine: str, *, platform_name: str | None = None) -> Pat
     return target_dir / "debug" / bin_name
 
 
+def default_multi_window_binary_path(engine: str, *, platform_name: str | None = None) -> Path:
+    """Resolve the compiled multi-window binary for `engine` inside the active target dir."""
+    env_override = os.environ.get("DRAKI_BDD_MW_BIN", "").strip()
+    if env_override:
+        return Path(env_override)
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
+    bin_name = "multi-window-iced" if engine == "iced" else "multi-window-gpui"
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        bin_name = f"{bin_name}.exe"
+    return target_dir / "debug" / bin_name
+
+
 def default_web_dist_dir() -> Path:
     """Resolve the compiled Web WASM showcase dist directory."""
     env_override = os.environ.get("DRAKI_BDD_WEB_DIST_DIR", "").strip()

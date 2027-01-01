@@ -14,13 +14,16 @@ categories = ["gui", "wasm", "web-programming"]
 default = ["motion", "chart"]
 motion = ["dep:draki-motion"]
 chart = ["dep:draki-chart"]
+devtools = ["dep:draki-devtools", "dep:serde_json"]
 
 [dependencies]
 draki-chart = { workspace = true, optional = true }
+draki-devtools = { workspace = true, optional = true }
 draki-motion = { workspace = true, optional = true }
 draki-runtime.workspace = true
 flume = { version = "0.12", default-features = false, features = ["async"] }
 qrcode = { version = "0.13", default-features = false }
+serde_json = { version = "1", optional = true }
 thiserror = "2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
