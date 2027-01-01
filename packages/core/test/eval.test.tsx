@@ -44,6 +44,7 @@ import {
   focusNext,
   focusPrevious,
   fontsource,
+  localFont,
   localLottie,
   matchHrefToRoute,
   notify,
@@ -532,6 +533,43 @@ describe("@draki/core partial evaluation & guards", () => {
         value: "JetBrains Mono",
       });
     }
+
+    // Reject unknown option keys (such as singular `weight` or `style`) with actionable hints.
+    assert.throws(
+      () =>
+        fontsource(
+          "@fontsource/jetbrains-mono",
+          { weight: [400, 700], resolveFrom: demoDir } as unknown as Parameters<typeof fontsource>[1],
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        /Unknown option "weight"/.test(err.message) &&
+        /Did you mean "weights"\?/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        fontsource(
+          "@fontsource/jetbrains-mono",
+          { style: ["italic"], resolveFrom: demoDir } as unknown as Parameters<typeof fontsource>[1],
+        ),
+      (err: unknown) =>
+        err instanceof StaticEvalError &&
+        /Unknown option "style"/.test(err.message) &&
+        /Did you mean "styles"\?/.test(err.message),
+    );
+    assert.throws(
+      () => fontsource("@fontsource/jetbrains-mono", null as unknown as Parameters<typeof fontsource>[1]),
+      (err: unknown) => err instanceof StaticEvalError && /options must be a plain object/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        localFont({
+          family: "BadLocal",
+          files: "./missing.ttf",
+          weight: 400,
+        } as unknown as Parameters<typeof localFont>[0]),
+      (err: unknown) => err instanceof StaticEvalError && /Unknown option "weight" passed to localFont\(\)/.test(err.message),
+    );
   });
 
   test("bakes <Motion> cubic-bezier, spring physics, custom JS ease fn, and whileHover/whileTap into pure IR", () => {

@@ -22,8 +22,13 @@ enum Msg {
 }
 
 fn headless_renderer() -> iced::Renderer {
+    let default_font = if cfg!(target_os = "windows") {
+        Font::with_name("Segoe UI")
+    } else {
+        Font::DEFAULT
+    };
     iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
-        Font::DEFAULT,
+        default_font,
         Pixels(16.0),
         Some("tiny-skia"),
     ))

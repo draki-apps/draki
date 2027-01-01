@@ -845,7 +845,7 @@ mod tests {
 
         let _guard = crate::test_support::AnimDebugGuard::lock();
         let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
+            crate::DEFAULT_FONT,
             iced::Pixels(16.0),
             Some("tiny-skia"),
         ))

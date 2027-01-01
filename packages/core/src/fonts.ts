@@ -265,6 +265,21 @@ function registerFontRef(family: string, files: FontFileAsset[]): FontRef {
   return ref;
 }
 
+const ALLOWED_FONTSOURCE_OPTION_KEYS = new Set([
+  "weights",
+  "subset",
+  "subsets",
+  "styles",
+  "resolveFrom",
+]);
+
+const FONTSOURCE_KEY_TYPO_HINTS: Readonly<Record<string, string>> = {
+  weight: "weights",
+  style: "styles",
+};
+
+const ALLOWED_LOCAL_FONT_OPTION_KEYS = new Set(["family", "files", "resolveFrom"]);
+
 /**
  * Load a `@fontsource/*` npm package at compile time, decoding selected `.woff`
  * subsets/weights losslessly into native `.ttf`/`.otf` assets for zero-network builds.
@@ -275,6 +290,19 @@ export function fontsource(
 ): FontRef {
   if (!packageName || typeof packageName !== "string") {
     throw new StaticEvalError(`fontsource() requires a package name string (e.g. "@fontsource/jetbrains-mono").`);
+  }
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new StaticEvalError(`fontsource("${packageName}") options must be a plain object.`);
+  }
+  for (const key of Object.keys(options)) {
+    if (!ALLOWED_FONTSOURCE_OPTION_KEYS.has(key)) {
+      const hint = FONTSOURCE_KEY_TYPO_HINTS[key];
+      const suggestion = hint ? ` Did you mean "${hint}"?` : "";
+      throw new StaticEvalError(
+        `Unknown option "${key}" passed to fontsource("${packageName}").${suggestion} ` +
+          `Allowed options: ${Array.from(ALLOWED_FONTSOURCE_OPTION_KEYS).join(", ")}.`,
+      );
+    }
   }
 
   const metadataPath = resolveFontsourceMetadataPath(packageName, options.resolveFrom);
@@ -338,6 +366,16 @@ export function fontsource(
  * Load one or more local `.ttf`, `.otf`, or `.woff` font files at compile time.
  */
 export function localFont(options: LocalFontOptions): FontRef {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new StaticEvalError(`localFont() requires an options object with "family" and "files".`);
+  }
+  for (const key of Object.keys(options)) {
+    if (!ALLOWED_LOCAL_FONT_OPTION_KEYS.has(key)) {
+      throw new StaticEvalError(
+        `Unknown option "${key}" passed to localFont(). Allowed options: ${Array.from(ALLOWED_LOCAL_FONT_OPTION_KEYS).join(", ")}.`,
+      );
+    }
+  }
   if (!options.family || typeof options.family !== "string") {
     throw new StaticEvalError(`localFont() requires a non-empty "family" name.`);
   }

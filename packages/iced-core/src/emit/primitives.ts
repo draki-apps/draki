@@ -789,6 +789,12 @@ export function emitFontWeight(weight: string, tag: PrimitiveTag): string {
   return `iced::font::Weight::${variant}`;
 }
 
+export const DEFAULT_ICED_FONT_EXPR =
+  'if cfg!(target_os = "windows") { iced::Font::with_name("Segoe UI") } else { iced::Font::DEFAULT }';
+
+export const DEFAULT_ICED_FONT_FAMILY_EXPR =
+  'if cfg!(target_os = "windows") { iced::font::Family::Name("Segoe UI") } else { iced::font::Family::SansSerif }';
+
 export function emitFontStruct(
   props: Record<string, IrValue>,
   tag: PrimitiveTag,
@@ -808,6 +814,9 @@ export function emitFontStruct(
     fields.push(`style: iced::font::Style::${style === "italic" ? "Italic" : "Normal"}`);
   }
   if (fields.length === 0) return null;
+  if (!family) {
+    fields.unshift(`family: ${DEFAULT_ICED_FONT_FAMILY_EXPR}`);
+  }
   return `iced::Font { ${fields.join(", ")}, ..iced::Font::DEFAULT }`;
 }
 

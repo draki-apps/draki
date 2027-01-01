@@ -25,6 +25,37 @@ pub mod recorder;
 #[cfg(feature = "devtools")]
 pub use draki_devtools;
 
+/// Platform-safe default [`iced::Font`] for Iced 0.14 (`cosmic-text 0.15` + `fontdb 0.23`).
+///
+/// Upstream `cosmic-text 0.15` maps `Family::SansSerif` to `"Open Sans"`, which is absent on
+/// stock Windows. At weights without an exact `"Segoe UI"` face (such as `Weight::Medium` / `500`),
+/// `FontFallbackIter` misses `common_fallback` and falls through to Windows' `Marlett` symbol font
+/// (`usWeightClass = 500`), garbling ASCII labels into window-caption glyphs. Naming `"Segoe UI"`
+/// explicitly on Windows routes weight matching through `fontdb::Database::query` CSS Fonts 3 rules.
+#[cfg(feature = "host")]
+pub const DEFAULT_FONT: iced::Font = if cfg!(target_os = "windows") {
+    iced::Font::with_name("Segoe UI")
+} else {
+    iced::Font::DEFAULT
+};
+
+#[cfg(all(test, feature = "host"))]
+mod default_font_tests {
+    use super::DEFAULT_FONT;
+
+    #[test]
+    fn default_font_resolves_segoe_ui_on_windows_and_sans_serif_elsewhere() {
+        assert_eq!(DEFAULT_FONT.weight, iced::font::Weight::Normal);
+        assert_eq!(DEFAULT_FONT.style, iced::font::Style::Normal);
+        assert_eq!(DEFAULT_FONT.stretch, iced::font::Stretch::Normal);
+        if cfg!(target_os = "windows") {
+            assert_eq!(DEFAULT_FONT.family, iced::font::Family::Name("Segoe UI"));
+        } else {
+            assert_eq!(DEFAULT_FONT.family, iced::font::Family::SansSerif);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod test_support {

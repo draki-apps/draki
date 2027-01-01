@@ -8247,4 +8247,146 @@ describe("@draki/iced-core codegen", () => {
     assert.doesNotMatch(code, /let __draki_c\d+ = draki_ops::str_to_upper/);
     assert.match(code, /if state\.show_detail[\s\S]*draki_ops::str_to_upper/);
   });
+
+  test("emits Windows Segoe UI default font contract (App::DEFAULT_FONT, emitFontStruct fallback) and defers DevToolsPoll frame capture on command drain", () => {
+    const doc: IrDocument = {
+      version: 1,
+      kind: "page",
+      source: "app/page.tsx",
+      root: {
+        tag: "Column",
+        props: {},
+        children: [
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {
+                weight: { kind: "string", value: "medium" },
+              },
+              children: [{ kind: "text", value: "Default Medium" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "Text",
+              props: {
+                font_family: { kind: "string", value: "Inter" },
+                weight: { kind: "string", value: "medium" },
+              },
+              children: [{ kind: "text", value: "Explicit Inter Medium" }],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "RichText",
+              props: {},
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: {
+                      weight: { kind: "string", value: "semibold" },
+                    },
+                    children: [{ kind: "text", value: "Default Span Semibold" }],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            kind: "node",
+            node: {
+              tag: "RichText",
+              props: {
+                font_family: { kind: "string", value: "JetBrains Mono" },
+              },
+              children: [
+                {
+                  kind: "node",
+                  node: {
+                    tag: "Span",
+                    props: {
+                      weight: { kind: "string", value: "semibold" },
+                    },
+                    children: [{ kind: "text", value: "Inherited Mono Span" }],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: doc.source,
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: doc,
+        },
+      ],
+    };
+
+    const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools: true }));
+    assertValidRustSyntax(code);
+
+    // 1. App::DEFAULT_FONT & App::settings() default_font contract
+    assert.match(
+      code,
+      /pub const DEFAULT_FONT:\s*iced::Font\s*=\s*if cfg!\(target_os = "windows"\)\s*\{\s*iced::Font::with_name\("Segoe UI"\)\s*\}\s*else\s*\{\s*iced::Font::DEFAULT\s*\};/,
+    );
+    assert.match(
+      code,
+      /pub fn settings\(\)\s*->\s*iced::Settings\s*\{\s*iced::Settings\s*\{\s*fonts:\s*Self::fonts\(\),\s*default_font:\s*Self::DEFAULT_FONT,\s*\.\.Default::default\(\)\s*\}\s*\}/,
+    );
+
+    // 2. Weight/style without explicit font_family routes Windows to Family::Name("Segoe UI")
+    //    instead of cosmic-text's missing "Open Sans" SansSerif (preventing Marlett fallback at 500).
+    assert.match(
+      code,
+      /iced::Font\s*\{\s*family:\s*if cfg!\(target_os = "windows"\)\s*\{\s*iced::font::Family::Name\("Segoe UI"\)\s*\}\s*else\s*\{\s*iced::font::Family::SansSerif\s*\},\s*weight:\s*iced::font::Weight::Medium,\s*\.\.iced::Font::DEFAULT,?\s*\}/,
+    );
+    assert.match(
+      code,
+      /iced::Font\s*\{\s*family:\s*if cfg!\(target_os = "windows"\)\s*\{\s*iced::font::Family::Name\("Segoe UI"\)\s*\}\s*else\s*\{\s*iced::font::Family::SansSerif\s*\},\s*weight:\s*iced::font::Weight::Semibold,\s*\.\.iced::Font::DEFAULT,?\s*\}/,
+    );
+
+    // 3. Explicit font_family (direct or inherited from parent <RichText>) is preserved verbatim.
+    assert.match(
+      code,
+      /iced::Font\s*\{\s*family:\s*iced::font::Family::Name\("Inter"\),\s*weight:\s*iced::font::Weight::Medium,\s*\.\.iced::Font::DEFAULT,?\s*\}/,
+    );
+    assert.match(
+      code,
+      /iced::Font\s*\{\s*family:\s*iced::font::Family::Name\("JetBrains Mono"\),\s*weight:\s*iced::font::Weight::Semibold,\s*\.\.iced::Font::DEFAULT,?\s*\}/,
+    );
+
+    // 4. DevToolsPoll defers maybe_capture_devtools_frame() to the idle `else` branch when `!cmds.is_empty()`.
+    const pollStart = code.indexOf("AppMessage::DevToolsPoll =>");
+    assert.ok(pollStart > 0);
+    const pollBody = extractBraceBlock(code, code.indexOf("{", pollStart)).body;
+    const nonEmptyIfIdx = pollBody.indexOf("if !cmds.is_empty()");
+    assert.ok(nonEmptyIfIdx >= 0);
+    const nonEmptyBlock = extractBraceBlock(pollBody, pollBody.indexOf("{", nonEmptyIfIdx));
+    assert.ok(
+      !nonEmptyBlock.body.includes("maybe_capture_devtools_frame"),
+      "DevToolsPoll must not capture a screenshot before view()/layout() rebuilds Paragraph Arcs after draining commands",
+    );
+    const elseTail = pollBody.slice(nonEmptyBlock.endIdx);
+    assert.match(elseTail, /else\s*\{\s*self\.maybe_capture_devtools_frame\(\)\s*\}/);
+  });
 });

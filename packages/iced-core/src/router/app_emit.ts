@@ -1,4 +1,5 @@
 import type { DrakiWindowConfig } from "@draki/core";
+import { DEFAULT_ICED_FONT_EXPR } from "../emit/primitives.ts";
 
 export interface AppEmitParams {
   hasAnySlot: boolean;
@@ -1523,6 +1524,8 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "        (app, iced::Task::batch(tasks))",
     "    }",
     "",
+    `    pub const DEFAULT_FONT: iced::Font = ${DEFAULT_ICED_FONT_EXPR};`,
+    "",
     "    pub fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {",
     ...(p.fontIncludeLines.length > 0
       ? ["        vec![", ...p.fontIncludeLines, "        ]"]
@@ -1530,7 +1533,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "    }",
     "",
     "    pub fn settings() -> iced::Settings {",
-    "        iced::Settings { fonts: Self::fonts(), ..Default::default() }",
+    "        iced::Settings { fonts: Self::fonts(), default_font: Self::DEFAULT_FONT, ..Default::default() }",
     "    }",
     "",
     "    pub fn theme(&self) -> iced::Theme {",
@@ -1831,8 +1834,8 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           ...shortcutUpdateArms,
           "            AppMessage::DevToolsPoll => {",
           "                let cmds = self.devtools.hub().drain_commands();",
-          "                let mut tasks = Vec::new();",
           "                if !cmds.is_empty() {",
+          "                    let mut tasks = Vec::new();",
           "                    for cmd in cmds {",
           "                        match draki_iced_core::devtools::map_command(cmd) {",
           "                            draki_iced_core::devtools::IcedDevToolsPoll::Router(router_msg) => {",
@@ -1854,9 +1857,14 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
           "                        }",
           "                    }",
           "                    self.sync_devtools();",
+          "                    if tasks.is_empty() {",
+          "                        iced::Task::none()",
+          "                    } else {",
+          "                        iced::Task::batch(tasks)",
+          "                    }",
+          "                } else {",
+          "                    self.maybe_capture_devtools_frame()",
           "                }",
-          "                tasks.push(self.maybe_capture_devtools_frame());",
-          "                iced::Task::batch(tasks)",
           "            }",
           "            other => {",
           "                let kind = match &other {",

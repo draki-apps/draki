@@ -348,7 +348,7 @@ fn paint_commands(
                     TextAlignV::Center => iced::alignment::Vertical::Center,
                     TextAlignV::Bottom => iced::alignment::Vertical::Bottom,
                 };
-                let mut font = iced::Font::DEFAULT;
+                let mut font = crate::DEFAULT_FONT;
                 if t.bold {
                     font.weight = iced::font::Weight::Semibold;
                 }

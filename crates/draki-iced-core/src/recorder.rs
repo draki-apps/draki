@@ -270,7 +270,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> canvas::Path {
 fn bold_font() -> iced::Font {
     iced::Font {
         weight: iced::font::Weight::Bold,
-        ..iced::Font::DEFAULT
+        ..crate::DEFAULT_FONT
     }
 }
 

@@ -1095,7 +1095,7 @@ mod tests {
 
         let hub = DevToolsHub::new("iced", "Bounds Test", "{}");
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
+            crate::DEFAULT_FONT,
             iced::Pixels(16.0),
             Some("tiny-skia"),
         ))
