@@ -12,3 +12,7 @@ categories = ["gui", "development-tools"]
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+
+[[bench]]
+name = "ops_bench"
+harness = false

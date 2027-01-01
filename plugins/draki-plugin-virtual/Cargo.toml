@@ -35,3 +35,7 @@ required-features = ["iced"]
 [[test]]
 name = "gpui_adapter"
 required-features = ["gpui"]
+
+[[bench]]
+name = "virtual_bench"
+harness = false

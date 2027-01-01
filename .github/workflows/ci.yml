@@ -67,6 +67,18 @@ jobs:
         run: pnpm typecheck
       - name: Run TypeScript test suites
         run: pnpm test:ts
+      - name: Verify compiler benchmark smoke & incremental mtime gate
+        run: |
+          BENCH_OUT="$(pnpm exec tsx scripts/bench-compiler.mjs --quick --filter incremental --json)"
+          echo "$BENCH_OUT"
+          node -e '
+            const report = JSON.parse(process.argv[1]);
+            const entry = report.results.find((r) => r.name === "build.incrementalMtime");
+            if (!entry || entry.counters?.modRsRewritten !== false || entry.counters?.mtimeDeltaMs !== 0) {
+              console.error("Expected incremental build to preserve mod.rs mtime:", entry);
+              process.exit(1);
+            }
+          ' "$BENCH_OUT"
 
   rust-workspace:
     name: Rust Workspace (${{ matrix.os }})
@@ -103,6 +115,16 @@ jobs:
         run: pnpm build:demos
       - name: Run Rust workspace tests
         run: cargo test --workspace
+      - name: Run deterministic Rust perf allocation gates (release) & compile benchmarks
+        shell: bash
+        run: |
+          cargo test --release -p draki-ops --test zero_alloc_ci
+          cargo test --release -p draki-runtime --test perf_alloc_budget
+          cargo test --release -p draki-motion --test perf_alloc_budget
+          cargo test --release -p draki-chart --test perf_alloc_budget
+          cargo test --release -p draki-plugin-virtual --test perf_alloc_budget
+          cargo test --release -p draki-gpui-core --all-features --test perf_alloc_budget
+          cargo bench --no-run -p draki-ops -p draki-runtime -p draki-motion -p draki-chart -p draki-plugin-virtual
       - name: Verify companion crate feature matrix
         shell: bash
         run: |

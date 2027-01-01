@@ -15,3 +15,7 @@ draki-runtime.workspace = true
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+
+[[bench]]
+name = "motion_bench"
+harness = false

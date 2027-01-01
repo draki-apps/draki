@@ -15,3 +15,7 @@ draki-runtime.workspace = true
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+
+[[bench]]
+name = "chart_bench"
+harness = false
