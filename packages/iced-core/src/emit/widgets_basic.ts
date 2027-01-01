@@ -434,7 +434,9 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const lineHeight = readNumber(node.props, "line_height", "Text");
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
 
-  const wrapping = readString(node.props, "wrapping", "Text");
+  const wrapping =
+    readString(node.props, "wrapping", "Text") ??
+    (readBool(node.props, "truncate", "Text") === true ? "none" : undefined);
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
 
   const fontExpr = emitFontStruct(node.props, "Text");

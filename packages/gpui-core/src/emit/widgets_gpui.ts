@@ -180,6 +180,11 @@ export function emitGpuiButton(
     node.props.bg ||
       node.props.gradient ||
       node.props.border_color ||
+      node.props.min_width ||
+      node.props.min_height ||
+      node.props.flex ||
+      node.props.flex_shrink ||
+      node.props.truncate ||
       node.dark?.props ||
       node.states?.hovered ||
       (node.data_styles && node.data_styles.length > 0) ||

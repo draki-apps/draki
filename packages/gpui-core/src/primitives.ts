@@ -13,8 +13,12 @@ const COMMON_SURFACE_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
   "max_height",
+  "flex",
+  "flex_shrink",
   "spacing",
   "align_x",
   "align_y",
@@ -26,6 +30,7 @@ const COMMON_SURFACE_PROPS = [
   "radius",
   "shadow",
   "clip",
+  "truncate",
   "opacity",
   "transition",
   "duration",
@@ -91,6 +96,7 @@ const GPUI_TAB_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "wrapping",
 ] as const;
 
 export interface GpuiTabProps
@@ -108,7 +114,18 @@ export const GpuiTab = definePrimitive<GpuiTabProps>({
   allowStateChild: true,
 });
 
-const GPUI_RESIZABLE_ALLOWED_PROPS = ["id", "axis", "ratio", "spacing", "width", "height"] as const;
+const GPUI_RESIZABLE_ALLOWED_PROPS = [
+  "id",
+  "axis",
+  "ratio",
+  "spacing",
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+] as const;
 
 export interface GpuiResizableProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof GPUI_RESIZABLE_ALLOWED_PROPS>> {
@@ -139,6 +156,10 @@ const GPUI_INPUT_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "size",
   "bg",
   "color",
@@ -185,6 +206,7 @@ const GPUI_BUTTON_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "wrapping",
 ] as const;
 
 export interface GpuiButtonProps
@@ -216,6 +238,7 @@ const GPUI_BADGE_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "wrapping",
 ] as const;
 
 export interface GpuiBadgeProps
@@ -241,6 +264,10 @@ const GPUI_SWITCH_ALLOWED_PROPS = [
   "bg",
   "color",
   "width",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
 ] as const;
 
 export interface GpuiSwitchProps
@@ -269,7 +296,11 @@ const GPUI_MARKDOWN_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
+  "flex",
+  "flex_shrink",
   "bg",
   "color",
 ] as const;

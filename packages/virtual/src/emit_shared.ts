@@ -333,8 +333,12 @@ export function hasOuterBoxStyle(node: IrNode): boolean {
   return Boolean(
     isNonFillLength(p.width) ||
       isNonFillLength(p.height) ||
+      p.min_width ||
+      p.min_height ||
       p.max_width ||
       p.max_height ||
+      p.flex ||
+      p.flex_shrink ||
       p.padding ||
       p.bg ||
       p.border_color ||

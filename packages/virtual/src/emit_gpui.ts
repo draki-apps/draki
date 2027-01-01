@@ -43,11 +43,43 @@ function wrapGpuiBoxStyle(innerExpr: string, node: IrNode): string {
     else if (h.mode === "portion") expr += `.flex_grow(${formatRustFloat(h.value)}).flex_basis(gpui::px(0.0_f32))`;
     else if (h.mode === "fixed") expr += `.h(gpui::px(${formatRustFloat(h.value)}))`;
   }
+  if (node.props.min_width?.kind === "number") {
+    expr +=
+      node.props.min_width.value === 0
+        ? ".min_w_0()"
+        : `.min_w(gpui::px(${formatRustFloat(node.props.min_width.value)}))`;
+  }
+  if (node.props.min_height?.kind === "number") {
+    expr +=
+      node.props.min_height.value === 0
+        ? ".min_h_0()"
+        : `.min_h(gpui::px(${formatRustFloat(node.props.min_height.value)}))`;
+  }
   if (node.props.max_width?.kind === "number") {
     expr += `.max_w(gpui::px(${formatRustFloat(node.props.max_width.value)}))`;
   }
   if (node.props.max_height?.kind === "number") {
     expr += `.max_h(gpui::px(${formatRustFloat(node.props.max_height.value)}))`;
+  }
+  if (node.props.flex?.kind === "number") {
+    if (node.props.flex.value === 1) {
+      expr += ".flex_1()";
+    } else if (node.props.flex.value === 0 && node.props.flex_shrink?.kind === "number" && node.props.flex_shrink.value === 0) {
+      expr += ".flex_none()";
+    } else {
+      expr += `.map(|mut __s| { __s.style().flex_grow = Some(${formatRustFloat(node.props.flex.value)}); __s })`;
+    }
+  }
+  if (
+    node.props.flex_shrink?.kind === "number" &&
+    !(node.props.flex?.kind === "number" && node.props.flex.value === 0 && node.props.flex_shrink.value === 0)
+  ) {
+    expr +=
+      node.props.flex_shrink.value === 0
+        ? ".flex_shrink_0()"
+        : node.props.flex_shrink.value === 1
+          ? ".flex_shrink()"
+          : `.map(|mut __s| { __s.style().flex_shrink = Some(${formatRustFloat(node.props.flex_shrink.value)}); __s })`;
   }
   if (node.props.padding?.kind === "padding") {
     const p = node.props.padding;

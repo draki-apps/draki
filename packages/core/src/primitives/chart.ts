@@ -97,7 +97,15 @@ export interface ChartSeriesDef {
   curve?: ChartCurveMode;
 }
 
-const CHART_ALLOWED_PROPS = ["width", "height", "on_point_click"] as const;
+const CHART_ALLOWED_PROPS = [
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+  "on_point_click",
+] as const;
 
 export interface ChartProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CHART_ALLOWED_PROPS>> {

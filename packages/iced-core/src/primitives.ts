@@ -6,7 +6,16 @@ import {
   type NumInput,
 } from "@draki/core";
 
-const PIN_ALLOWED_PROPS = ["x", "y", "width", "height"] as const;
+const PIN_ALLOWED_PROPS = [
+  "x",
+  "y",
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+] as const;
 
 export interface PinProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof PIN_ALLOWED_PROPS>> {
@@ -43,6 +52,10 @@ const VERTICAL_SLIDER_ALLOWED_PROPS = [
   "on_change",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "bg",
   "color",
   "border_color",

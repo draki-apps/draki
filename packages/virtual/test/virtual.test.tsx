@@ -1104,9 +1104,9 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       mode: "fixed",
       value: 200,
     });
-    assert.deepEqual(getChildNode(headerRow, 1).props.width, {
-      kind: "length",
-      mode: "fill",
+    assert.deepEqual(getChildNode(headerRow, 1).props.flex, {
+      kind: "number",
+      value: 1,
     });
     const bodyFor = getChildNode(tableWrapper, 0);
     assert.equal(bodyFor.tag, "For");

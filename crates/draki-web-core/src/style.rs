@@ -363,6 +363,11 @@ impl WebStyle {
         self
     }
 
+    pub fn flex_shrink(mut self, value: f32) -> Self {
+        self.flex_shrink = Some(value);
+        self
+    }
+
     pub fn gap(mut self, px: f32) -> Self {
         self.gap = Some(px);
         self

@@ -306,7 +306,9 @@ export function emitScrollArea(
 export function emitSpacer(node: IrNode): string {
   const width = readLength(node.props, "width", "Spacer");
   const height = readLength(node.props, "height", "Spacer");
-  if (!width && !height) {
+  const flex = readNumber(node.props, "flex", "Spacer");
+  const flexShrink = readNumber(node.props, "flex_shrink", "Spacer");
+  if (!width && !height && flex === undefined && flexShrink === undefined) {
     return "gpui::div().flex_1().into_any_element()";
   }
   let expr = "gpui::div()";
@@ -325,6 +327,17 @@ export function emitSpacer(node: IrNode): string {
         : height.mode === "fill"
           ? ".flex_1()"
           : "";
+  }
+  if (flex !== undefined) {
+    if (flex === 1) expr += ".flex_1()";
+    else if (flex === 0 && flexShrink === 0) expr += ".flex_none()";
+    else if (flex > 0) {
+      expr += `.map(|mut __s| { __s.style().flex_grow = Some(${formatFloat(flex)}); __s }).flex_basis(gpui::px(0.0_f32))`;
+    }
+  }
+  if (flexShrink !== undefined && !(flex === 0 && flexShrink === 0)) {
+    if (flexShrink === 0) expr += ".flex_shrink_0()";
+    else if (flexShrink === 1) expr += ".flex_shrink()";
   }
   return `${expr}.into_any_element()`;
 }

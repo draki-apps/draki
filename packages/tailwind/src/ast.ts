@@ -188,9 +188,11 @@ function extractRuleDeclarations(
   walkNested(styleRuleValue.rules);
 
   // Mark Tailwind v4's bundled secondary defaults as optional so e.g. `text-sm` works on
-  // `<Button>` (which allows `size` but not `line_height`) while standalone `leading-*` still fails fast.
+  // `<Button>` (which allows `size` but not `line_height`) and `truncate` works on primitives
+  // that allow `truncate` without requiring standalone `clip` or `wrapping`.
   const hasFontSize = decls.some((d) => d.property === "font-size");
   const hasTransitionProp = decls.some((d) => d.property === "transition-property");
+  const hasTextOverflow = decls.some((d) => d.property === "text-overflow");
 
   for (const d of decls) {
     if (hasFontSize && d.property === "line-height" && d.value.includes("--tw-leading")) {
@@ -202,6 +204,9 @@ function extractRuleDeclarations(
         (d.property === "transition-timing-function" &&
           d.value.includes("--default-transition-timing-function")))
     ) {
+      d.optional = true;
+    }
+    if (hasTextOverflow && (d.property === "overflow" || d.property === "white-space")) {
       d.optional = true;
     }
   }

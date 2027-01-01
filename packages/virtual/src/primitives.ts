@@ -99,8 +99,12 @@ export function normalizeStaticMeasuredSizes(
 const VIRTUAL_BOX_STYLE_PROPS = [
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
   "max_height",
+  "flex",
+  "flex_shrink",
   "padding",
   "bg",
   "gradient",

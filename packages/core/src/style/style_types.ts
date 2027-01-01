@@ -17,8 +17,12 @@ export const CSS_STYLE_IR_PROP_NAMES = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
   "max_height",
+  "flex",
+  "flex_shrink",
   "spacing",
   "align_x",
   "align_y",
@@ -28,6 +32,7 @@ export const CSS_STYLE_IR_PROP_NAMES = [
   "size",
   "line_height",
   "wrapping",
+  "truncate",
   "weight",
   "font_family",
   "font_style",
@@ -67,9 +72,9 @@ export type CrossAxisIrProp = "align_x" | "align_y";
 export interface DrakiLayoutStyle {
   width?: NumInput | string;
   height?: NumInput | string;
-  minWidth?: NumExpr;
+  minWidth?: NumInput | string;
   maxWidth?: NumInput | string;
-  minHeight?: NumExpr;
+  minHeight?: NumInput | string;
   maxHeight?: NumInput | string;
   padding?: NumInput | string;
   paddingTop?: number | string;
@@ -81,6 +86,7 @@ export interface DrakiLayoutStyle {
   gap?: NumInput | string;
   flex?: number | string;
   flexGrow?: number | string;
+  flexShrink?: number | string;
   flexWrap?: "nowrap" | "wrap";
   alignItems?: "flex-start" | "start" | "center" | "flex-end" | "end";
   justifyContent?: "flex-start" | "start" | "center" | "flex-end" | "end";
@@ -120,6 +126,7 @@ export interface DrakiTextStyle {
   textAlign?: "left" | "start" | "center" | "right" | "end";
   textDecoration?: string;
   textDecorationLine?: string;
+  textOverflow?: "ellipsis" | "clip";
   whiteSpace?: "normal" | "nowrap";
   wordBreak?: "normal" | "break-all" | "break-word";
   overflowWrap?: "normal" | "break-word" | "anywhere";
@@ -160,10 +167,14 @@ export interface DrakiStyleObject
     DrakiCssVarsStyle {}
 
 interface IrPropToStyleKeyMap {
-  width: "width" | "flex" | "flexGrow";
+  width: "width";
   height: "height";
+  min_width: "minWidth";
+  min_height: "minHeight";
   max_width: "maxWidth";
   max_height: "maxHeight";
+  flex: "flex" | "flexGrow";
+  flex_shrink: "flexShrink";
   padding:
     | "padding"
     | "paddingTop"
@@ -203,6 +214,7 @@ interface IrPropToStyleKeyMap {
   underline: "textDecoration" | "textDecorationLine";
   strikethrough: "textDecoration" | "textDecorationLine";
   wrapping: "whiteSpace" | "wordBreak" | "overflowWrap";
+  truncate: "textOverflow";
   animate: "animation";
   transition: "transition" | "transitionProperty";
   duration: "transition" | "transitionDuration";
@@ -225,8 +237,16 @@ type DynamicOpacityStyleFor<TAllowed extends CssStyleIrProp> = "opacity" extends
     : { opacity?: NumExpr };
 
 type DynamicOnlyStyleFor<TAllowed extends CssStyleIrProp> =
-  ("max_width" extends TAllowed ? { minWidth?: NumExpr } : {}) &
-    ("max_height" extends TAllowed ? { minHeight?: NumExpr } : {}) &
+  ("min_width" extends TAllowed
+    ? {}
+    : "max_width" extends TAllowed
+      ? { minWidth?: NumExpr }
+      : {}) &
+    ("min_height" extends TAllowed
+      ? {}
+      : "max_height" extends TAllowed
+        ? { minHeight?: NumExpr }
+        : {}) &
     DynamicOpacityStyleFor<TAllowed>;
 
 /**

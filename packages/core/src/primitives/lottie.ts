@@ -3,7 +3,18 @@ import type { BoolInput } from "../ops.ts";
 import { definePrimitive, type BaseStyleSugarProps } from "../primitives.ts";
 import type { AllowedStyleIrProps } from "../style/plugin.ts";
 
-const LOTTIE_ALLOWED_PROPS = ["src", "width", "height", "loop", "speed", "playing"] as const;
+const LOTTIE_ALLOWED_PROPS = [
+  "src",
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+  "loop",
+  "speed",
+  "playing",
+] as const;
 
 export interface LottieProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof LOTTIE_ALLOWED_PROPS>> {

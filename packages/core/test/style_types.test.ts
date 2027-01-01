@@ -140,8 +140,12 @@ describe("Per-primitive inline style TypeScript constraints", () => {
       padding: { property: "padding", value: "8px" },
       width: { property: "width", value: "100px" },
       height: { property: "height", value: "50px" },
+      min_width: { property: "min-width", value: "0px" },
+      min_height: { property: "min-height", value: "0px" },
       max_width: { property: "max-width", value: "200px" },
       max_height: { property: "max-height", value: "150px" },
+      flex: { property: "flex", value: "1 1 0%" },
+      flex_shrink: { property: "flex-shrink", value: "0" },
       spacing: { property: "gap", value: "8px" },
       align_x: { property: "justify-content", value: "center" },
       align_y: { property: "align-content", value: "center" },
@@ -151,6 +155,7 @@ describe("Per-primitive inline style TypeScript constraints", () => {
       size: { property: "font-size", value: "14px" },
       line_height: { property: "line-height", value: "1.5" },
       wrapping: { property: "white-space", value: "nowrap" },
+      truncate: { property: "text-overflow", value: "ellipsis" },
       weight: { property: "font-weight", value: "600" },
       font_family: { property: "font-family", value: "Geist" },
       font_style: { property: "font-style", value: "italic" },
@@ -266,8 +271,8 @@ export const validTree = (
       hoverStyle={{ "--card-bg": "#f4f4f5", backgroundColor: "#f4f4f5", borderColor: dynColor, opacity: dynNum, scale: 1.02 }}
       darkStyle={{ "--card-bg": "#18181b", backgroundColor: "#18181b", border: "1px solid #27272a", color: dynColor, opacity: dynNum, translateY: 2 }}
     >
-      <Column style={{ gap: 12, padding: 8, maxWidth: 500, minWidth: dynNum, alignItems: "center", justifyContent: "center" }}>
-        <Row style={{ gap: 8, alignItems: "center", alignContent: "center", flexWrap: "wrap", overflow: "hidden" }}>
+      <Column style={{ gap: 12, padding: 8, maxWidth: 500, minWidth: 0, minHeight: 0, flex: 1, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+        <Row style={{ gap: 8, minWidth: 0, flexShrink: 0, alignItems: "center", alignContent: "center", flexWrap: "wrap", overflow: "hidden" }}>
           <Text
             style={{
               fontFamily: geist,
@@ -279,6 +284,9 @@ export const validTree = (
               textAlign: "center",
               textDecoration: "underline",
               whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+              flex: 1,
+              minWidth: 0,
               opacity: dynNum,
             }}
             darkStyle={{ color: "#fafafa", opacity: dynNum }}
@@ -286,19 +294,19 @@ export const validTree = (
             Hello
           </Text>
           <Button
-            style={{ fontFamily: geist, fontSize: 13, padding: "6px 12px", backgroundColor: "#2563eb", color: "#fff", borderRadius: 8 }}
+            style={{ fontFamily: geist, fontSize: 13, padding: "6px 12px", backgroundColor: "#2563eb", color: "#fff", borderRadius: 8, flexShrink: 0 }}
             hoverStyle={{ backgroundColor: "#1d4ed8", translateY: -2 }}
             darkStyle={{ backgroundColor: "#3b82f6" }}
           >
             Click
           </Button>
-          <Input value="abc" style={{ fontFamily: geist, fontSize: 13, padding: 8, width: 200 }} />
+          <Input value="abc" style={{ fontFamily: geist, fontSize: 13, padding: 8, width: 200, flex: 1, minWidth: 0 }} />
           <RichText style={{ fontFamily: geist, fontSize: 14, color: "#111" }}>
             <Span style={{ fontFamily: geist, color: "#2563eb", padding: "1px 4px", borderRadius: 4 }}>Run</Span>
           </RichText>
-          <Svg content="<svg />" style={{ width: 16, height: 16, color: "#111", opacity: 0.7 }} />
+          <Svg content="<svg />" style={{ width: 16, height: 16, flexShrink: 0, color: "#111", opacity: 0.7 }} />
           <MouseArea style={{ cursor: "pointer" }} />
-          <ScrollArea style={{ width: "100%", height: 200, borderBottomWidth: 1, borderColor: "#e4e4e7" }} />
+          <ScrollArea style={{ width: "100%", height: 200, flex: 1, minHeight: 0, borderBottomWidth: 1, borderColor: "#e4e4e7" }} />
           <Divider style={{ scale: 1 }} />
           <Opaque style={{ translateX: 0 }} />
         </Row>
@@ -335,7 +343,7 @@ export const validTree = (
 
   test("rejects unsupported style, hoverStyle, and darkStyle properties with exact TS diagnostics", () => {
     const headerLines = [
-      `import { Button, Column, Container, Divider, Modal, Opaque, Row, Stack, Text, type DrakiStyleFor, type FontRef, type NumExpr } from "@draki/core";`,
+      `import { Button, Column, Container, Divider, Input, Modal, Opaque, Row, Stack, Text, type DrakiStyleFor, type FontRef, type NumExpr } from "@draki/core";`,
       `import { GpuiGlass, GpuiSidebar, GpuiSurface } from "@draki/gpui-core";`,
       `import { Pin } from "@draki/iced-core";`,
       `import { Draggable } from "@draki/dnd";`,
@@ -420,16 +428,16 @@ export const validTree = (
         expectedPattern: /Type 'string' is not assignable to type 'NumExpr'/,
       },
       {
-        label: "Container rejects static numeric minWidth (requires NumExpr)",
-        expr: `<Container style={{ minWidth: 100 }} />`,
-        expectedCodes: [2322],
-        expectedPattern: /Type 'number' is not assignable to type 'NumExpr'/,
+        label: "Divider rejects static minWidth",
+        expr: `<Divider style={{ minWidth: 0 }} />`,
+        expectedCodes: [2353, 2322],
+        expectedPattern: /'minWidth' does not exist/,
       },
       {
-        label: "Container rejects static string minHeight (requires NumExpr)",
-        expr: `<Container style={{ minHeight: "100px" }} />`,
-        expectedCodes: [2322],
-        expectedPattern: /Type 'string' is not assignable to type 'NumExpr'/,
+        label: "Divider rejects flexShrink",
+        expr: `<Divider style={{ flexShrink: 0 }} />`,
+        expectedCodes: [2353, 2322],
+        expectedPattern: /'flexShrink' does not exist/,
       },
       {
         label: "Container darkStyle rejects layout padding",
@@ -462,10 +470,10 @@ export const validTree = (
         expectedPattern: /'opacity' does not exist/,
       },
       {
-        label: "Column rejects dynamic minHeight (no max_height IR prop)",
-        expr: `<Column style={{ minHeight: dynNum }} />`,
-        expectedCodes: [2353, 2561, 2322],
-        expectedPattern: /'minHeight' does not exist/,
+        label: "Column rejects textOverflow (no truncate IR prop)",
+        expr: `<Column style={{ textOverflow: "ellipsis" }} />`,
+        expectedCodes: [2353, 2322, 2561],
+        expectedPattern: /'textOverflow' does not exist/,
       },
       {
         label: "Column rejects alignContent (no align_y IR prop)",
@@ -492,10 +500,16 @@ export const validTree = (
         expectedPattern: /'textAlign' does not exist/,
       },
       {
-        label: "Row rejects dynamic minWidth (no max_width IR prop)",
-        expr: `<Row style={{ minWidth: dynNum }} />`,
-        expectedCodes: [2353, 2561, 2322],
-        expectedPattern: /'minWidth' does not exist/,
+        label: "Opaque rejects flex",
+        expr: `<Opaque style={{ flex: 1 }} />`,
+        expectedCodes: [2353, 2322],
+        expectedPattern: /'flex' does not exist/,
+      },
+      {
+        label: "Input rejects textOverflow",
+        expr: `<Input value="x" style={{ textOverflow: "ellipsis" }} />`,
+        expectedCodes: [2353, 2322],
+        expectedPattern: /'textOverflow' does not exist/,
       },
       {
         label: "Text rejects padding",

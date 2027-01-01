@@ -6943,4 +6943,108 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       /draki_gpui_core::dispatch_plugin_event_hooks\(&reply\.plugin, &reply\.kind, &reply\.payload\)/,
     );
   });
+
+  test("emits GPUI Styled methods for truncate, shrink-0, shrink, flex-1, min-w-0, and min-h-0 from Tailwind classes and inline styles", () => {
+    const pageRoot = runWithEvalContext({ target: "macos", engine: "gpui" }, () =>
+      validateAndLowerNode(
+        jsxs(Column, {
+          class: "h-full min-h-0",
+          children: [
+            jsxs(Row, {
+              class: "h-[56px] shrink-0 min-w-0 gap-2",
+              children: [
+                jsx(Container, { class: "w-9 h-9 shrink-0" }),
+                jsxs(Column, {
+                  class: "flex-1 min-w-0",
+                  children: [
+                    jsx(Text, {
+                      class: "truncate",
+                      children: "Long Spark launcher title that must truncate cleanly",
+                    }),
+                    jsx(Text, {
+                      style: {
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      },
+                      children: "Inline ellipsis subtitle",
+                    }),
+                  ],
+                }),
+                jsx(Container, {
+                  class: "shrink",
+                  style: { minWidth: 24, minHeight: 16 },
+                }),
+              ],
+            }),
+            jsx(ScrollArea, {
+              class: "flex-1 min-h-0",
+              children: jsx(Column, {
+                style: {
+                  flex: 1,
+                  flexShrink: 0,
+                  minWidth: 0,
+                  minHeight: 0,
+                },
+                children: jsx(Text, {
+                  style: { flexShrink: 1 },
+                  children: "Body row",
+                }),
+              }),
+            }),
+          ],
+        }),
+      ),
+    );
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-spark-layout/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-spark-layout/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: {
+              version: 1,
+              kind: "page",
+              source: "app/page.tsx",
+              root: pageRoot,
+            },
+          },
+        ],
+      },
+      "/tmp/draki-gpui-spark-layout/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    const viewSection = sliceRustFrom(code, "fn view_page_home(");
+    assert.match(viewSection, /\.h_full\(\)\.min_h_0\(\)/);
+    assert.match(viewSection, /\.h\(gpui::px\(56\.0_f32\)\)\.min_w_0\(\)\.flex_shrink_0\(\)/);
+    assert.match(
+      viewSection,
+      /\.w\(gpui::px\(36\.0_f32\)\)\.h\(gpui::px\(36\.0_f32\)\)\.flex_shrink_0\(\)/,
+    );
+    assert.match(viewSection, /\.min_w_0\(\)\.flex_1\(\)/);
+    assert.match(
+      viewSection,
+      /Long Spark launcher title that must truncate cleanly[\s\S]*?\.truncate\(\)/,
+    );
+    assert.match(viewSection, /Inline ellipsis subtitle[\s\S]*?\.truncate\(\)/);
+    assert.doesNotMatch(viewSection, /\.whitespace_nowrap\(\)/);
+    assert.match(
+      viewSection,
+      /\.min_w\(gpui::px\(24\.0_f32\)\)\.min_h\(gpui::px\(16\.0_f32\)\)\.flex_shrink\(\)/,
+    );
+    assert.match(viewSection, /\.min_h_0\(\)\.flex_1\(\)/);
+    assert.match(viewSection, /\.min_w_0\(\)\.min_h_0\(\)\.flex_1\(\)\.flex_shrink_0\(\)/);
+    assert.match(viewSection, /Body row[\s\S]*?\.flex_shrink\(\)/);
+  });
 });

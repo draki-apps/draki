@@ -130,10 +130,28 @@ export function emitLayoutAndTextStyleMethods(
     }
   }
 
+  const minW = readNumber(props, "min_width", tag);
+  if (minW !== undefined) methods.push(`.min_width(draki_web_core::WebLength::Px(${formatFloat(minW)}))`);
+  const minH = readNumber(props, "min_height", tag);
+  if (minH !== undefined) methods.push(`.min_height(draki_web_core::WebLength::Px(${formatFloat(minH)}))`);
+
   const maxW = readNumber(props, "max_width", tag);
   if (maxW !== undefined) methods.push(`.max_width(draki_web_core::WebLength::Px(${formatFloat(maxW)}))`);
   const maxH = readNumber(props, "max_height", tag);
   if (maxH !== undefined) methods.push(`.max_height(draki_web_core::WebLength::Px(${formatFloat(maxH)}))`);
+
+  const flexVal = readNumber(props, "flex", tag);
+  if (flexVal !== undefined) {
+    if (flexVal === 1) {
+      methods.push('.custom_prop("flex", "1 1 0%")');
+    } else {
+      methods.push(`.flex_grow(${formatFloat(flexVal)})`);
+    }
+  }
+  const flexShrink = readNumber(props, "flex_shrink", tag);
+  if (flexShrink !== undefined) {
+    methods.push(`.flex_shrink(${formatFloat(flexShrink)})`);
+  }
 
   const pad = readPadding(props, "padding", tag);
   if (pad) methods.push(`.padding(${emitWebSpacing(pad)})`);
@@ -141,7 +159,8 @@ export function emitLayoutAndTextStyleMethods(
   const spacing = readNumber(props, "spacing", tag);
   if (spacing !== undefined) methods.push(`.gap(${formatFloat(spacing)})`);
 
-  if (readBool(props, "clip", tag)) {
+  const isTruncate = readBool(props, "truncate", tag) === true;
+  if (!isTruncate && readBool(props, "clip", tag)) {
     methods.push(".overflow(draki_web_core::WebOverflow::Hidden)");
   }
   if (readBool(props, "wrap", tag)) {
@@ -197,7 +216,13 @@ export function emitLayoutAndTextStyleMethods(
   }
 
   const wrapping = readString(props, "wrapping", tag);
-  if (wrapping === "none") {
+  if (isTruncate) {
+    methods.push(
+      ".overflow(draki_web_core::WebOverflow::Hidden)",
+      '.custom_prop("text-overflow", "ellipsis")',
+      '.custom_prop("white-space", "nowrap")',
+    );
+  } else if (wrapping === "none") {
     methods.push('.custom_prop("white-space", "nowrap")');
   }
 

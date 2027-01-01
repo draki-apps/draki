@@ -58,6 +58,7 @@ const UNITLESS_STYLE_PROPS = new Set([
   "font-weight",
   "flex",
   "flex-grow",
+  "flex-shrink",
 ]);
 
 export interface DynamicStylePropSpec {
@@ -535,6 +536,13 @@ function applySingleDeclaration(
     setIr(prop, len);
     return;
   }
+  if (prop === "min-width" || prop === "min-height") {
+    if (val === "auto") return;
+    const px = parseCssPx(val);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    setIr(prop === "min-width" ? "min_width" : "min_height", { kind: "number", value: px });
+    return;
+  }
   if (prop === "max-width" || prop === "max-height") {
     const px = parseCssPx(val);
     if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
@@ -548,21 +556,80 @@ function applySingleDeclaration(
     return;
   }
   if (prop === "flex") {
-    const first = val.split(/\s+/)[0];
-    const grow = Number(first);
-    if (Number.isFinite(grow) && grow > 0) {
-      setIr("width", { kind: "length", mode: "fill" });
+    if (val === "none") {
+      setIr("flex", { kind: "number", value: 0 });
+      setIr("flex_shrink", { kind: "number", value: 0 });
       return;
+    }
+    if (val === "auto") {
+      setIr("flex", { kind: "number", value: 1 });
+      setIr("flex_shrink", { kind: "number", value: 1 });
+      return;
+    }
+    if (val === "initial") {
+      setIr("flex", { kind: "number", value: 0 });
+      setIr("flex_shrink", { kind: "number", value: 1 });
+      return;
+    }
+    const tokens = val.split(/\s+/).filter(Boolean);
+    if (tokens.length === 1) {
+      const grow = Number(tokens[0]);
+      if (Number.isFinite(grow) && grow >= 0) {
+        setIr("flex", { kind: "number", value: grow });
+        return;
+      }
+    } else if (tokens.length === 2) {
+      const grow = Number(tokens[0]);
+      const second = tokens[1]!;
+      if (Number.isFinite(grow) && grow >= 0) {
+        if (/^(?:auto|0(?:\.0+)?(?:%|px|rem|em))$/.test(second)) {
+          setIr("flex", { kind: "number", value: grow });
+          return;
+        }
+        const shrink = Number(second);
+        if (Number.isFinite(shrink) && shrink >= 0) {
+          setIr("flex", { kind: "number", value: grow });
+          if (shrink !== 1) setIr("flex_shrink", { kind: "number", value: shrink });
+          return;
+        }
+      }
+    } else if (tokens.length === 3) {
+      const grow = Number(tokens[0]);
+      const shrink = Number(tokens[1]);
+      const basis = tokens[2]!;
+      if (
+        Number.isFinite(grow) &&
+        grow >= 0 &&
+        Number.isFinite(shrink) &&
+        shrink >= 0 &&
+        /^(?:auto|0(?:\.0+)?(?:%|px|rem|em)?)$/.test(basis)
+      ) {
+        setIr("flex", { kind: "number", value: grow });
+        if (shrink !== 1) setIr("flex_shrink", { kind: "number", value: shrink });
+        return;
+      }
     }
     failStyle(decl, tag, `Unsupported CSS flex value "${val}"`);
   }
   if (prop === "flex-grow") {
-    const grow = Number(val);
-    if (Number.isFinite(grow) && grow > 0) {
-      setIr("width", { kind: "length", mode: "fill" });
-      return;
+    if (val.length > 0) {
+      const grow = Number(val);
+      if (Number.isFinite(grow) && grow >= 0) {
+        setIr("flex", { kind: "number", value: grow });
+        return;
+      }
     }
     failStyle(decl, tag, `Unsupported CSS flex-grow value "${val}"`);
+  }
+  if (prop === "flex-shrink") {
+    if (val.length > 0) {
+      const shrink = Number(val);
+      if (Number.isFinite(shrink) && shrink >= 0) {
+        setIr("flex_shrink", { kind: "number", value: shrink });
+        return;
+      }
+    }
+    failStyle(decl, tag, `Unsupported CSS flex-shrink value "${val}"`);
   }
   if (prop === "flex-wrap") {
     if (val === "wrap") { setIr("wrap", { kind: "boolean", value: true }); return; }
@@ -751,6 +818,11 @@ function applySingleDeclaration(
     if (lower === "line-through") { setIr("strikethrough", { kind: "boolean", value: true }); return; }
     if (lower === "none") { setIr("underline", { kind: "boolean", value: false }); return; }
     failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+  }
+  if (prop === "text-overflow") {
+    if (val === "ellipsis") { setIr("truncate", { kind: "boolean", value: true }); return; }
+    if (val === "clip") { setIr("truncate", { kind: "boolean", value: false }); return; }
+    failStyle(decl, tag, `Unsupported CSS text-overflow "${val}"`);
   }
   if (prop === "white-space") {
     if (val === "nowrap") { setIr("wrapping", { kind: "string", value: "none" }); return; }

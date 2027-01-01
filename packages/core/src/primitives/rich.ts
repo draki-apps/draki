@@ -41,6 +41,10 @@ const IMAGE_ALLOWED_PROPS = [
   "handle",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "content_fit",
   "opacity",
   "scale",
@@ -64,7 +68,17 @@ export const Image = definePrimitive<ImageProps>({
   allowWidgetChild: false,
 });
 
-const MARKDOWN_ALLOWED_PROPS = ["content", "source", "items", "on_link_click", "size"] as const;
+const MARKDOWN_ALLOWED_PROPS = [
+  "content",
+  "source",
+  "items",
+  "on_link_click",
+  "size",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+] as const;
 
 export interface MarkdownProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof MARKDOWN_ALLOWED_PROPS>> {
@@ -121,12 +135,18 @@ const RICH_TEXT_ALLOWED_PROPS = [
   "size",
   "line_height",
   "wrapping",
+  "truncate",
+  "clip",
   "weight",
   "font_family",
   "font_style",
   "color",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "align_x",
   "align_y",
   "on_link_click",
@@ -218,6 +238,10 @@ const TEXT_EDITOR_ALLOWED_PROPS = [
   "dirty_flag",
   "placeholder",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "padding",
   "size",
   "font_family",
@@ -260,6 +284,10 @@ const COMBO_BOX_ALLOWED_PROPS = [
   "on_change",
   "on_query_change",
   "width",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "padding",
 ] as const;
 
@@ -296,6 +324,10 @@ export interface TableColumnDef<TRow = any> {
 
 const TABLE_ALLOWED_PROPS = [
   "width",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "padding",
   "padding_x",
   "padding_y",
@@ -333,6 +365,10 @@ const PANE_GRID_ALLOWED_PROPS = [
   "spacing",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "state",
   "on_resize",
   "on_drag",

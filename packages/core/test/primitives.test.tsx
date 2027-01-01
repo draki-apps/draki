@@ -26,6 +26,7 @@ import {
   Progress,
   QrCode,
   Row,
+  ScrollArea,
   Show,
   ScrollArea,
   Stack,
@@ -231,7 +232,7 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
         const innerBox = ma.node.children[0];
         assert.equal(innerBox?.kind, "node");
         if (innerBox?.kind === "node") {
-          assert.deepEqual(innerBox.node.props.width, { kind: "length", mode: "fill" });
+          assert.deepEqual(innerBox.node.props.flex, { kind: "number", value: 1 });
           assert.deepEqual(innerBox.node.props.bg, { kind: "color", r: 0, g: 0, b: 0, a: 0 });
           assert.deepEqual(innerBox.node.props.radius, {
             kind: "radius",
@@ -972,6 +973,121 @@ describe("@draki/core built-in CSS Attribute Transform & standard primitives", (
         ),
       (err) => err instanceof StaticEvalError && /<Table rows=\{...\}> must be a static array or symbolic state array binding/.test(err.message),
     );
+  });
+
+  test("lowers truncate, shrink-0, shrink, flex-1, min-w-0, and min-h-0 from both class tokens and inline style={{ ... }}", () => {
+    const classTree = withStylePlugin(mockStylePlugin, () =>
+      validateAndLowerNode(
+        <Column class="h-full min-h-0">
+          <Row class="h-[56px] shrink-0 min-w-0 gap-2">
+            <Container class="w-9 h-9 shrink-0" />
+            <Column class="flex-1 min-w-0">
+              <Text class="truncate">Spark item title</Text>
+            </Column>
+            <Container class="shrink flex-none" />
+          </Row>
+          <ScrollArea class="flex-1 min-h-0">
+            <Text class="truncate">Scrollable item</Text>
+          </ScrollArea>
+        </Column>,
+      ),
+    );
+
+    assert.deepEqual(classTree.props.height, { kind: "length", mode: "fill" });
+    assert.deepEqual(classTree.props.min_height, { kind: "number", value: 0 });
+
+    const headerRow = classTree.children[0];
+    assert.equal(headerRow?.kind, "node");
+    if (headerRow?.kind === "node") {
+      assert.deepEqual(headerRow.node.props.height, { kind: "length", mode: "fixed", value: 56 });
+      assert.deepEqual(headerRow.node.props.flex_shrink, { kind: "number", value: 0 });
+      assert.deepEqual(headerRow.node.props.min_width, { kind: "number", value: 0 });
+
+      const iconTile = headerRow.node.children[0];
+      assert.equal(iconTile?.kind, "node");
+      if (iconTile?.kind === "node") {
+        assert.deepEqual(iconTile.node.props.width, { kind: "length", mode: "fixed", value: 36 });
+        assert.deepEqual(iconTile.node.props.height, { kind: "length", mode: "fixed", value: 36 });
+        assert.deepEqual(iconTile.node.props.flex_shrink, { kind: "number", value: 0 });
+      }
+
+      const textCol = headerRow.node.children[1];
+      assert.equal(textCol?.kind, "node");
+      if (textCol?.kind === "node") {
+        assert.deepEqual(textCol.node.props.flex, { kind: "number", value: 1 });
+        assert.deepEqual(textCol.node.props.min_width, { kind: "number", value: 0 });
+        const title = textCol.node.children[0];
+        assert.equal(title?.kind, "node");
+        if (title?.kind === "node") {
+          assert.deepEqual(title.node.props.truncate, { kind: "boolean", value: true });
+          assert.deepEqual(title.node.props.wrapping, { kind: "string", value: "none" });
+          assert.deepEqual(title.node.props.clip, { kind: "boolean", value: true });
+        }
+      }
+
+      const flexNoneBox = headerRow.node.children[2];
+      assert.equal(flexNoneBox?.kind, "node");
+      if (flexNoneBox?.kind === "node") {
+        assert.deepEqual(flexNoneBox.node.props.flex, { kind: "number", value: 0 });
+        assert.deepEqual(flexNoneBox.node.props.flex_shrink, { kind: "number", value: 0 });
+      }
+    }
+
+    const scrollArea = classTree.children[1];
+    assert.equal(scrollArea?.kind, "node");
+    if (scrollArea?.kind === "node") {
+      assert.deepEqual(scrollArea.node.props.flex, { kind: "number", value: 1 });
+      assert.deepEqual(scrollArea.node.props.min_height, { kind: "number", value: 0 });
+    }
+
+    const inlineTree = validateAndLowerNode(
+      <Column style={{ minHeight: 0, flex: "1 1 0%" }}>
+        <Row style={{ height: 56, flexShrink: 0, minWidth: 0 }}>
+          <Container style={{ width: 36, height: 36, flexShrink: 0 }} />
+          <Text
+            style={{
+              flex: 1,
+              minWidth: 0,
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            Inline Spark title
+          </Text>
+          <Text style={{ flexShrink: 1, textOverflow: "clip" }}>Clipped text</Text>
+        </Row>
+        <ScrollArea style={{ flexGrow: 1, minHeight: "0px" }} />
+      </Column>,
+    );
+
+    assert.deepEqual(inlineTree.props.min_height, { kind: "number", value: 0 });
+    assert.deepEqual(inlineTree.props.flex, { kind: "number", value: 1 });
+    const inlineRow = inlineTree.children[0];
+    assert.equal(inlineRow?.kind, "node");
+    if (inlineRow?.kind === "node") {
+      assert.deepEqual(inlineRow.node.props.flex_shrink, { kind: "number", value: 0 });
+      assert.deepEqual(inlineRow.node.props.min_width, { kind: "number", value: 0 });
+      const inlineTitle = inlineRow.node.children[1];
+      assert.equal(inlineTitle?.kind, "node");
+      if (inlineTitle?.kind === "node") {
+        assert.deepEqual(inlineTitle.node.props.flex, { kind: "number", value: 1 });
+        assert.deepEqual(inlineTitle.node.props.min_width, { kind: "number", value: 0 });
+        assert.deepEqual(inlineTitle.node.props.truncate, { kind: "boolean", value: true });
+        assert.deepEqual(inlineTitle.node.props.wrapping, { kind: "string", value: "none" });
+      }
+      const clippedText = inlineRow.node.children[2];
+      assert.equal(clippedText?.kind, "node");
+      if (clippedText?.kind === "node") {
+        assert.deepEqual(clippedText.node.props.flex_shrink, { kind: "number", value: 1 });
+        assert.deepEqual(clippedText.node.props.truncate, { kind: "boolean", value: false });
+      }
+    }
+    const inlineScroll = inlineTree.children[1];
+    assert.equal(inlineScroll?.kind, "node");
+    if (inlineScroll?.kind === "node") {
+      assert.deepEqual(inlineScroll.node.props.flex, { kind: "number", value: 1 });
+      assert.deepEqual(inlineScroll.node.props.min_height, { kind: "number", value: 0 });
+    }
   });
 });
 

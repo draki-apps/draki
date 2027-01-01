@@ -641,7 +641,15 @@ export function readLength(
   tag: PrimitiveTag,
 ): Extract<IrValue, { kind: "length" }> | undefined {
   const val = props[key];
-  if (!val) return undefined;
+  if (!val) {
+    if (key === "width" && props.flex?.kind === "number" && props.flex.value > 0) {
+      const portion = Math.max(1, Math.min(65535, Math.round(props.flex.value)));
+      return portion === 1
+        ? { kind: "length", mode: "fill" }
+        : { kind: "length", mode: "portion", value: portion };
+    }
+    return undefined;
+  }
   if (val.kind !== "length") {
     throw new StaticEvalError(`<${tag}> prop "${key}" expected length.`);
   }

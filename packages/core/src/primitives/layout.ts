@@ -33,8 +33,12 @@ const CONTAINER_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
   "max_height",
+  "flex",
+  "flex_shrink",
   "align_x",
   "align_y",
   "bg",
@@ -49,6 +53,7 @@ const CONTAINER_ALLOWED_PROPS = [
   "radius",
   "shadow",
   "clip",
+  "truncate",
   "animate",
   "transition",
   "duration",
@@ -60,7 +65,11 @@ const COLUMN_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
   "max_width",
+  "flex",
+  "flex_shrink",
   "align_x",
   "clip",
   "animate",
@@ -71,6 +80,10 @@ const ROW_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "align_y",
   "clip",
   "wrap",
@@ -81,6 +94,8 @@ const TEXT_ALLOWED_PROPS = [
   "size",
   "line_height",
   "wrapping",
+  "truncate",
+  "clip",
   "weight",
   "font_family",
   "font_style",
@@ -89,6 +104,10 @@ const TEXT_ALLOWED_PROPS = [
   "color",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "align_x",
   "align_y",
   "animate",
@@ -103,6 +122,10 @@ const BUTTON_ALLOWED_PROPS = [
   "padding",
   "width",
   "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
   "bg",
   "gradient",
   "color",
@@ -118,6 +141,8 @@ const BUTTON_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "wrapping",
+  "truncate",
   "clip",
   "animate",
   "transition",
@@ -132,6 +157,11 @@ const SCROLL_AREA_ALLOWED_PROPS = [
   "height",
   "padding",
   "spacing",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+  "clip",
   "bg",
   "border_color",
   "border_width",
@@ -142,13 +172,38 @@ const SCROLL_AREA_ALLOWED_PROPS = [
   "radius",
 ] as const;
 
-const SPACER_ALLOWED_PROPS = ["width", "height"] as const;
+const SPACER_ALLOWED_PROPS = [
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+] as const;
 
 const DIVIDER_ALLOWED_PROPS = ["orientation", "thickness"] as const;
 
-const STACK_ALLOWED_PROPS = ["width", "height", "clip"] as const;
+const STACK_ALLOWED_PROPS = [
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+  "clip",
+] as const;
 
-const GRID_ALLOWED_PROPS = ["columns", "fluid", "spacing", "width", "height"] as const;
+const GRID_ALLOWED_PROPS = [
+  "columns",
+  "fluid",
+  "spacing",
+  "width",
+  "height",
+  "min_width",
+  "min_height",
+  "flex",
+  "flex_shrink",
+] as const;
 
 const OPAQUE_ALLOWED_PROPS = [] as const;
 

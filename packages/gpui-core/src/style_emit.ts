@@ -108,10 +108,48 @@ export function emitLayoutAndTextMethods(
   const height = readLength(props, "height", tag);
   if (height) methods.push(emitLengthChain(height, "h"));
 
+  const minW = readNumber(props, "min_width", tag);
+  if (minW !== undefined) {
+    methods.push(minW === 0 ? ".min_w_0()" : `.min_w(gpui::px(${formatFloat(minW)}))`);
+  }
+  const minH = readNumber(props, "min_height", tag);
+  if (minH !== undefined) {
+    methods.push(minH === 0 ? ".min_h_0()" : `.min_h(gpui::px(${formatFloat(minH)}))`);
+  }
+
   const maxW = readNumber(props, "max_width", tag);
   if (maxW !== undefined) methods.push(`.max_w(gpui::px(${formatFloat(maxW)}))`);
   const maxH = readNumber(props, "max_height", tag);
   if (maxH !== undefined) methods.push(`.max_h(gpui::px(${formatFloat(maxH)}))`);
+
+  const flexVal = readNumber(props, "flex", tag);
+  const flexShrink = readNumber(props, "flex_shrink", tag);
+  let handledShrink = false;
+  if (flexVal !== undefined) {
+    if (flexVal === 1) {
+      methods.push(".flex_1()");
+    } else if (flexVal === 0 && flexShrink === 0) {
+      methods.push(".flex_none()");
+      handledShrink = true;
+    } else if (flexVal === 0) {
+      methods.push(".map(|mut __s| { __s.style().flex_grow = Some(0.0_f32); __s })");
+    } else {
+      methods.push(
+        `.map(|mut __s| { __s.style().flex_grow = Some(${formatFloat(flexVal)}); __s }).flex_basis(gpui::px(0.0_f32))`,
+      );
+    }
+  }
+  if (!handledShrink && flexShrink !== undefined) {
+    if (flexShrink === 0) {
+      methods.push(".flex_shrink_0()");
+    } else if (flexShrink === 1) {
+      methods.push(".flex_shrink()");
+    } else {
+      methods.push(
+        `.map(|mut __s| { __s.style().flex_shrink = Some(${formatFloat(flexShrink)}); __s })`,
+      );
+    }
+  }
 
   const pad = readPadding(props, "padding", tag);
   if (pad) methods.push(emitPaddingChain(pad));
@@ -119,7 +157,8 @@ export function emitLayoutAndTextMethods(
   const spacing = readNumber(props, "spacing", tag);
   if (spacing !== undefined) methods.push(`.gap(gpui::px(${formatFloat(spacing)}))`);
 
-  if (readBool(props, "clip", tag)) methods.push(".overflow_hidden()");
+  const isTruncate = readBool(props, "truncate", tag) === true;
+  if (!isTruncate && readBool(props, "clip", tag)) methods.push(".overflow_hidden()");
   if (readBool(props, "wrap", tag)) methods.push(".flex_wrap()");
 
   const alignX = readString(props, "align_x", tag);
@@ -189,7 +228,11 @@ export function emitLayoutAndTextMethods(
   if (readBool(props, "strikethrough", tag) === true) methods.push(".line_through()");
 
   const wrapping = readString(props, "wrapping", tag);
-  if (wrapping === "none") methods.push(".whitespace_nowrap()");
+  if (isTruncate) {
+    methods.push(".truncate()");
+  } else if (wrapping === "none") {
+    methods.push(".whitespace_nowrap()");
+  }
 
   return methods;
 }
