@@ -18,8 +18,8 @@ Feature: DevTools Live Inspection, Recording, and Engine-Specific Capabilities
     Then the DevTools snapshot should report layout_explain as false
     And the DevTools recorder should have captured frames
 
-  @iced @skip-gpui
-  Scenario: Iced native GPU charts render and switch datasets with live DevTools telemetry
+  @iced @gpui
+  Scenario: Native GPU charts render and switch datasets with live DevTools telemetry
     Given the showcase application is running
     When I click "nav-charts"
     Then the current route should be "/charts"
@@ -35,8 +35,8 @@ Feature: DevTools Live Inspection, Recording, and Engine-Specific Capabilities
   @gpui @skip-iced
   Scenario: GPUI Liquid Glass resizable split-pane studio loads and updates Markdown
     Given the showcase application is running
-    When I click "nav-charts"
-    Then the current route should be "/charts"
+    When I click "nav-studio"
+    Then the current route should be "/studio"
     And "gpui-studio-heading" should have text "GPUI Liquid Glass & Resizable Studio"
     And "gpui-studio-split" should be visible
     And "gpui-md-editor" should be visible

@@ -1,14 +1,14 @@
 # Draki BDD Tracker
 
-Last updated: 2027-01-01
+Last updated: 2027-01-02
 
-Latest run: gpui & iced suite (20/20 active passed)
+Latest run: gpui & iced suite (23/23 active passed)
 
 Stable key: **feature path + scenario name** (line numbers omitted).
 
 Legend: `[x]` passed · `[ ]` failing · `[?]` tagged, not run yet · `-` not tagged for engine
 
-Scenarios: 21 total · iced 20 active · gpui 20 active
+Scenarios: 23 total · iced 22 active · gpui 23 active
 
 | #   | Feature | Scenario | iced | gpui |
 | --- | ------- | -------- | ---- | ---- |
@@ -24,7 +24,7 @@ Scenarios: 21 total · iced 20 active · gpui 20 active
 | 10  | `features/06_mdx_and_shiki.feature` | Compile-time MDX renders Shiki code, embedded reactive counter, and internal links | [x] | [x] |
 | 11  | `features/07_os_plugins.feature` | Native clipboard write/read and desktop notification plugin work end-to-end | [x] | [x] |
 | 12  | `features/08_devtools_and_engines.feature` | DevTools layout explain, style overrides, animation time scale, and video recording work | [x] | [x] |
-| 13  | `features/08_devtools_and_engines.feature` | Iced native GPU charts render and switch datasets with live DevTools telemetry | [x] | - |
+| 13  | `features/08_devtools_and_engines.feature` | Native GPU charts render and switch datasets with live DevTools telemetry | [x] | [x] |
 | 14  | `features/08_devtools_and_engines.feature` | GPUI Liquid Glass resizable split-pane studio loads and updates Markdown | - | [x] |
 | 15  | `features/17_devtools_cross_backend.feature` | DevTools health, windows, live nodes, and on-demand PNG screenshot are consistent across backends | [x] | [x] |
 | 16  | `features/17_devtools_cross_backend.feature` | DevTools theme, layout explain, style overrides, element selection, and animation debug stay consistent across backends | [x] | [x] |
@@ -33,3 +33,5 @@ Scenarios: 21 total · iced 20 active · gpui 20 active
 | 19  | `features/18_multi_window_devtools.feature` | Multi-window DevTools focus_window, secondary click_node, navigation, rename, and close_window work identically | [x] | [x] |
 | 20  | `features/18_multi_window_devtools.feature` | ExitOnPrimaryClose terminates cleanly when main window is closed via DevTools close_window | [x] | [x] |
 | 21  | `features/18_multi_window_devtools.feature` | ExitWhenAllClosed keeps secondary window alive until closed via DevTools close_window | [x] | [x] |
+| 22  | `features/19_plugins_mock_io.feature` | Deterministic Mock IO clipboard, notification, dialog, opener, and screenshot behave identically | [x] | [x] |
+| 23  | `features/19_plugins_mock_io.feature` | Deterministic Mock IO secret-store, autostart, a11y, tray, hotkey, and deep-link behave identically | [x] | [x] |

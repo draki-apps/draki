@@ -2,9 +2,78 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from behave import given, then, when
+
+from draki_bdd import config
+
+_PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
+_CHROME_PREFIXES = ("nav-", "toggle-", "theme-")
+
+
+def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) -> None:
+    """Scroll the main showcase content pane if `test_id` is clipped or culled below the fold."""
+    if test_id.startswith(_CHROME_PREFIXES):
+        return
+    platform = getattr(app, "platform", None)
+    refresh_window = getattr(app, "refresh_window", None)
+    if platform is None or refresh_window is None:
+        return
+
+    probe_deadline = time.monotonic() + 0.35
+    res = app.devtools.nodes()
+    matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
+    while len(matching) <= nth and time.monotonic() < probe_deadline:
+        time.sleep(config.POLL_INTERVAL)
+        res = app.devtools.nodes()
+        matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
+
+    vw = res.viewport_width or 1280.0
+    vh = res.viewport_height or 800.0
+    sidebar = next((n for n in res.nodes if n.test_id == "sidebar-panel" and n.is_visible), None)
+    inspector = next(
+        (n for n in res.nodes if n.test_id == "parallel-inspector" and n.is_visible),
+        None,
+    )
+    pane_left = (sidebar.x + sidebar.width) if sidebar is not None else 236.0
+    pane_right = inspector.x if inspector is not None else vw
+
+    if len(matching) > nth:
+        node = matching[nth]
+        cx, cy = node.center
+        if cx < pane_left or (56.0 <= cy <= vh - 84.0):
+            return
+
+    sx = (pane_left + pane_right) / 2.0
+    sy = vh * 0.55
+    prev_cy: float | None = matching[nth].center[1] if len(matching) > nth else None
+
+    for _ in range(6):
+        if len(matching) > nth:
+            cy = matching[nth].center[1]
+            if 56.0 <= cy <= vh - 84.0:
+                return
+            clicks = 4 if cy > vh - 84.0 else -4
+        else:
+            clicks = 4
+
+        win = refresh_window()
+        platform.focus_window(win.wid)
+        platform.scroll(sx, sy, clicks=clicks, win=win, client=getattr(app, "client", None))
+        time.sleep(0.16)
+
+        res = app.devtools.nodes()
+        vh = res.viewport_height or vh
+        matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
+        if len(matching) > nth:
+            new_cy = matching[nth].center[1]
+            if 56.0 <= new_cy <= vh - 84.0:
+                return
+            if prev_cy is not None and abs(new_cy - prev_cy) < 1.0 and 12.0 <= new_cy <= vh - 12.0:
+                return
+            prev_cy = new_cy
 
 
 @given("the showcase application is running")
@@ -14,11 +83,13 @@ def step_launch_showcase(context) -> None:
 
 @when('I click "{test_id}"')
 def step_click(context, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.click(test_id)
 
 
 @when('I click item {index:d} of "{test_id}"')
 def step_click_nth(context, index: int, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=index)
     context.app.click(test_id, nth=index)
 
 
@@ -172,10 +243,45 @@ def step_assert_text_contains(context, test_id: str, expected: str) -> None:
     context.app.wait_for_text(test_id, expected, contains=True)
 
 
+@then('"{test_id}" percentage should be between {low:d}% and {high:d}%')
+def step_assert_percentage_between(context, test_id: str, low: int, high: int) -> None:
+    if low > high:
+        raise ValueError(f"Expected low <= high for percentage range, got {low}%..{high}%")
+    timeout = config.UI_TIMEOUT
+    deadline = time.monotonic() + timeout
+    last_text: str | None = None
+    while time.monotonic() < deadline:
+        matching = [n for n in context.app.nodes(test_id) if n.is_visible]
+        if matching:
+            last_text = matching[0].text or ""
+            m = _PERCENT_RE.search(last_text)
+            if m is not None:
+                pct = float(m.group(1))
+                if low <= pct <= high:
+                    return
+        time.sleep(config.POLL_INTERVAL)
+    raise AssertionError(
+        f"Expected data-testid={test_id!r} percentage between {low}% and {high}% "
+        f"within {timeout:.1f}s, got {last_text!r}"
+    )
+
+
 @then('item {index:d} of "{test_id}" should have scrolled upward')
 def step_assert_scrolled_upward(context, index: int, test_id: str) -> None:
     assert context.measured_y is not None, "no y position recorded beforehand"
     context.app.wait_for_scrolled_upward(test_id, context.measured_y, index=index)
+
+
+@then('item {index:d} of "{test_id}" should not have scrolled')
+def step_assert_not_scrolled(context, index: int, test_id: str) -> None:
+    assert context.measured_y is not None, "no y position recorded beforehand"
+    time.sleep(0.2)
+    node = context.app.wait_for_node(test_id, nth=index)
+    if abs(node.y - context.measured_y) > 2.0:
+        raise AssertionError(
+            f"Expected item {index} of {test_id!r} not to scroll from y={context.measured_y:.1f}px, "
+            f"moved to y={node.y:.1f}px"
+        )
 
 
 @then('there should be {count:d} visible "{test_id}" elements')

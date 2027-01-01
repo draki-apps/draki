@@ -18,10 +18,11 @@ import {
   FiBarChart2,
   FiBookOpen,
   FiCheckSquare,
+  FiColumns,
   FiCompass,
   FiHome,
   FiLayers,
-  FiColumns,
+  FiLayout,
   FiMoon,
   FiSidebar,
   FiSliders,
@@ -80,7 +81,9 @@ export default function RootLayout({
               when={sidebarOpen}
               fallback={
                 <Column class="w-full gap-1.5 items-center pt-1">
-                  <KitBadge variant="glass">Rail</KitBadge>
+                  <KitBadge variant="glass" data-testid="sidebar-collapsed-badge">
+                    Rail
+                  </KitBadge>
                 </Column>
               }
             >
@@ -146,6 +149,14 @@ export default function RootLayout({
                   data-testid="nav-charts"
                   active={route.is("/charts")}
                   icon={<FiBarChart2 className="size-3.5 text-sky-600 dark:text-sky-400" />}
+                >
+                  Charts &amp; Data
+                </KitSidebarItem>
+                <KitSidebarItem
+                  href="/studio"
+                  data-testid="nav-studio"
+                  active={route.is("/studio")}
+                  icon={<FiLayout className="size-3.5 text-teal-600 dark:text-teal-400" />}
                 >
                   GPUI Glass Studio
                 </KitSidebarItem>

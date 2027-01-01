@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@draki/chart": "workspace:*",
     "@draki/core": "workspace:*",
     "@draki/gpui-core": "workspace:*",
     "@draki/gpui-kit": "workspace:*",

@@ -1,87 +1,111 @@
-import { Column, Container, Row, Text, batch, useUiState } from "@draki/core";
-import {
-  GlassCapsule,
-  KitButton,
-  KitMarkdownEditor,
-  KitMarkdownView,
-  KitResizableSplit,
-} from "@draki/gpui-kit";
+import { BarChart, DonutChart, LineChart } from "@draki/chart";
+import { Column, Row, ScrollArea, Show, Text, useUiState } from "@draki/core";
+import { KitButton, KitChartCard } from "@draki/gpui-kit";
 import { mono, sans } from "../fonts";
 
-const INITIAL_MD = `# GPUI Liquid Glass Studio
-
-This split pane exercises **@draki/gpui-kit**:
-
-- \`KitResizableSplit\` (native draggable divider)
-- \`KitMarkdownEditor\` (persistent GPUI textarea)
-- \`KitMarkdownView\` (native Markdown canvas)
-`;
-
-const ALT_MD = `# Updated GPUI Preview
-
-The document content switched live via reactive \`useUiState\`.
-
-> Ready for automated BDD video review.
-`;
-
-export default function GpuiStudioPage() {
-  const [markdown, setMarkdown] = useUiState(INITIAL_MD, "markdown");
-  const [preset, setPreset] = useUiState("initial", "preset");
+export default function ChartsPage() {
+  const [altDataset, setAltDataset] = useUiState(false, "altDataset");
 
   return (
-    <Column class="w-full h-full p-5 gap-4">
-      <Row class="w-full items-center gap-3">
-        <Text
-          data-testid="gpui-studio-heading"
-          style={{ fontFamily: sans }}
-          class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
-        >
-          GPUI Liquid Glass &amp; Resizable Studio
-        </Text>
-        <GlassCapsule>
-          <KitButton
-            variant="primary"
-            size="sm"
-            data-testid="gpui-studio-preset-btn"
-            onClick={batch(setMarkdown(ALT_MD), setPreset("alt"))}
+    <ScrollArea class="w-full h-full">
+      <Column class="w-full p-6 gap-5">
+        <Row class="w-full items-center gap-3">
+          <Text
+            data-testid="charts-heading"
+            style={{ fontFamily: sans }}
+            class="text-2xl font-bold text-zinc-950 dark:text-zinc-50"
           >
-            Load Alt Doc
-          </KitButton>
+            Native GPU Charts
+          </Text>
           <KitButton
-            variant="ghost"
+            variant="glass"
             size="sm"
-            data-testid="gpui-studio-reset-btn"
-            onClick={batch(setMarkdown(INITIAL_MD), setPreset("initial"))}
+            data-testid="chart-toggle-btn"
+            onClick={setAltDataset.toggle}
           >
-            Reset Doc
+            Toggle Dataset
           </KitButton>
-        </GlassCapsule>
-        <Text
-          data-testid="gpui-studio-mode"
-          style={{ fontFamily: mono }}
-          class="text-xs text-zinc-500 dark:text-zinc-400"
-        >
-          {preset}
-        </Text>
-      </Row>
+          <Text
+            data-testid="chart-dataset-label"
+            style={{ fontFamily: mono }}
+            class="text-xs text-zinc-600 dark:text-zinc-300"
+          >
+            {altDataset.select("Dataset B", "Dataset A")}
+          </Text>
+        </Row>
 
-      <Container
-        data-testid="gpui-studio-split"
-        class="w-full h-full rounded-2xl border border-zinc-200 dark:border-zinc-800"
-      >
-        <KitResizableSplit id="showcase-gpui-split" axis="horizontal">
-          <KitMarkdownEditor
-            data-testid="gpui-md-editor"
-            content={markdown}
-            onAction={setMarkdown}
+        <Row class="w-full gap-4">
+          <KitChartCard
+            title="Frame Throughput (FPS)"
+            description="Smooth multi-series canvas LineChart"
+            className="w-full"
+          >
+            <Show
+              when={altDataset}
+              fallback={
+                <LineChart
+                  data-testid="chart-line"
+                  height={220}
+                  labels={["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]}
+                  series={[
+                    { label: "Iced", values: [58, 60, 59, 60, 60, 60], color: "#3b82f6" },
+                    { label: "GPUI", values: [55, 58, 60, 59, 60, 60], color: "#10b981" },
+                  ]}
+                  smooth
+                  grid
+                  legend
+                />
+              }
+            >
+              <LineChart
+                data-testid="chart-line"
+                height={220}
+                labels={["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]}
+                series={[
+                  { label: "Iced", values: [42, 48, 52, 56, 59, 60], color: "#8b5cf6" },
+                  { label: "GPUI", values: [45, 50, 54, 58, 60, 60], color: "#f59e0b" },
+                ]}
+                smooth
+                grid
+                legend
+              />
+            </Show>
+          </KitChartCard>
+
+          <KitChartCard
+            title="Build Latency (ms)"
+            description="Grouped BarChart with rounded bars"
+            className="w-full"
+          >
+            <BarChart
+              data-testid="chart-bar"
+              height={220}
+              labels={["Core", "Iced", "GPUI", "MDX"]}
+              series={[
+                { label: "Codegen", values: [18, 34, 41, 29], color: "#0ea5e9" },
+              ]}
+              grid
+              legend
+            />
+          </KitChartCard>
+        </Row>
+
+        <KitChartCard
+          title="Subsystem Share"
+          description="DonutChart distribution"
+          className="w-full"
+        >
+          <DonutChart
+            data-testid="chart-donut"
+            height={220}
+            labels={["Layout", "Style", "Motion", "MDX"]}
+            series={[
+              { label: "Share", values: [35, 30, 20, 15], color: "#3b82f6" },
+            ]}
+            legend
           />
-          <KitMarkdownView
-            id="showcase-md-view"
-            data-testid="gpui-md-preview"
-            source={markdown}
-          />
-        </KitResizableSplit>
-      </Container>
-    </Column>
+        </KitChartCard>
+      </Column>
+    </ScrollArea>
   );
 }

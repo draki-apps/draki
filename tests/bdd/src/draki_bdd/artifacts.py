@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import html
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ENGINES = ("iced", "gpui")
 VIDEOS_DIR = "videos"
 TRACES_DIR = "traces"
+MOCK_IO_DIR = "mock-io"
+MOCK_IO_SEED_FILE = "seed.json"
+MOCK_IO_JOURNAL_FILE = "journal.jsonl"
 SUCCESS_SUBDIR = "success"
 FAILED_SUBDIR = "failed"
 MANIFEST_FILE = "results.json"
@@ -70,6 +74,18 @@ class ScenarioArtifacts:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
+    def mock_io_dir(self) -> Path:
+        """Per-scenario deterministic Mock IO directory (`DRAKI_MOCK_IO_DIR`)."""
+        path = self.root / MOCK_IO_DIR / self.slug
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def mock_io_seed_path(self) -> Path:
+        return self.mock_io_dir() / MOCK_IO_SEED_FILE
+
+    def mock_io_journal_path(self) -> Path:
+        return self.mock_io_dir() / MOCK_IO_JOURNAL_FILE
+
     def drop_previous(self) -> None:
         for base, ext in (
             (VIDEOS_DIR, ".mp4"),
@@ -94,7 +110,12 @@ class ScenarioArtifacts:
         key = f"{record.feature}::{record.scenario}::{record.engine}"
         entries[key] = asdict(record)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(entries, indent=2, sort_keys=True), encoding="utf-8")
+        tmp_path = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(entries, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, manifest_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def generate_review_html(artifacts_root: Path) -> Path:

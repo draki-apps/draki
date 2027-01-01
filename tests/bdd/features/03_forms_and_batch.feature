@@ -19,6 +19,7 @@ Feature: Interactive Form Controls, useUiState, data-active, and batch()
     And "form-volume-value" should have text "40%"
     When I drag slider "form-volume-slider" to 75%
     Then "form-volume-value" should not have text "40%"
+    And "form-volume-value" percentage should be between 55% and 95%
     When I click "form-preset-btn"
     Then "form-greeting" should have text "Hello, Draki User"
     And "form-volume-value" should have text "85%"

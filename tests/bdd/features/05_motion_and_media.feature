@@ -7,6 +7,7 @@ Feature: Motion Springs, Collapsible Accordion, Gestures, and Stagger Choreograp
     Then the current route should be "/motion"
     And "motion-spring-state" should have text "shifted:off"
     And "motion-spring-box" should be visible
+    And "motion-lottie" should be visible
     And "motion-accordion-body" should not be visible
     And "motion-gesture-count" should have text "Taps: 0"
     And there should be 3 visible "motion-stagger-card" elements

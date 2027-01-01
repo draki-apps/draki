@@ -11,5 +11,14 @@ gpui-component = "1.1"
 draki-contract = { path = "../../crates/draki-contract" }
 draki-ops = { path = "../../crates/draki-ops" }
 draki-runtime = { path = "../../crates/draki-runtime" }
-draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["motion", "devtools-capture"] }
+draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["motion", "chart", "devtools-capture"] }
+draki-plugin-a11y = { path = "../../plugins/draki-plugin-a11y" }
+draki-plugin-autostart = { path = "../../plugins/draki-plugin-autostart" }
+draki-plugin-deep-link = { path = "../../plugins/draki-plugin-deep-link" }
+draki-plugin-dialog = { path = "../../plugins/draki-plugin-dialog" }
+draki-plugin-global-hotkey = { path = "../../plugins/draki-plugin-global-hotkey" }
 draki-plugin-notification = { path = "../../plugins/draki-plugin-notification" }
+draki-plugin-opener = { path = "../../plugins/draki-plugin-opener" }
+draki-plugin-screenshot = { path = "../../plugins/draki-plugin-screenshot" }
+draki-plugin-secret-store = { path = "../../plugins/draki-plugin-secret-store" }
+draki-plugin-tray = { path = "../../plugins/draki-plugin-tray" }

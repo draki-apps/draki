@@ -114,8 +114,6 @@ def run_native(
         cmd = ["cargo", "build"]
         for pkg in packages:
             cmd += ["-p", pkg]
-        if engine == "iced":
-            cmd += ["--features", "draki-iced-core/devtools"]
         print(f"[draki-bdd] Building {', '.join(packages)} natively ({platform.system()})...", flush=True)
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
@@ -147,14 +145,12 @@ def run_in_docker(
     behave_args: list[str],
 ) -> int:
     packages = _target_examples(suite, engine)
-    cargo_features = ["--features", "draki-iced-core/devtools"] if engine == "iced" else []
 
     inner_cmds: list[str] = ["set -euo pipefail"]
     if build:
         build_cmd = ["cargo", "build"]
         for pkg in packages:
             build_cmd += ["-p", pkg]
-        build_cmd += cargo_features
         inner_cmds.append(f"echo '[draki-bdd] Building {', '.join(packages)} inside Linux container...'")
         inner_cmds.append(shlex.join(build_cmd))
 

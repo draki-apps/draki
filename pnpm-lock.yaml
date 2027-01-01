@@ -466,6 +466,9 @@ importers:
 
   examples/showcase-gpui:
     dependencies:
+      '@draki/chart':
+        specifier: workspace:*
+        version: link:../../packages/chart
       '@draki/core':
         specifier: workspace:*
         version: link:../../packages/core

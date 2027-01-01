@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,9 @@ class NativeAppDriver(BaseAppDriver):
         fps: int = config.RECORD_FPS,
         platform_backend: PlatformBackend | None = None,
         record: bool = True,
+        mock_io: bool = False,
+        mock_io_seed: dict[str, Any] | None = None,
+        mock_io_dir: Path | None = None,
     ) -> None:
         self.engine = engine
         self.binary_path = binary_path or config.default_binary_path(engine)
@@ -71,6 +76,32 @@ class NativeAppDriver(BaseAppDriver):
         self._title_hint: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_file: Any = None
+        # Auto-export target (`DRAKI_DEVTOOLS_RECORD_OUT`) written by DevToolsSession::drop.
+        self.record_out_path: Path | None = None
+        self.recording_enabled: bool = record
+        # Pre-exit backup recording staged before a `close_window` that may end the process.
+        self._pre_exit_video: Path | None = None
+        self._pre_exit_trace: Path | None = None
+        self._pre_exit_metrics: RecordingMetrics | None = None
+        # Deterministic Mock IO harness wiring (`DRAKI_MOCK_IO*`).
+        self.mock_io = mock_io
+        self.mock_io_seed = mock_io_seed
+        self._mock_io_dir = mock_io_dir
+
+    @property
+    def mock_io_dir(self) -> Path:
+        if self._mock_io_dir is None:
+            token = f"{self.engine}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            self._mock_io_dir = config.ARTIFACTS_DIR / "mock-io" / token
+        return self._mock_io_dir
+
+    @property
+    def mock_io_seed_path(self) -> Path:
+        return self.mock_io_dir / "seed.json"
+
+    @property
+    def mock_io_journal_path(self) -> Path:
+        return self.mock_io_dir / "journal.jsonl"
 
     @property
     def is_running(self) -> bool:
@@ -89,6 +120,9 @@ class NativeAppDriver(BaseAppDriver):
         timeout: float = config.UI_TIMEOUT,
         extra_env: dict[str, str] | None = None,
         record: bool | None = None,
+        record_out_path: Path | None = None,
+        mock_io: bool | None = None,
+        mock_io_seed: dict[str, Any] | None = None,
     ) -> None:
         if not self.binary_path.is_file():
             raise FileNotFoundError(
@@ -97,6 +131,7 @@ class NativeAppDriver(BaseAppDriver):
             )
 
         enable_record = self.record if record is None else record
+        self.recording_enabled = enable_record
         self.platform.clear_notifications()
         self._title_hint = title_hint
         self.endpoint = _allocate_ipc_endpoint(self.engine)
@@ -117,6 +152,17 @@ class NativeAppDriver(BaseAppDriver):
         else:
             env.pop("DRAKI_DEVTOOLS_RECORD", None)
             env.pop("DRAKI_DEVTOOLS_OVERLAY", None)
+        env.pop("DRAKI_DEVTOOLS_RECORD_OUT", None)
+        self.record_out_path = None
+        if enable_record and record_out_path is not None:
+            record_out_path.parent.mkdir(parents=True, exist_ok=True)
+            record_out_path.unlink(missing_ok=True)
+            self.record_out_path = record_out_path
+            env["DRAKI_DEVTOOLS_RECORD_OUT"] = str(record_out_path)
+        self._pre_exit_video = None
+        self._pre_exit_trace = None
+        self._pre_exit_metrics = None
+        self._apply_mock_io_env(env, mock_io=mock_io, mock_io_seed=mock_io_seed)
         if self.platform.uses_notification_log_env:
             env["DRAKI_NOTIFICATION_LOG"] = str(config.NOTIFICATIONS_LOG)
         if self.engine == "iced" and "ICED_BACKEND" not in env:
@@ -160,6 +206,83 @@ class NativeAppDriver(BaseAppDriver):
         self.wait_until_layout_stable(
             timeout=max(4.0, min(timeout, 8.0)),
             require_frame_advance=(self.engine == "iced"),
+        )
+
+    def _apply_mock_io_env(
+        self,
+        env: dict[str, str],
+        *,
+        mock_io: bool | None,
+        mock_io_seed: dict[str, Any] | None,
+    ) -> None:
+        """Wire `DRAKI_MOCK_IO*` env vars (and clear inherited ones when disabled)."""
+        for key in (
+            "DRAKI_MOCK_IO",
+            "DRAKI_MOCK_IO_JOURNAL",
+            "DRAKI_MOCK_IO_DIR",
+            "DRAKI_MOCK_IO_SEED",
+        ):
+            env.pop(key, None)
+        if mock_io_seed is not None:
+            self.mock_io_seed = mock_io_seed
+        enabled = self.mock_io if mock_io is None else mock_io
+        if not enabled:
+            return
+        self.mock_io = True
+        mock_dir = self.mock_io_dir
+        mock_dir.mkdir(parents=True, exist_ok=True)
+        self.mock_io_journal_path.unlink(missing_ok=True)
+        env["DRAKI_MOCK_IO"] = "1"
+        env["DRAKI_MOCK_IO_JOURNAL"] = str(self.mock_io_journal_path)
+        env["DRAKI_MOCK_IO_DIR"] = str(mock_dir)
+        if self.mock_io_seed is not None:
+            self.mock_io_seed_path.write_text(
+                json.dumps(self.mock_io_seed, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            env["DRAKI_MOCK_IO_SEED"] = str(self.mock_io_seed_path)
+
+    def mock_io_journal(self) -> list[dict[str, Any]]:
+        """Parse the Mock IO JSONL journal, ignoring missing files and partial/invalid lines."""
+        try:
+            raw = self.mock_io_journal_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        entries: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                entries.append(item)
+        return entries
+
+    def wait_for_mock_io(
+        self,
+        plugin: str,
+        op: str,
+        *,
+        match: Callable[[dict[str, Any]], bool] | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Wait for a journal entry with `plugin`/`op` (and optional `match` predicate)."""
+        deadline = time.monotonic() + timeout
+        seen: list[dict[str, Any]] = []
+        while True:
+            seen = self.mock_io_journal()
+            for entry in seen:
+                if entry.get("plugin") == plugin and entry.get("op") == op:
+                    if match is None or match(entry):
+                        return entry
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        summary = [(e.get("plugin"), e.get("op")) for e in seen]
+        raise AssertionError(
+            f"Expected Mock IO journal entry {plugin}.{op} within {timeout:.1f}s, journal: {summary!r}"
         )
 
     def _ensure_alive(self) -> None:
@@ -377,13 +500,9 @@ class NativeAppDriver(BaseAppDriver):
         self.platform.focus_window(win.wid)
         clamped = max(0.05, min(0.95, fraction))
         cy = node.y + node.height / 2.0
-        if self.engine == "gpui":
-            target_x = (node.x + node.width - 10.0) if clamped >= 0.5 else (node.x + 10.0)
-            self.platform.click(target_x, cy, win=win, client=self.client)
-        else:
-            start_x = node.x + node.width * 0.15
-            end_x = node.x + node.width * clamped
-            self.platform.drag(start_x, cy, end_x, cy, win=win, client=self.client)
+        start_x = node.x + node.width * 0.15
+        end_x = node.x + node.width * clamped
+        self.platform.drag(start_x, cy, end_x, cy, win=win, client=self.client)
         time.sleep(0.15)
         return node
 
@@ -457,20 +576,24 @@ class NativeAppDriver(BaseAppDriver):
         metrics.event_count = int(rec.get("event_count", 0))
         metrics.duration_ms = int(rec.get("duration_ms", 0))
 
-        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_dir = trace_path.parent
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        resolved_trace = trace_dir.resolve() / trace_path.name
         try:
-            self.client.export_recording(fmt="trace", path=trace_path, draw_cursor=True)
-            if trace_path.exists() and trace_path.stat().st_size > 0:
-                metrics.trace_path = trace_path
+            self.client.export_recording(fmt="trace", path=resolved_trace, draw_cursor=True)
+            if resolved_trace.exists() and resolved_trace.stat().st_size > 0:
+                metrics.trace_path = resolved_trace
         except Exception as err:
             print(f"[draki-bdd] trace export warning ({self.engine}): {err}")
 
         if metrics.frame_count > 0:
-            video_path.parent.mkdir(parents=True, exist_ok=True)
+            video_dir = video_path.parent
+            video_dir.mkdir(parents=True, exist_ok=True)
+            resolved_video = video_dir.resolve() / video_path.name
             try:
-                self.client.export_recording(fmt="mp4", path=video_path, draw_cursor=True)
-                if video_path.exists() and video_path.stat().st_size > 0:
-                    metrics.video_path = video_path
+                self.client.export_recording(fmt="mp4", path=resolved_video, draw_cursor=True)
+                if resolved_video.exists() and resolved_video.stat().st_size > 0:
+                    metrics.video_path = resolved_video
             except Exception as err:
                 print(f"[draki-bdd] mp4 export warning ({self.engine}): {err}")
         return metrics

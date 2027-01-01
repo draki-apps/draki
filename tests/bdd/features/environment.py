@@ -52,8 +52,7 @@ def before_all(context) -> None:
             pass
 
     context.engine = config.ENGINE
-    context.artifacts_root = config.ARTIFACTS_DIR
-    config.ensure_private_artifacts_dir(context.artifacts_root)
+    context.artifacts_root = config.ensure_private_artifacts_dir(config.ARTIFACTS_DIR)
     context.executed: dict[tuple[str, str], bool] = {}
 
 
@@ -68,10 +67,17 @@ def before_scenario(context, scenario) -> None:
         scenario=scenario.name,
         engine=context.engine,
     )
+    mock_io_kwargs: dict = {}
+    if "mock-io" in tags:
+        mock_io_kwargs = {
+            "mock_io": True,
+            "mock_io_dir": context.scenario_artifacts.mock_io_dir(),
+        }
     if "multi-window" in tags:
         mw_driver = MultiWindowAppDriver(
             engine=context.engine,
             log_path=context.scenario_artifacts.log_path(),
+            **mock_io_kwargs,
         )
         context.app = mw_driver
         context.mw_screen = MultiWindowScreen(mw_driver)
@@ -81,6 +87,7 @@ def before_scenario(context, scenario) -> None:
         native_driver = NativeAppDriver(
             engine=context.engine,
             log_path=context.scenario_artifacts.log_path(),
+            **mock_io_kwargs,
         )
         context.app = native_driver
         context.mw_screen = None

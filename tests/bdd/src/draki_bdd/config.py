@@ -32,7 +32,19 @@ def ensure_private_artifacts_dir(path: Path) -> Path:
 
 
 ARTIFACTS_DIR = resolve_artifacts_dir()
-ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "wgpu")
+
+
+def default_iced_backend(platform_name: str | None = None) -> str:
+    """Default `ICED_BACKEND` list: Windows tries `wgpu` first, then falls back to `tiny-skia`.
+
+    Hosted Windows runners may lack a usable `wgpu` adapter; Iced walks the comma-separated
+    list in order so the run still renders. Override via `DRAKI_BDD_ICED_BACKEND`.
+    """
+    plat = (platform_name or sys.platform).lower()
+    return "wgpu,tiny-skia" if plat.startswith("win") else "wgpu"
+
+
+ICED_BACKEND = os.environ.get("DRAKI_BDD_ICED_BACKEND", "").strip() or default_iced_backend()
 _DEFAULT_NOTIFY_LOG = (
     "/tmp/draki-notifications.log"
     if sys.platform.startswith("linux")

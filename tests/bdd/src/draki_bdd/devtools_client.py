@@ -446,6 +446,29 @@ def parse_live_windows_response(data: dict[str, Any]) -> LiveWindowsResponse:
     )
 
 
+def _peek_named_pipe_available(fd: int) -> int:
+    """Return bytes ready to read on a Windows named-pipe fd via `kernel32.PeekNamedPipe`."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+    ]
+    kernel32.PeekNamedPipe.restype = wintypes.BOOL
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    available = wintypes.DWORD(0)
+    if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(available.value)
+
+
 def normalize_windows_pipe_name(raw: str) -> str:
     """Normalize an `ipc://` target into a Windows named pipe path (`\\\\.\\pipe\\...`)."""
     trimmed = raw.strip()
@@ -790,7 +813,26 @@ class DevToolsClient(BaseDevToolsClient):
             return
         raise DevToolsError("DevTools transport is not connected")
 
-    def _read_line(self) -> bytes:
+    def _read_pipe_chunk(self, deadline: float) -> bytes:
+        """Read available bytes from the Windows named pipe without blocking past `deadline`."""
+        assert self._pipe_fd is not None
+        if sys.platform != "win32":
+            return os.read(self._pipe_fd, 65536)
+        while True:
+            try:
+                available = _peek_named_pipe_available(self._pipe_fd)
+            except OSError as err:
+                raise EOFError(f"DevTools named pipe closed: {err}") from err
+            if available > 0:
+                return os.read(self._pipe_fd, min(available, 65536))
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for DevTools named pipe response on {self.endpoint}"
+                )
+            time.sleep(0.005)
+
+    def _read_line(self, timeout: float | None = None) -> bytes:
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
             nl = self._rx_buf.find(b"\n")
             if nl != -1:
@@ -800,7 +842,7 @@ class DevToolsClient(BaseDevToolsClient):
             if self._sock is not None:
                 chunk = self._sock.recv(65536)
             elif self._pipe_fd is not None:
-                chunk = os.read(self._pipe_fd, 65536)
+                chunk = self._read_pipe_chunk(deadline)
             else:
                 raise DevToolsError("DevTools transport is not connected")
             if not chunk:
@@ -835,7 +877,7 @@ class DevToolsClient(BaseDevToolsClient):
                 try:
                     self._ensure_connected(eff_timeout)
                     self._send_all(frame)
-                    raw_line = self._read_line()
+                    raw_line = self._read_line(eff_timeout)
                     break
                 except (OSError, EOFError) as err:
                     self._reset_transport()

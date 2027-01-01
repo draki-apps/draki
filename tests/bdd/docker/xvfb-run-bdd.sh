@@ -23,8 +23,11 @@ SCREEN_GEOM="${DRAKI_BDD_SCREEN:-1360x900x24}"
 Xvfb "$DISPLAY" -screen 0 "$SCREEN_GEOM" -dpi 96 -ac -nolisten tcp >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!
 
+# Strip the leading ':' and any trailing '.<screen>' suffix (e.g. ':99.0' -> '99').
+DISPLAY_NUM="${DISPLAY#:}"
+DISPLAY_NUM="${DISPLAY_NUM%%.*}"
 for _ in $(seq 1 100); do
-    if [[ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]]; then
+    if [[ -S "/tmp/.X11-unix/X${DISPLAY_NUM}" ]]; then
         break
     fi
     if ! kill -0 "$XVFB_PID" 2>/dev/null; then
@@ -63,7 +66,23 @@ if [[ -f "$SCRIPT_DIR/openbox-rc.xml" ]]; then
 fi
 openbox --config-file "$OPENBOX_CONF" >/tmp/openbox.log 2>&1 &
 OPENBOX_PID=$!
-sleep 0.3
+
+# Wait (up to ~3s) for Openbox to publish _NET_SUPPORTING_WM_CHECK instead of a blind sleep.
+OPENBOX_READY=0
+for _ in $(seq 1 30); do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id"; then
+        OPENBOX_READY=1
+        break
+    fi
+    if ! kill -0 "$OPENBOX_PID" 2>/dev/null; then
+        cat /tmp/openbox.log >&2 || true
+        exit 1
+    fi
+    sleep 0.1
+done
+if [[ "$OPENBOX_READY" -ne 1 ]]; then
+    echo "[draki-bdd] warning: Openbox did not publish _NET_SUPPORTING_WM_CHECK within 3s" >&2
+fi
 
 cleanup() {
     kill "$OPENBOX_PID" "$DUNST_PID" "$XVFB_PID" "${DBUS_SESSION_BUS_PID:-}" 2>/dev/null || true

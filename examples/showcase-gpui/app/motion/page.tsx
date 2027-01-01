@@ -1,16 +1,20 @@
 import {
   Column,
   Container,
+  Lottie,
   Row,
   ScrollArea,
   Show,
   Text,
+  localLottie,
   useUiState,
 } from "@draki/core";
 import { Collapsible, Motion, MotionGroup } from "@draki/motion";
 import { KitButton, KitCard, KitCardContent, KitCardHeader, KitCardTitle } from "@draki/gpui-kit";
 import { FiLoader, FiPlay, FiZap } from "react-icons/fi";
 import { mono, sans } from "../fonts";
+
+const pulseLoader = localLottie("../../../markdown-editor/assets/pulse-loader.json");
 
 export default function MotionPage() {
   const [shifted, setShifted] = useUiState(false, "shifted");
@@ -70,7 +74,7 @@ export default function MotionPage() {
 
           <KitCard className="w-full">
             <KitCardHeader>
-              <KitCardTitle>Gestures &amp; CSS Spin</KitCardTitle>
+              <KitCardTitle>Gestures, CSS Spin &amp; Lottie</KitCardTitle>
             </KitCardHeader>
             <KitCardContent>
               <Row class="gap-4 items-center">
@@ -91,6 +95,9 @@ export default function MotionPage() {
                   Taps: {taps}
                 </Text>
                 <FiLoader className="size-4 text-blue-600 animate-spin" />
+                <Container data-testid="motion-lottie">
+                  <Lottie src={pulseLoader} style={{ width: 36, height: 36 }} loop playing />
+                </Container>
               </Row>
             </KitCardContent>
           </KitCard>

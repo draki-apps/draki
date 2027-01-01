@@ -10,12 +10,17 @@ Feature: Overlays, Segmented Tabs, Modal Dialog, Tooltip, RichText, and ScrollAr
     Then "tab-panel-title" should have text "Security & Passkeys Panel"
     When I click "tab-billing"
     Then "tab-panel-title" should have text "Billing & Usage Panel"
-    When I click "open-modal-btn"
+    When I record the y position of item 0 of "scroll-item"
+    And I click "open-modal-btn"
     Then "modal-body-text" should be visible
+    And "modal-confirm-btn" should be visible
+    When I scroll down 5 ticks on "modal-body-text"
+    Then item 0 of "scroll-item" should not have scrolled
     And "modal-confirm-btn" should be visible
     When I click "modal-confirm-btn"
     Then "modal-confirm-btn" should not be visible
     And "modal-confirm-count" should have text "Confirmed: 1"
+    And item 0 of "scroll-item" should not have scrolled
     When I click "open-modal-btn"
     Then "modal-cancel-btn" should be visible
     When I click "modal-cancel-btn"
