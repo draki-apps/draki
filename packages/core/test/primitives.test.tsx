@@ -2418,3 +2418,151 @@ describe("Native CSD window control & drag region lowering", () => {
   });
 });
 
+describe("Typography in data-[...] variants, container font_family, Input onFocus/onBlur, and ScrollArea scrollToIndex/disabled", () => {
+  test("lowers typography props inside data-[...]: variants on Text and Button while still rejecting layout props", () => {
+    const ir = withStylePlugin(mockStylePlugin, () =>
+      runWithEvalContext({}, () => {
+        const [active] = useUiState(false, "active");
+        return validateAndLowerNode(
+          <Column class="font-mono">
+            <Container style={{ fontFamily: "Inter" }}>
+              <Row style={{ fontFamily: "Geist" }}>
+                <Text
+                  data-active={active}
+                  class="text-xs font-normal data-[active]:font-semibold data-[active]:italic data-[active]:underline data-[active]:line-through data-[active]:text-sm dark:data-[active]:font-bold"
+                >
+                  Item
+                </Text>
+                <Button
+                  data-active={active}
+                  class="font-medium data-[active]:font-bold data-[active]:italic data-[active]:underline data-[active]:line-through data-[active]:text-base"
+                >
+                  Select
+                </Button>
+              </Row>
+            </Container>
+          </Column>,
+        );
+      }),
+    );
+
+    assert.deepEqual(ir.props.font_family, { kind: "string", value: "__monospace__" });
+    const container = ir.children[0];
+    assert.equal(container?.kind, "node");
+    if (container?.kind === "node") {
+      assert.deepEqual(container.node.props.font_family, { kind: "string", value: "Inter" });
+      const row = container.node.children[0];
+      assert.equal(row?.kind, "node");
+      if (row?.kind === "node") {
+        assert.deepEqual(row.node.props.font_family, { kind: "string", value: "Geist" });
+        const text = row.node.children[0];
+        const btn = row.node.children[1];
+        assert.equal(text?.kind, "node");
+        assert.equal(btn?.kind, "node");
+        if (text?.kind === "node") {
+          const rule = text.node.data_styles?.[0];
+          assert.ok(rule);
+          assert.equal(rule.attr, "active");
+          assert.deepEqual(rule.props?.weight, { kind: "string", value: "semibold" });
+          assert.deepEqual(rule.props?.font_style, { kind: "string", value: "italic" });
+          assert.deepEqual(rule.props?.underline, { kind: "boolean", value: true });
+          assert.deepEqual(rule.props?.strikethrough, { kind: "boolean", value: true });
+          assert.deepEqual(rule.props?.size, { kind: "number", value: 14 });
+          assert.deepEqual(rule.dark_props?.weight, { kind: "string", value: "bold" });
+          assert.equal(rule.props?.line_height, undefined);
+        }
+        if (btn?.kind === "node") {
+          const rule = btn.node.data_styles?.[0];
+          assert.ok(rule);
+          assert.deepEqual(rule.props?.weight, { kind: "string", value: "bold" });
+          assert.deepEqual(rule.props?.font_style, { kind: "string", value: "italic" });
+          assert.deepEqual(rule.props?.underline, { kind: "boolean", value: true });
+          assert.deepEqual(rule.props?.strikethrough, { kind: "boolean", value: true });
+          assert.deepEqual(rule.props?.size, { kind: "number", value: 16 });
+        }
+      }
+    }
+
+    // Explicit layout or non-allowed typography props in data-[...]: are still rejected
+    assert.throws(
+      () =>
+        withStylePlugin(mockStylePlugin, () =>
+          runWithEvalContext({}, () => {
+            const [active] = useUiState(false, "active2");
+            return validateAndLowerNode(
+              <Text data-active={active} class="data-[active]:leading-8">
+                Bad
+              </Text>,
+            );
+          }),
+        ),
+      (err) => err instanceof StaticEvalError && /cannot override prop "line_height"/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        withStylePlugin(mockStylePlugin, () =>
+          runWithEvalContext({}, () => {
+            const [active] = useUiState(false, "active3");
+            return validateAndLowerNode(
+              <Container data-active={active} class="data-[active]:font-semibold" />,
+            );
+          }),
+        ),
+      (err) => err instanceof StaticEvalError && /Unsupported style attribute "weight"/.test(err.message),
+    );
+  });
+
+  test("lowers Input onFocus/onBlur and ScrollArea scrollToIndex/disabled", () => {
+    const ir = runWithEvalContext({}, () => {
+      const [query, setQuery] = useUiState("", "query");
+      const [focused, setFocused] = useUiState(false, "focused");
+      const [selectedIdx] = useUiState(2, "selectedIdx");
+      const [locked] = useUiState(false, "locked");
+      return validateAndLowerNode(
+        <Column>
+          <Input
+            id="search"
+            value={query}
+            onChange={setQuery}
+            onFocus={setFocused(true)}
+            onBlur={setFocused(false)}
+          />
+          <ScrollArea id="results" scrollToIndex={selectedIdx} disabled={locked}>
+            <Text>Row 0</Text>
+          </ScrollArea>
+          <ScrollArea scrollToIndex={4} disabled>
+            <Text>Static</Text>
+          </ScrollArea>
+        </Column>,
+      );
+    });
+
+    const input = ir.children[0];
+    const dynScroll = ir.children[1];
+    const staticScroll = ir.children[2];
+    assert.equal(input?.kind, "node");
+    assert.equal(dynScroll?.kind, "node");
+    assert.equal(staticScroll?.kind, "node");
+    if (input?.kind === "node") {
+      assert.equal(input.node.props.on_focus?.kind, "local_action");
+      assert.equal(input.node.props.on_blur?.kind, "local_action");
+    }
+    if (dynScroll?.kind === "node") {
+      assert.deepEqual(dynScroll.node.props.scroll_to_index, {
+        kind: "state",
+        path: ["selected_idx"],
+        source: "ui",
+      });
+      assert.deepEqual(dynScroll.node.props.disabled, {
+        kind: "state",
+        path: ["locked"],
+        source: "ui",
+      });
+    }
+    if (staticScroll?.kind === "node") {
+      assert.deepEqual(staticScroll.node.props.scroll_to_index, { kind: "number", value: 4 });
+      assert.deepEqual(staticScroll.node.props.disabled, { kind: "boolean", value: true });
+    }
+  });
+});
+

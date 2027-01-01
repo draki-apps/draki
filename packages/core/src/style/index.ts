@@ -17,6 +17,8 @@ export {
   type CssRuleSelector,
   type CssStyleIrProp,
   type DarkVisualIrProp,
+  type DataTypographyIrProp,
+  type DataVariantIrProp,
   type DrakiCssVarsStyle,
   type DrakiLayoutStyle,
   type DrakiMotionStyle,

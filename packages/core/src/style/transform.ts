@@ -1,5 +1,5 @@
 import { isFontRef } from "../fonts.ts";
-import { DARK_VISUAL_PROPS, stateBindingToIr } from "../guard/prop_helpers.ts";
+import { DARK_VISUAL_PROPS, DATA_VARIANT_PROPS, stateBindingToIr } from "../guard/prop_helpers.ts";
 import { describeInvalidValue } from "../guard/source_guard.ts";
 import { DRAKI_EXPR_KIND_SYMBOL } from "../ops.ts";
 import { extractBinding } from "../proxy.ts";
@@ -455,6 +455,7 @@ function applySingleDeclaration(
   spec: PrimitiveSpec,
   out: Record<string, IrValue>,
   acc: LoweringAccumulator,
+  variantAllowedKeys?: ReadonlySet<string>,
 ): void {
   const prop = decl.property.toLowerCase();
   const val = resolvedValue.trim();
@@ -469,9 +470,11 @@ function applySingleDeclaration(
     return acc.corners;
   };
   const setIr = (key: string, irVal: IrValue): void => {
-    if (!spec.allowedProps.has(key)) {
+    if (!spec.allowedProps.has(key) || (variantAllowedKeys && !variantAllowedKeys.has(key))) {
       if (decl.optional) return;
-      failStyle(decl, tag, `Unsupported style attribute "${key}"`);
+      if (!spec.allowedProps.has(key)) {
+        failStyle(decl, tag, `Unsupported style attribute "${key}"`);
+      }
     }
     out[key] = irVal;
   };
@@ -967,6 +970,7 @@ function resolveBucket(
   themeVars: ReadonlyMap<string, string>,
   tag: PrimitiveTag,
   spec: PrimitiveSpec,
+  variantAllowedKeys?: ReadonlySet<string>,
 ): Record<string, IrValue> {
   if (bucket.decls.length === 0 && bucket.vars.size === 0) return {};
 
@@ -1004,7 +1008,7 @@ function resolveBucket(
   const acc: LoweringAccumulator = { pad: null, corners: null };
   for (const decl of effectiveDecls) {
     const resolved = resolveCssVars(decl.value, mergedVars, themeVars);
-    applySingleDeclaration(decl, resolved, tag, spec, out, acc);
+    applySingleDeclaration(decl, resolved, tag, spec, out, acc, variantAllowedKeys);
   }
   return out;
 }
@@ -1019,6 +1023,22 @@ function validateVisualOnly(
     if (!spec.allowedProps.has(k) || !DARK_VISUAL_PROPS.has(k)) {
       throw new StaticEvalError(
         `"${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual style props only.`,
+        { tag: spec.tag, prop: propName },
+      );
+    }
+  }
+}
+
+function validateDataVariantProps(
+  spec: PrimitiveSpec,
+  propsObj: Record<string, IrValue>,
+  variantLabel: string,
+  propName: "class" | InlineStylePropName = "class",
+): void {
+  for (const k of Object.keys(propsObj)) {
+    if (!spec.allowedProps.has(k) || !DATA_VARIANT_PROPS.has(k)) {
+      throw new StaticEvalError(
+        `"${variantLabel}" variant on <${spec.tag}> cannot override prop "${k}". "${variantLabel}" supports visual and non-layout typography style props only.`,
         { tag: spec.tag, prop: propName },
       );
     }
@@ -1099,12 +1119,30 @@ function resolveGroupBuckets(
   darkStates: Partial<Record<InteractionState, Record<string, IrValue>>>;
 } {
   const baseParents = parentRoot ? [parentRoot.base] : [];
-  const props = resolveBucket(group.base, baseParents, themeVars, tag, spec);
-  if (parentRoot) validateVisualOnly(spec, props, labelPrefix);
+  const props = resolveBucket(
+    group.base,
+    baseParents,
+    themeVars,
+    tag,
+    spec,
+    parentRoot ? DATA_VARIANT_PROPS : undefined,
+  );
+  if (parentRoot) validateDataVariantProps(spec, props, labelPrefix);
 
   const darkParents = parentRoot ? [parentRoot.base, parentRoot.dark, group.base] : [group.base];
-  const darkProps = resolveBucket(group.dark, darkParents, themeVars, tag, spec);
-  validateVisualOnly(spec, darkProps, parentRoot ? `dark:${labelPrefix}` : "dark:");
+  const darkProps = resolveBucket(
+    group.dark,
+    darkParents,
+    themeVars,
+    tag,
+    spec,
+    parentRoot ? DATA_VARIANT_PROPS : DARK_VISUAL_PROPS,
+  );
+  if (parentRoot) {
+    validateDataVariantProps(spec, darkProps, `dark:${labelPrefix}`);
+  } else {
+    validateVisualOnly(spec, darkProps, "dark:");
+  }
 
   const states: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
   for (const [sk, sb] of Object.entries(group.states)) {

@@ -1,7 +1,7 @@
 //! Persistent widget state bridge (`InputHost`, `TextBuffer`, `element_tooltip`) for GPUI generated views.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -63,6 +63,12 @@ pub type InputChangeCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut C
 
 /// Callback invoked when Enter is pressed inside a single-line input.
 pub type InputSubmitCallback<A> = Box<dyn Fn(&mut A, &mut Window, &mut Context<A>)>;
+
+/// Callback invoked when a single-line input receives keyboard focus.
+pub type InputFocusCallback<A> = Box<dyn Fn(&mut A, &mut Window, &mut Context<A>)>;
+
+/// Callback invoked when a single-line input loses keyboard focus.
+pub type InputBlurCallback<A> = Box<dyn Fn(&mut A, &mut Window, &mut Context<A>)>;
 
 /// Callback invoked when a native slider value changes.
 pub type SliderChangeCallback<A> = Box<dyn Fn(&mut A, f32, &mut Window, &mut Context<A>)>;
@@ -302,16 +308,22 @@ impl<C> CallbackSlot<C> {
 struct InputCallbacks<A> {
     on_change: Option<Rc<InputChangeCallback<A>>>,
     on_submit: Option<Rc<InputSubmitCallback<A>>>,
+    on_focus: Option<Rc<InputFocusCallback<A>>>,
+    on_blur: Option<Rc<InputBlurCallback<A>>>,
 }
 
 impl<A> InputCallbacks<A> {
     fn new(
         on_change: Option<InputChangeCallback<A>>,
         on_submit: Option<InputSubmitCallback<A>>,
+        on_focus: Option<InputFocusCallback<A>>,
+        on_blur: Option<InputBlurCallback<A>>,
     ) -> Self {
         Self {
             on_change: on_change.map(Rc::new),
             on_submit: on_submit.map(Rc::new),
+            on_focus: on_focus.map(Rc::new),
+            on_blur: on_blur.map(Rc::new),
         }
     }
 }
@@ -356,6 +368,8 @@ struct InputRecord<E, S> {
     entity: E,
     sync: Rc<RefCell<SyncTracker>>,
     last_seen_frame: u64,
+    raw_id: Option<String>,
+    pending_snap_to_end: Cell<bool>,
     last_placeholder: String,
     last_masked: bool,
     callbacks: Rc<dyn Any>,
@@ -390,6 +404,7 @@ struct TextareaRecord<E, S> {
     entity: E,
     sync: Rc<RefCell<SyncTracker>>,
     last_seen_frame: u64,
+    pending_snap_to_end: Cell<bool>,
     last_placeholder: String,
     callbacks: Rc<dyn Any>,
     _subscription: S,
@@ -495,6 +510,7 @@ struct ScrollRecord<H> {
     handle: H,
     last_seen_frame: u64,
     raw_id: Option<String>,
+    last_scroll_to_index: Option<usize>,
 }
 
 struct KeyedInputStore<I, T, L, D, H, S> {
@@ -968,6 +984,7 @@ impl InputHost {
                     handle: handle.clone(),
                     last_seen_frame: active_frame,
                     raw_id: normalized_raw_id.map(str::to_string),
+                    last_scroll_to_index: None,
                 },
             );
             handle
@@ -976,13 +993,92 @@ impl InputHost {
         handle
     }
 
-    /// Scrolls the active [`ScrollHandle`] matching `id_or_key` (either a raw TSX `id` or scoped
-    /// `InputHost` key) to its bottom edge. Returns `true` if a matching handle was found.
+    /// Scrolls the active [`ScrollHandle`] matching `id_or_key` to its bottom edge, or queues a
+    /// cursor snap-to-end on the active [`InputState`] / [`TextareaState`] matching `id_or_key`
+    /// (resolved by either raw TSX `id` alias or scoped `InputHost` key).
+    ///
+    /// Returns `true` if a matching scroll handle or text input was found.
     pub fn snap_to_end(&self, id_or_key: &str) -> bool {
+        if let Some(handle) = self.store.get_active_scroll_handle(id_or_key) {
+            handle.scroll_to_bottom();
+            return true;
+        }
+        let key = self.store.resolve_focus_key(id_or_key);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.inputs.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            entry.pending_snap_to_end.set(true);
+            return true;
+        }
+        if let Some(entry) = self.store.textareas.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            entry.pending_snap_to_end.set(true);
+            return true;
+        }
+        false
+    }
+
+    /// Immediately moves the caret to the end of the text in the active [`InputState`] or
+    /// [`TextareaState`] matching `id_or_key` (raw `id` alias or scoped key).
+    ///
+    /// Returns `true` if a matching text input was found and updated.
+    pub fn snap_to_end_input(&self, id_or_key: &str, cx: &mut App) -> bool {
+        let key = self.store.resolve_focus_key(id_or_key);
+        let active_frame = self.store.frame_seq;
+        if let Some(entry) = self.store.inputs.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            entry.pending_snap_to_end.set(false);
+            entry.entity.update(cx, |state, cx| {
+                let end = state.value().len();
+                state.set_selected_range(end..end, cx);
+            });
+            return true;
+        }
+        if let Some(entry) = self.store.textareas.get(key)
+            && entry.last_seen_frame == active_frame
+        {
+            entry.pending_snap_to_end.set(false);
+            entry.entity.update(cx, |state, cx| {
+                let end = state.value().len();
+                state.set_selected_range(end..end, cx);
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Scrolls the active [`ScrollHandle`] matching `id_or_key` (either a raw TSX `id` or scoped
+    /// `InputHost` key) so child `index` is visible. Returns `true` if a matching handle was found.
+    pub fn scroll_to_item(&self, id_or_key: &str, index: usize) -> bool {
         let Some(handle) = self.store.get_active_scroll_handle(id_or_key) else {
             return false;
         };
-        handle.scroll_to_bottom();
+        handle.scroll_to_item(index);
+        true
+    }
+
+    /// Declaratively synchronizes `<ScrollArea scrollToIndex={...}>` for `key`: invokes
+    /// [`ScrollHandle::scroll_to_item`] ONLY when `index` differs from the last synced index so
+    /// unrelated re-renders never fight manual wheel scrolling.
+    ///
+    /// Returns `true` if `scroll_to_item(index)` was triggered.
+    pub fn sync_scroll_to_index(&mut self, key: &str, index: usize) -> bool {
+        let resolved = self.store.resolve_scroll_key(key).to_string();
+        let active_frame = self.store.frame_seq;
+        let Some(entry) = self.store.scroll_handles.get_mut(&resolved) else {
+            return false;
+        };
+        if entry.last_seen_frame != active_frame {
+            return false;
+        }
+        if entry.last_scroll_to_index == Some(index) {
+            return false;
+        }
+        entry.last_scroll_to_index = Some(index);
+        entry.handle.scroll_to_item(index);
         true
     }
 
@@ -1031,9 +1127,75 @@ impl InputHost {
         on_change: Option<InputChangeCallback<A>>,
         on_submit: Option<InputSubmitCallback<A>>,
     ) -> Entity<InputState> {
-        self.store.mark_input_touched(key);
+        self.ensure_input_inner(
+            key,
+            None,
+            false,
+            value,
+            placeholder,
+            masked,
+            window,
+            cx,
+            on_change,
+            on_submit,
+            None,
+            None,
+        )
+    }
 
-        let next_callbacks = InputCallbacks::new(on_change, on_submit);
+    /// Returns (or lazily creates and subscribes to) a single-line [`InputState`] entity with
+    /// optional raw TSX `id` focus/snap alias registration and `on_focus` / `on_blur` callbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_input_with_events<A: 'static>(
+        &mut self,
+        key: &str,
+        raw_id: Option<&str>,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+        window: &mut Window,
+        cx: &mut Context<A>,
+        on_change: Option<InputChangeCallback<A>>,
+        on_submit: Option<InputSubmitCallback<A>>,
+        on_focus: Option<InputFocusCallback<A>>,
+        on_blur: Option<InputBlurCallback<A>>,
+    ) -> Entity<InputState> {
+        self.ensure_input_inner(
+            key,
+            raw_id,
+            true,
+            value,
+            placeholder,
+            masked,
+            window,
+            cx,
+            on_change,
+            on_submit,
+            on_focus,
+            on_blur,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_input_inner<A: 'static>(
+        &mut self,
+        key: &str,
+        raw_id: Option<&str>,
+        manage_raw_id_alias: bool,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+        window: &mut Window,
+        cx: &mut Context<A>,
+        on_change: Option<InputChangeCallback<A>>,
+        on_submit: Option<InputSubmitCallback<A>>,
+        on_focus: Option<InputFocusCallback<A>>,
+        on_blur: Option<InputBlurCallback<A>>,
+    ) -> Entity<InputState> {
+        self.store.mark_input_touched(key);
+        let normalized_raw_id = raw_id.filter(|id| !id.is_empty() && *id != key);
+
+        let next_callbacks = InputCallbacks::new(on_change, on_submit, on_focus, on_blur);
         let active_frame = self.store.frame_seq;
         if let Some(entry) = self.store.inputs.get_mut(key)
             && let Some(slot) = entry
@@ -1042,11 +1204,29 @@ impl InputHost {
         {
             entry.last_seen_frame = active_frame;
             slot.replace(next_callbacks);
+            let prev_alias = if manage_raw_id_alias && entry.raw_id.as_deref() != normalized_raw_id
+            {
+                std::mem::replace(&mut entry.raw_id, normalized_raw_id.map(str::to_string))
+            } else {
+                None
+            };
+            let pending_snap = entry.pending_snap_to_end.replace(false);
             let diff = entry.compute_prop_diff(value, placeholder, masked);
-            if diff.any() {
+            let entity = entry.entity.clone();
+            if manage_raw_id_alias {
+                if let Some(old) = prev_alias
+                    && self.store.focus_aliases.get(&old).map(String::as_str) == Some(key)
+                {
+                    self.store.focus_aliases.remove(&old);
+                }
+                if let Some(alias) = normalized_raw_id {
+                    self.store.register_focus_alias(alias, key);
+                }
+            }
+            if diff.any() || pending_snap {
                 let next_val = diff.value.then(|| value.to_string());
                 let next_placeholder = diff.placeholder.then(|| placeholder.to_string());
-                entry.entity.update(cx, |state, cx| {
+                entity.update(cx, |state, cx| {
                     if let Some(val) = next_val {
                         state.set_value(val, window, cx);
                     }
@@ -1056,9 +1236,17 @@ impl InputHost {
                     if diff.masked {
                         state.set_masked(masked, window, cx);
                     }
+                    if pending_snap {
+                        let end = state.value().len();
+                        state.set_selected_range(end..end, cx);
+                    }
                 });
             }
-            return entry.entity.clone();
+            return entity;
+        }
+
+        if let Some(alias) = normalized_raw_id {
+            self.store.register_focus_alias(alias, key);
         }
 
         let placeholder_owned = placeholder.to_string();
@@ -1094,7 +1282,18 @@ impl InputHost {
                         cb(app, window, cx);
                     }
                 }
-                InputEvent::Focus | InputEvent::Blur => {}
+                InputEvent::Focus => {
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_focus.clone());
+                    if let Some(cb) = cb {
+                        cb(app, window, cx);
+                    }
+                }
+                InputEvent::Blur => {
+                    let cb = callbacks_cb.read_with(|cbs| cbs.on_blur.clone());
+                    if let Some(cb) = cb {
+                        cb(app, window, cx);
+                    }
+                }
             },
         );
         self.store.inputs.insert(
@@ -1103,6 +1302,8 @@ impl InputHost {
                 entity: entity.clone(),
                 sync,
                 last_seen_frame: active_frame,
+                raw_id: normalized_raw_id.map(str::to_string),
+                pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 last_masked: masked,
                 callbacks: callbacks_slot,
@@ -1133,8 +1334,9 @@ impl InputHost {
         {
             entry.last_seen_frame = active_frame;
             slot.replace(next_callbacks);
+            let pending_snap = entry.pending_snap_to_end.replace(false);
             let diff = entry.compute_prop_diff(value, placeholder);
-            if diff.any() {
+            if diff.any() || pending_snap {
                 let next_val = diff.value.then(|| value.to_string());
                 let next_placeholder = diff.placeholder.then(|| placeholder.to_string());
                 entry.entity.update(cx, |state, cx| {
@@ -1143,6 +1345,10 @@ impl InputHost {
                     }
                     if let Some(ph) = next_placeholder {
                         state.set_placeholder(ph, window, cx);
+                    }
+                    if pending_snap {
+                        let end = state.value().len();
+                        state.set_selected_range(end..end, cx);
                     }
                 });
             }
@@ -1183,6 +1389,7 @@ impl InputHost {
                 entity: entity.clone(),
                 sync,
                 last_seen_frame: active_frame,
+                pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 callbacks: callbacks_slot,
                 _subscription: subscription,
@@ -1410,6 +1617,8 @@ mod tests {
                 entity: DropCounter(Rc::clone(drops)),
                 sync: Rc::new(RefCell::new(SyncTracker::new(value))),
                 last_seen_frame: store.frame_seq,
+                raw_id: None,
+                pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 last_masked: masked,
                 callbacks: Rc::new(CallbackSlot::new(())),
@@ -1432,6 +1641,7 @@ mod tests {
                 entity: DropCounter(Rc::clone(drops)),
                 sync: Rc::new(RefCell::new(SyncTracker::new(value))),
                 last_seen_frame: store.frame_seq,
+                pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 callbacks: Rc::new(CallbackSlot::new(())),
                 _subscription: (),
@@ -1503,6 +1713,7 @@ mod tests {
                 handle: DropCounter(Rc::clone(drops)),
                 last_seen_frame: store.frame_seq,
                 raw_id: raw_id.map(str::to_string),
+                last_scroll_to_index: None,
             },
         );
     }
@@ -1962,6 +2173,8 @@ mod tests {
                     },
                     sync: Rc::new(RefCell::new(SyncTracker::new(""))),
                     last_seen_frame: store.frame_seq,
+                    raw_id: None,
+                    pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     last_masked: false,
                     callbacks: Rc::new(CallbackSlot::new(())),
@@ -1980,6 +2193,7 @@ mod tests {
                     },
                     sync: Rc::new(RefCell::new(SyncTracker::new(""))),
                     last_seen_frame: store.frame_seq,
+                    pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     callbacks: Rc::new(CallbackSlot::new(())),
                     _subscription: (),
@@ -2097,6 +2311,8 @@ mod tests {
                     entity: Rc::clone(focused),
                     sync: Rc::new(RefCell::new(SyncTracker::new(""))),
                     last_seen_frame: store.frame_seq,
+                    raw_id: None,
+                    pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     last_masked: false,
                     callbacks: Rc::new(CallbackSlot::new(())),
@@ -2112,6 +2328,7 @@ mod tests {
                     entity: Rc::clone(focused),
                     sync: Rc::new(RefCell::new(SyncTracker::new(""))),
                     last_seen_frame: store.frame_seq,
+                    pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     callbacks: Rc::new(CallbackSlot::new(())),
                     _subscription: (),
@@ -2427,6 +2644,258 @@ mod tests {
                 window.focus(&this.shortcut_focus, cx);
                 assert!(this.shortcut_focus.is_focused(window));
                 assert!(!this.host.has_focused_input(window, cx));
+            });
+        });
+    }
+
+    #[test]
+    fn snap_to_end_moves_input_cursor_to_end_and_focus_blur_callbacks_fire() {
+        use gpui::{InteractiveElement as _, ParentElement as _, Render, TestAppContext, div};
+
+        struct InputEventsApp {
+            host: InputHost,
+            value: String,
+            other_focus: gpui::FocusHandle,
+            events: Vec<&'static str>,
+        }
+
+        impl Render for InputEventsApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let input_state = self.host.ensure_input_with_events(
+                    "page_home_query",
+                    Some("query"),
+                    &self.value,
+                    "Search...",
+                    false,
+                    window,
+                    cx,
+                    None,
+                    None,
+                    Some(Box::new(|app, _, _| app.events.push("focus"))),
+                    Some(Box::new(|app, _, _| app.events.push("blur"))),
+                );
+                let textarea_state = self.host.ensure_textarea(
+                    "page_home_notes",
+                    "hello\nworld",
+                    "Notes",
+                    window,
+                    cx,
+                    None,
+                );
+                self.host.register_focus_alias("notes", "page_home_notes");
+                self.host.end_frame();
+                div()
+                    .id("events-root")
+                    .track_focus(&self.other_focus)
+                    .child(gpui_component::input::Input::new(&input_state))
+                    .child(gpui_component::input::Textarea::new(&textarea_state))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_window, cx| InputEventsApp {
+            host: InputHost::new(),
+            value: "draki spark".to_string(),
+            other_focus: cx.focus_handle().tab_stop(false),
+            events: Vec::new(),
+        });
+        visual_cx.run_until_parked();
+
+        // 1. Focus & Blur fire registered callbacks via ensure_input_with_events + raw_id alias.
+        visual_cx.update(|window, app| {
+            window.activate_window();
+            view.update(app, |this, cx| {
+                assert!(this.host.focus_by_id("query", window, cx));
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                assert_eq!(this.events, vec!["focus"]);
+                window.focus(&this.other_focus, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, _cx| {
+                assert_eq!(this.events, vec!["focus", "blur"]);
+            });
+        });
+
+        // 2. snap_to_end on InputState moves cursor to end (via raw_id alias + re-render).
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, cx| {
+                let input_entity = this.host.store.inputs["page_home_query"].entity.clone();
+                input_entity.update(cx, |state, cx| {
+                    state.set_selected_range(0..0, cx);
+                });
+                assert_eq!(input_entity.read(cx).cursor(), 0);
+                assert!(this.host.snap_to_end("query"));
+                assert!(!this.host.snap_to_end("missing-id"));
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, cx| {
+                let input_entity = this.host.store.inputs["page_home_query"].entity.clone();
+                assert_eq!(input_entity.read(cx).cursor(), "draki spark".len());
+
+                // Also works via direct snap_to_end_input on scoped key and TextareaState alias.
+                input_entity.update(cx, |state, cx| {
+                    state.set_selected_range(2..2, cx);
+                });
+                assert_eq!(input_entity.read(cx).cursor(), 2);
+                assert!(this.host.snap_to_end_input("page_home_query", cx));
+                assert_eq!(input_entity.read(cx).cursor(), "draki spark".len());
+
+                let ta_entity = this.host.store.textareas["page_home_notes"].entity.clone();
+                ta_entity.update(cx, |state, cx| {
+                    state.set_selected_range(0..0, cx);
+                });
+                assert!(this.host.snap_to_end("notes"));
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, cx| {
+                let ta_entity = this.host.store.textareas["page_home_notes"].entity.clone();
+                assert_eq!(ta_entity.read(cx).cursor(), "hello\nworld".len());
+            });
+        });
+    }
+
+    #[test]
+    fn sync_scroll_to_index_triggers_only_on_change_and_scroll_to_item_resolves_aliases() {
+        let mut host = InputHost::new();
+        host.begin_frame();
+        let _handle = host.ensure_scroll_handle("page_home_results", Some("results"));
+        assert_eq!(host.end_frame(), 0);
+
+        // First sync triggers scroll_to_item and records last_scroll_to_index.
+        assert!(host.sync_scroll_to_index("page_home_results", 0));
+        // Unchanged index on subsequent re-renders is a no-op (does not fight manual wheel scroll).
+        assert!(!host.sync_scroll_to_index("page_home_results", 0));
+        assert!(!host.sync_scroll_to_index("results", 0));
+        // Changing index triggers scroll_to_item once, then stabilizes again.
+        assert!(host.sync_scroll_to_index("results", 4));
+        assert!(!host.sync_scroll_to_index("page_home_results", 4));
+        assert!(host.sync_scroll_to_index("page_home_results", 2));
+        assert!(!host.sync_scroll_to_index("missing", 1));
+
+        // Imperative scroll_to_item resolves both raw_id alias and scoped key.
+        assert!(host.scroll_to_item("results", 3));
+        assert!(host.scroll_to_item("page_home_results", 1));
+        assert!(!host.scroll_to_item("unknown", 0));
+
+        // Sweeping and remounting resets last_scroll_to_index so initial sync triggers again.
+        host.begin_frame();
+        assert_eq!(host.end_frame(), 1);
+        assert!(!host.sync_scroll_to_index("results", 2));
+
+        host.begin_frame();
+        let _ = host.ensure_scroll_handle("page_home_results", Some("results"));
+        assert!(host.sync_scroll_to_index("page_home_results", 2));
+        assert_eq!(host.end_frame(), 0);
+    }
+
+    #[test]
+    fn disabled_scroll_area_locks_wheel_events_while_preserving_offset() {
+        use gpui::{
+            InputEvent as _, InteractiveElement as _, ParentElement as _, Render, ScrollDelta,
+            ScrollEvent, StatefulInteractiveElement as _, Styled as _, TestAppContext, div,
+            prelude::FluentBuilder as _,
+        };
+
+        struct ScrollLockApp {
+            host: InputHost,
+            disabled: bool,
+        }
+
+        impl Render for ScrollLockApp {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.host.begin_frame();
+                let handle = self
+                    .host
+                    .ensure_scroll_handle("page_test_list", Some("list"));
+                self.host.end_frame();
+                let locked = self.disabled;
+                div()
+                    .id("scroll-lock-list")
+                    .track_scroll(&handle)
+                    .when(!locked, |d| d.overflow_y_scroll())
+                    .when(locked, |d| d.overflow_hidden())
+                    .flex()
+                    .flex_col()
+                    .w(px(200.0))
+                    .h(px(100.0))
+                    .children((0..20).map(|i| div().h(px(40.0)).child(format!("Row {i}"))))
+                    .when(locked, |d| {
+                        d.on_scroll(|_ev, _window, cx| cx.stop_propagation())
+                    })
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let (view, visual_cx) = cx.add_window_view(|_, _| ScrollLockApp {
+            host: InputHost::new(),
+            disabled: false,
+        });
+        visual_cx.run_until_parked();
+
+        // While enabled, scroll wheel moves offset down.
+        visual_cx.update(|window, app| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(50.0), px(50.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                app,
+            );
+        });
+        visual_cx.run_until_parked();
+
+        let offset_before_lock = visual_cx.update(|_window, app| {
+            view.update(app, |this, cx| {
+                let y = this.host.scroll_offset_y("list");
+                assert!(y >= 79.0, "expected enabled scroll area to scroll, got {y}");
+                this.disabled = true;
+                cx.notify();
+                y
+            })
+        });
+        visual_cx.run_until_parked();
+
+        // While disabled, wheel events do NOT change scroll offset AND existing offset is preserved.
+        visual_cx.update(|window, app| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(50.0), px(50.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                app,
+            );
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_window, app| {
+            view.update(app, |this, _cx| {
+                let y = this.host.scroll_offset_y("list");
+                assert!(
+                    (y - offset_before_lock).abs() < 0.5,
+                    "expected disabled scroll area to preserve offset {offset_before_lock}, got {y}"
+                );
             });
         });
     }

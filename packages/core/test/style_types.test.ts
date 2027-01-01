@@ -24,6 +24,8 @@ import { jsx } from "../src/jsx-runtime.ts";
 import {
   CSS_STYLE_IR_PROP_NAMES,
   DARK_VISUAL_PROP_NAMES,
+  DATA_TYPOGRAPHY_PROP_NAMES,
+  DATA_VARIANT_PROP_NAMES,
 } from "../src/style/style_types.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -111,10 +113,20 @@ describe("Per-primitive inline style TypeScript constraints", () => {
   test("canonical IR style prop lists have no duplicates and match CSS lowering & visual-only guards", () => {
     assert.equal(CSS_STYLE_IR_PROPS.size, CSS_STYLE_IR_PROP_NAMES.length);
     assert.equal(DARK_VISUAL_PROPS.size, DARK_VISUAL_PROP_NAMES.length);
+    assert.equal(
+      DATA_VARIANT_PROP_NAMES.length,
+      DARK_VISUAL_PROP_NAMES.length + DATA_TYPOGRAPHY_PROP_NAMES.length,
+    );
     for (const visualProp of DARK_VISUAL_PROP_NAMES) {
       assert.ok(
         CSS_STYLE_IR_PROPS.has(visualProp),
         `Dark/hover visual prop "${visualProp}" must be a canonical CSS IR prop`,
+      );
+    }
+    for (const dataProp of DATA_VARIANT_PROP_NAMES) {
+      assert.ok(
+        CSS_STYLE_IR_PROPS.has(dataProp),
+        `Data variant prop "${dataProp}" must be a canonical CSS IR prop`,
       );
     }
 
@@ -262,6 +274,7 @@ export const validTree = (
         alignContent: "center",
         backgroundColor: "#ffffff",
         color: "#111111",
+        fontFamily: geist,
         border: "1px solid #e4e4e7",
         borderRadius: 12,
         boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
@@ -271,8 +284,8 @@ export const validTree = (
       hoverStyle={{ "--card-bg": "#f4f4f5", backgroundColor: "#f4f4f5", borderColor: dynColor, opacity: dynNum, scale: 1.02 }}
       darkStyle={{ "--card-bg": "#18181b", backgroundColor: "#18181b", border: "1px solid #27272a", color: dynColor, opacity: dynNum, translateY: 2 }}
     >
-      <Column style={{ gap: 12, padding: 8, maxWidth: 500, minWidth: 0, minHeight: 0, flex: 1, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
-        <Row style={{ gap: 8, minWidth: 0, flexShrink: 0, alignItems: "center", alignContent: "center", flexWrap: "wrap", overflow: "hidden" }}>
+      <Column style={{ gap: 12, padding: 8, maxWidth: 500, minWidth: 0, minHeight: 0, flex: 1, flexShrink: 0, alignItems: "center", justifyContent: "center", fontFamily: geist }}>
+        <Row style={{ gap: 8, minWidth: 0, flexShrink: 0, alignItems: "center", alignContent: "center", flexWrap: "wrap", overflow: "hidden", fontFamily: "Inter" }}>
           <Text
             style={{
               fontFamily: geist,
@@ -325,10 +338,10 @@ export const validTree = (
     <VirtualList items={["a", "b"]} style={{ width: "100%", height: 240, borderRadius: 8 }}>
       {(item) => <Text>{item}</Text>}
     </VirtualList>
-    <Landmark as="main" style={{ padding: 16, backgroundColor: "#fff" }} />
+    <Landmark as="main" style={{ padding: 16, backgroundColor: "#fff", fontFamily: geist }} />
     <SkipLink targetId="main" style={{ fontFamily: geist, padding: 8 }} />
     <MenuBar config={{ items: [] }} style={{ padding: 4 }} itemStyle={{ fontFamily: geist, padding: 4 }} />
-    <Modal open={true} backdropStyle={{ backgroundColor: "rgba(0,0,0,0.5)" }} cardStyle={{ padding: 24, borderRadius: 12 }} />
+    <Modal open={true} backdropStyle={{ backgroundColor: "rgba(0,0,0,0.5)" }} cardStyle={{ padding: 24, borderRadius: 12, fontFamily: geist }} />
   </Stack>
 );
 `;
@@ -398,12 +411,6 @@ export const validTree = (
         expectedPattern: /'backgroundColor' does not exist/,
       },
       {
-        label: "Container rejects fontFamily",
-        expr: `<Container style={{ fontFamily: geist }} />`,
-        expectedCodes: [2353, 2322],
-        expectedPattern: /'fontFamily' does not exist/,
-      },
-      {
         label: "Container rejects fontSize",
         expr: `<Container style={{ fontSize: 14 }} />`,
         expectedCodes: [2353, 2322],
@@ -458,12 +465,6 @@ export const validTree = (
         expectedPattern: /Type 'number' is not assignable to type 'NumExpr'/,
       },
       {
-        label: "Column rejects fontFamily",
-        expr: `<Column style={{ fontFamily: geist }} />`,
-        expectedCodes: [2353, 2322],
-        expectedPattern: /'fontFamily' does not exist/,
-      },
-      {
         label: "Column rejects dynamic opacity (no visual IR props)",
         expr: `<Column style={{ opacity: dynNum }} />`,
         expectedCodes: [2353, 2322],
@@ -480,12 +481,6 @@ export const validTree = (
         expr: `<Column style={{ alignContent: "center" }} />`,
         expectedCodes: [2353, 2322],
         expectedPattern: /'alignContent' does not exist/,
-      },
-      {
-        label: "Row rejects fontFamily",
-        expr: `<Row style={{ fontFamily: geist }} />`,
-        expectedCodes: [2353, 2322],
-        expectedPattern: /'fontFamily' does not exist/,
       },
       {
         label: "Row rejects justifyContent (align_x)",
@@ -620,16 +615,16 @@ export const validTree = (
         expectedPattern: /'fontFamily' does not exist/,
       },
       {
-        label: "Landmark rejects fontFamily",
-        expr: `<Landmark as="main" style={{ fontFamily: geist }} />`,
+        label: "Landmark rejects fontSize",
+        expr: `<Landmark as="main" style={{ fontSize: 14 }} />`,
         expectedCodes: [2353, 2322],
-        expectedPattern: /'fontFamily' does not exist/,
+        expectedPattern: /'fontSize' does not exist/,
       },
       {
-        label: "Modal cardStyle rejects fontFamily",
-        expr: `<Modal open={true} cardStyle={{ fontFamily: geist }} />`,
+        label: "Modal cardStyle rejects fontSize",
+        expr: `<Modal open={true} cardStyle={{ fontSize: 14 }} />`,
         expectedCodes: [2353, 2322],
-        expectedPattern: /'fontFamily' does not exist/,
+        expectedPattern: /'fontSize' does not exist/,
       },
     ];
 
@@ -696,12 +691,20 @@ export const validTree = (
         err instanceof StaticEvalError &&
         /Unsupported style attribute "bg".*on <Stack>/.test(err.message),
     );
-    assert.throws(
-      () => validateAndLowerNode(jsx(Container, { style: { fontFamily: "Geist" } })),
-      (err: unknown) =>
-        err instanceof StaticEvalError &&
-        /Unsupported style attribute "font_family".*on <Container>/.test(err.message),
+    const validContainerFont = validateAndLowerNode(
+      jsx(Container, { style: { fontFamily: "Geist" } }),
     );
+    assert.deepEqual(validContainerFont.props, {
+      font_family: { kind: "string", value: "Geist" },
+    });
+    const validColFont = validateAndLowerNode(jsx(Column, { style: { fontFamily: "Inter" } }));
+    assert.deepEqual(validColFont.props, {
+      font_family: { kind: "string", value: "Inter" },
+    });
+    const validRowFont = validateAndLowerNode(jsx(Row, { style: { fontFamily: "monospace" } }));
+    assert.deepEqual(validRowFont.props, {
+      font_family: { kind: "string", value: "__monospace__" },
+    });
     assert.throws(
       () => validateAndLowerNode(jsx(Container, { style: { opacity: 0.5 } })),
       (err: unknown) =>

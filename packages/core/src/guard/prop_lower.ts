@@ -291,6 +291,8 @@ export function lowerExplicitProp(
     case "on_toggle":
     case "on_select":
     case "on_submit":
+    case "on_focus":
+    case "on_blur":
     case "on_action":
     case "on_link_click":
     case "on_point_click":
@@ -339,6 +341,24 @@ export function lowerExplicitProp(
         });
       }
       return { kind: "string", value };
+    case "scroll_to_index": {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        return { kind: "number", value };
+      }
+      const binding = extractBinding(value);
+      if (binding?.kind === "state" && binding.path.length > 0) return stateBindingToIr(binding);
+      if (binding?.kind === "loop_item") {
+        return { kind: "loop_item", var_name: binding.varName, path: binding.path };
+      }
+      if (binding?.kind === "loop_index") {
+        return { kind: "loop_index", var_name: binding.varName };
+      }
+      if (binding?.kind === "expr") return { kind: "expr", expr: binding.expr };
+      throw new StaticEvalError(
+        `Expected finite number or symbolic numeric expression for <${tag} ${rawKey}={...}>, got ${describeInvalidValue(value)}.`,
+        { tag, prop: rawKey },
+      );
+    }
     case "when":
     case "disabled":
     case "checked":

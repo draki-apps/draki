@@ -71,6 +71,16 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
     ? `{ let __draki_submit_msg = ${emitAppMessageExpr(onSubmit, "Input", "onSubmit", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_submit_msg.clone(), window, cx); })) }`
     : "None";
 
+  const onFocus = node.props.on_focus;
+  const onFocusCb = onFocus
+    ? `{ let __draki_focus_msg = ${emitAppMessageExpr(onFocus, "Input", "onFocus", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_focus_msg.clone(), window, cx); })) }`
+    : "None";
+
+  const onBlur = node.props.on_blur;
+  const onBlurCb = onBlur
+    ? `{ let __draki_blur_msg = ${emitAppMessageExpr(onBlur, "Input", "onBlur", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_blur_msg.clone(), window, cx); })) }`
+    : "None";
+
   const appearance = readBool(node.props, "appearance", node.tag);
   const bordered = readBool(node.props, "bordered", node.tag);
   const cleanable = readBool(node.props, "cleanable", node.tag);
@@ -87,6 +97,12 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
     ctx,
     { axisMode: "none", hoverable: true },
   );
+
+  if (onFocus || onBlur) {
+    const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
+    return `{ let __draki_input_state = inputs.ensure_input_with_events(${keyExpr}, ${rawIdExpr}, ${valueExpr}, ${placeholderExpr}, ${maskedExpr}, window, cx, ${onChangeCb}, ${onSubmitCb}, ${onFocusCb}, ${onBlurCb}); ${wrapped}.into_any_element() }`;
+  }
+
   const aliasStmt = explicitId
     ? ` inputs.register_focus_alias(${escapeRustString(explicitId)}, ${keyExpr});`
     : "";

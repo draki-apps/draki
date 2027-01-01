@@ -9,6 +9,8 @@ const INPUT_ALLOWED_PROPS = [
   "value",
   "on_change",
   "on_submit",
+  "on_focus",
+  "on_blur",
   "secure",
   "disabled",
   "padding",
@@ -36,6 +38,8 @@ export interface InputProps
   onChange?: EventHandler;
   onInput?: EventHandler;
   onSubmit?: EventHandler;
+  onFocus?: EventHandler;
+  onBlur?: EventHandler;
   secure?: BoolInput;
   disabled?: BoolInput;
 }

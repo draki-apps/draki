@@ -442,4 +442,63 @@ describe("@draki/gpui-kit Liquid Glass + Typora component kit", () => {
     assert.equal(barIds.length, 2);
     assert.notEqual(barIds[0], barIds[1]);
   });
+
+  test("forwards onFocus and onBlur on KitInput through GpuiInput into ensure_input_with_events", () => {
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const [query, setQuery] = useUiState("", "query");
+      const [_focused, setFocused] = useUiState(false, "focused");
+      const root = validateAndLowerNode(
+        <Column class="w-full p-2">
+          <KitInput
+            id="kit-search"
+            value={query}
+            onChange={setQuery}
+            onFocus={setFocused(true)}
+            onBlur={setFocused(false)}
+            placeholder="Search..."
+          />
+        </Column>,
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const inputNode = pageIr.root.children[0];
+    assert.equal(inputNode?.kind, "node");
+    if (inputNode?.kind === "node") {
+      assert.equal(inputNode.node.tag, "GpuiInput");
+      assert.equal(inputNode.node.props.on_focus?.kind, "local_action");
+      assert.equal(inputNode.node.props.on_blur?.kind, "local_action");
+    }
+
+    const rust = generateGpuiAppRs(
+      {
+        appDir: "/tmp/gpui-kit-focus/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/gpui-kit-focus/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageIr,
+          },
+        ],
+      },
+      "/tmp/gpui-kit-focus/src/generated",
+    );
+    assert.ok(
+      rust.includes('inputs.ensure_input_with_events("page_home_kit-search", Some("kit-search")'),
+    );
+  });
 });

@@ -1,6 +1,6 @@
 import { isImageRef, registerImageFromPath } from "../images.ts";
 import { isLottieRef, localLottie } from "../lottie/bake.ts";
-import { DARK_VISUAL_PROP_NAMES } from "../style/style_types.ts";
+import { DARK_VISUAL_PROP_NAMES, DATA_VARIANT_PROP_NAMES } from "../style/style_types.ts";
 import { extractBinding } from "../proxy.ts";
 import {
   StaticEvalError,
@@ -43,6 +43,8 @@ export const PROP_ALIASES: Record<string, string> = {
   onToggle: "on_toggle",
   onSelect: "on_select",
   onSubmit: "on_submit",
+  onFocus: "on_focus",
+  onBlur: "on_blur",
   onAction: "on_action",
   onLinkClick: "on_link_click",
   onPointClick: "on_point_click",
@@ -50,6 +52,7 @@ export const PROP_ALIASES: Record<string, string> = {
   onResize: "on_resize",
   onDrag: "on_drag",
   onScroll: "on_scroll",
+  scrollToIndex: "scroll_to_index",
   paddingX: "padding_x",
   paddingY: "padding_y",
   separatorX: "separator_x",
@@ -69,6 +72,8 @@ export const PROP_ALIASES: Record<string, string> = {
 };
 
 export const DARK_VISUAL_PROPS: ReadonlySet<string> = new Set(DARK_VISUAL_PROP_NAMES);
+
+export const DATA_VARIANT_PROPS: ReadonlySet<string> = new Set(DATA_VARIANT_PROP_NAMES);
 
 export const REMOVED_STATE_STYLE_PROPS = new Set(["hover", "active", "disabledStyle"]);
 

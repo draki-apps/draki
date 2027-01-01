@@ -6,6 +6,7 @@
 //! `window.request_animation_frame()` with zero boilerplate on the root `App` view.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use web_time::Instant;
 
@@ -17,8 +18,34 @@ pub use draki_motion::{
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Styled as _, Window, div, point, px,
+    Pixels, Styled as _, Window, WindowId, div, point, px,
 };
+
+type UnmountMotionKey = (WindowId, ElementId);
+
+thread_local! {
+    static ACTIVE_UNMOUNT_MOTIONS: RefCell<HashSet<UnmountMotionKey>> =
+        RefCell::new(HashSet::new());
+}
+
+/// Returns `true` when an `unmount_on_exit` [`DrakiMotion`] identified by `id` should be included
+/// in its parent's layout tree for the current frame — either because `active_when` is `true`, or
+/// because a previously mounted instance is still playing its exit animation.
+///
+/// When this returns `false`, callers should omit the element from parent flex `.children(...)`
+/// (`None`) so a fully unmounted `<Motion unmountOnExit>` never claims parent flex `gap`.
+pub fn should_mount_unmount_on_exit(id: &ElementId, active_when: bool, window: &Window) -> bool {
+    if active_when {
+        return true;
+    }
+    let key = (window.window_handle().window_id(), id.clone());
+    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow().contains(&key))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_active_unmount_motions_for_test() {
+    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow_mut().clear());
+}
 
 /// Backwards-compatible alias for [`MotionPose`].
 pub type DrakiMotionPose = MotionPose;
@@ -157,7 +184,20 @@ impl Element for DrakiMotion {
             )
         };
 
-        if still_running {
+        let mut just_unmounted = false;
+        if config.unmount_on_exit {
+            let key = (window.window_handle().window_id(), self.id.clone());
+            ACTIVE_UNMOUNT_MOTIONS.with(|set| {
+                let mut set = set.borrow_mut();
+                if mounted {
+                    set.insert(key);
+                } else {
+                    just_unmounted = set.remove(&key);
+                }
+            });
+        }
+
+        if still_running || just_unmounted {
             window.request_animation_frame();
         }
 
@@ -395,5 +435,134 @@ mod tests {
         assert!(st.tick(cfg, reopen_t + Duration::from_millis(16)));
         let after_one_frame = st.controller.current_pose().width.unwrap();
         assert!(after_one_frame > 48.0 && after_one_frame < 120.0);
+    }
+
+    #[test]
+    fn unmount_on_exit_motion_omits_element_from_parent_flex_gap_when_unmounted() {
+        use gpui::{Context, Render, TestAppContext, canvas};
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        reset_active_unmount_motions_for_test();
+
+        struct GapProbeApp {
+            show: bool,
+            second_y: Rc<RefCell<Option<f32>>>,
+        }
+
+        impl Render for GapProbeApp {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let cfg = MotionConfig {
+                    initial: MotionPose {
+                        opacity: 0.0,
+                        height: Some(0.0),
+                        ..MotionPose::IDENTITY
+                    },
+                    animate: MotionPose {
+                        opacity: 1.0,
+                        height: Some(40.0),
+                        ..MotionPose::IDENTITY
+                    },
+                    exit: Some(MotionPose {
+                        opacity: 0.0,
+                        height: Some(0.0),
+                        ..MotionPose::IDENTITY
+                    }),
+                    driver: TransitionDriver::Tween {
+                        duration: 0.01,
+                        curve: &LINEAR_CURVE,
+                    },
+                    clip: true,
+                    unmount_on_exit: true,
+                    ..MotionConfig::default()
+                };
+                let motion_id = ElementId::from("gap-probe-motion");
+                let motion_child = if should_mount_unmount_on_exit(&motion_id, self.show, window) {
+                    Some(
+                        DrakiMotion::new(motion_id, div().w(px(100.0)).h(px(40.0)), cfg, self.show)
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+
+                let probe = Rc::clone(&self.second_y);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(div().w(px(100.0)).h(px(20.0)))
+                    .children(motion_child)
+                    .child(
+                        div().w(px(100.0)).h(px(20.0)).child(
+                            canvas(
+                                move |bounds, _w, _cx| {
+                                    *probe.borrow_mut() = Some(f32::from(bounds.origin.y));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .w(px(100.0))
+                            .h(px(20.0)),
+                        ),
+                    )
+            }
+        }
+
+        let second_y = Rc::new(RefCell::new(None));
+        let mut cx = TestAppContext::single();
+        let (view, visual_cx) = cx.add_window_view(|_, _| GapProbeApp {
+            show: false,
+            second_y: Rc::clone(&second_y),
+        });
+        visual_cx.run_until_parked();
+
+        // Initially unmounted: ONLY one 16px gap between child A (20px) and child B -> y == 36.
+        // A phantom 0x0 child would have pushed child B down to 20 + 16 + 0 + 16 = 52!
+        let y_initial = second_y.borrow().expect("child B painted");
+        assert!(
+            (y_initial - 36.0).abs() < 0.5,
+            "expected no phantom gap initially (y=36), got {y_initial}"
+        );
+
+        // Mount motion: enters to height 40px -> y == 20 + 16 + 40 + 16 = 92.
+        visual_cx.update(|_w, app| {
+            view.update(app, |this, cx| {
+                this.show = true;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        visual_cx.update(|window, app| {
+            window.simulate_next_frame(app);
+        });
+        visual_cx.run_until_parked();
+        let y_mounted = second_y.borrow().expect("child B painted when mounted");
+        assert!(
+            (y_mounted - 92.0).abs() < 0.5,
+            "expected mounted motion height 40 + two 16px gaps (y=92), got {y_mounted}"
+        );
+
+        // Trigger exit: plays exit animation, then unmounts cleanly back to y == 36 (no phantom gap).
+        visual_cx.update(|_w, app| {
+            view.update(app, |this, cx| {
+                this.show = false;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..3 {
+            visual_cx.update(|window, app| {
+                window.simulate_next_frame(app);
+            });
+            visual_cx.run_until_parked();
+        }
+        let y_after_exit = second_y.borrow().expect("child B painted after exit");
+        assert!(
+            (y_after_exit - 36.0).abs() < 0.5,
+            "expected no phantom gap after exit completes (y=36), got {y_after_exit}"
+        );
+
+        reset_active_unmount_motions_for_test();
     }
 }

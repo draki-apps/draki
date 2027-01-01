@@ -5,6 +5,8 @@ export type {
   CrossAxisIrProp,
   CssStyleIrProp,
   DarkVisualIrProp,
+  DataTypographyIrProp,
+  DataVariantIrProp,
   DrakiCssVarsStyle,
   DrakiLayoutStyle,
   DrakiMotionStyle,

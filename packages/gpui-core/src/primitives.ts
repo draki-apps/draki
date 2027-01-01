@@ -96,6 +96,8 @@ const GPUI_TAB_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "underline",
+  "strikethrough",
   "wrapping",
 ] as const;
 
@@ -148,6 +150,8 @@ const GPUI_INPUT_ALLOWED_PROPS = [
   "value",
   "on_change",
   "on_submit",
+  "on_focus",
+  "on_blur",
   "secure",
   "disabled",
   "appearance",
@@ -179,6 +183,8 @@ export interface GpuiInputProps
   onChange?: EventHandler;
   onInput?: EventHandler;
   onSubmit?: EventHandler;
+  onFocus?: EventHandler;
+  onBlur?: EventHandler;
   secure?: BoolInput;
   disabled?: BoolInput;
   appearance?: boolean;
@@ -206,6 +212,8 @@ const GPUI_BUTTON_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "underline",
+  "strikethrough",
   "wrapping",
 ] as const;
 

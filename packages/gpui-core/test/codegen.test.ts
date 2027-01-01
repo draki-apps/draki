@@ -15,6 +15,7 @@ import {
   Lottie,
   Markdown,
   Modal,
+  Motion,
   MouseArea,
   PaneGrid,
   Progress,
@@ -7408,5 +7409,175 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
         1,
       );
     }
+  });
+
+  test("emits flat Option chains for nested .branch(), unmountOnExit Motion omission, data-[...] typography, container font_family, Input onFocus/onBlur, and ScrollArea scrollToIndex/disabled", () => {
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const [a] = useUiState(false, "a");
+      const [b] = useUiState(false, "b");
+      const [c] = useUiState(false, "c");
+      const [showDrawer] = useUiState(false, "showDrawer");
+      const [active] = useUiState(false, "active");
+      const [query, setQuery] = useUiState("", "query");
+      const [_focused, setFocused] = useUiState(false, "focused");
+      const [selectedIdx] = useUiState(0, "selectedIdx");
+      const [wheelLocked] = useUiState(false, "wheelLocked");
+
+      const root = validateAndLowerNode(
+        jsxs(Container, {
+          style: { fontFamily: "Geist" },
+          class: "w-full h-full",
+          children: [
+            jsxs(Column, {
+              style: { fontFamily: "Inter" },
+              class: "gap-2",
+              children: [
+                // Nested .branch() with empty innermost fallback -> flat Option else-if chain (no phantom div)
+                a.branch(
+                  jsx(Text, { children: "Branch A" }),
+                  b.branch(
+                    jsx(Text, { children: "Branch B" }),
+                    c.branch(jsx(Text, { children: "Branch C" })),
+                  ),
+                ),
+                // Full-fallback branch stays .child(if ... else ...)
+                a.branch(
+                  jsx(Text, { children: "Full True" }),
+                  jsx(Text, { children: "Full False" }),
+                ),
+                // <Motion unmountOnExit when={...}> emits via .children(...) + should_mount_unmount_on_exit
+                jsx(Motion, {
+                  when: showDrawer,
+                  initial: { opacity: 0, height: 0 },
+                  animate: { opacity: 1, height: 80 },
+                  exit: { opacity: 0, height: 0 },
+                  unmountOnExit: true,
+                  children: jsx(Text, { children: "Drawer Body" }),
+                }),
+                // Container Row with monospace font_family + typography in data-[active]:
+                jsxs(Row, {
+                  class: "font-mono gap-2",
+                  children: [
+                    jsx(Text, {
+                      "data-active": active,
+                      class:
+                        "text-xs data-[active]:font-semibold data-[active]:italic data-[active]:underline data-[active]:line-through data-[active]:text-sm",
+                      children: "Active Label",
+                    }),
+                    jsx(Button, {
+                      "data-active": active,
+                      class:
+                        "px-2 py-1 data-[active]:font-bold data-[active]:underline data-[active]:text-base",
+                      children: "Action",
+                    }),
+                  ],
+                }),
+                // Input with onFocus / onBlur -> ensure_input_with_events
+                jsx(Input, {
+                  id: "spark-search",
+                  value: query,
+                  onChange: setQuery,
+                  onFocus: setFocused(true),
+                  onBlur: setFocused(false),
+                }),
+                // Reactive ScrollArea with scrollToIndex + disabled wheel-lock
+                jsx(ScrollArea, {
+                  id: "spark-results",
+                  scrollToIndex: selectedIdx,
+                  disabled: wheelLocked,
+                  children: jsx(Text, { children: "Result 0" }),
+                }),
+                // Static disabled ScrollArea
+                jsx(ScrollArea, {
+                  id: "locked-results",
+                  disabled: true,
+                  children: jsx(Text, { children: "Locked" }),
+                }),
+              ],
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-wave1/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-wave1/app/page.tsx",
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: pageIr,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-wave1/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    const viewSection = sliceRustFrom(code, "fn view_page_home(");
+
+    // A14: Nested .branch() flattened to Option else-if chain without phantom empty div
+    assert.match(
+      viewSection,
+      /\.children\(if state\.a \{\s*Some\([\s\S]*?"Branch A"[\s\S]*?\)\s*\} else if state\.b \{\s*Some\([\s\S]*?"Branch B"[\s\S]*?\)\s*\} else if state\.c \{\s*Some\([\s\S]*?"Branch C"[\s\S]*?\)\s*\} else \{\s*None\s*\}\)/,
+    );
+    // Full fallback branch remains `.child(if state.a { ... } else { ... })`
+    assert.match(
+      viewSection,
+      /\.child\(if state\.a \{[\s\S]*?"Full True"[\s\S]*?\} else \{[\s\S]*?"Full False"[\s\S]*?\}\)/,
+    );
+    // A14: <Motion unmountOnExit> emits `.children(...)` gated by `should_mount_unmount_on_exit`
+    assert.ok(
+      viewSection.includes("draki_gpui_core::motion::should_mount_unmount_on_exit(&__draki_motion_id, __draki_motion_when, window)"),
+    );
+    assert.match(
+      viewSection,
+      /\.children\(\{\s*let __draki_motion_id = gpui::ElementId::from\(/,
+    );
+
+    // A16: Typography props emitted inside data-[active]: conditionals
+    assert.ok(viewSection.includes(".font_weight(gpui::FontWeight::SEMIBOLD)"));
+    assert.ok(viewSection.includes(".font_weight(gpui::FontWeight::BOLD)"));
+    assert.ok(viewSection.includes(".italic()"));
+    assert.ok(viewSection.includes(".underline()"));
+    assert.ok(viewSection.includes(".line_through()"));
+    assert.ok(viewSection.includes(".text_size(gpui::px(14.0_f32))"));
+    assert.ok(viewSection.includes(".text_size(gpui::px(16.0_f32))"));
+
+    // A18: font_family emitted directly on Container, Column, and Row
+    assert.ok(viewSection.includes('.font_family("Geist")'));
+    assert.ok(viewSection.includes('.font_family("Inter")'));
+    assert.ok(viewSection.includes("mono_font_family.clone()"));
+
+    // A19: Input with onFocus/onBlur uses ensure_input_with_events + raw_id alias
+    assert.ok(
+      viewSection.includes(
+        'inputs.ensure_input_with_events("page_home_spark-search", Some("spark-search")',
+      ),
+    );
+
+    // A6: ScrollArea emits sync_scroll_to_index and disabled wheel-lock
+    assert.ok(viewSection.includes('inputs.sync_scroll_to_index("page_home_spark-results", __draki_idx)'));
+    assert.ok(viewSection.includes("let __draki_scroll_disabled: bool = state.wheel_locked;"));
+    assert.ok(viewSection.includes(".when(!__draki_scroll_disabled, |d| d.overflow_y_scroll())"));
+    assert.ok(viewSection.includes(".when(__draki_scroll_disabled, |d| d.overflow_hidden())"));
+    assert.ok(viewSection.includes(".on_scroll(|_ev, _window, cx| cx.stop_propagation())"));
   });
 });

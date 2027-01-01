@@ -65,6 +65,25 @@ export const DARK_VISUAL_PROP_NAMES = [
 /** Visual IR style keys permitted in static `hoverStyle` and `darkStyle` overrides. */
 export type DarkVisualIrProp = (typeof DARK_VISUAL_PROP_NAMES)[number];
 
+/** Non-layout typography IR style keys additionally permitted in `data-[...]:` state variants. */
+export const DATA_TYPOGRAPHY_PROP_NAMES = [
+  "weight",
+  "font_style",
+  "underline",
+  "strikethrough",
+  "size",
+] as const;
+
+export type DataTypographyIrProp = (typeof DATA_TYPOGRAPHY_PROP_NAMES)[number];
+
+/** All IR style keys permitted inside `data-[...]:` state variants (visual + non-layout typography). */
+export const DATA_VARIANT_PROP_NAMES = [
+  ...DARK_VISUAL_PROP_NAMES,
+  ...DATA_TYPOGRAPHY_PROP_NAMES,
+] as const;
+
+export type DataVariantIrProp = (typeof DATA_VARIANT_PROP_NAMES)[number];
+
 /** Canonical alignment IR key targeted by CSS `align-items` on a primitive. */
 export type CrossAxisIrProp = "align_x" | "align_y";
 

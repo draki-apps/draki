@@ -4,9 +4,11 @@ import {
   type IrChild,
   type IrExpr,
   type IrNode,
+  type IrValue,
   type PrimitiveTag,
   type ResolvedMotionPose,
 } from "@draki/core";
+import { USIZE_RETURN_OPS } from "../ops_emit.ts";
 import { applyGpuiStyles } from "../style_emit.ts";
 import {
   emitAppMessageExpr,
@@ -22,6 +24,7 @@ import {
   allocElementIdExpr,
   allocInputKeyExpr,
   emitDevToolsDivExpr,
+  isLoopItemOwned,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -162,6 +165,161 @@ export function emitForVecExpr(
   return `{ let mut __draki_items: Vec<gpui::AnyElement> = Vec::new(); #[allow(unused_variables)] for (${idxVar}, ${itemVar}) in (${iterExpr}).enumerate() { ${keyBindStmt}__draki_items.push((${bodyExpr}).into_any_element()); } __draki_items }`;
 }
 
+function isUnmountOnExitMotion(node: IrNode): boolean {
+  if (node.tag !== "Motion") return false;
+  const spec = node.props.motion;
+  if (!spec || spec.kind !== "motion") {
+    return Boolean(node.props.when);
+  }
+  return Boolean(spec.unmount_on_exit && !spec.orchestrator_only);
+}
+
+function showContainsFor(node: IrNode): boolean {
+  if (node.tag === "For") return true;
+  if (node.tag !== "Show") return false;
+  if (
+    node.children.length === 1 &&
+    node.children[0]?.kind === "node" &&
+    showContainsFor(node.children[0].node)
+  ) {
+    return true;
+  }
+  const fb = node.props.fallback;
+  return fb?.kind === "node" && showContainsFor(fb.node);
+}
+
+function showHasOptionalPath(node: IrNode): boolean {
+  if (isUnmountOnExitMotion(node)) return true;
+  if (node.tag !== "Show") return false;
+  if (node.children.length === 0) return true;
+  if (
+    node.children.length === 1 &&
+    node.children[0]?.kind === "node" &&
+    showHasOptionalPath(node.children[0].node)
+  ) {
+    return true;
+  }
+  const fb = node.props.fallback;
+  if (!fb || fb.kind !== "node") return true;
+  return showHasOptionalPath(fb.node);
+}
+
+interface UnwoundShowChain {
+  arms: Array<{ cond: string; children: IrChild[] }>;
+  terminalFallback: IrNode | undefined;
+}
+
+function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
+  const arms: Array<{ cond: string; children: IrChild[] }> = [];
+  let cur: IrNode = show;
+  let terminalFallback: IrNode | undefined;
+  while (true) {
+    arms.push({ cond: emitShowCondition(cur, ctx), children: cur.children });
+    const fb = cur.props.fallback;
+    if (!fb || fb.kind !== "node") {
+      terminalFallback = undefined;
+      break;
+    }
+    if (fb.node.tag === "Show") {
+      cur = fb.node;
+      continue;
+    }
+    terminalFallback = fb.node;
+    break;
+  }
+  return { arms, terminalFallback };
+}
+
+function emitShowVecExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const emitArmVec = (children: IrChild[]): string => {
+    if (children.length === 0) return "Vec::new()";
+    if (children.length === 1 && children[0]?.kind === "node") {
+      const only = children[0].node;
+      if (only.tag === "For") return emitForVecExpr(only, ctx, emitNode);
+      if (only.tag === "Show") {
+        if (showContainsFor(only)) return emitShowVecExpr(only, ctx, emitNode);
+        if (showHasOptionalPath(only)) {
+          return `${emitShowOptionExpr(only, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+        }
+      }
+      if (isUnmountOnExitMotion(only)) {
+        return `${emitMotionOptionExpr(only, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+      }
+    }
+    return `vec![${children.map((c) => emitChildElement(c, "Show", ctx, emitNode)).join(", ")}]`;
+  };
+  let out = arms
+    .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`)
+    .join(" ");
+  let elseVec = "Vec::new()";
+  if (terminalFallback) {
+    if (terminalFallback.tag === "For") {
+      elseVec = emitForVecExpr(terminalFallback, ctx, emitNode);
+    } else if (isUnmountOnExitMotion(terminalFallback)) {
+      elseVec = `${emitMotionOptionExpr(terminalFallback, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+    } else {
+      elseVec = `vec![${emitNode(terminalFallback, ctx)}]`;
+    }
+  }
+  out += ` else { ${elseVec} }`;
+  return out;
+}
+
+function emitShowOptionExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const emitArmOpt = (children: IrChild[]): string => {
+    if (children.length === 0) return "None";
+    if (children.length === 1 && children[0]?.kind === "node") {
+      const only = children[0].node;
+      if (only.tag === "Show" && showHasOptionalPath(only)) {
+        return emitShowOptionExpr(only, ctx, emitNode);
+      }
+      if (isUnmountOnExitMotion(only)) {
+        return emitMotionOptionExpr(only, ctx, emitNode);
+      }
+    }
+    return `Some(${emitSingleOrColElement(children, "Show", ctx, emitNode)})`;
+  };
+  let out = arms
+    .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`)
+    .join(" ");
+  const elseOpt = !terminalFallback
+    ? "None"
+    : isUnmountOnExitMotion(terminalFallback)
+      ? emitMotionOptionExpr(terminalFallback, ctx, emitNode)
+      : `Some(${emitNode(terminalFallback, ctx)})`;
+  out += ` else { ${elseOpt} }`;
+  return out;
+}
+
+function emitShowFullExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  let out = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitSingleOrColElement(arm.children, "Show", ctx, emitNode)} }`,
+    )
+    .join(" ");
+  const elseEl = terminalFallback
+    ? emitNode(terminalFallback, ctx)
+    : "gpui::div().into_any_element()";
+  out += ` else { ${elseEl} }`;
+  return out;
+}
+
 export function appendGpuiChildren(
   children: IrChild[],
   parentTag: PrimitiveTag,
@@ -176,34 +334,17 @@ export function appendGpuiChildren(
     }
     if (child.kind === "node" && child.node.tag === "Show") {
       const show = child.node;
-      const cond = emitShowCondition(show, ctx);
-      const fallback = show.props.fallback;
-      const thenIsFor =
-        show.children.length === 1 &&
-        show.children[0]?.kind === "node" &&
-        show.children[0].node.tag === "For";
-      const elseIsFor = fallback?.kind === "node" && fallback.node.tag === "For";
-
-      if (thenIsFor || elseIsFor) {
-        const thenVec = thenIsFor
-          ? emitForVecExpr((show.children[0] as { kind: "node"; node: IrNode }).node, ctx, emitNode)
-          : show.children.length === 0
-            ? "Vec::new()"
-            : `vec![${show.children.map((c) => emitChildElement(c, "Show", ctx, emitNode)).join(", ")}]`;
-        const elseVec = elseIsFor
-          ? emitForVecExpr(fallback.node, ctx, emitNode)
-          : fallback?.kind === "node"
-            ? `vec![${emitNode(fallback.node, ctx)}]`
-            : "Vec::new()";
-        out += `.children(if ${cond} { ${thenVec} } else { ${elseVec} })`;
-      } else if (fallback?.kind === "node") {
-        const thenEl = emitSingleOrColElement(show.children, "Show", ctx, emitNode);
-        const elseEl = emitNode(fallback.node, ctx);
-        out += `.child(if ${cond} { ${thenEl} } else { ${elseEl} })`;
+      if (showContainsFor(show)) {
+        out += `.children(${emitShowVecExpr(show, ctx, emitNode)})`;
+      } else if (showHasOptionalPath(show)) {
+        out += `.children(${emitShowOptionExpr(show, ctx, emitNode)})`;
       } else {
-        const thenEl = emitSingleOrColElement(show.children, "Show", ctx, emitNode);
-        out += `.children(if ${cond} { Some(${thenEl}) } else { None })`;
+        out += `.child(${emitShowFullExpr(show, ctx, emitNode)})`;
       }
+      continue;
+    }
+    if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
+      out += `.children(${emitMotionOptionExpr(child.node, ctx, emitNode)})`;
       continue;
     }
     out += `.child(${emitChildElement(child, parentTag, ctx, emitNode)})`;
@@ -269,6 +410,78 @@ export function emitGrid(
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
+const UNSIGNED_INT_RUST_TYPES = new Set(["u8", "u16", "u32", "u64"]);
+
+function emitScrollIndexSyncStmt(
+  scrollToIndex: IrValue,
+  keyVarExpr: string,
+  ctx: EmitViewContext,
+): string {
+  const emitCall = (usizeExpr: string): string =>
+    `inputs.sync_scroll_to_index(${keyVarExpr}, ${usizeExpr});`;
+  const emitCheckedF64 = (rawNumExpr: string): string =>
+    `if let Some(__draki_idx) = { let __v = (${rawNumExpr}) as f64; if __v.is_finite() && __v >= 0.0 { Some(__v.round() as usize) } else { None } } { inputs.sync_scroll_to_index(${keyVarExpr}, __draki_idx); }`;
+
+  if (scrollToIndex.kind === "number") {
+    if (!Number.isFinite(scrollToIndex.value) || scrollToIndex.value < 0) return "";
+    return emitCall(`${Math.trunc(scrollToIndex.value)}usize`);
+  }
+  if (scrollToIndex.kind === "loop_index") {
+    return emitCall(assertIdent(scrollToIndex.var_name, "loop index"));
+  }
+  if (scrollToIndex.kind === "state") {
+    const code = emitStatePathExpr(
+      scrollToIndex.path,
+      ctx,
+      scrollToIndex.source,
+      scrollToIndex.index_var,
+      scrollToIndex.key_expr,
+    );
+    const rustTy = resolveStateExprRustType(
+      scrollToIndex.path,
+      ctx,
+      scrollToIndex.source,
+      scrollToIndex.index_var,
+      scrollToIndex.key_expr,
+    )?.trim();
+    if (rustTy === "usize") return emitCall(code);
+    if (rustTy && UNSIGNED_INT_RUST_TYPES.has(rustTy)) return emitCall(`(${code}) as usize`);
+    return emitCheckedF64(code);
+  }
+  if (scrollToIndex.kind === "loop_item") {
+    const raw = loopItemExpr(scrollToIndex.var_name, scrollToIndex.path);
+    const code =
+      !isLoopItemOwned(scrollToIndex.var_name, ctx) && scrollToIndex.path.length === 0
+        ? `*${raw}`
+        : raw;
+    const rustTy = resolveLoopItemRustType(
+      scrollToIndex.var_name,
+      scrollToIndex.path,
+      ctx,
+    )?.trim();
+    if (rustTy === "usize") return emitCall(code);
+    if (rustTy && UNSIGNED_INT_RUST_TYPES.has(rustTy)) return emitCall(`(${code}) as usize`);
+    return emitCheckedF64(code);
+  }
+  if (scrollToIndex.kind === "expr") {
+    if (scrollToIndex.expr.kind === "op_call" && USIZE_RETURN_OPS.has(scrollToIndex.expr.op)) {
+      return emitCall(emitIrExpr(scrollToIndex.expr, ctx));
+    }
+    const code = emitIrExpr(scrollToIndex.expr, ctx);
+    const borrowed =
+      (scrollToIndex.expr.kind === "op_var" &&
+        (!scrollToIndex.expr.path || scrollToIndex.expr.path.length === 0)) ||
+      (scrollToIndex.expr.kind === "loop_item" &&
+        !isLoopItemOwned(scrollToIndex.expr.var_name, ctx) &&
+        scrollToIndex.expr.path.length === 0);
+    return emitCheckedF64(borrowed ? `*${code}` : code);
+  }
+  throw new StaticEvalError(
+    `<ScrollArea scrollToIndex={...}> expected numeric value or symbolic numeric expression, got "${scrollToIndex.kind}".`,
+    { tag: "ScrollArea", prop: "scrollToIndex" },
+  );
+}
+
 export function emitScrollArea(
   node: IrNode,
   ctx: EmitViewContext,
@@ -278,12 +491,52 @@ export function emitScrollArea(
   const idExpr = allocElementIdExpr("scroll", explicitId, ctx, node.debug?.id);
   const keyExpr = allocInputKeyExpr("scroll", explicitId, ctx);
   const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
-  let base = `gpui::div().id(${idExpr}).track_scroll(&__draki_scroll_handle).overflow_y_scroll().flex().flex_col()`;
+
+  const disabledVal = node.props.disabled;
+  const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
+  const isStaticEnabled =
+    !disabledVal || (disabledVal.kind === "boolean" && disabledVal.value === false);
+  const disabledExpr =
+    !isStaticDisabled && !isStaticEnabled
+      ? emitBoolExpr(disabledVal, ctx, "disabled")
+      : undefined;
+
+  const hasScrollToIndex = Boolean(node.props.scroll_to_index);
+  const bindKeyVar = hasScrollToIndex && !keyExpr.startsWith('"');
+  const keyBindStmt = bindKeyVar ? ` let __draki_scroll_key: &str = ${keyExpr};` : "";
+  const effectiveKeyExpr = bindKeyVar ? "__draki_scroll_key" : keyExpr;
+
+  const disabledBindStmt = disabledExpr
+    ? ` let __draki_scroll_disabled: bool = ${disabledExpr};`
+    : "";
+
+  let syncIdxStmt = "";
+  if (node.props.scroll_to_index && !isStaticDisabled) {
+    const rawSync = emitScrollIndexSyncStmt(node.props.scroll_to_index, effectiveKeyExpr, ctx);
+    if (rawSync) {
+      syncIdxStmt = disabledExpr
+        ? ` if !__draki_scroll_disabled { ${rawSync} }`
+        : ` ${rawSync}`;
+    }
+  }
+
+  let base = `gpui::div().id(${idExpr}).track_scroll(&__draki_scroll_handle)`;
+  if (isStaticDisabled) {
+    base += ".overflow_hidden()";
+  } else if (disabledExpr) {
+    base +=
+      ".when(!__draki_scroll_disabled, |d| d.overflow_y_scroll()).when(__draki_scroll_disabled, |d| d.overflow_hidden())";
+  } else {
+    base += ".overflow_y_scroll()";
+  }
+  base += ".flex().flex_col()";
   base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
   let styled = applyGpuiStyles(base, node, ctx, { axisMode: "column", hoverable: true });
 
   const onScroll = node.props.on_scroll;
-  if (onScroll) {
+  if (isStaticDisabled) {
+    styled += ".on_scroll(|_ev, _window, cx| cx.stop_propagation())";
+  } else if (onScroll) {
     let preLet = "";
     let cloneForDefer = "";
     let dispatchStmt: string;
@@ -316,10 +569,18 @@ export function emitScrollArea(
       }
       dispatchStmt = `let __draki_msg = ${bound.msgExpr}; __draki_app_d.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx));`;
     }
-    styled += `.on_scroll({ let __draki_app = cx.entity(); let __draki_scroll_h = __draki_scroll_handle.clone(); let __draki_scroll_last = std::rc::Rc::new(std::cell::Cell::new((-f32::from(__draki_scroll_h.offset().y)).max(0.0_f32))); ${preLet}move |_ev, window, cx| { let __draki_app_d = __draki_app.clone(); let __draki_scroll_h_d = __draki_scroll_h.clone(); let __draki_scroll_last_d = std::rc::Rc::clone(&__draki_scroll_last); ${cloneForDefer}window.defer(cx, move |window, cx| { let __draki_raw_y = (-f32::from(__draki_scroll_h_d.offset().y)).max(0.0_f32); let __draki_max_y = f32::from(__draki_scroll_h_d.max_offset().y); let __draki_scroll_y = if __draki_max_y > 0.0_f32 { __draki_raw_y.min(__draki_max_y) } else if f32::from(__draki_scroll_h_d.bounds().size.height) > 0.0_f32 { 0.0_f32 } else { __draki_raw_y }; if (__draki_scroll_y - __draki_scroll_last_d.get()).abs() >= 0.5_f32 { __draki_scroll_last_d.set(__draki_scroll_y); ${dispatchStmt} } }); } })`;
+    const scrollClosure = `{ let __draki_app = cx.entity(); let __draki_scroll_h = __draki_scroll_handle.clone(); let __draki_scroll_last = std::rc::Rc::new(std::cell::Cell::new((-f32::from(__draki_scroll_h.offset().y)).max(0.0_f32))); ${preLet}move |_ev, window, cx| { let __draki_app_d = __draki_app.clone(); let __draki_scroll_h_d = __draki_scroll_h.clone(); let __draki_scroll_last_d = std::rc::Rc::clone(&__draki_scroll_last); ${cloneForDefer}window.defer(cx, move |window, cx| { let __draki_raw_y = (-f32::from(__draki_scroll_h_d.offset().y)).max(0.0_f32); let __draki_max_y = f32::from(__draki_scroll_h_d.max_offset().y); let __draki_scroll_y = if __draki_max_y > 0.0_f32 { __draki_raw_y.min(__draki_max_y) } else if f32::from(__draki_scroll_h_d.bounds().size.height) > 0.0_f32 { 0.0_f32 } else { __draki_raw_y }; if (__draki_scroll_y - __draki_scroll_last_d.get()).abs() >= 0.5_f32 { __draki_scroll_last_d.set(__draki_scroll_y); ${dispatchStmt} } }); } }`;
+    if (disabledExpr) {
+      styled += `.when(__draki_scroll_disabled, |d| d.on_scroll(|_ev, _window, cx| cx.stop_propagation())).when(!__draki_scroll_disabled, |d| d.on_scroll(${scrollClosure}))`;
+    } else {
+      styled += `.on_scroll(${scrollClosure})`;
+    }
+  } else if (disabledExpr) {
+    styled +=
+      ".when(__draki_scroll_disabled, |d| d.on_scroll(|_ev, _window, cx| cx.stop_propagation()))";
   }
 
-  return `{ let __draki_scroll_handle = inputs.ensure_scroll_handle(${keyExpr}, ${rawIdExpr}); ${styled}.into_any_element() }`;
+  return `{${keyBindStmt} let __draki_scroll_handle = inputs.ensure_scroll_handle(${effectiveKeyExpr}, ${rawIdExpr});${disabledBindStmt}${syncIdxStmt} ${styled}.into_any_element() }`;
 }
 
 export function emitSpacer(node: IrNode): string {
@@ -527,25 +788,23 @@ function internGpuiMotionTrack(poses: ResolvedMotionPose[], ctx: EmitViewContext
   return `&${name}`;
 }
 
-export function emitMotion(
+function buildMotionExprParts(
   node: IrNode,
+  spec: Extract<IrValue, { kind: "motion" }>,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
-): string {
-  const spec = node.props.motion;
+): {
+  idExpr: string;
+  inner: string;
+  configExpr: string;
+  activeWhenExpr: string;
+  fillSuffix: string;
+} {
   const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
-  if (!spec || spec.kind !== "motion") {
-    const when = node.props.when;
-    if (when) {
-      const cond = emitBoolExpr(when, ctx, "when");
-      return `if ${cond} { ${inner} } else { gpui::div().into_any_element() }`;
-    }
-    return inner;
-  }
-  if (spec.orchestrator_only) return inner;
-
   const idExpr = allocElementIdExpr("motion", undefined, ctx, node.debug?.id);
-  const keyframesExpr = spec.keyframes ? `Some(${internGpuiMotionTrack(spec.keyframes, ctx)})` : "None";
+  const keyframesExpr = spec.keyframes
+    ? `Some(${internGpuiMotionTrack(spec.keyframes, ctx)})`
+    : "None";
   const exitExpr = spec.exit ? `Some(${emitGpuiMotionPose(spec.exit)})` : "None";
   const whileHoverExpr = spec.while_hover ? `Some(${emitGpuiMotionPose(spec.while_hover)})` : "None";
   const whileTapExpr = spec.while_tap ? `Some(${emitGpuiMotionPose(spec.while_tap)})` : "None";
@@ -559,9 +818,10 @@ export function emitMotion(
   const configExpr = `draki_gpui_core::motion::DrakiMotionConfig { initial: ${emitGpuiMotionPose(spec.initial)}, animate: ${emitGpuiMotionPose(spec.animate)}, exit: ${exitExpr}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, driver: ${driverExpr}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, clip: ${Boolean(spec.clip)}, unmount_on_exit: ${Boolean(spec.unmount_on_exit)}, keyframes: ${keyframesExpr}, layout: ${Boolean(spec.layout)}, layout_id: ${layoutIdExpr} }`;
 
   // Preserve flex fill sizing on axes not explicitly driven by animated pixel width/height.
-  const onlyChild = node.children.length === 1 && node.children[0]?.kind === "node"
-    ? node.children[0].node
-    : undefined;
+  const onlyChild =
+    node.children.length === 1 && node.children[0]?.kind === "node"
+      ? node.children[0].node
+      : undefined;
   const animatesW =
     spec.initial.width !== undefined ||
     spec.animate.width !== undefined ||
@@ -579,10 +839,77 @@ export function emitMotion(
     onlyChild?.props.height?.kind === "length" &&
     onlyChild.props.height.mode === "fill";
 
-  let expr = `draki_gpui_core::motion::DrakiMotion::new(${idExpr}, ${inner}, ${configExpr}, ${activeWhenExpr})`;
-  if (childFillW) expr += ".fill_width(true)";
-  if (childFillH) expr += ".fill_height(true)";
-  return `${expr}.into_any_element()`;
+  let fillSuffix = "";
+  if (childFillW) fillSuffix += ".fill_width(true)";
+  if (childFillH) fillSuffix += ".fill_height(true)";
+
+  return { idExpr, inner, configExpr, activeWhenExpr, fillSuffix };
+}
+
+function wrapOptionalMotionDevtools(expr: string, node: IrNode, ctx: EmitViewContext): string {
+  if (ctx.devtools && node.debug?.id && node.debug?.testId) {
+    return `draki_gpui_core::devtools::track_node_bounds(${expr}, ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), "Motion", None)`;
+  }
+  return expr;
+}
+
+function emitMotionOptionExpr(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const spec = node.props.motion;
+  if (!spec || spec.kind !== "motion") {
+    const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
+    const wrappedInner = wrapOptionalMotionDevtools(inner, node, ctx);
+    const when = node.props.when;
+    if (when) {
+      const cond = emitBoolExpr(when, ctx, "when");
+      return `if ${cond} { Some(${wrappedInner}) } else { None }`;
+    }
+    return `Some(${wrappedInner})`;
+  }
+
+  const { idExpr, inner, configExpr, activeWhenExpr, fillSuffix } = buildMotionExprParts(
+    node,
+    spec,
+    ctx,
+    emitNode,
+  );
+  const motionEl = wrapOptionalMotionDevtools(
+    `draki_gpui_core::motion::DrakiMotion::new(__draki_motion_id, ${inner}, ${configExpr}, __draki_motion_when)${fillSuffix}.into_any_element()`,
+    node,
+    ctx,
+  );
+  return `{ let __draki_motion_id = gpui::ElementId::from(${idExpr}); let __draki_motion_when: bool = ${activeWhenExpr}; if draki_gpui_core::motion::should_mount_unmount_on_exit(&__draki_motion_id, __draki_motion_when, window) { Some(${motionEl}) } else { None } }`;
+}
+
+export function emitMotion(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const spec = node.props.motion;
+  if (!spec || spec.kind !== "motion") {
+    const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
+    const when = node.props.when;
+    if (when) {
+      const cond = emitBoolExpr(when, ctx, "when");
+      return `if ${cond} { ${inner} } else { gpui::div().into_any_element() }`;
+    }
+    return inner;
+  }
+  if (spec.orchestrator_only) {
+    return emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
+  }
+
+  const { idExpr, inner, configExpr, activeWhenExpr, fillSuffix } = buildMotionExprParts(
+    node,
+    spec,
+    ctx,
+    emitNode,
+  );
+  return `draki_gpui_core::motion::DrakiMotion::new(${idExpr}, ${inner}, ${configExpr}, ${activeWhenExpr})${fillSuffix}.into_any_element()`;
 }
 
 export function emitSlot(node: IrNode, ctx: EmitViewContext): string {

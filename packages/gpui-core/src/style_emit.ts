@@ -291,6 +291,33 @@ export function emitVisualMethods(
   return methods;
 }
 
+/** Emits non-layout typography style methods permitted inside `data-[...]:` state variants. */
+export function emitDataTypographyMethods(
+  props: Record<string, IrValue> | undefined,
+  tag: PrimitiveTag,
+): string[] {
+  if (!props) return [];
+  const methods: string[] = [];
+
+  const size = readNumber(props, "size", tag);
+  if (size !== undefined) methods.push(`.text_size(gpui::px(${formatFloat(size)}))`);
+
+  const weight = readString(props, "weight", tag);
+  if (weight) methods.push(`.font_weight(${emitGpuiFontWeight(weight, tag)})`);
+
+  const fontStyle = readString(props, "font_style", tag);
+  if (fontStyle === "italic") methods.push(".italic()");
+  else if (fontStyle === "normal") methods.push(".not_italic()");
+
+  const underline = readBool(props, "underline", tag);
+  if (underline === true) methods.push(".underline()");
+  else if (underline === false) methods.push(".text_decoration_none()");
+
+  if (readBool(props, "strikethrough", tag) === true) methods.push(".line_through()");
+
+  return methods;
+}
+
 function emitDataStyleCondExpr(rule: IrDataStyleRule, ctx: EmitViewContext): string {
   if (ctx.tooltipCaptures) {
     const outerExpr = emitDataStyleCondExpr(rule, { ...ctx, tooltipCaptures: undefined });
@@ -868,7 +895,10 @@ export function applyGpuiStyles(
     ).join("") + emitWindowControlAreaChain(node);
   const lightVisual = emitVisualMethods(node.props, node.tag).join("");
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
-  const darkVisual = emitVisualMethods(darkDiff, node.tag).join("");
+  const darkVisual = [
+    ...emitVisualMethods(darkDiff, node.tag),
+    ...emitDataTypographyMethods(darkDiff, node.tag),
+  ].join("");
 
   const rules = node.data_styles ?? [];
   const dataLets: string[] = [];
@@ -883,8 +913,14 @@ export function applyGpuiStyles(
   let needsDarkVar = darkVisual.length > 0;
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i]!;
-    const rLight = emitVisualMethods(r.props, node.tag);
-    const rDark = emitVisualMethods(r.dark_props, node.tag);
+    const rLight = [
+      ...emitVisualMethods(r.props, node.tag),
+      ...emitDataTypographyMethods(r.props, node.tag),
+    ];
+    const rDark = [
+      ...emitVisualMethods(r.dark_props, node.tag),
+      ...emitDataTypographyMethods(r.dark_props, node.tag),
+    ];
     if (rLight.length > 0) {
       dataStmts.push(`if ${dataVars[i]!} { __el = __el${rLight.join("")}; }`);
     }

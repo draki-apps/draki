@@ -3,7 +3,7 @@ import {
   definePrimitive,
   type BaseStyleSugarProps,
 } from "../primitives.ts";
-import type { BoolInput } from "../ops.ts";
+import type { BoolInput, NumInput } from "../ops.ts";
 import type { BoolSetter, NumberSetter, StringSetter } from "../state.ts";
 import type { AllowedStyleIrProps } from "../style/plugin.ts";
 import type {
@@ -46,6 +46,7 @@ const CONTAINER_ALLOWED_PROPS = [
   "bg",
   "gradient",
   "color",
+  "font_family",
   "border_color",
   "border_width",
   "border_left",
@@ -75,6 +76,7 @@ const COLUMN_ALLOWED_PROPS = [
   "flex",
   "flex_shrink",
   "align_x",
+  "font_family",
   "clip",
   "animate",
 ] as const;
@@ -91,6 +93,7 @@ const ROW_ALLOWED_PROPS = [
   "flex",
   "flex_shrink",
   "align_y",
+  "font_family",
   "clip",
   "wrap",
   "animate",
@@ -135,6 +138,7 @@ const BUTTON_ALLOWED_PROPS = [
   "bg",
   "gradient",
   "color",
+  "font_family",
   "border_color",
   "border_width",
   "border_left",
@@ -147,6 +151,8 @@ const BUTTON_ALLOWED_PROPS = [
   "weight",
   "font_family",
   "font_style",
+  "underline",
+  "strikethrough",
   "wrapping",
   "truncate",
   "clip",
@@ -159,6 +165,8 @@ const BUTTON_ALLOWED_PROPS = [
 const SCROLL_AREA_ALLOWED_PROPS = [
   "id",
   "on_scroll",
+  "scroll_to_index",
+  "disabled",
   "width",
   "height",
   "padding",
@@ -282,6 +290,10 @@ export interface ScrollAreaProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof SCROLL_AREA_ALLOWED_PROPS>> {
   id?: string;
   onScroll?: EventHandler;
+  /** Declaratively scroll to child index when the value changes (without fighting manual wheel scrolling on unrelated re-renders). */
+  scrollToIndex?: NumInput;
+  /** Locks mouse wheel scrolling on this scroll area while preserving layout and scroll offset. */
+  disabled?: BoolInput;
 }
 
 export const ScrollArea = definePrimitive<ScrollAreaProps>({
