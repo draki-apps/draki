@@ -267,7 +267,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         } else {
             options.project_dir.join(res)
         };
-        let esc_src = nsis_escape(&src.to_string_lossy());
+        let esc_src = nsis_host_path(&src);
         if src.is_dir() {
             resource_lines.push_str(&format!("  File /r \"{esc_src}\"\n"));
         } else {
@@ -275,8 +275,8 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         }
     }
 
-    let bin_path_str = nsis_escape(&options.binary_path.to_string_lossy());
-    let out_path_str = nsis_escape(&installer_out.to_string_lossy());
+    let bin_path_str = nsis_host_path(&options.binary_path);
+    let out_path_str = nsis_host_path(installer_out);
 
     format!(
         "!include \"MUI2.nsh\"\n\
@@ -926,6 +926,22 @@ fn deterministic_guid(seed: &str) -> String {
     )
 }
 
+fn nsis_host_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = if cfg!(windows) || looks_like_windows_path(&raw) {
+        raw.replace('/', "\\")
+    } else {
+        raw.into_owned()
+    };
+    nsis_escape(&normalized)
+}
+
+fn looks_like_windows_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || raw.starts_with("\\\\")
+}
+
 fn nsis_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -964,6 +980,24 @@ mod tests {
         let escaped = nsis_escape("line\r\n");
         assert!(!escaped.contains('\n') && !escaped.contains('\r'));
         assert!(escaped.contains("$\\r") && escaped.contains("$\\n"));
+    }
+
+    #[test]
+    fn nsis_host_path_normalizes_mixed_windows_separators() {
+        let mixed = Path::new("D:\\a\\spark\\spark\\dist/bundle-resources/bin");
+        assert_eq!(
+            nsis_host_path(mixed),
+            "D:\\a\\spark\\spark\\dist\\bundle-resources\\bin"
+        );
+        let unc = Path::new("\\\\server\\share/sub/file.exe");
+        assert_eq!(nsis_host_path(unc), "\\\\server\\share\\sub\\file.exe");
+        let with_dollar = Path::new("C:\\Users\\a$b/app");
+        assert_eq!(nsis_host_path(with_dollar), "C:\\Users\\a$$b\\app");
+        #[cfg(not(windows))]
+        assert_eq!(
+            nsis_host_path(Path::new("/tmp/dist/bundle-resources/bin")),
+            "/tmp/dist/bundle-resources/bin"
+        );
     }
 
     use crate::{BundleConfig, FileAssociation, WindowsBundleConfig};
