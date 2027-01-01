@@ -23,7 +23,7 @@ env:
 
 jobs:
   bdd:
-    name: BDD Showcase (${{ matrix.label }})
+    name: BDD (${{ matrix.label }} / ${{ matrix.engine }})
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -31,8 +31,22 @@ jobs:
         include:
           - os: ubuntu-24.04
             label: linux
+            engine: iced
+          - os: ubuntu-24.04
+            label: linux
+            engine: gpui
+          - os: macos-latest
+            label: macos
+            engine: iced
+          - os: macos-latest
+            label: macos
+            engine: gpui
           - os: windows-latest
             label: windows
+            engine: iced
+          - os: windows-latest
+            label: windows
+            engine: gpui
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -63,6 +77,12 @@ jobs:
             fonts-dejavu-core fonts-liberation fonts-noto-core
           fc-cache -f
           chmod 0755 tests/bdd/docker/xvfb-run-bdd.sh tests/bdd/docker/dunst/record-notification.sh
+
+      - name: Ensure ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then brew install ffmpeg; fi && ffmpeg -version
 
       - name: Ensure ffmpeg and desktop resolution (Windows)
         if: runner.os == 'Windows'
@@ -133,6 +153,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: bdd-${{ matrix.engine }}
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
@@ -147,37 +169,32 @@ jobs:
           ruff check src features scripts tests
           PYTHONPATH=src python -m unittest discover -s tests -v
 
-      - name: Codegen showcase apps with DevTools
+      - name: Codegen showcase and multi-window apps with DevTools (${{ matrix.engine }})
         shell: bash
         run: |
-          cargo run -p draki-cli --bin draki -- build --codegen-only --devtools --config examples/showcase-iced/draki.json
-          cargo run -p draki-cli --bin draki -- build --codegen-only --devtools --config examples/showcase-gpui/draki.json
+          cargo run -p draki-cli --bin draki -- build --codegen-only --devtools --config examples/showcase-${{ matrix.engine }}/draki.json
+          cargo run -p draki-cli --bin draki -- build --codegen-only --devtools --config examples/multi-window-${{ matrix.engine }}/draki.json
 
-      - name: Build showcase binaries
+      - name: Build showcase and multi-window binaries (${{ matrix.engine }})
         shell: bash
-        run: cargo build -p showcase-iced -p showcase-gpui
+        run: cargo build -p showcase-${{ matrix.engine }} -p multi-window-${{ matrix.engine }}
 
-      - name: Run Iced and GPUI BDD suites
+      - name: Run ${{ matrix.engine }} BDD suites (showcase + multi-window)
         id: run_bdd
         shell: bash
         run: |
           set +e
           rm -rf "$DRAKI_BDD_ARTIFACTS_DIR"
-          python tests/bdd/scripts/run_bdd.py --native --skip-codegen --skip-build --engine iced
-          ICED_RC=$?
-          python tests/bdd/scripts/run_bdd.py --native --skip-codegen --skip-build --engine gpui
-          GPUI_RC=$?
-          echo "iced_rc=$ICED_RC" >> "$GITHUB_OUTPUT"
-          echo "gpui_rc=$GPUI_RC" >> "$GITHUB_OUTPUT"
-          python tests/bdd/scripts/ci_summary.py "$DRAKI_BDD_ARTIFACTS_DIR/results.json" "${{ matrix.label }}"
-          VIDEO_COUNT=$(find "$DRAKI_BDD_ARTIFACTS_DIR/videos" -type f -name '*.mp4' 2>/dev/null | wc -l | tr -d ' ')
-          echo "Recorded MP4 videos (${{ matrix.label }}): $VIDEO_COUNT"
-          if [[ "$ICED_RC" -ne 0 || "$GPUI_RC" -ne 0 ]]; then
-            echo "BDD failures detected (iced=$ICED_RC, gpui=$GPUI_RC)"
-            exit 1
-          fi
-          if [[ "$VIDEO_COUNT" -lt 26 ]]; then
-            echo "Expected 26 recorded MP4 videos (13 Iced + 13 GPUI), found $VIDEO_COUNT"
+          python tests/bdd/scripts/run_bdd.py --native --skip-codegen --skip-build --suite all --engine ${{ matrix.engine }}
+          BDD_RC=$?
+          echo "bdd_rc=$BDD_RC" >> "$GITHUB_OUTPUT"
+          # Summarize and require: >= 1 executed scenario, zero failures, and a non-empty MP4 for EVERY scenario.
+          python tests/bdd/scripts/ci_summary.py "$DRAKI_BDD_ARTIFACTS_DIR/results.json" "${{ matrix.label }}-${{ matrix.engine }}" \
+            --verify-videos --artifacts-dir "$DRAKI_BDD_ARTIFACTS_DIR"
+          VERIFY_RC=$?
+          echo "Recorded MP4 videos (${{ matrix.label }}/${{ matrix.engine }}): $(find "$DRAKI_BDD_ARTIFACTS_DIR/videos" -type f -name '*.mp4' 2>/dev/null | wc -l | tr -d ' ')"
+          if [[ "$BDD_RC" -ne 0 || "$VERIFY_RC" -ne 0 ]]; then
+            echo "BDD run failed (behave=$BDD_RC, video-verify=$VERIFY_RC)"
             exit 1
           fi
 
@@ -185,7 +202,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: bdd-videos-${{ matrix.label }}
+          name: bdd-videos-${{ matrix.label }}-${{ matrix.engine }}
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
@@ -195,12 +212,13 @@ jobs:
             tests/bdd/ci-artifacts/results.json
             tests/bdd/ci-artifacts/logs
             tests/bdd/ci-artifacts/failure_*.png
+            tests/bdd/ci-artifacts/mock-io
 
       - name: Upload failure DevTools traces
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: bdd-traces-${{ matrix.label }}
+          name: bdd-traces-${{ matrix.label }}-${{ matrix.engine }}
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 7
