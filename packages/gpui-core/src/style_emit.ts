@@ -1102,7 +1102,7 @@ export function applyGpuiStyles(
   }
   if (debugNodeUid !== undefined) {
     stmts.push(
-      `__el = draki_gpui_core::devtools::apply_devtools_style_uid(__el, ${debugNodeUid}u32, devtools_active, devtools_hub);`,
+      `draki_gpui_core::devtools::apply_devtools_style_uid_in_place(&mut __el, ${debugNodeUid}u32, devtools_active, devtools_hub);`,
     );
   }
   stmts.push("__el");

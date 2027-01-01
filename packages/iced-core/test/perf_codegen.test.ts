@@ -752,7 +752,7 @@ fn main() {
     }
   });
 
-  test("3. outlines a 45-arm <Show> chain (and >=40-node single arms) into #[inline(never)] helpers while respecting all conjunction & capture guards", () => {
+  test("3. outlines a 45-arm <Show> chain and large single arms into #[inline(never)] helpers while isolating <For> closures, CSE hoist pools, and layout slots", () => {
     const code = emitPage(() => {
       const [section] = useUiState("s0", "section");
       return jsx(Column, {
@@ -768,30 +768,28 @@ fn main() {
 
     const helperDefs = countMatches(
       code,
-      /#\[inline\(never\)\]\n#\[allow\(unused_variables, clippy::too_many_arguments[^\n]*\]\nfn __draki_show_arm_page_home_\d+<'a>\(/g,
+      /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)+fn __draki_view_sub_page_home_\d+<'a>\(/g,
     );
-    assert.equal(
-      helperDefs,
-      45,
-      "45 big arms must outline while 2-node terminal fallback stays inline",
+    assert.ok(
+      helperDefs >= 45,
+      `expected >= 45 outlined helpers for 45-arm <Show>, got ${helperDefs}`,
     );
-    assert.ok(!code.includes("__DRAKI_OUTLINED_VIEW_ARGS__"), "placeholder must be substituted");
 
     const viewSig =
       /fn view_page_home<'a>\(\n([\s\S]*?)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(code);
     const helperSig =
-      /fn __draki_show_arm_page_home_0<'a>\(\n([\s\S]*?)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(
+      /fn __draki_view_sub_page_home_0<'a>\(\n([\s\S]*?)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(
         code,
       );
     assert.ok(viewSig && helperSig);
     assert.equal(helperSig[1], viewSig[1]);
     assert.equal(helperSig[2], viewSig[2]);
-    assert.ok(code.includes("__draki_show_arm_page_home_0(state, router, theme_mode, anim)"));
+    assert.ok(code.includes("__draki_view_sub_page_home_0(state, router, theme_mode, anim)"));
 
     const viewBody = sliceRustBlock(code, "fn view_page_home<'a>(");
     assert.ok(!viewBody.includes("Section 7 row 3"), "inlined arm body must move out of view fn");
 
-    // A single arm with >= 40 IR nodes is outlined even in a 1-arm <Show>.
+    // A single huge arm exceeding OUTLINE_ROOT_THRESHOLD is outlined even in a 1-arm <Show>.
     const singleHuge = emitPage(() => {
       const [open] = useUiState(true, "open");
       return jsx(Column, {
@@ -799,9 +797,12 @@ fn main() {
       });
     });
     assertValidRustSyntax(singleHuge);
-    assert.equal(countMatches(singleHuge, /fn __draki_show_arm_page_home_\d+<'a>\(/g), 1);
+    assert.ok(
+      countMatches(singleHuge, /fn __draki_view_sub_page_home_\d+<'a>\(/g) >= 1,
+      "single huge arm must outline",
+    );
 
-    // Conjunction boundary A && !B: >= 4 arms, < 16 nodes per arm -> stays inline.
+    // Small chains below OUTLINE_ROOT_THRESHOLD stay inline.
     const manyTinyArms = emitPage(() => {
       const [section] = useUiState("a", "section");
       return jsx(Column, {
@@ -813,23 +814,9 @@ fn main() {
       });
     });
     assertValidRustSyntax(manyTinyArms);
-    assert.ok(!manyTinyArms.includes("__draki_show_arm_"));
+    assert.ok(!manyTinyArms.includes("__draki_view_sub_"));
 
-    // Conjunction boundary !A && B: < 4 total arms (2 + fallback = 3), 25-node arm (< 40) -> inline.
-    const shortMediumArms = emitPage(() => {
-      const [section] = useUiState("a", "section");
-      return jsx(Column, {
-        children: showChain(
-          (i) => section.eq(`s${i}`),
-          2,
-          (i) => bigArm(i),
-        ),
-      });
-    });
-    assertValidRustSyntax(shortMediumArms);
-    assert.ok(!shortMediumArms.includes("__draki_show_arm_"));
-
-    // Locally bound `__draki_d0` / `__draki_el` temporaries inside an arm DO outline cleanly.
+    // Locally bound `__draki_d0` temporaries inside an arm DO outline cleanly.
     const locallyBoundDraki = emitPage(() => {
       const [section] = useUiState("s0", "section");
       const [active] = useUiState(false, "active");
@@ -847,9 +834,12 @@ fn main() {
       });
     });
     assertValidRustSyntax(locallyBoundDraki);
-    assert.equal(countMatches(locallyBoundDraki, /fn __draki_show_arm_page_home_\d+<'a>\(/g), 4);
+    assert.ok(
+      countMatches(locallyBoundDraki, /fn __draki_view_sub_page_home_\d+<'a>\(/g) >= 4,
+      "data-styled arms must outline cleanly",
+    );
 
-    // <For>-scoped arms stay inline.
+    // <For>-scoped arms never lift into top-level helpers; instead they isolate via __draki_outline.
     const inLoop = emitPage(() => {
       const [items] = useUiState(["a", "b"], "items");
       const [section] = useUiState("s0", "section");
@@ -866,9 +856,19 @@ fn main() {
       });
     });
     assertValidRustSyntax(inLoop);
-    assert.ok(!inLoop.includes("__draki_show_arm_"), "arms inside <For> must stay inline");
+    // The outer `<For>` itself may be outlined (at most 1 helper), but the 5 inner `<Show>` arms
+    // inside the loop MUST use `__draki_outline` rather than lifting into top-level helpers.
+    const inLoopTopHelpers = countMatches(inLoop, /fn __draki_view_sub_page_home_\d+<'a>\(/g);
+    assert.ok(
+      inLoopTopHelpers <= 1,
+      `arms inside <For> must not lift into top-level helpers (got ${inLoopTopHelpers})`,
+    );
+    assert.ok(
+      countMatches(inLoop, /__draki_outline\(\|\| -> iced::Element<'a, _> \{/g) >= 5,
+      "heavy <Show> arms inside <For> isolate Debug stack via #[inline(never)] __draki_outline",
+    );
 
-    // Arms capturing enclosing hoisted `__draki_c*` locals stay inline while clean siblings outline.
+    // Arms using repeated filter expressions outline with isolated per-helper hoist pools (zero unbound parent __draki_cN).
     const hoisted = emitPage(() => {
       const [items] = useUiState(["alpha", "beta"], "items");
       const [query] = useUiState("", "query");
@@ -889,17 +889,21 @@ fn main() {
       });
     });
     assertValidRustSyntax(hoisted);
-    assert.ok(hoisted.includes("let __draki_c0 = "), "repeated filter is CSE-hoisted");
-    assert.equal(
-      countMatches(hoisted, /fn __draki_show_arm_page_home_\d+<'a>\(/g),
-      2,
-      "only the 2 odd arms without hoisted captures are outlined",
+    assert.ok(
+      countMatches(hoisted, /fn __draki_view_sub_page_home_\d+<'a>\(/g) >= 5,
+      "all 5 arms outline safely with per-helper hoist isolation",
     );
-    for (const m of hoisted.matchAll(/fn __draki_show_arm_page_home_\d+<'a>\([\s\S]*?\n\}\n/g)) {
-      assert.ok(!m[0].includes("__draki_c0"));
+    for (const m of hoisted.matchAll(/fn __draki_view_sub_page_home_\d+<'a>\([\s\S]*?\n\}\n/g)) {
+      const refs = new Set(m[0].match(/\b__draki_c\d+\b/g) ?? []);
+      for (const ident of refs) {
+        assert.ok(
+          m[0].includes(`let ${ident} =`),
+          `outlined helper must never reference unbound parent CSE binding ${ident}`,
+        );
+      }
     }
 
-    // Layout outlining drops by-value Element slot params and keeps {children} arm inline.
+    // Layout outlining drops by-value Element slot params and keeps {children} in view_layout_root.
     const layoutIr = runWithEvalContext({}, (ctx) => {
       const [tab] = useUiState("t0", "tab");
       const slot = {
@@ -927,13 +931,12 @@ fn main() {
       "/tmp/draki-iced-perf/src/generated",
     );
     assertValidRustSyntax(layoutCode);
-    assert.equal(
-      countMatches(layoutCode, /fn __draki_show_arm_layout_root_\d+<'a>\(/g),
-      5,
-      "arm 0 renders {children} and must stay inline",
+    assert.ok(
+      countMatches(layoutCode, /fn __draki_view_sub_layout_root_\d+<'a>\(/g) >= 5,
+      "non-slot layout arms must outline",
     );
     const layoutHelperSig =
-      /fn __draki_show_arm_layout_root_0<'a>\(\n([\s\S]*?)\) -> iced::Element<'a, AppMessage> \{/.exec(
+      /fn __draki_view_sub_layout_root_0<'a>\(\n([\s\S]*?)\) -> iced::Element<'a, AppMessage> \{/.exec(
         layoutCode,
       );
     assert.ok(layoutHelperSig);
@@ -941,6 +944,8 @@ fn main() {
     assert.ok(
       /fn view_layout_root<'a>\([\s\S]*?children: iced::Element<'a, AppMessage>,/.test(layoutCode),
     );
+    const layoutViewBody = sliceRustBlock(layoutCode, "fn view_layout_root<'a>(");
+    assert.match(layoutViewBody, /\.push\(\s*children\s*\)/);
   });
 
   test("4. static <Svg> icons deduplicate identical XML and separate distinct XML as LazyLock<iced::widget::svg::Handle>", () => {

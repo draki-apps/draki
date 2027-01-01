@@ -1,32 +1,72 @@
-import type { IrChild, IrNode } from "@draki/core";
+import type { IrChild, IrDocument, IrNode, RustContractSpec } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
+import { createViewHoistPool, type ViewHoistPool } from "./hoist.ts";
 
 /**
- * Placeholder substituted with the enclosing view function's argument list once its exact
- * parameter list is known (see {@link finalizeOutlinedView}).
+ * Debug-mode (`opt-level = 0`) stack-frame outlining thresholds for Iced.
+ *
+ * In Rust Debug builds, LLVM does not overlap stack slots across `if/else` arms
+ * or sibling widget builder chains within a single function. Outlining heavy
+ * subtrees and sibling chunks into `#[inline(never)]` helpers bounds every
+ * view function's Debug stack frame to O(budget) while leaving small views inline.
  */
-export const OUTLINED_VIEW_ARGS_TOKEN = "__DRAKI_OUTLINED_VIEW_ARGS__";
+export const OUTLINE_ROOT_THRESHOLD = 48;
+export const OUTLINE_SUBTREE_THRESHOLD = 10;
+export const OUTLINE_SHOW_CHAIN_BUDGET = 10;
+export const OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT = 2;
+export const OUTLINE_CHILDREN_CHUNK_WEIGHT = 20;
+export const OUTLINE_CHILDREN_MAX_INLINE = 8;
+export const OUTLINE_SINGLE_WRAPPER_MAX_DEPTH = 6;
 
-export interface OutlinedShowArmHelper {
-  name: string;
-  body: string;
+/** Shortcut chunking thresholds for `App::match_shortcut`. */
+export const SHORTCUT_OUTLINE_THRESHOLD = 16;
+export const SHORTCUT_OUTLINE_CHUNK_SIZE = 12;
+
+/**
+ * Tokio-style threshold for boxing generated `PageState` / `LayoutStates` /
+ * `BoundaryStates` payloads (`Box<State>`) so large page/layout state structs
+ * never inflate `App` or `PageState::from_route` stack frames in Debug builds
+ * while keeping tiny 1-3 scalar pages inline with zero heap allocation.
+ */
+export const STATE_BOX_LOCAL_FIELD_THRESHOLD = 4;
+
+const HEAVY_LOCAL_STATE_KINDS: ReadonlySet<string> = new Set([
+  "struct",
+  "struct_list",
+  "text_editor",
+  "pane_grid",
+  "markdown_items",
+]);
+
+/** Returns true when a unit's generated `State` should be heap-boxed (`Box<State>`). */
+export function shouldBoxStateUnit(ir: IrDocument, contract?: RustContractSpec): boolean {
+  const decls = ir.local_states ?? [];
+  const contractFields = contract?.fields?.length ?? 0;
+  if (decls.length + contractFields >= STATE_BOX_LOCAL_FIELD_THRESHOLD) return true;
+  if (contract && (contract.structs?.length ?? 0) > 0) return true;
+  return decls.some((d) => HEAVY_LOCAL_STATE_KINDS.has(d.kind));
 }
 
-/** Per-view-function sink collecting `#[inline(never)]` outlined `<Show>` arm helpers. */
-export interface OutlinedHelperSink {
-  /** Unique per-unit scope (e.g. `page_home`) keeping helper names file-unique. */
-  scope: string;
-  helpers: OutlinedShowArmHelper[];
-}
+const HEAVY_CONTROL_TAGS: ReadonlySet<string> = new Set([
+  "Button",
+  "Link",
+  "Input",
+  "TextEditor",
+  "Select",
+  "ComboBox",
+  "Slider",
+  "VerticalSlider",
+  "ScrollArea",
+  "Motion",
+  "Markdown",
+  "RichText",
+  "Chart",
+  "Lottie",
+  "Tooltip",
+]);
 
-/** Arms with at least this many IR nodes are outlined when the chain has {@link SHOW_CHAIN_MIN_ARMS}+ arms. */
-export const SHOW_ARM_OUTLINE_MIN_NODES = 16;
-/** Arms with at least this many IR nodes are always outlined. */
-export const SHOW_ARM_OUTLINE_ALWAYS_NODES = 40;
-export const SHOW_CHAIN_MIN_ARMS = 4;
-
-function visitIrNodeChildren(n: IrNode, visit: (child: IrNode) => void): void {
-  for (const val of Object.values(n.props)) {
+function visitNestedPropNodes(node: IrNode, visit: (child: IrNode) => void): void {
+  for (const val of Object.values(node.props)) {
     if (val.kind === "node") {
       visit(val.node);
     } else if (val.kind === "table_spec") {
@@ -41,139 +81,227 @@ function visitIrNodeChildren(n: IrNode, visit: (child: IrNode) => void): void {
       for (const pane of val.panes) visit(pane.body);
     }
   }
-  for (const child of n.children) {
-    if (child.kind === "node") visit(child.node);
+}
+
+/** Estimates Debug stack weight of an IR node (memoized per node). */
+export function estimateIrNodeWeight(
+  node: IrNode,
+  cache: WeakMap<IrNode, number> = new WeakMap(),
+): number {
+  const cached = cache.get(node);
+  if (cached !== undefined) return cached;
+
+  let weight = 1;
+  if (node.dark?.props && Object.keys(node.dark.props).length > 0) weight += 1;
+  if (node.states && Object.keys(node.states).length > 0) weight += 1;
+  if (node.data_styles && node.data_styles.length > 0) weight += 1;
+  if (
+    (node.dynamic_styles && Object.keys(node.dynamic_styles).length > 0) ||
+    (node.dynamic_dark_styles && Object.keys(node.dynamic_dark_styles).length > 0)
+  ) {
+    weight += 1;
   }
-}
+  if (HEAVY_CONTROL_TAGS.has(node.tag)) weight += 1;
 
-/** Counts IR nodes (including node-valued props) and `{children}` slots within `children`. */
-function measureIrChildren(children: readonly IrChild[]): { nodes: number; hasSlot: boolean } {
-  let nodes = 0;
-  let hasSlot = false;
-  const visit = (n: IrNode): void => {
-    nodes += 1;
-    if (n.tag === "Slot") hasSlot = true;
-    visitIrNodeChildren(n, visit);
-  };
-  for (const child of children) {
-    if (child.kind === "node") visit(child.node);
-    else nodes += 1;
+  visitNestedPropNodes(node, (nested) => {
+    weight += estimateIrNodeWeight(nested, cache);
+  });
+  for (const child of node.children) {
+    if (child.kind === "node") {
+      weight += estimateIrNodeWeight(child.node, cache);
+    }
   }
-  return { nodes, hasSlot };
+
+  cache.set(node, weight);
+  return weight;
 }
 
-/** Counts IR nodes (including node-valued props such as `fallback`) within `children`. */
-export function countIrNodes(children: readonly IrChild[]): number {
-  return measureIrChildren(children).nodes;
+export function estimateIrChildWeight(
+  child: IrChild,
+  cache: WeakMap<IrNode, number> = new WeakMap(),
+): number {
+  return child.kind === "node" ? estimateIrNodeWeight(child.node, cache) : 1;
 }
 
-/**
- * Whether a `<Show>` arm is large enough to be outlined into its own `#[inline(never)]`
- * helper (keeping the enclosing view function's Debug stack frame small), and whether the
- * current emission context allows it: the view function's parameter list must be known
- * (`ctx.outlinedHelpers`), no `<For>` loop variables may be live, and the arm must not
- * render a layout `{children}` slot.
- */
-export function shouldOutlineShowArm(
+export function estimateIrChildrenWeight(
   children: readonly IrChild[],
-  totalArms: number,
-  ctx: EmitViewContext,
+  cache: WeakMap<IrNode, number> = new WeakMap(),
+): number {
+  let total = 0;
+  for (const child of children) {
+    total += estimateIrChildWeight(child, cache);
+  }
+  return total;
+}
+
+/** Returns true if `node` or any descendant contains a layout `<Slot>`. */
+export function irNodeContainsSlot(
+  node: IrNode,
+  cache: WeakMap<IrNode, boolean> = new WeakMap(),
 ): boolean {
-  if (!ctx.outlinedHelpers) return false;
-  if ((ctx.loopVars?.size ?? 0) > 0) return false;
-  if (children.length === 0) return false;
-  const { nodes, hasSlot } = measureIrChildren(children);
-  if (hasSlot) return false;
-  return (
-    (totalArms >= SHOW_CHAIN_MIN_ARMS && nodes >= SHOW_ARM_OUTLINE_MIN_NODES) ||
-    nodes >= SHOW_ARM_OUTLINE_ALWAYS_NODES
-  );
+  const cached = cache.get(node);
+  if (cached !== undefined) return cached;
+
+  let found = node.tag === "Slot";
+  if (!found) {
+    visitNestedPropNodes(node, (nested) => {
+      if (!found && irNodeContainsSlot(nested, cache)) found = true;
+    });
+  }
+  if (!found) {
+    for (const child of node.children) {
+      if (child.kind === "node" && irNodeContainsSlot(child.node, cache)) {
+        found = true;
+        break;
+      }
+    }
+  }
+
+  cache.set(node, found);
+  return found;
 }
 
-const DRAKI_IDENT_RE = /(?<![\w:])__draki_[A-Za-z0-9_]+\b(?!\s*\()/g;
-const OUTLINED_HELPER_PREFIX = "__draki_show_arm_";
+export function irChildContainsSlot(
+  child: IrChild,
+  cache: WeakMap<IrNode, boolean> = new WeakMap(),
+): boolean {
+  return child.kind === "node" && irNodeContainsSlot(child.node, cache);
+}
 
-function addIdents(list: string, bound: Set<string>): void {
-  for (const part of list.split(",")) {
-    const ident = part.split(":")[0]!.replace(/[()&\s]|\bmut\b/g, "");
-    if (ident.length > 0) bound.add(ident);
+export function irChildrenContainSlot(
+  children: readonly IrChild[],
+  cache: WeakMap<IrNode, boolean> = new WeakMap(),
+): boolean {
+  return children.some((child) => irChildContainsSlot(child, cache));
+}
+
+export type OutlinedIcedReturnKind = "element" | "vec" | "option";
+
+export interface OutlinedIcedHelper {
+  fnName: string;
+  returnKind: OutlinedIcedReturnKind;
+  hoistPool: ViewHoistPool;
+  body: string;
+}
+
+function makeHoistRoot(target: IrNode | readonly IrChild[]): IrNode {
+  if (Array.isArray(target)) {
+    return { tag: "Column", props: {}, children: [...target] };
   }
+  return target as IrNode;
+}
+
+function formatIcedReturnType(kind: OutlinedIcedReturnKind, elementMsgType: string): string {
+  const el = `iced::Element<'a, ${elementMsgType}>`;
+  if (kind === "vec") return `Vec<${el}>`;
+  if (kind === "option") return `Option<${el}>`;
+  return el;
+}
+
+function formatIcedClosureReturnType(kind: OutlinedIcedReturnKind): string {
+  if (kind === "vec") return "Vec<iced::Element<'a, _>>";
+  if (kind === "option") return "Option<iced::Element<'a, _>>";
+  return "iced::Element<'a, _>";
 }
 
 /**
- * Returns true when `body` references a `__draki_*` local (e.g. hoisted `__draki_cN` CSE
- * bindings) that is not bound inside `body` itself, i.e. it captures an enclosing local and
- * therefore cannot be moved into a standalone helper function.
+ * Collects private `#[inline(never)] fn __draki_view_sub_<scope>_<N><'a>(...)`
+ * helpers for a single Iced view unit. Inside `<For>` / `<Table>` scopes where
+ * loop variables are in scope, falls back to `__draki_outline(|| -> ... { ... })`.
  */
-export function hasUnboundDrakiLocals(body: string): boolean {
-  const used = new Set<string>();
-  for (const m of body.matchAll(DRAKI_IDENT_RE)) {
-    if (!m[0].startsWith(OUTLINED_HELPER_PREFIX)) used.add(m[0]);
+export class IcedViewOutliner {
+  private readonly scope: string;
+  private readonly callArgs: string;
+  public readonly helpers: OutlinedIcedHelper[] = [];
+  public needsClosureHelper = false;
+  public readonly weightCache = new WeakMap<IrNode, number>();
+  public readonly slotCache = new WeakMap<IrNode, boolean>();
+
+  constructor(scope: string, callArgs: string) {
+    this.scope = scope;
+    this.callArgs = callArgs;
   }
-  if (used.size === 0) return false;
-  const bound = new Set<string>();
-  for (const m of body.matchAll(/\blet\s+(?:mut\s+)?(__draki_[A-Za-z0-9_]+)\b/g)) bound.add(m[1]!);
-  for (const m of body.matchAll(/\bfor\s+\(?([A-Za-z0-9_,\s]+?)\)?\s+in\b/g)) addIdents(m[1]!, bound);
-  for (const m of body.matchAll(/\blet\s+Some\(\s*(__draki_[A-Za-z0-9_]+)\s*\)\s*=/g)) {
-    bound.add(m[1]!);
+
+  public canOutlineTopLevel(ctx: EmitViewContext, hasSlot: boolean): boolean {
+    return (
+      !hasSlot &&
+      !ctx.inLocalScope &&
+      (ctx.loopIndexVars?.length ?? 0) === 0 &&
+      (ctx.loopVars?.size ?? 0) === 0
+    );
   }
-  for (const m of body.matchAll(/(?:\bmove\s*|[(,]\s*)\|([^|]*)\|/g)) addIdents(m[1]!, bound);
-  for (const name of used) {
-    if (!bound.has(name)) return true;
+
+  public outlineExpr(
+    ctx: EmitViewContext,
+    returnKind: OutlinedIcedReturnKind,
+    hoistTarget: IrNode | readonly IrChild[],
+    hasSlot: boolean,
+    emitBody: (subCtx: EmitViewContext) => string,
+  ): string {
+    if (this.canOutlineTopLevel(ctx, hasSlot)) {
+      const idx = this.helpers.length;
+      const fnName = `__draki_view_sub_${this.scope}_${idx}`;
+      const subHoistPool = createViewHoistPool(makeHoistRoot(hoistTarget));
+      const placeholder: OutlinedIcedHelper = {
+        fnName,
+        returnKind,
+        hoistPool: subHoistPool,
+        body: "",
+      };
+      this.helpers.push(placeholder);
+      const subCtx: EmitViewContext = {
+        ...ctx,
+        hoistPool: subHoistPool,
+        inlineChainDepth: 0,
+      };
+      placeholder.body = emitBody(subCtx);
+      return `${fnName}(${this.callArgs})`;
+    }
+
+    this.needsClosureHelper = true;
+    const subCtx: EmitViewContext = {
+      ...ctx,
+      inlineChainDepth: 0,
+    };
+    const body = emitBody(subCtx);
+    return `__draki_outline(|| -> ${formatIcedClosureReturnType(returnKind)} { ${body} })`;
   }
-  return false;
+
+  /** Emits all collected `#[inline(never)]` helper functions once the unit's message type is finalized. */
+  public materializeHelperFns(
+    fnParams: readonly string[],
+    elementMsgType: string,
+  ): string[] {
+    return this.helpers.map((h) => {
+      const retType = formatIcedReturnType(h.returnKind, elementMsgType);
+      return [
+        "#[inline(never)]",
+        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
+        "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]",
+        `fn ${h.fnName}<'a>(`,
+        ...fnParams,
+        `) -> ${retType} {`,
+        ...h.hoistPool.emitLetStatements("    "),
+        `    ${h.body}`,
+        "}",
+      ].join("\n");
+    });
+  }
 }
 
-/**
- * Attempts to outline an already-emitted `<Show>` arm `body` (an `iced::Element<'a, ...>`
- * expression) into a helper. Returns the helper call expression, or `undefined` when the
- * body captures enclosing locals and must stay inline.
- */
-export function outlineShowArmBody(body: string, ctx: EmitViewContext): string | undefined {
-  const sink = ctx.outlinedHelpers;
-  if (!sink || hasUnboundDrakiLocals(body)) return undefined;
-  const name = `${OUTLINED_HELPER_PREFIX}${sink.scope}_${sink.helpers.length}`;
-  sink.helpers.push({ name, body });
-  return `${name}(${OUTLINED_VIEW_ARGS_TOKEN})`;
+/** Emits the shared `#[inline(never)]` closure outline wrapper used inside `<For>` / `<Table>` scopes. */
+export function emitIcedOutlineClosureHelper(): string[] {
+  return [
+    "#[inline(never)]",
+    "#[allow(dead_code)]",
+    "fn __draki_outline<R>(f: impl FnOnce() -> R) -> R {",
+    "    f()",
+    "}",
+  ];
 }
 
-/** Creates a fresh outlined-helper sink for one view function scope. */
-export function createOutlinedHelperSink(scope: string): OutlinedHelperSink {
-  return { scope, helpers: [] };
-}
-
-/**
- * Finalizes a view function body: substitutes the outlined-helper argument placeholder with
- * the view function's exact parameter names and returns the helper definitions, which share
- * the view function's exact parameter list and types (minus by-value `iced::Element<'a, ...>`
- * layout slots, which outlined arms never reference).
- */
-export function finalizeOutlinedView(
-  body: string,
-  sink: OutlinedHelperSink | undefined,
-  fnParams: readonly string[],
-  returnType: string,
-): { body: string; helperDefs: string[] } {
-  if (!sink || sink.helpers.length === 0) return { body, helperDefs: [] };
-  const helperParams = fnParams.filter((line) => !/:\s*iced::Element<[^>]+>\s*,?\s*$/.test(line));
-  const args = helperParams
-    .map((line) => {
-      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:/.exec(line);
-      if (!m) throw new Error(`Cannot derive outlined helper argument from parameter: ${line}`);
-      return m[1]!;
-    })
-    .join(", ");
-  const substitute = (code: string): string => code.split(OUTLINED_VIEW_ARGS_TOKEN).join(args);
-  const helperDefs = sink.helpers.map((helper) =>
-    [
-      "#[inline(never)]",
-      "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
-      `fn ${helper.name}<'a>(`,
-      ...helperParams,
-      `) -> ${returnType} {`,
-      `    ${substitute(helper.body)}`,
-      "}",
-    ].join("\n"),
-  );
-  return { body: substitute(body), helperDefs };
+/** Returns a derived context with incremented linear single-child wrapper depth when outlining is active. */
+export function nextOutlineChainCtx(ctx: EmitViewContext): EmitViewContext {
+  if (!ctx.outliner) return ctx;
+  return { ...ctx, inlineChainDepth: (ctx.inlineChainDepth ?? 0) + 1 };
 }

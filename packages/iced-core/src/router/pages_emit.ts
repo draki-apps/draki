@@ -3,14 +3,18 @@ import {
   formatRoutePattern,
   type AppIrTree,
 } from "@draki/core";
-import { emitTextChildren } from "../emit.ts";
+import {
+  SHORTCUT_OUTLINE_CHUNK_SIZE,
+  SHORTCUT_OUTLINE_THRESHOLD,
+  emitTextChildren,
+  shouldBoxStateUnit,
+} from "../emit.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import { emitBoundaryCallExpr } from "./boundaries_emit.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitRouteToPathnameArm,
   emitSegmentMatchCondition,
-  finalizeRoutedUnitViewBody,
   findNearestBoundary,
   formatDynamicStatePattern,
   formatUpdateCallArgs,
@@ -47,7 +51,12 @@ export function emitPagesCode(
     col.routeMatchBlocks.push(`        if ${cond} {\n            return Some(${ctor});\n        }`);
   }
 
+  const totalPageShortcuts = tree.pages.reduce(
+    (sum, p) => sum + (p.ir.shortcuts?.length ?? 0),
+    0,
+  );
   for (const page of tree.pages) {
+    const boxPageState = shouldBoxStateUnit(page.ir, page.contract);
     const unit = emitRoutedUnitViewAndState({
       moduleName: page.moduleName,
       rsPath: page.rsPath,
@@ -81,11 +90,12 @@ export function emitPagesCode(
     if (page.params.length === 0) {
       col.routeVariants.push(`    ${page.variantName},`);
       if (unit.hasState) {
-        col.pageStateVariants.push(
-          `    ${page.variantName}(${unit.stateModName}::${unit.stateType}),`,
-        );
+        const rawStateType = `${unit.stateModName}::${unit.stateType}`;
+        const stateVariantType = boxPageState ? `Box<${rawStateType}>` : rawStateType;
+        const stateCtor = boxPageState ? "Box::default()" : `${rawStateType}::default()`;
+        col.pageStateVariants.push(`    ${page.variantName}(${stateVariantType}),`);
         col.fromRouteArms.push(
-          `            Route::${page.variantName} => Self::${page.variantName}(${unit.stateModName}::${unit.stateType}::default()),`,
+          `            Route::${page.variantName} => Self::${page.variantName}(${stateCtor}),`,
         );
         if (unit.hasMsg) {
           const pluginArm = emitPluginDispatchUpdateArm(page.appMsgVariant, unit);
@@ -140,11 +150,17 @@ export function emitPagesCode(
 
       col.routeVariants.push(`    ${page.variantName} { ${routeFields} },`);
       if (unit.hasState) {
+        const rawStateType = `${unit.stateModName}::${unit.stateType}`;
+        const stateVariantType = boxPageState ? `Box<${rawStateType}>` : rawStateType;
         const stateInit = unit.hasNewConstructor
-          ? `${unit.stateModName}::${unit.stateType}::new(${clones})`
-          : `${unit.stateModName}::${unit.stateType}::default()`;
+          ? boxPageState
+            ? `Box::new(${rawStateType}::new(${clones}))`
+            : `${rawStateType}::new(${clones})`
+          : boxPageState
+            ? "Box::default()"
+            : `${rawStateType}::default()`;
         col.pageStateVariants.push(
-          `    ${page.variantName} { state: ${unit.stateModName}::${unit.stateType}, ${stateFields} },`,
+          `    ${page.variantName} { state: ${stateVariantType}, ${stateFields} },`,
         );
         col.fromRouteArms.push(
           `            Route::${page.variantName} { ${routeBindings} } => Self::${page.variantName} { state: ${stateInit}, ${paramAssigns} },`,
@@ -210,19 +226,27 @@ export function emitPagesCode(
       fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
     }
     const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
-    const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
 
     col.viewFns.push(
       [
-        "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
+        "#[inline(never)]",
+        "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args)]",
+        col.devtools || unit.outliner
+          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
+          : "#[allow(clippy::unnecessary_cast)]",
         `fn ${page.viewFnName}<'a>(`,
         ...fnParams,
         `) -> ${returnType} {`,
         ...unit.hoistPool.emitLetStatements("    "),
-        `    (${viewBody}).into()`,
+        `    (${unit.body}).into()`,
         "}",
       ].join("\n"),
     );
+    if (unit.outliner) {
+      col.viewFns.push(
+        ...unit.outliner.materializeHelperFns(fnParams, `RouteEvent<${msgType}>`),
+      );
+    }
 
     const mapClosure = unit.hasMsg
       ? `|event| event.into_app_message(AppMessage::${page.appMsgVariant})`
@@ -340,6 +364,49 @@ export function emitPagesCode(
           lines.push(
             `${indent}let params = ${pageParamsType} { ${formatOwnedParamFields(page.params)} };`,
           );
+        }
+        const shouldOutlinePageShortcuts =
+          unit.shortcutCheckBlocks.length >= SHORTCUT_OUTLINE_THRESHOLD ||
+          (totalPageShortcuts >= SHORTCUT_OUTLINE_THRESHOLD && unit.shortcutCheckBlocks.length > 0);
+        if (shouldOutlinePageShortcuts) {
+          const stateSig = unit.hasState
+            ? `state: &${unit.stateModName}::${unit.stateType}, `
+            : "";
+          const paramsSig = pageParamsType ? `params: ${pageParamsType}<'_>, ` : "";
+          const callPrefix = [
+            ...(unit.hasState ? ["state"] : []),
+            ...(pageParamsType ? ["params"] : []),
+            "event",
+            "input_focused",
+          ].join(", ");
+          for (
+            let ci = 0;
+            ci < unit.shortcutCheckBlocks.length;
+            ci += SHORTCUT_OUTLINE_CHUNK_SIZE
+          ) {
+            const chunkIdx = Math.floor(ci / SHORTCUT_OUTLINE_CHUNK_SIZE);
+            const chunkFn = `match_page_${page.moduleName}_shortcut_${chunkIdx}`;
+            const chunkBody = unit.shortcutCheckBlocks
+              .slice(ci, ci + SHORTCUT_OUTLINE_CHUNK_SIZE)
+              .flat()
+              .map((line) => (line.startsWith("        ") ? line.slice(8) : line));
+            col.pageShortcutHelperDefs.push(
+              [
+                "    #[inline(never)]",
+                "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
+                `    fn ${chunkFn}(&self, ${stateSig}${paramsSig}event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+                "        let router = &self.router;",
+                "        let theme_mode = self.theme_context();",
+                ...chunkBody,
+                "        None",
+                "    }",
+              ].join("\n"),
+            );
+            lines.push(
+              `${indent}if let Some(msg) = self.${chunkFn}(${callPrefix}) { return Some(msg); }`,
+            );
+          }
+          return lines;
         }
         lines.push(...reindent(unit.shortcutCheckLines, indent));
         return lines;

@@ -21,17 +21,17 @@ export function emitShortcutBindingConst(decl: IrShortcutDecl): string {
 }
 
 /**
- * Emits LIFO shortcut guard checks for a page, layout, or parallel slot unit.
+ * Emits LIFO shortcut guard checks grouped one block per shortcut declaration.
  * Later declarations (e.g. modals/overlays rendered after base page content) take precedence.
  */
-export function emitUnitShortcutChecks(
+export function emitUnitShortcutCheckBlocks(
   decls: readonly IrShortcutDecl[] | undefined,
   ctx: EmitViewContext,
   appMsgVariant?: string,
   indent = "        ",
-): string[] {
+): string[][] {
   if (!decls || decls.length === 0) return [];
-  const lines: string[] = [];
+  const blocks: string[][] = [];
   for (let i = decls.length - 1; i >= 0; i--) {
     const decl = decls[i]!;
     const bindingExpr = emitShortcutBindingConst(decl);
@@ -46,11 +46,26 @@ export function emitUnitShortcutChecks(
     if (decl.when) {
       condParts.push(`(${emitBoolExpr(decl.when, ctx, "when")})`);
     }
-    lines.push(`${indent}if ${condParts.join(" && ")} {`);
-    lines.push(`${indent}    return Some(${msgExpr});`);
-    lines.push(`${indent}}`);
+    blocks.push([
+      `${indent}if ${condParts.join(" && ")} {`,
+      `${indent}    return Some(${msgExpr});`,
+      `${indent}}`,
+    ]);
   }
-  return lines;
+  return blocks;
+}
+
+/**
+ * Emits LIFO shortcut guard checks for a page, layout, or parallel slot unit.
+ * Later declarations (e.g. modals/overlays rendered after base page content) take precedence.
+ */
+export function emitUnitShortcutChecks(
+  decls: readonly IrShortcutDecl[] | undefined,
+  ctx: EmitViewContext,
+  appMsgVariant?: string,
+  indent = "        ",
+): string[] {
+  return emitUnitShortcutCheckBlocks(decls, ctx, appMsgVariant, indent).flat();
 }
 
 /**

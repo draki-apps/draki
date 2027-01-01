@@ -8,7 +8,7 @@ import {
   type RustContractSpec,
 } from "@draki/core";
 import type { ViewHoistPool } from "./hoist.ts";
-import type { OutlinedHelperSink } from "./outline.ts";
+import type { GpuiViewOutliner } from "./outline.ts";
 import type { AutoMessageCollector } from "../state_emit.ts";
 
 export type ViewMode =
@@ -89,11 +89,12 @@ export interface EmitViewContext {
   tooltipCaptures?: Array<{ name: string; init: string }>;
   /** Whether DevTools debug IDs and live style override hooks are emitted into views. */
   devtools?: boolean;
-  /**
-   * Sink for large `<Show>` arms outlined into `#[inline(never)]` helpers sharing the
-   * enclosing view function's parameters. Only set where the view signature is known.
-   */
-  outlinedHelpers?: OutlinedHelperSink;
+  /** Automatic Debug-mode stack-frame outliner for large views. */
+  outliner?: GpuiViewOutliner;
+  /** True when inside a local closure/loop binding (e.g. `<Table>` `row`) not tracked in `loopItemVars`. */
+  inLocalScope?: boolean;
+  /** Current linear single-child wrapper nesting depth within the active Rust function. */
+  inlineChainDepth?: number;
 }
 
 /** Returns whether loop variable `varName` is owned (by value) vs borrowed (`&T`) in `ctx`. */

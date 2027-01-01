@@ -8,6 +8,7 @@ pub mod plugin;
 pub mod plugin_util;
 pub mod router;
 pub mod shortcut;
+pub mod stack;
 pub mod target;
 pub mod theme;
 
@@ -44,6 +45,9 @@ pub use router::{
 };
 pub use shortcut::{
     KeyCode, Shortcut, ShortcutBinding, ShortcutKeyEvent, ShortcutModifiers, ShortcutParseError,
+};
+pub use stack::{
+    BOX_FUTURE_THRESHOLD, box_pin_future, should_box_future, with_boxed_future_if_large,
 };
 pub use target::{
     ALL_ENGINES, ALL_TARGETS, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, DESKTOP_ENGINES,

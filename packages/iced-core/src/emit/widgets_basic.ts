@@ -40,7 +40,6 @@ import {
   emitShowCondition,
   emitTextChildren,
 } from "./messages.ts";
-import { outlineShowArmBody, shouldOutlineShowArm } from "./outline.ts";
 import {
   assertIdent, colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength,
   emitPadding, emitTextAlign, emitTextWrapping, emitVerticalAlign,
@@ -52,8 +51,82 @@ import {
 } from "./widgets_form.ts";
 import { emitDecoratedTextAsRich } from "./rich_text.ts";
 import { emitScrollAreaStyle } from "./widgets_style.ts";
+import {
+  OUTLINE_CHILDREN_CHUNK_WEIGHT,
+  OUTLINE_CHILDREN_MAX_INLINE,
+  OUTLINE_SHOW_CHAIN_BUDGET,
+  OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT,
+  OUTLINE_SINGLE_WRAPPER_MAX_DEPTH,
+  OUTLINE_SUBTREE_THRESHOLD,
+  estimateIrChildWeight,
+  estimateIrChildrenWeight,
+  estimateIrNodeWeight,
+  irChildContainsSlot,
+  irChildrenContainSlot,
+  irNodeContainsSlot,
+  nextOutlineChainCtx,
+} from "./outline.ts";
 
 export { emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl };
+
+export function maybeOutlineIcedNode(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  threshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (!ctx.outliner) return emitNode(node, ctx);
+  const weight = estimateIrNodeWeight(node, ctx.outliner.weightCache);
+  if (weight < threshold) {
+    return emitNode(node, nextOutlineChainCtx(ctx));
+  }
+  if (irNodeContainsSlot(node, ctx.outliner.slotCache)) {
+    return emitNode(node, nextOutlineChainCtx(ctx));
+  }
+  return ctx.outliner.outlineExpr(ctx, "element", node, false, (subCtx) =>
+    `iced::Element::from(${emitNode(node, subCtx)})`,
+  );
+}
+
+function maybeOutlineIcedSingleOrColumn(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  threshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (children.length === 0) return "iced::widget::Space::new().into()";
+  if (!ctx.outliner) {
+    return `iced::Element::from(${emitSingleOrColumnChildrenInline(children, parentTag, ctx, emitNode)})`;
+  }
+  const weight = estimateIrChildrenWeight(children, ctx.outliner.weightCache);
+  const hasSlot = irChildrenContainSlot(children, ctx.outliner.slotCache);
+  if (weight >= threshold && !hasSlot) {
+    if (children.length === 1 && children[0]!.kind === "node") {
+      const onlyNode = children[0]!.node;
+      return ctx.outliner.outlineExpr(ctx, "element", onlyNode, false, (subCtx) =>
+        `iced::Element::from(${emitNode(onlyNode, subCtx)})`,
+      );
+    }
+    return ctx.outliner.outlineExpr(ctx, "element", children, false, (subCtx) =>
+      `iced::Element::from(${emitSingleOrColumnChildrenInline(children, parentTag, subCtx, emitNode)})`,
+    );
+  }
+  if (
+    children.length === 1 &&
+    (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH &&
+    weight >= 4 &&
+    !hasSlot
+  ) {
+    const only = children[0]!;
+    if (only.kind === "node") {
+      return ctx.outliner.outlineExpr(ctx, "element", only.node, false, (subCtx) =>
+        `iced::Element::from(${emitNode(only.node, subCtx)})`,
+      );
+    }
+  }
+  return `iced::Element::from(${emitSingleOrColumnChildrenInline(children, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+}
 
 export function emitChildAsWidget(
   child: IrChild,
@@ -66,19 +139,41 @@ export function emitChildAsWidget(
   throw new StaticEvalError(`State binding inside <${parentTag}> must be wrapped in <Text>.`);
 }
 
-export function emitSingleOrColumnChildren(
+function emitSingleOrColumnChildrenInline(
   children: IrChild[],
   parentTag: PrimitiveTag,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
   if (children.length === 0) return "iced::widget::Space::new()";
-  if (children.length === 1) return emitChildAsWidget(children[0]!, parentTag, ctx, emitNode);
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (
+      only.kind === "node" &&
+      ctx.outliner &&
+      (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
+    ) {
+      return maybeOutlineIcedNode(only.node, ctx, emitNode, 4);
+    }
+    return emitChildAsWidget(only, parentTag, nextOutlineChainCtx(ctx), emitNode);
+  }
+  if (ctx.outliner) {
+    return `iced::widget::Column::new()${appendCollectionChildren(children, parentTag, ctx, emitNode)}`;
+  }
   let expr = "iced::widget::Column::new()";
   for (const child of children) {
     expr += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
   }
   return expr;
+}
+
+export function emitSingleOrColumnChildren(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  return emitSingleOrColumnChildrenInline(children, parentTag, ctx, emitNode);
 }
 
 function scanLoopUsage(
@@ -242,6 +337,40 @@ export function emitForIterExpr(
   node: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
+  outlineThreshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (ctx.outliner) {
+    const weight = estimateIrNodeWeight(node, ctx.outliner.weightCache);
+    if (weight >= outlineThreshold && !irNodeContainsSlot(node, ctx.outliner.slotCache)) {
+      return ctx.outliner.outlineExpr(ctx, "vec", node, false, (subCtx) =>
+        `${emitForIterExprInline(node, subCtx, emitNode)}.collect::<Vec<_>>()`,
+      );
+    }
+  }
+  return emitForIterExprInline(node, ctx, emitNode);
+}
+
+function emitForVecExpr(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  outlineThreshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (ctx.outliner) {
+    const weight = estimateIrNodeWeight(node, ctx.outliner.weightCache);
+    if (weight >= outlineThreshold && !irNodeContainsSlot(node, ctx.outliner.slotCache)) {
+      return ctx.outliner.outlineExpr(ctx, "vec", node, false, (subCtx) =>
+        `${emitForIterExprInline(node, subCtx, emitNode)}.collect::<Vec<_>>()`,
+      );
+    }
+  }
+  return `${emitForIterExprInline(node, ctx, emitNode)}.collect::<Vec<_>>()`;
+}
+
+function emitForIterExprInline(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
 ): string {
   const each = node.props.each;
   if (
@@ -347,6 +476,7 @@ export function emitForIterExpr(
     loopVars: nextLoopVars,
     loopIndexVars: [...(ctx.loopIndexVars ?? []), indexVar],
     loopKeyExprs: [...(ctx.loopKeyExprs ?? []), keyIrExpr],
+    inlineChainDepth: 0,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
   const scan = scanLoopUsage(bodyChild.node, itemVar, indexVar);
@@ -368,12 +498,41 @@ export function emitForIterExpr(
   return `${iterPrefix}.map(|${itemPat}| iced::Element::from(${bodyExpr}))`;
 }
 
-interface UnwoundShowChain {
+function showContainsFor(node: IrNode): boolean {
+  if (node.tag === "For") return true;
+  if (node.tag !== "Show") return false;
+  if (
+    node.children.length === 1 &&
+    node.children[0]?.kind === "node" &&
+    showContainsFor(node.children[0].node)
+  ) {
+    return true;
+  }
+  const fb = node.props.fallback;
+  return fb?.kind === "node" && showContainsFor(fb.node);
+}
+
+function showHasOptionalPath(node: IrNode): boolean {
+  if (node.tag !== "Show") return false;
+  if (node.children.length === 0) return true;
+  if (
+    node.children.length === 1 &&
+    node.children[0]?.kind === "node" &&
+    showHasOptionalPath(node.children[0].node)
+  ) {
+    return true;
+  }
+  const fb = node.props.fallback;
+  if (!fb || fb.kind !== "node") return true;
+  return showHasOptionalPath(fb.node);
+}
+
+interface UnwoundIcedShowChain {
   arms: Array<{ cond: string; children: IrChild[] }>;
   terminalFallback: IrNode | undefined;
 }
 
-function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
+function unwindIcedShowChain(show: IrNode, ctx: EmitViewContext): UnwoundIcedShowChain {
   const arms: Array<{ cond: string; children: IrChild[] }> = [];
   let cur: IrNode = show;
   let terminalFallback: IrNode | undefined;
@@ -394,128 +553,364 @@ function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
   return { arms, terminalFallback };
 }
 
-function isSingleForArm(children: readonly IrChild[]): IrNode | undefined {
-  if (children.length === 1 && children[0]?.kind === "node" && children[0].node.tag === "For") {
-    return children[0].node;
-  }
-  return undefined;
-}
-
-/**
- * Emits a `<Show>` arm body (an `iced::Element<'a, ...>` expression) and, when the arm is
- * large and self-contained, outlines it into a `#[inline(never)]` helper so a long `<Show>`
- * chain does not inflate the enclosing view function's Debug stack frame.
- */
-function emitMaybeOutlinedElementArm(
-  children: readonly IrChild[],
-  totalArms: number,
+function computeIcedShowArmThreshold(
+  show: IrNode,
+  chain: UnwoundIcedShowChain,
   ctx: EmitViewContext,
-  emitElement: () => string,
-): string {
-  const body = emitElement();
-  if (!shouldOutlineShowArm(children, totalArms, ctx)) return body;
-  return outlineShowArmBody(body, ctx) ?? body;
+): number {
+  if (!ctx.outliner) return OUTLINE_SUBTREE_THRESHOLD;
+  const totalWeight = estimateIrNodeWeight(show, ctx.outliner.weightCache);
+  if (totalWeight >= OUTLINE_SHOW_CHAIN_BUDGET && chain.arms.length + (chain.terminalFallback ? 1 : 0) >= 2) {
+    return OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT;
+  }
+  return Math.max(OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT, OUTLINE_SUBTREE_THRESHOLD - 2);
 }
 
+function isPlainIcedSingleChild(child: IrChild): boolean {
+  if (child.kind !== "node") return true;
+  if (child.node.tag === "For") return false;
+  if (child.node.tag === "Show") {
+    return !showContainsFor(child.node) && !showHasOptionalPath(child.node);
+  }
+  return true;
+}
+
+function emitIcedShowVecExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const chain = unwindIcedShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeIcedShowArmThreshold(show, chain, ctx);
+  const emitArmVec = (children: IrChild[]): string => {
+    if (children.length === 0) return "Vec::new()";
+    if (children.length === 1 && children[0]?.kind === "node") {
+      const only = children[0].node;
+      if (only.tag === "For") return emitForVecExpr(only, ctx, emitNode, armThreshold);
+      if (only.tag === "Show") {
+        if (showContainsFor(only)) return emitIcedShowVecExpr(only, ctx, emitNode);
+        if (showHasOptionalPath(only)) {
+          return `${emitIcedShowOptionExpr(only, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+        }
+      }
+      return `vec![iced::Element::from(${maybeOutlineIcedNode(only, ctx, emitNode, armThreshold)})]`;
+    }
+    if (
+      ctx.outliner &&
+      estimateIrChildrenWeight(children, ctx.outliner.weightCache) >= armThreshold &&
+      !irChildrenContainSlot(children, ctx.outliner.slotCache)
+    ) {
+      return ctx.outliner.outlineExpr(ctx, "vec", children, false, (subCtx) =>
+        emitIcedChildrenVecExprBody(children, "Show", subCtx, emitNode),
+      );
+    }
+    return `vec![${children.map((c) => `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`).join(", ")}]`;
+  };
+  let out = arms
+    .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`)
+    .join(" ");
+  let elseVec = "Vec::new()";
+  if (terminalFallback) {
+    if (terminalFallback.tag === "For") {
+      elseVec = emitForVecExpr(terminalFallback, ctx, emitNode, armThreshold);
+    } else {
+      elseVec = `vec![iced::Element::from(${maybeOutlineIcedNode(terminalFallback, ctx, emitNode, armThreshold)})]`;
+    }
+  }
+  out += ` else { ${elseVec} }`;
+  return out;
+}
+
+function emitIcedShowOptionExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const chain = unwindIcedShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeIcedShowArmThreshold(show, chain, ctx);
+  const emitArmOpt = (children: IrChild[]): string => {
+    if (children.length === 0) return "None";
+    if (children.length === 1 && children[0]?.kind === "node") {
+      const only = children[0].node;
+      if (only.tag === "Show" && showHasOptionalPath(only)) {
+        if (
+          ctx.outliner &&
+          estimateIrNodeWeight(only, ctx.outliner.weightCache) >= armThreshold &&
+          !irNodeContainsSlot(only, ctx.outliner.slotCache)
+        ) {
+          return ctx.outliner.outlineExpr(ctx, "option", only, false, (subCtx) =>
+            emitIcedShowOptionExpr(only, subCtx, emitNode),
+          );
+        }
+        return emitIcedShowOptionExpr(only, ctx, emitNode);
+      }
+    }
+    return `Some(${maybeOutlineIcedSingleOrColumn(children, "Show", ctx, emitNode, armThreshold)})`;
+  };
+  let out = arms
+    .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`)
+    .join(" ");
+  const elseOpt = !terminalFallback
+    ? "None"
+    : `Some(iced::Element::from(${maybeOutlineIcedNode(terminalFallback, ctx, emitNode, armThreshold)}))`;
+  out += ` else { ${elseOpt} }`;
+  return out;
+}
+
+function emitIcedShowFullExpr(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  const chain = unwindIcedShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeIcedShowArmThreshold(show, chain, ctx);
+  let out = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${maybeOutlineIcedSingleOrColumn(arm.children, "Show", ctx, emitNode, armThreshold)} }`,
+    )
+    .join(" ");
+  const elseEl = terminalFallback
+    ? `iced::Element::from(${maybeOutlineIcedNode(terminalFallback, ctx, emitNode, armThreshold)})`
+    : "iced::widget::Space::new().into()";
+  out += ` else { ${elseEl} }`;
+  return out;
+}
+
+function emitIcedChildChainPart(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  allowOutlineSingle: boolean,
+): string {
+  if (child.kind === "node" && child.node.tag === "Show") {
+    const show = child.node;
+    if (showContainsFor(show)) {
+      return `.extend(${emitIcedShowVecExpr(show, ctx, emitNode)})`;
+    }
+    if (showHasOptionalPath(show)) {
+      return `.extend(${emitIcedShowOptionExpr(show, ctx, emitNode)})`;
+    }
+    return `.push(${emitIcedShowFullExpr(show, ctx, emitNode)})`;
+  }
+  if (child.kind === "node" && child.node.tag === "For") {
+    return `.extend(${emitForIterExpr(child.node, ctx, emitNode)})`;
+  }
+  if (child.kind === "node" && allowOutlineSingle) {
+    return `.push(${maybeOutlineIcedNode(child.node, ctx, emitNode)})`;
+  }
+  return `.push(${emitChildAsWidget(child, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+}
+
+function emitIcedChildPushStmt(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  vecIdent: string,
+  allowOutlineSingle: boolean,
+): string {
+  if (child.kind === "node" && child.node.tag === "For") {
+    return `${vecIdent}.extend(${emitForIterExpr(child.node, ctx, emitNode)});`;
+  }
+  if (child.kind === "node" && child.node.tag === "Show") {
+    const show = child.node;
+    if (showContainsFor(show)) {
+      return `${vecIdent}.extend(${emitIcedShowVecExpr(show, ctx, emitNode)});`;
+    }
+    if (showHasOptionalPath(show)) {
+      return `${vecIdent}.extend(${emitIcedShowOptionExpr(show, ctx, emitNode)});`;
+    }
+    return `${vecIdent}.push(${emitIcedShowFullExpr(show, ctx, emitNode)});`;
+  }
+  if (child.kind === "node" && allowOutlineSingle) {
+    return `${vecIdent}.push(iced::Element::from(${maybeOutlineIcedNode(child.node, ctx, emitNode)}));`;
+  }
+  return `${vecIdent}.push(iced::Element::from(${emitChildAsWidget(child, parentTag, nextOutlineChainCtx(ctx), emitNode)}));`;
+}
+
+function emitIcedChildrenVecExprBody(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (children.length === 0) return "Vec::new()";
+  if (children.every(isPlainIcedSingleChild)) {
+    const elems = children.map((c) => {
+      if (c.kind === "node" && c.node.tag === "Show") {
+        return emitIcedShowFullExpr(c.node, ctx, emitNode);
+      }
+      if (c.kind === "node") {
+        return `iced::Element::from(${maybeOutlineIcedNode(c.node, ctx, emitNode)})`;
+      }
+      return `iced::Element::from(${emitChildAsWidget(c, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+    });
+    return `vec![${elems.join(", ")}]`;
+  }
+  const stmts = children.map((c) =>
+    emitIcedChildPushStmt(c, parentTag, ctx, emitNode, "__draki_ch", true),
+  );
+  return `{ let mut __draki_ch: Vec<iced::Element<'a, _>> = Vec::with_capacity(${children.length}); ${stmts.join(" ")} __draki_ch }`;
+}
 export function appendCollectionChildren(
   children: IrChild[],
   parentTag: PrimitiveTag,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let out = "";
-  for (const child of children) {
-    if (child.kind === "node" && child.node.tag === "Show") {
-      const { arms, terminalFallback } = unwindShowChain(child.node, ctx);
-      const totalArms = arms.length + (terminalFallback ? 1 : 0);
-      const hasForArm =
-        arms.some((arm) => isSingleForArm(arm.children) !== undefined) ||
-        terminalFallback?.tag === "For";
+  if (!ctx.outliner) {
+    let out = "";
+    for (const child of children) {
+      if (child.kind === "node" && child.node.tag === "Show") {
+        const show = child.node;
+        const cond = emitShowCondition(show, ctx);
+        const thenIsFor =
+          show.children.length === 1 &&
+          show.children[0]?.kind === "node" &&
+          show.children[0].node.tag === "For";
+        const fallback = show.props.fallback;
+        const elseIsFor = fallback?.kind === "node" && fallback.node.tag === "For";
 
-      if (hasForArm) {
-        const emitArmVec = (armChildren: readonly IrChild[]): string => {
-          const forNode = isSingleForArm(armChildren);
-          if (forNode) return `${emitForIterExpr(forNode, ctx, emitNode)}.collect::<Vec<_>>()`;
-          if (armChildren.length === 0) return "Vec::new()";
-          return `vec![${armChildren
-            .map((c) =>
-              emitMaybeOutlinedElementArm([c], totalArms, ctx, () =>
-                `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`,
-              ),
-            )
-            .join(", ")}]`;
-        };
-        const branchExpr = arms
-          .map(
-            (arm, idx) =>
-              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`,
-          )
-          .join(" ");
-        const elseVec = !terminalFallback
-          ? "Vec::new()"
-          : terminalFallback.tag === "For"
-            ? `${emitForIterExpr(terminalFallback, ctx, emitNode)}.collect::<Vec<_>>()`
-            : `vec![${emitMaybeOutlinedElementArm(
-                [{ kind: "node", node: terminalFallback }],
-                totalArms,
-                ctx,
-                () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
-              )}]`;
-        out += `.extend(${branchExpr} else { ${elseVec} })`;
-      } else if (terminalFallback && arms.every((arm) => arm.children.length > 0)) {
-        const branchExpr = arms
-          .map(
-            (arm, idx) =>
-              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedElementArm(
-                arm.children,
-                totalArms,
-                ctx,
-                () =>
-                  `iced::Element::from(${emitSingleOrColumnChildren(arm.children, "Show", ctx, emitNode)})`,
-              )} }`,
-          )
-          .join(" ");
-        const elseExpr = emitMaybeOutlinedElementArm(
-          [{ kind: "node", node: terminalFallback }],
-          totalArms,
-          ctx,
-          () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
-        );
-        out += `.push(${branchExpr} else { ${elseExpr} })`;
+        if (thenIsFor || elseIsFor) {
+          const thenVec = thenIsFor
+            ? `${emitForIterExpr((show.children[0] as { kind: "node"; node: IrNode }).node, ctx, emitNode)}.collect::<Vec<_>>()`
+            : show.children.length === 0
+              ? "Vec::new()"
+              : `vec![${show.children.map((c) => `iced::Element::from(${emitChildAsWidget(c, "Show", ctx, emitNode)})`).join(", ")}]`;
+          const elseVec = elseIsFor
+            ? `${emitForIterExpr(fallback.node, ctx, emitNode)}.collect::<Vec<_>>()`
+            : fallback && fallback.kind === "node"
+              ? `vec![iced::Element::from(${emitNode(fallback.node, ctx)})]`
+              : "Vec::new()";
+          out += `.extend(if ${cond} { ${thenVec} } else { ${elseVec} })`;
+        } else if (fallback && fallback.kind === "node") {
+          const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
+          const elseExpr = emitNode(fallback.node, ctx);
+          out += `.push(if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) })`;
+        } else {
+          const thenExpr = emitSingleOrColumnChildren(show.children, "Show", ctx, emitNode);
+          out += `.extend(if ${cond} { Some(iced::Element::from(${thenExpr})) } else { None })`;
+        }
+      } else if (child.kind === "node" && child.node.tag === "For") {
+        out += `.extend(${emitForIterExpr(child.node, ctx, emitNode)})`;
       } else {
-        const emitArmOpt = (armChildren: IrChild[]): string => {
-          if (armChildren.length === 0) return "None";
-          return `Some(${emitMaybeOutlinedElementArm(
-            armChildren,
-            totalArms,
-            ctx,
-            () =>
-              `iced::Element::from(${emitSingleOrColumnChildren(armChildren, "Show", ctx, emitNode)})`,
-          )})`;
-        };
-        const branchExpr = arms
-          .map(
-            (arm, idx) =>
-              `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`,
-          )
-          .join(" ");
-        const elseOpt = terminalFallback
-          ? `Some(${emitMaybeOutlinedElementArm(
-              [{ kind: "node", node: terminalFallback }],
-              totalArms,
-              ctx,
-              () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
-            )})`
-          : "None";
-        out += `.extend(${branchExpr} else { ${elseOpt} })`;
+        out += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
       }
-    } else if (child.kind === "node" && child.node.tag === "For") {
-      out += `.extend(${emitForIterExpr(child.node, ctx, emitNode)})`;
+    }
+    return out;
+  }
+
+  if (children.length === 0) return "";
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (
+      only.kind === "node" &&
+      only.node.tag !== "For" &&
+      only.node.tag !== "Show" &&
+      (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
+    ) {
+      return `.push(${maybeOutlineIcedNode(only.node, ctx, emitNode, 4)})`;
+    }
+    return emitIcedChildChainPart(only, parentTag, ctx, emitNode, false);
+  }
+
+  const weightCache = ctx.outliner.weightCache;
+  const slotCache = ctx.outliner.slotCache;
+  let residualWeight = 0;
+  for (const child of children) {
+    if (child.kind !== "node") {
+      residualWeight += 1;
+    } else if (irNodeContainsSlot(child.node, slotCache)) {
+      residualWeight += 4;
+    } else if (estimateIrNodeWeight(child.node, weightCache) >= OUTLINE_SUBTREE_THRESHOLD) {
+      residualWeight += 2;
     } else {
-      out += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
+      residualWeight += estimateIrNodeWeight(child.node, weightCache);
     }
   }
-  return out;
+
+  if (
+    children.length <= OUTLINE_CHILDREN_MAX_INLINE &&
+    residualWeight <= OUTLINE_CHILDREN_CHUNK_WEIGHT
+  ) {
+    let out = "";
+    for (const child of children) {
+      out += emitIcedChildChainPart(child, parentTag, ctx, emitNode, true);
+    }
+    return out;
+  }
+
+  type Segment = { kind: "single"; child: IrChild } | { kind: "chunk"; items: IrChild[] };
+  const segments: Segment[] = [];
+  let curChunk: IrChild[] = [];
+  let curWeight = 0;
+  const flushChunk = () => {
+    if (curChunk.length > 0) {
+      segments.push({ kind: "chunk", items: curChunk });
+      curChunk = [];
+      curWeight = 0;
+    }
+  };
+
+  for (const child of children) {
+    const isSlot = irChildContainsSlot(child, slotCache);
+    const w = estimateIrChildWeight(child, weightCache);
+    const isStandaloneHeavy = isSlot || w >= OUTLINE_SUBTREE_THRESHOLD;
+    if (isStandaloneHeavy) {
+      flushChunk();
+      segments.push({ kind: "single", child });
+      continue;
+    }
+    if (
+      curChunk.length > 0 &&
+      (curWeight + w > OUTLINE_CHILDREN_CHUNK_WEIGHT ||
+        curChunk.length >= OUTLINE_CHILDREN_MAX_INLINE)
+    ) {
+      flushChunk();
+    }
+    curChunk.push(child);
+    curWeight += w;
+  }
+  flushChunk();
+
+  const allPlainSingle = segments.every(
+    (seg) =>
+      (seg.kind === "single" && isPlainIcedSingleChild(seg.child)) ||
+      (seg.kind === "chunk" && seg.items.length === 1 && isPlainIcedSingleChild(seg.items[0]!)),
+  );
+  if (allPlainSingle) {
+    const elems = segments.map((seg) => {
+      const child = seg.kind === "single" ? seg.child : seg.items[0]!;
+      if (child.kind === "node" && child.node.tag === "Show") {
+        return emitIcedShowFullExpr(child.node, ctx, emitNode);
+      }
+      if (child.kind === "node") {
+        return `iced::Element::from(${maybeOutlineIcedNode(child.node, ctx, emitNode)})`;
+      }
+      return `iced::Element::from(${emitChildAsWidget(child, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+    });
+    return `.extend(vec![${elems.join(", ")}])`;
+  }
+
+  const stmts: string[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "single") {
+      stmts.push(emitIcedChildPushStmt(seg.child, parentTag, ctx, emitNode, "__draki_ch", true));
+    } else if (seg.items.length === 1) {
+      stmts.push(emitIcedChildPushStmt(seg.items[0]!, parentTag, ctx, emitNode, "__draki_ch", true));
+    } else {
+      const chunkExpr = ctx.outliner.outlineExpr(ctx, "vec", seg.items, false, (subCtx) =>
+        emitIcedChildrenVecExprBody(seg.items, parentTag, subCtx, emitNode),
+      );
+      stmts.push(`__draki_ch.extend(${chunkExpr});`);
+    }
+  }
+  return `.extend({ let mut __draki_ch: Vec<iced::Element<'a, _>> = Vec::new(); ${stmts.join(" ")} __draki_ch })`;
 }
 
 export function emitShowStandalone(
@@ -523,29 +918,17 @@ export function emitShowStandalone(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const { arms, terminalFallback } = unwindShowChain(node, ctx);
-  const totalArms = arms.length + (terminalFallback ? 1 : 0);
-  const branchExpr = arms
-    .map(
-      (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedElementArm(
-          arm.children,
-          totalArms,
-          ctx,
-          () =>
-            `iced::Element::from(${emitSingleOrColumnChildren(arm.children, "Show", ctx, emitNode)})`,
-        )} }`,
-    )
-    .join(" ");
-  const elseExpr = terminalFallback
-    ? emitMaybeOutlinedElementArm(
-        [{ kind: "node", node: terminalFallback }],
-        totalArms,
-        ctx,
-        () => `iced::Element::from(${emitNode(terminalFallback, ctx)})`,
-      )
-    : "iced::widget::Space::new().into()";
-  return `${branchExpr} else { ${elseExpr} }`;
+  if (ctx.outliner) {
+    return emitIcedShowFullExpr(node, ctx, emitNode);
+  }
+  const cond = emitShowCondition(node, ctx);
+  const thenExpr = emitSingleOrColumnChildren(node.children, "Show", ctx, emitNode);
+  const fallback = node.props.fallback;
+  if (fallback && fallback.kind === "node") {
+    const elseExpr = emitNode(fallback.node, ctx);
+    return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::Element::from(${elseExpr}) }`;
+  }
+  return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::widget::Space::new().into() }`;
 }
 
 export function emitStack(

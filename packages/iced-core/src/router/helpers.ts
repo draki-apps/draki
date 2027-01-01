@@ -13,10 +13,6 @@ import {
   type RouteBoundaryEntry,
   type RouteSegment,
 } from "@draki/core";
-import {
-  finalizeOutlinedView,
-  type OutlinedHelperSink,
-} from "../emit/outline.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import type { TreeAnimAnalysis } from "../emit.ts";
 
@@ -575,6 +571,7 @@ export interface RouterEmitCollector {
   boundaryMountExprs: string[];
   layoutShortcutHelpers: Array<string | undefined>;
   layoutShortcutHelperDefs: string[];
+  pageShortcutHelperDefs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
@@ -590,25 +587,6 @@ export interface RouterEmitCollector {
   motionCurves: Map<string, string>;
   motionTracks: Map<string, string>;
   lottiePool: Map<string, string>;
+  needsOutlineClosureHelper: boolean;
   recordTransitionConfig: (info: TreeAnimAnalysis) => void;
-}
-
-/**
- * Resolves outlined `<Show>` arm helper calls in `unit.body` against the enclosing view
- * function's exact `fnParams` + `returnType` and registers the helper definitions.
- */
-export function finalizeRoutedUnitViewBody(
-  unit: { body: string; outlinedHelpers: OutlinedHelperSink },
-  fnParams: readonly string[],
-  returnType: string,
-  col: RouterEmitCollector,
-): string {
-  const { body, helperDefs } = finalizeOutlinedView(
-    unit.body,
-    unit.outlinedHelpers,
-    fnParams,
-    returnType,
-  );
-  col.viewFns.push(...helperDefs);
-  return body;
 }

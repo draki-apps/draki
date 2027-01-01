@@ -9,6 +9,7 @@ pub mod devtools;
 pub mod inspector;
 pub mod lottie;
 pub mod markdown;
+pub mod media;
 #[cfg(feature = "motion")]
 pub mod motion;
 pub mod qrcode;
@@ -28,13 +29,14 @@ pub use color::{draki_lerp_color, image_from_bytes, rgb_u8, rgba_f32, rgba_u32};
 #[cfg(feature = "devtools")]
 pub use draki_devtools;
 pub use draki_runtime::{
-    AnimClock, AppCommand, AppHandle, AppLifecycle, BootContext, DEFAULT_MAX_REDIRECT_HOPS,
-    DrakiPlugin, DrakiRoute, DummySystemEventListener, EngineKind, GuardDecision, HostWindowConfig,
-    KeyCode, Location, NavigationResult, PRIMARY_WINDOW_LABEL, PluginError, PluginEvent,
-    RouteEvent, RouteGuard, Router, RouterMessage, Shortcut, ShortcutBinding, ShortcutKeyEvent,
-    ShortcutModifiers, ShortcutParseError, SystemEvent, SystemEventListener, TargetPlatform,
-    ThemeContext, ThemeMessage, ThemeMode, ThemePreference, WindowCommand, WindowHandleRef,
-    WindowOpenOptions,
+    AnimClock, AppCommand, AppHandle, AppLifecycle, BOX_FUTURE_THRESHOLD, BootContext,
+    DEFAULT_MAX_REDIRECT_HOPS, DrakiPlugin, DrakiRoute, DummySystemEventListener, EngineKind,
+    GuardDecision, HostWindowConfig, KeyCode, Location, NavigationResult, PRIMARY_WINDOW_LABEL,
+    PluginError, PluginEvent, RouteEvent, RouteGuard, Router, RouterMessage, Shortcut,
+    ShortcutBinding, ShortcutKeyEvent, ShortcutModifiers, ShortcutParseError, SystemEvent,
+    SystemEventListener, TargetPlatform, ThemeContext, ThemeMessage, ThemeMode, ThemePreference,
+    WindowCommand, WindowHandleRef, WindowOpenOptions, box_pin_future, should_box_future,
+    with_boxed_future_if_large,
 };
 pub use gpui;
 pub use gpui_component;
@@ -42,6 +44,12 @@ pub use lottie::{DrakiLottie, DrakiLottieShape, DrakiLottieSpec};
 pub use markdown::{
     MarkdownBlock, parse_markdown_blocks, render_markdown, render_markdown_blocks,
     render_markdown_with_size,
+};
+#[cfg(feature = "devtools")]
+pub use media::{render_img_compact_devtools, render_svg_icon_devtools};
+pub use media::{
+    render_img_compact, render_svg_icon, spawn_background_boxed_if_large,
+    spawn_foreground_boxed_if_large,
 };
 pub use qrcode::{DrakiQrCode, encode_qr_matrix};
 pub use svg::{DrakiStaticSvg, static_svg};

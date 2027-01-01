@@ -1,10 +1,9 @@
 import { StaticEvalError, type AppIrTree } from "@draki/core";
-import { emitTextChildren } from "../emit.ts";
+import { emitTextChildren, shouldBoxStateUnit } from "../emit.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitPrefixMatchCondition,
-  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   paramLocalIdent,
   sortScopedNotFoundEntries,
@@ -35,6 +34,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       ir: layout.ir,
       modeKind: "routed_layout",
       appMsgVariant: layout.appMsgVariant,
+      hasParams: layout.params.length > 0,
       pages: tree.pages,
       col,
     });
@@ -69,11 +69,12 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       lastMatchingNfIdx >= 0 ? scopedNotFounds.slice(0, lastMatchingNfIdx + 1) : [];
 
     col.layoutHasState.push(unit.hasState);
+    const boxLayoutState = shouldBoxStateUnit(layout.ir, layout.contract);
     let dynamicKeyHelper: string | undefined;
     if (unit.hasState) {
-      col.layoutStateFields.push(
-        `    pub ${layout.fieldName}: ${unit.stateModName}::${unit.stateType},`,
-      );
+      const rawLayoutType = `${unit.stateModName}::${unit.stateType}`;
+      const layoutFieldType = boxLayoutState ? `Box<${rawLayoutType}>` : rawLayoutType;
+      col.layoutStateFields.push(`    pub ${layout.fieldName}: ${layoutFieldType},`);
       if (layout.params.length > 0) {
         col.hasDynamicStatefulLayout = true;
         const keyField = `__draki_key_${layout.fieldName}`;
@@ -187,12 +188,15 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
             "    }",
           ].join("\n"),
         );
+        const resetExpr = boxLayoutState
+          ? "Box::default()"
+          : `${unit.stateModName}::${unit.stateType}::default()`;
         col.layoutDynamicSyncBlocks.push(
           [
             `        let next_${layout.fieldName} = Self::${dynamicKeyHelper}(pathname);`,
             `        if self.${keyField} != next_${layout.fieldName} {`,
             `            self.${keyField} = next_${layout.fieldName};`,
-            `            self.${layout.fieldName} = ${unit.stateModName}::${unit.stateType}::default();`,
+            `            self.${layout.fieldName} = ${resetExpr};`,
             ...(unit.hasMsg && unit.hasOnMount
               ? [
                   `            if self.${keyField}.is_some() {`,
@@ -409,12 +413,12 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       }
     }
 
-    const fnParams: string[] = [];
+    const helperFnParams: string[] = [];
     if (unit.hasState) {
-      fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
+      helperFnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
     }
-    if (layoutParamsType) fnParams.push(`    params: ${layoutParamsType}<'a>,`);
-    fnParams.push(
+    if (layoutParamsType) helperFnParams.push(`    params: ${layoutParamsType}<'a>,`);
+    helperFnParams.push(
       "    router: &'a Router,",
       "    theme_mode: ThemeContext,",
       "    anim: AnimClock,",
@@ -425,22 +429,31 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
           ]
         : []),
       ...(col.hasAnyMarkdownSource ? ["    markdown_cache: &'a __DrakiMarkdownCache,"] : []),
+    );
+    const fnParams: string[] = [
+      ...helperFnParams,
       "    children: iced::Element<'a, AppMessage>,",
       ...layout.slotNames.map((slotName) => `    ${slotName}: iced::Element<'a, AppMessage>,`),
-    );
+    ];
     const returnType = "iced::Element<'a, AppMessage>";
-    const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
 
     col.viewFns.push(
       [
-        "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
+        "#[inline(never)]",
+        "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
+        col.devtools || unit.outliner
+          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
+          : "#[allow(clippy::unnecessary_cast)]",
         `fn ${layout.viewFnName}<'a>(`,
         ...fnParams,
         `) -> ${returnType} {`,
         ...unit.hoistPool.emitLetStatements("    "),
-        `    (${viewBody}).into()`,
+        `    (${unit.body}).into()`,
         "}",
       ].join("\n"),
     );
+    if (unit.outliner) {
+      col.viewFns.push(...unit.outliner.materializeHelperFns(helperFnParams, "AppMessage"));
+    }
   }
 }

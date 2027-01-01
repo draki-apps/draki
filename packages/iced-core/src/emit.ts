@@ -24,6 +24,16 @@ import {
 } from "./emit/context.ts";
 import { wrapWithDynamicTransform } from "./emit/dynamic_style.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
+import {
+  IcedViewOutliner,
+  OUTLINE_ROOT_THRESHOLD,
+  SHORTCUT_OUTLINE_CHUNK_SIZE,
+  SHORTCUT_OUTLINE_THRESHOLD,
+  STATE_BOX_LOCAL_FIELD_THRESHOLD,
+  emitIcedOutlineClosureHelper,
+  estimateIrNodeWeight,
+  shouldBoxStateUnit,
+} from "./emit/outline.ts";
 import { emitIrExpr } from "./emit/expr.ts";
 import { emitAsStrExpr, emitTextChildren } from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
@@ -68,6 +78,11 @@ import {
 import { emitLottie } from "./lottie_emit.ts";
 
 export {
+  IcedViewOutliner,
+  OUTLINE_ROOT_THRESHOLD,
+  SHORTCUT_OUTLINE_CHUNK_SIZE,
+  SHORTCUT_OUTLINE_THRESHOLD,
+  STATE_BOX_LOCAL_FIELD_THRESHOLD,
   analyzeNodeAnimations,
   collectReferencedFontAssets,
   collectReferencedImageAssets,
@@ -75,11 +90,14 @@ export {
   emitColorLerpHelper,
   emitCssTransformParserHelper,
   emitHexColorParserHelper,
+  emitIcedOutlineClosureHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   emitTextChildren,
+  estimateIrNodeWeight,
   irNodeHasDynamicColor,
   irNodeHasDynamicTransformString,
+  shouldBoxStateUnit,
   type EmitViewContext,
   type TreeAnimAnalysis,
   type ViewMode,

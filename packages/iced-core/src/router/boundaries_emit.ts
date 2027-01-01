@@ -3,11 +3,11 @@ import {
   type AppIrTree,
   type RouteBoundaryEntry,
 } from "@draki/core";
+import { shouldBoxStateUnit } from "../emit.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
   emitPrefixMatchCondition,
-  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   paramLocalIdent,
   sortNotFoundEntries,
@@ -137,9 +137,9 @@ function emitBoundaryUnit(
   }
 
   if (unit.hasState) {
-    col.boundaryStateFields.push(
-      `    pub ${entry.fieldName}: ${unit.stateModName}::${unit.stateType},`,
-    );
+    const rawType = `${unit.stateModName}::${unit.stateType}`;
+    const fieldType = shouldBoxStateUnit(entry.ir, entry.contract) ? `Box<${rawType}>` : rawType;
+    col.boundaryStateFields.push(`    pub ${entry.fieldName}: ${fieldType},`);
   }
 
   if (unit.hasMsg) {
@@ -182,18 +182,26 @@ function emitBoundaryUnit(
     fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
   }
   const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
-  const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
   col.viewFns.push(
     [
-      "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
+      "#[inline(never)]",
+      "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args)]",
+      col.devtools || unit.outliner
+        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
+        : "#[allow(clippy::unnecessary_cast)]",
       `fn ${entry.viewFnName}<'a>(`,
       ...fnParams,
       `) -> ${returnType} {`,
       ...unit.hoistPool.emitLetStatements("    "),
-      `    (${viewBody}).into()`,
+      `    (${unit.body}).into()`,
       "}",
     ].join("\n"),
   );
+  if (unit.outliner) {
+    col.viewFns.push(
+      ...unit.outliner.materializeHelperFns(fnParams, `RouteEvent<${msgType}>`),
+    );
+  }
 
   return {
     entry,

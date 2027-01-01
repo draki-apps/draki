@@ -12,6 +12,7 @@ import {
   emitColorLerpHelper,
   emitCssTransformParserHelper,
   emitHexColorParserHelper,
+  emitIcedOutlineClosureHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   irNodeHasDynamicColor,
@@ -142,6 +143,7 @@ export function generateAppRouterRs(
     boundaryMountExprs: [],
     layoutShortcutHelpers: [],
     layoutShortcutHelperDefs: [],
+    pageShortcutHelperDefs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
@@ -156,6 +158,7 @@ export function generateAppRouterRs(
     motionCurves: new Map<string, string>(),
     motionTracks: new Map<string, string>(),
     lottiePool: new Map<string, string>(),
+    needsOutlineClosureHelper: false,
     recordTransitionConfig(info: TreeAnimAnalysis) {
       if (!sawTransitionConfig && info.hasColorTransition) {
         if (info.transitionDurationMs !== undefined) themeTransitionMs = info.transitionDurationMs;
@@ -430,11 +433,13 @@ export function generateAppRouterRs(
       trackShortcutInputs,
       shortcutMatchArms: col.shortcutMatchArms,
       layoutShortcutHelperDefs: col.layoutShortcutHelperDefs,
+      pageShortcutHelperDefs: col.pageShortcutHelperDefs,
     }),
     "",
     ...slotMeta.flatMap((s) => (s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : [])),
     ...slotRenderFnDefs,
     "",
+    ...(col.needsOutlineClosureHelper ? [...emitIcedOutlineClosureHelper(), ""] : []),
     ...col.viewFns,
     "",
   ].join("\n");

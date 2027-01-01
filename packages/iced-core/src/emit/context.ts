@@ -10,7 +10,7 @@ import {
 } from "@draki/core";
 import type { AutoMessageCollector } from "../state_emit.ts";
 import type { ViewHoistPool } from "./hoist.ts";
-import type { OutlinedHelperSink } from "./outline.ts";
+import type { IcedViewOutliner } from "./outline.ts";
 
 export type ViewMode =
   | {
@@ -69,11 +69,12 @@ export interface EmitViewContext {
   hasAnyShortcuts?: boolean;
   /** True when `<ComboBox>` should be wrapped in `__DrakiComboBoxFocus` for focusable::count(). */
   trackComboBoxFocus?: boolean;
-  /**
-   * Sink for large `<Show>` arms outlined into `#[inline(never)]` helpers sharing the
-   * enclosing view function's parameters. Only set where the view signature is known.
-   */
-  outlinedHelpers?: OutlinedHelperSink;
+  /** Automatic Debug-mode stack-frame outliner for large views. */
+  outliner?: IcedViewOutliner;
+  /** True when inside a local closure binding (e.g. `<Table>` `row`) not tracked in `loopVars`. */
+  inLocalScope?: boolean;
+  /** Current linear single-child wrapper nesting depth within the active Rust function. */
+  inlineChainDepth?: number;
 }
 
 export type NodeEmitter = (node: IrNode, ctx: EmitViewContext) => string;

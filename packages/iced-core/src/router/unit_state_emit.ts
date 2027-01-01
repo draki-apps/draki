@@ -7,20 +7,19 @@ import {
 } from "@draki/core";
 import { emitContractRustModule } from "../contract_emit.ts";
 import {
+  IcedViewOutliner,
+  OUTLINE_ROOT_THRESHOLD,
   analyzeNodeAnimations,
   createViewHoistPool,
   emitNode,
+  estimateIrNodeWeight,
   type TreeAnimAnalysis,
 } from "../emit.ts";
 import type { ViewHoistPool } from "../emit/hoist.ts";
-import {
-  createOutlinedHelperSink,
-  type OutlinedHelperSink,
-} from "../emit/outline.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
 import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
 import { irHasLocalActions, toPosixPath, type RouterEmitCollector } from "./helpers.ts";
-import { emitUnitShortcutChecks } from "./shortcuts_emit.ts";
+import { emitUnitShortcutCheckBlocks } from "./shortcuts_emit.ts";
 
 export interface EmitRoutedUnitOptions {
   moduleName: string;
@@ -30,6 +29,7 @@ export interface EmitRoutedUnitOptions {
   modeKind: "routed_page" | "routed_layout";
   appMsgVariant?: string;
   routeParams?: readonly string[];
+  hasParams?: boolean;
   pages: AppIrTree["pages"];
   col: RouterEmitCollector;
 }
@@ -37,7 +37,7 @@ export interface EmitRoutedUnitOptions {
 export interface EmittedRoutedUnit {
   body: string;
   hoistPool: ViewHoistPool;
-  outlinedHelpers: OutlinedHelperSink;
+  outliner?: IcedViewOutliner;
   autoMessages?: AutoMessageCollector;
   anim: TreeAnimAnalysis;
   isCombined: boolean;
@@ -56,6 +56,7 @@ export interface EmittedRoutedUnit {
   updateParams: string[];
   updateNeedsPathname: boolean;
   shortcutCheckLines: string[];
+  shortcutCheckBlocks: string[][];
 }
 
 /**
@@ -66,7 +67,18 @@ export interface EmittedRoutedUnit {
 export function emitRoutedUnitViewAndState(
   opts: EmitRoutedUnitOptions,
 ): EmittedRoutedUnit {
-  const { moduleName, rsPath, contract, ir, modeKind, appMsgVariant, routeParams, pages, col } = opts;
+  const {
+    moduleName,
+    rsPath,
+    contract,
+    ir,
+    modeKind,
+    appMsgVariant,
+    routeParams,
+    hasParams,
+    pages,
+    col,
+  } = opts;
   const localStates = ir.local_states ?? [];
 
   if (rsPath && !contract) {
@@ -103,7 +115,21 @@ export function emitRoutedUnitViewAndState(
   col.recordTransitionConfig(anim);
 
   const hoistPool = createViewHoistPool(ir.root);
-  const outlinedHelpers = createOutlinedHelperSink(moduleName);
+  const unitHasState = Boolean(contract || needsUiAutoModule);
+  const unitHasParams = Boolean(hasParams ?? (routeParams && routeParams.length > 0));
+  const helperCallArgs = [
+    ...(unitHasState ? ["state"] : []),
+    ...(unitHasParams ? ["params"] : []),
+    "router",
+    "theme_mode",
+    "anim",
+    ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
+    ...(col.hasAnyMarkdownSource ? ["markdown_cache"] : []),
+  ].join(", ");
+  const outliner =
+    estimateIrNodeWeight(ir.root) > OUTLINE_ROOT_THRESHOLD
+      ? new IcedViewOutliner(moduleName, helperCallArgs)
+      : undefined;
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
     ...(combinedFields
@@ -133,19 +159,23 @@ export function emitRoutedUnitViewAndState(
     motionTracks: col.motionTracks,
     lottiePool: col.lottiePool,
     hoistPool,
-    outlinedHelpers,
+    outliner,
     autoMessages,
     devtools: col.devtools,
     hasAnyShortcuts: col.hasAnyShortcuts,
     trackComboBoxFocus: col.trackShortcutInputs && col.hasAnyComboBox,
   };
   const body = emitNode(ir.root, viewCtx);
-  const shortcutCheckLines = emitUnitShortcutChecks(
+  if (outliner?.needsClosureHelper) {
+    col.needsOutlineClosureHelper = true;
+  }
+  const shortcutCheckBlocks = emitUnitShortcutCheckBlocks(
     ir.shortcuts,
-    { ...viewCtx, hoistPool: undefined, outlinedHelpers: undefined },
+    { ...viewCtx, hoistPool: undefined, outliner: undefined },
     appMsgVariant,
     "                ",
   );
+  const shortcutCheckLines = shortcutCheckBlocks.flat();
 
   let stateModName = moduleName;
   let stateType = contract?.structName;
@@ -222,7 +252,7 @@ export function emitRoutedUnitViewAndState(
   return {
     body,
     hoistPool,
-    outlinedHelpers,
+    outliner,
     autoMessages,
     anim,
     isCombined,
@@ -241,5 +271,6 @@ export function emitRoutedUnitViewAndState(
     updateParams,
     updateNeedsPathname,
     shortcutCheckLines,
+    shortcutCheckBlocks,
   };
 }

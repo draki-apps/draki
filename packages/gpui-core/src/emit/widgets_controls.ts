@@ -30,14 +30,19 @@ import {
   emitSharedStringExpr,
 } from "./messages.ts";
 import {
+  diffDarkProps,
+  emitGpuiColor,
   escapeRustString,
   formatFloat,
   loopItemExpr,
   readBool,
+  readColor,
+  readLength,
   readNumber,
+  readRadius,
   readString,
 } from "./primitives.ts";
-import { emitSingleOrColElement } from "./widgets_basic.ts";
+import { emitSingleOrColElement, maybeOutlineGpuiNode } from "./widgets_basic.ts";
 
 function emitStringCallbackOpt(
   handler: IrValue | undefined,
@@ -486,6 +491,139 @@ export function emitTooltip(
   return `gpui::div().id(${idExpr}).tooltip({ let __tip = (${tipStr}).to_string(); move |window, cx| gpui_component::tooltip::Tooltip::new(__tip.clone()).build(window, cx) })${delayChain}.child(${child}).into_any_element()`;
 }
 
+const COMPACT_SVG_ALLOWED_PROPS: ReadonlySet<string> = new Set([
+  "content",
+  "width",
+  "height",
+  "color",
+  "opacity",
+  "flex_shrink",
+  "test_id",
+  "id",
+]);
+
+const COMPACT_SVG_DARK_PROPS: ReadonlySet<string> = new Set(["color", "opacity"]);
+
+const COMPACT_IMG_ALLOWED_PROPS: ReadonlySet<string> = new Set([
+  "src",
+  "file_path",
+  "handle",
+  "content_fit",
+  "width",
+  "height",
+  "radius",
+  "opacity",
+  "test_id",
+  "id",
+]);
+
+function hasNoExtraStyleBuckets(node: IrNode): boolean {
+  return (
+    (!node.states || Object.keys(node.states).length === 0) &&
+    (!node.data_styles || node.data_styles.length === 0) &&
+    (!node.dynamic_styles || Object.keys(node.dynamic_styles).length === 0) &&
+    (!node.dynamic_dark_styles || Object.keys(node.dynamic_dark_styles).length === 0) &&
+    (!node.dynamic_states || Object.keys(node.dynamic_states).length === 0)
+  );
+}
+
+function emitCompactGpuiLengthOpt(
+  len: Extract<IrValue, { kind: "length" }> | undefined,
+): string | undefined {
+  if (!len) return "None";
+  if (len.mode === "fixed") return `Some(gpui::Length::from(gpui::px(${formatFloat(len.value)})))`;
+  if (len.mode === "fill") return "Some(gpui::Length::from(gpui::relative(1.0_f32)))";
+  if (len.mode === "shrink") return "Some(gpui::Length::Auto)";
+  return undefined;
+}
+
+function tryEmitCompactGpuiImg(
+  node: IrNode,
+  ctx: EmitViewContext,
+  imgSource: string,
+  fitVariant: string | undefined,
+): string | undefined {
+  if (!ctx.outliner || !hasNoExtraStyleBuckets(node)) return undefined;
+  if (node.dark?.props && Object.keys(node.dark.props).length > 0) return undefined;
+  for (const key of Object.keys(node.props)) {
+    if (!COMPACT_IMG_ALLOWED_PROPS.has(key)) return undefined;
+  }
+  const widthExpr = emitCompactGpuiLengthOpt(readLength(node.props, "width", "Image"));
+  const heightExpr = emitCompactGpuiLengthOpt(readLength(node.props, "height", "Image"));
+  if (!widthExpr || !heightExpr) return undefined;
+
+  const radius = readRadius(node.props, "radius", "Image");
+  let radiusExpr = "None";
+  if (radius !== undefined) {
+    if (typeof radius === "number") {
+      radiusExpr = `Some(gpui::px(${formatFloat(radius)}))`;
+    } else if (
+      radius.top_left === radius.top_right &&
+      radius.top_right === radius.bottom_right &&
+      radius.bottom_right === radius.bottom_left
+    ) {
+      radiusExpr = `Some(gpui::px(${formatFloat(radius.top_left)}))`;
+    } else {
+      return undefined;
+    }
+  }
+  const opacity = readNumber(node.props, "opacity", "Image");
+  const opacityExpr = opacity !== undefined ? `Some(${formatFloat(opacity)})` : "None";
+  const fitExpr = fitVariant ? `Some(gpui::ObjectFit::${fitVariant})` : "None";
+  const debugUid = ctx.devtools && !ctx.tooltipCaptures ? node.debug?.uid : undefined;
+  if (debugUid !== undefined) {
+    return `draki_gpui_core::render_img_compact_devtools((${imgSource}).into(), ${fitExpr}, ${widthExpr}, ${heightExpr}, ${radiusExpr}, ${opacityExpr}, ${debugUid}u32, devtools_active, devtools_hub)`;
+  }
+  return `draki_gpui_core::render_img_compact((${imgSource}).into(), ${fitExpr}, ${widthExpr}, ${heightExpr}, ${radiusExpr}, ${opacityExpr})`;
+}
+
+function tryEmitCompactGpuiSvg(
+  node: IrNode,
+  ctx: EmitViewContext,
+  cacheKey: string,
+  constName: string,
+  themeArg: string,
+): string | undefined {
+  if (!ctx.outliner || !hasNoExtraStyleBuckets(node) || svgNeedsTransformation(node)) return undefined;
+  for (const key of Object.keys(node.props)) {
+    if (!COMPACT_SVG_ALLOWED_PROPS.has(key)) return undefined;
+  }
+  const flexShrink = readNumber(node.props, "flex_shrink", "Svg");
+  if (flexShrink !== undefined && flexShrink !== 0) return undefined;
+
+  const darkDiff = (node.dark?.props ? diffDarkProps(node.props, node.dark.props) : undefined) ?? {};
+  for (const key of Object.keys(darkDiff)) {
+    if (!COMPACT_SVG_DARK_PROPS.has(key)) return undefined;
+  }
+
+  const widthExpr = emitCompactGpuiLengthOpt(readLength(node.props, "width", "Svg"));
+  const heightExpr = emitCompactGpuiLengthOpt(readLength(node.props, "height", "Svg"));
+  if (!widthExpr || !heightExpr) return undefined;
+
+  const lightColor = readColor(node.props, "color", "Svg");
+  const darkColor = readColor(darkDiff, "color", "Svg");
+  const defaultColor = `gpui_component::ActiveTheme::theme(${themeArg}).foreground`;
+  const lightColorExpr = lightColor ? emitGpuiColor(lightColor) : defaultColor;
+  const colorExpr = darkColor
+    ? `if theme_mode.is_dark() { ${emitGpuiColor(darkColor)} } else { ${lightColorExpr} }`
+    : lightColorExpr;
+
+  const lightOpacity = readNumber(node.props, "opacity", "Svg");
+  const darkOpacity = readNumber(darkDiff, "opacity", "Svg");
+  const lightOpExpr = lightOpacity !== undefined ? `Some(${formatFloat(lightOpacity)})` : "None";
+  const opacityExpr =
+    darkOpacity !== undefined
+      ? `if theme_mode.is_dark() { Some(${formatFloat(darkOpacity)}) } else { ${lightOpExpr} }`
+      : lightOpExpr;
+
+  const keyLit = escapeRustString(cacheKey);
+  const debugUid = ctx.devtools && !ctx.tooltipCaptures ? node.debug?.uid : undefined;
+  if (debugUid !== undefined) {
+    return `draki_gpui_core::render_svg_icon_devtools(${keyLit}, ${constName}, ${colorExpr}, ${widthExpr}, ${heightExpr}, ${opacityExpr}, ${debugUid}u32, devtools_active, devtools_hub)`;
+  }
+  return `draki_gpui_core::render_svg_icon(${keyLit}, ${constName}, ${colorExpr}, ${widthExpr}, ${heightExpr}, ${opacityExpr})`;
+}
+
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   const filePath = node.props.file_path;
   const src = node.props.src;
@@ -505,8 +643,8 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
     );
   }
 
-  let base = `gpui::img(${imgSource})`;
   const fit = readString(node.props, "content_fit", "Image");
+  let fitVariant: string | undefined;
   if (fit) {
     const map: Record<string, string> = {
       contain: "Contain",
@@ -515,8 +653,15 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
       none: "None",
       "scale-down": "ScaleDown",
     };
-    const variant = map[fit] ?? "Contain";
-    base += `.object_fit(gpui::ObjectFit::${variant})`;
+    fitVariant = map[fit] ?? "Contain";
+  }
+
+  const compactImg = tryEmitCompactGpuiImg(node, ctx, imgSource, fitVariant);
+  if (compactImg) return compactImg;
+
+  let base = `gpui::img(${imgSource})`;
+  if (fitVariant) {
+    base += `.object_fit(gpui::ObjectFit::${fitVariant})`;
   }
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
@@ -560,12 +705,15 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
   const constName = internSvg(xml, ctx);
   const themeArg = ctx.tooltipCaptures ? "cx" : "&**cx";
+  const cacheKey = staticSvgCacheKey(constName, xml);
+  const compactSvg = tryEmitCompactGpuiSvg(node, ctx, cacheKey, constName, themeArg);
+  if (compactSvg) return compactSvg;
   // `DrakiStaticSvg` paints with an identity transform, so spinning / rotated icons keep the
   // `gpui::svg()` element (which supports `with_transformation`). Static icons use the
   // zero-copy `static_svg` element: no per-frame SipHash, `format!` cache key, or `Arc` copy.
   const elementExpr = svgNeedsTransformation(node)
     ? `gpui::svg().data(${constName})`
-    : `draki_gpui_core::static_svg(gpui::SharedString::new_static(${escapeRustString(staticSvgCacheKey(constName, xml))}), ${constName})`;
+    : `draki_gpui_core::static_svg(gpui::SharedString::new_static(${escapeRustString(cacheKey)}), ${constName})`;
   // GPUI 0.3 `Svg::paint` (and `DrakiStaticSvg`) silently skip painting when `style.text.color`
   // is `None`. Default to the active theme foreground and prevent flex-row squishing; explicit
   // `text-*` utilities applied afterward override `.text_color(...)`.
@@ -700,7 +848,7 @@ export function emitTable(
 
   const headerCells = spec.columns.map((col) => {
     const content = col.header_node
-      ? emitNode(col.header_node, ctx)
+      ? maybeOutlineGpuiNode(col.header_node, ctx, emitNode)
       : `gpui::div().text_size(gpui::px(12.0_f32)).font_weight(gpui::FontWeight::SEMIBOLD).child(${escapeRustString(col.header_text ?? "")}).into_any_element()`;
     return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${content})`;
   });
@@ -715,9 +863,13 @@ export function emitTable(
       ...ctx,
       loopIndexVars: [...(ctx.loopIndexVars ?? []), idxVar],
       loopKeyVars: [...(ctx.loopKeyVars ?? []), undefined],
+      inLocalScope: true,
+      inlineChainDepth: 0,
     };
     const cells = spec.columns.map((col) => {
-      const cellEl = col.cell ? emitNode(col.cell, innerCtx) : "gpui::div().into_any_element()";
+      const cellEl = col.cell
+        ? maybeOutlineGpuiNode(col.cell, innerCtx, emitNode)
+        : "gpui::div().into_any_element()";
       return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
     });
     const iter = `${emitStatePathExpr(spec.rows_state, ctx, spec.rows_state_source)}.iter()`;
@@ -728,7 +880,9 @@ export function emitTable(
     for (let r = 0; r < count; r++) {
       const cells = spec.columns.map((col) => {
         const cellNode = col.static_cells?.[r];
-        const cellEl = cellNode ? emitNode(cellNode, ctx) : "gpui::div().into_any_element()";
+        const cellEl = cellNode
+          ? maybeOutlineGpuiNode(cellNode, ctx, emitNode)
+          : "gpui::div().into_any_element()";
         return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
       });
       rows.push(
@@ -759,7 +913,7 @@ export function emitPaneGrid(
       : `gpui_component::h_resizable(${idExpr})`;
 
   const panels = spec.panes.map((pane) => {
-    const body = emitNode(pane.body, ctx);
+    const body = maybeOutlineGpuiNode(pane.body, ctx, emitNode);
     return `.child(gpui_component::resizable_panel().child(${body}))`;
   });
 

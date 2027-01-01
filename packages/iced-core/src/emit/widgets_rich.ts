@@ -35,6 +35,7 @@ import {
 import {
   appendCollectionChildren,
   emitSingleOrColumnChildren,
+  maybeOutlineIcedNode,
 } from "./widgets_basic.ts";
 import { emitImage, emitMotion, emitSvg } from "./widgets_media.ts";
 import { emitSliderStyle } from "./widgets_style.ts";
@@ -51,7 +52,7 @@ export function emitTooltip(
   if (!contentProp) throw new StaticEvalError(`<Tooltip> requires a "content" prop.`);
   const tipExpr =
     contentProp.kind === "node"
-      ? emitNode(contentProp.node, ctx)
+      ? maybeOutlineIcedNode(contentProp.node, ctx, emitNode)
       : `iced::widget::container(iced::widget::text(${emitStringRefExpr(contentProp, ctx)})).padding(8).style(iced::widget::container::rounded_box)`;
 
   const posMap: Record<string, string> = {

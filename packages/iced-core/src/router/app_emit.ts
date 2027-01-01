@@ -27,6 +27,7 @@ export interface AppEmitParams {
   trackShortcutInputs: boolean;
   shortcutMatchArms: string[];
   layoutShortcutHelperDefs: string[];
+  pageShortcutHelperDefs: string[];
 }
 
 function formatRustF32(n: number): string {
@@ -1799,6 +1800,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
       ? [
           "",
           ...p.layoutShortcutHelperDefs,
+          ...(p.pageShortcutHelperDefs.length > 0 ? ["", ...p.pageShortcutHelperDefs] : []),
           "",
           "    #[allow(unused_variables, unreachable_code, clippy::needless_borrows_for_generic_args)]",
           "    fn match_not_found_shortcut(",

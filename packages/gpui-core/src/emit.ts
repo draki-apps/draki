@@ -17,6 +17,16 @@ import {
   type ViewMode,
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
+import {
+  GpuiViewOutliner,
+  OUTLINE_ROOT_THRESHOLD,
+  SHORTCUT_OUTLINE_CHUNK_SIZE,
+  SHORTCUT_OUTLINE_THRESHOLD,
+  STATE_BOX_LOCAL_FIELD_THRESHOLD,
+  emitGpuiOutlineClosureHelper,
+  estimateIrNodeWeight,
+  shouldBoxStateUnit,
+} from "./emit/outline.ts";
 import { emitAsStrExpr, emitOwnedTextChildren } from "./emit/messages.ts";
 import { createGpuiEmitHelpers } from "./emit/plugin_helpers.ts";
 import { emitRichText } from "./emit/rich_text.ts";
@@ -71,14 +81,22 @@ import {
 } from "./emit/widgets_gpui.ts";
 
 export {
+  GpuiViewOutliner,
+  OUTLINE_ROOT_THRESHOLD,
+  SHORTCUT_OUTLINE_CHUNK_SIZE,
+  SHORTCUT_OUTLINE_THRESHOLD,
+  STATE_BOX_LOCAL_FIELD_THRESHOLD,
   ViewIdCounter,
   collectReferencedFontAssets,
   collectReferencedImageAssets,
   createViewHoistPool,
+  emitGpuiOutlineClosureHelper,
   emitImagePoolConstants,
   emitLottiePoolConstants,
   emitOwnedTextChildren,
   emitSvgPoolConstants,
+  estimateIrNodeWeight,
+  shouldBoxStateUnit,
   type EmitViewContext,
   type ViewMode,
 };

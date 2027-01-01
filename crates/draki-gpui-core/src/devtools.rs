@@ -835,22 +835,23 @@ impl GpuiDevTools {
 
 /// Applies live DevTools style overrides, selection/hover highlight ring, and layout-explain
 /// outline to any GPUI [`Styled`] element (`Div`, `Stateful<Div>`, `Img`, `Svg`, `Button`, etc.).
-pub fn apply_devtools_style<E: Styled>(el: E, node_id: &str, hub: &DevToolsHub) -> E {
+pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsHub) -> E {
     if !hub.has_visual_state() {
         return el;
     }
-    apply_devtools_style_parts(
-        el,
+    apply_devtools_style_refinement(
+        el.style(),
         hub.style_override(node_id),
         hub.is_highlighted(node_id),
         hub.layout_explain(),
-    )
+    );
+    el
 }
 
 /// Zero-cost dormant-path style override hook keyed by compact binary `uid: u32`.
 #[inline(always)]
 pub fn apply_devtools_style_uid<E: Styled>(
-    el: E,
+    mut el: E,
     uid: u32,
     active: bool,
     hub: &DevToolsHub,
@@ -858,47 +859,93 @@ pub fn apply_devtools_style_uid<E: Styled>(
     if !active || !hub.has_visual_state() || uid == 0 {
         return el;
     }
-    apply_devtools_style_parts(
-        el,
+    apply_devtools_style_refinement(
+        el.style(),
         hub.style_override_by_uid(uid),
         hub.is_highlighted_uid(uid),
         hub.layout_explain(),
-    )
+    );
+    el
 }
 
-fn apply_devtools_style_parts<E: Styled>(
-    mut el: E,
+/// Zero-cost dormant-path **in-place** style override hook keyed by compact binary `uid: u32`.
+///
+/// Takes `el: &mut E` (8-byte pointer) instead of moving `E` by value, avoiding both inherent
+/// `.style(...)` method shadowing (e.g. `gpui_component::text::TextView::style`) and multi-KiB
+/// Debug stack temporaries on large `Styled` elements.
+#[inline(always)]
+pub fn apply_devtools_style_uid_in_place<E: Styled>(
+    el: &mut E,
+    uid: u32,
+    active: bool,
+    hub: &DevToolsHub,
+) {
+    if !active || !hub.has_visual_state() || uid == 0 {
+        return;
+    }
+    apply_devtools_style_refinement(
+        el.style(),
+        hub.style_override_by_uid(uid),
+        hub.is_highlighted_uid(uid),
+        hub.layout_explain(),
+    );
+}
+
+/// Mutates a GPUI [`gpui::StyleRefinement`] in place with live DevTools overrides,
+/// selection/hover highlight ring, and layout-explain outline.
+///
+/// Non-generic and `#[inline(never)]` so huge `Styled` elements never pay 13+ by-value `E`
+/// moves in Debug builds (`apply_devtools_style::<TextView>` drops from ~249 KiB to < 1 KiB).
+#[inline(never)]
+pub fn apply_devtools_style_refinement(
+    style: &mut gpui::StyleRefinement,
     ov: Option<draki_devtools::StyleOverride>,
     highlighted: bool,
     layout_explain: bool,
-) -> E {
+) {
     if let Some(ov) = ov {
         if let Some(hex) = ov.bg.as_deref()
             && let Some((r, g, b, a)) = parse_hex_rgba(hex)
         {
-            el = el.bg(rgba_f32(r, g, b, a));
+            style.background = Some(gpui::Fill::Color(rgba_f32(r, g, b, a).into()));
         }
         if let Some(hex) = ov.color.as_deref()
             && let Some((r, g, b, a)) = parse_hex_rgba(hex)
         {
-            el = el.text_color(rgba_f32(r, g, b, a));
+            style.text.color = Some(rgba_f32(r, g, b, a));
         }
         if let Some(hex) = ov.border_color.as_deref()
             && let Some((r, g, b, a)) = parse_hex_rgba(hex)
         {
-            el = el.border_color(rgba_f32(r, g, b, a));
-            if ov.border_width.is_none() && el.style().border_widths.top.is_none() {
-                el = el.border(px(1.0));
+            style.border_color = Some(rgba_f32(r, g, b, a));
+            if ov.border_width.is_none() && style.border_widths.top.is_none() {
+                let w: gpui::AbsoluteLength = px(1.0).into();
+                style.border_widths.top = Some(w);
+                style.border_widths.right = Some(w);
+                style.border_widths.bottom = Some(w);
+                style.border_widths.left = Some(w);
             }
         }
         if let Some(w) = ov.border_width {
-            el = el.border(px(w));
+            let w: gpui::AbsoluteLength = px(w).into();
+            style.border_widths.top = Some(w);
+            style.border_widths.right = Some(w);
+            style.border_widths.bottom = Some(w);
+            style.border_widths.left = Some(w);
         }
         if let Some(p) = ov.padding {
-            el = el.p(px(p));
+            let p: gpui::DefiniteLength = px(p).into();
+            style.padding.top = Some(p);
+            style.padding.right = Some(p);
+            style.padding.bottom = Some(p);
+            style.padding.left = Some(p);
         }
         if let Some(r) = ov.radius {
-            el = el.rounded(px(r));
+            let r: gpui::AbsoluteLength = px(r).into();
+            style.corner_radii.top_left = Some(r);
+            style.corner_radii.top_right = Some(r);
+            style.corner_radii.bottom_right = Some(r);
+            style.corner_radii.bottom_left = Some(r);
         }
         if let Some(op) = ov.opacity {
             let op = if op.is_finite() {
@@ -906,26 +953,30 @@ fn apply_devtools_style_parts<E: Styled>(
             } else {
                 0.0
             };
-            el = el.opacity(op);
+            style.opacity = Some(op);
         }
         if ov.hidden == Some(true) {
-            el = el.invisible();
+            style.visibility = Some(gpui::Visibility::Hidden);
         }
     }
 
     if highlighted {
         let (r, g, b) = HIGHLIGHT_BORDER_RGB;
-        el = el
-            .border(px(HIGHLIGHT_BORDER_WIDTH))
-            .border_color(rgb_u8(r, g, b));
+        let w: gpui::AbsoluteLength = px(HIGHLIGHT_BORDER_WIDTH).into();
+        style.border_widths.top = Some(w);
+        style.border_widths.right = Some(w);
+        style.border_widths.bottom = Some(w);
+        style.border_widths.left = Some(w);
+        style.border_color = Some(rgb_u8(r, g, b));
     } else if layout_explain {
         let (r, g, b) = HIGHLIGHT_BORDER_RGB;
-        el = el
-            .border(px(1.0))
-            .border_color(rgba_f32(r, g, b, LAYOUT_EXPLAIN_ALPHA));
+        let w: gpui::AbsoluteLength = px(1.0).into();
+        style.border_widths.top = Some(w);
+        style.border_widths.right = Some(w);
+        style.border_widths.bottom = Some(w);
+        style.border_widths.left = Some(w);
+        style.border_color = Some(rgba_f32(r, g, b, LAYOUT_EXPLAIN_ALPHA));
     }
-
-    el
 }
 
 /// Applies DevTools style overrides and highlight borders directly to a plain GPUI [`Div`].

@@ -14,7 +14,11 @@ import {
   emitOwnedTextChildren,
 } from "./messages.ts";
 import { readBool, readString } from "./primitives.ts";
-import { appendGpuiChildren, emitChildElement } from "./widgets_basic.ts";
+import {
+  appendGpuiChildren,
+  emitChildElement,
+  maybeOutlineGpuiNode,
+} from "./widgets_basic.ts";
 import { emitInput, emitMarkdown, emitSwitch } from "./widgets_controls.ts";
 
 /** Emits `<GpuiGlass>`: frosted Liquid Glass chrome / sidebar / capsule / sheet surface. */
@@ -155,7 +159,10 @@ export function emitGpuiResizable(
       : `gpui_component::h_resizable(${idExpr})`;
 
   const panels = node.children.map((child) => {
-    const inner = emitChildElement(child, "GpuiResizable", ctx, emitNode);
+    const inner =
+      child.kind === "node"
+        ? maybeOutlineGpuiNode(child.node, ctx, emitNode)
+        : emitChildElement(child, "GpuiResizable", ctx, emitNode);
     return `.child(gpui_component::resizable_panel().child(${inner}))`;
   });
 

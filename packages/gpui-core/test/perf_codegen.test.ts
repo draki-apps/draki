@@ -206,18 +206,20 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
     });
     assertValidRustSyntax(code);
 
-    const helperDefs = countMatches(code, /#\[inline\(never\)\]\n#\[allow\(unused_variables, clippy::too_many_arguments[^\n]*\]\nfn __draki_show_arm_page_home_\d+\(/g);
+    const helperDefs = countMatches(
+      code,
+      /#\[inline\(never\)\]\n#\[allow\(unused_variables,[^\n]*clippy::too_many_arguments[^\n]*\]\nfn __draki_view_sub_page_home_\d+\(/g,
+    );
     assert.ok(helperDefs >= 45, `expected >= 45 outlined helpers, got ${helperDefs}`);
-    assert.ok(!code.includes("__DRAKI_OUTLINED_VIEW_ARGS__"), "placeholder must be substituted");
 
     // Helper params mirror the enclosing view function exactly.
     const viewSig = /fn view_page_home\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
-    const helperSig = /fn __draki_show_arm_page_home_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
+    const helperSig = /fn __draki_view_sub_page_home_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
     assert.ok(viewSig && helperSig);
     assert.equal(helperSig[1], viewSig[1]);
     assert.ok(helperSig[1]!.includes("state: &page_home::State,"));
     assert.ok(
-      code.includes("__draki_show_arm_page_home_0(state, router, theme_mode, inputs, window, cx)"),
+      code.includes("__draki_view_sub_page_home_0(state, router, theme_mode, inputs, window, cx)"),
     );
 
     // The view function body itself only contains calls, not the 45 inlined arm trees.
@@ -226,7 +228,7 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
     assert.ok(!viewBody.slice(0, viewEnd).includes("Section 7 row 3"));
   });
 
-  test("does not outline small chains, <For>-scoped arms, or arms that capture hoisted locals", () => {
+  test("keeps small chains inline, isolates <For>-scoped arms via __draki_outline, and prevents unbound parent CSE captures", () => {
     const small = emitPage(() => {
       const [section] = useUiState("a", "section");
       return jsx(Column, {
@@ -234,7 +236,7 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
       });
     });
     assertValidRustSyntax(small);
-    assert.ok(!small.includes("__draki_show_arm_"));
+    assert.ok(!small.includes("__draki_view_sub_"));
 
     const inLoop = emitPage(() => {
       const [items] = useUiState(["a", "b"], "items");
@@ -246,7 +248,17 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
       });
     });
     assertValidRustSyntax(inLoop);
-    assert.ok(!inLoop.includes("__draki_show_arm_"), "arms inside <For> must stay inline");
+    // The outer `<For>` itself may be outlined (at most 1 helper), but the 5 inner `<Show>` arms
+    // inside the loop MUST use `__draki_outline` rather than lifting into top-level helpers.
+    const inLoopTopHelpers = countMatches(inLoop, /fn __draki_view_sub_page_home_\d+\(/g);
+    assert.ok(
+      inLoopTopHelpers <= 1,
+      `arms inside <For> must not lift into top-level helpers (got ${inLoopTopHelpers})`,
+    );
+    assert.ok(
+      countMatches(inLoop, /__draki_outline\(\|\| -> gpui::AnyElement \{/g) >= 5,
+      "heavy <Show> arms inside <For> isolate Debug stack via #[inline(never)] __draki_outline",
+    );
 
     const hoisted = emitPage(() => {
       const [items] = useUiState(["alpha", "beta"], "items");
@@ -265,11 +277,16 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
       });
     });
     assertValidRustSyntax(hoisted);
-    assert.ok(hoisted.includes("let __draki_c0 = "), "repeated filter is CSE-hoisted");
-    const outlined = Array.from(hoisted.matchAll(/fn __draki_show_arm_page_home_\d+\(/g)).length;
-    assert.equal(outlined, 2, "only the 2 odd arms without hoisted captures are outlined");
-    for (const m of hoisted.matchAll(/fn __draki_show_arm_page_home_\d+\([\s\S]*?\n\}\n/g)) {
-      assert.ok(!m[0].includes("__draki_c0"), "outlined helpers never reference hoisted view locals");
+    const outlined = Array.from(hoisted.matchAll(/fn __draki_view_sub_page_home_\d+\(/g)).length;
+    assert.ok(outlined >= 5, `expected all 5 arms to outline with isolated hoist pools, got ${outlined}`);
+    for (const m of hoisted.matchAll(/fn __draki_view_sub_page_home_\d+\([\s\S]*?\n\}\n/g)) {
+      const refs = new Set(m[0].match(/\b__draki_c\d+\b/g) ?? []);
+      for (const ident of refs) {
+        assert.ok(
+          m[0].includes(`let ${ident} =`),
+          `outlined helper must never capture parent CSE binding ${ident}`,
+        );
+      }
     }
   });
 
@@ -312,12 +329,16 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
     const code = generateGpuiAppRs(tree, "/tmp/draki-gpui-perf/src/generated");
     assertValidRustSyntax(code);
 
-    const helpers = countMatches(code, /fn __draki_show_arm_layout_root_\d+\(/g);
-    assert.equal(helpers, 5, "arm 0 renders {children} and must stay inline");
-    const helperSig = /fn __draki_show_arm_layout_root_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
+    const helpers = countMatches(code, /fn __draki_view_sub_layout_root_\d+\(/g);
+    assert.ok(helpers >= 5, `expected >= 5 non-slot outlined layout helpers, got ${helpers}`);
+    const helperSig = /fn __draki_view_sub_layout_root_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
     assert.ok(helperSig);
     assert.ok(!helperSig[1]!.includes("children: gpui::AnyElement"));
     assert.ok(/fn view_layout_root\([\s\S]*?children: gpui::AnyElement,/.test(code));
+    // Verify `{children}` stays directly in `view_layout_root`, never moved into any outlined helper.
+    const viewStart = code.indexOf("fn view_layout_root(");
+    const viewEnd = code.indexOf("\n}\n", viewStart);
+    assert.match(code.slice(viewStart, viewEnd), /\.child\(\s*children\s*\)/);
   });
 
   test("<For> pre-sizes its element Vec from the iterator size_hint", () => {

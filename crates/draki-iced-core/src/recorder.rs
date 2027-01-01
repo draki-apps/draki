@@ -583,7 +583,7 @@ fn checked_window_screenshot_task<M: Send + 'static>(
         let Some(rx) = rx_slot.take() else {
             return iced::Task::done(on_skipped());
         };
-        iced::Task::perform(rx, move |res| {
+        crate::perform_boxed_if_large(rx, move |res| {
             if matches!(res, Ok(true)) {
                 on_captured(shot)
             } else {

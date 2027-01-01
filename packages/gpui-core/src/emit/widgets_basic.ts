@@ -42,7 +42,6 @@ import {
   emitOwnedTextChildren,
   emitShowCondition,
 } from "./messages.ts";
-import { outlineShowArmBody, shouldOutlineShowArm } from "./outline.ts";
 import {
   assertIdent,
   escapeRustString,
@@ -53,6 +52,110 @@ import {
   readNumber,
   readString,
 } from "./primitives.ts";
+import {
+  OUTLINE_CHILDREN_CHUNK_WEIGHT,
+  OUTLINE_CHILDREN_MAX_INLINE,
+  OUTLINE_SHOW_CHAIN_BUDGET,
+  OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT,
+  OUTLINE_SINGLE_WRAPPER_MAX_DEPTH,
+  OUTLINE_SUBTREE_THRESHOLD,
+  estimateIrChildWeight,
+  estimateIrChildrenWeight,
+  estimateIrNodeWeight,
+  irChildContainsSlot,
+  irChildrenContainSlot,
+  irNodeContainsSlot,
+  nextOutlineChainCtx,
+} from "./outline.ts";
+
+export function maybeOutlineGpuiNode(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  threshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (!ctx.outliner || ctx.inAppCx || ctx.tooltipCaptures) {
+    return emitNode(node, ctx);
+  }
+  const weight = estimateIrNodeWeight(node, ctx.outliner.weightCache);
+  if (weight < threshold) {
+    return emitNode(node, nextOutlineChainCtx(ctx));
+  }
+  if (irNodeContainsSlot(node, ctx.outliner.slotCache)) {
+    return emitNode(node, nextOutlineChainCtx(ctx));
+  }
+  return ctx.outliner.outlineExpr(ctx, "gpui::AnyElement", node, false, (subCtx) =>
+    emitNode(node, subCtx),
+  );
+}
+
+function emitSingleOrColElementInline(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (children.length === 0) return "gpui::div().into_any_element()";
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (only.kind === "node" && only.node.tag === "For") {
+      return `gpui::div().flex().flex_col().children(${emitForVecExpr(only.node, ctx, emitNode)}).into_any_element()`;
+    }
+    if (
+      only.kind === "node" &&
+      ctx.outliner &&
+      !ctx.inAppCx &&
+      !ctx.tooltipCaptures &&
+      (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
+    ) {
+      return maybeOutlineGpuiNode(only.node, ctx, emitNode, 4);
+    }
+    return emitChildElement(only, parentTag, nextOutlineChainCtx(ctx), emitNode);
+  }
+  let expr = "gpui::div().flex().flex_col()";
+  expr += appendGpuiChildren(children, parentTag, ctx, emitNode);
+  return `${expr}.into_any_element()`;
+}
+
+function maybeOutlineGpuiSingleOrCol(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  threshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (children.length === 0) return "gpui::div().into_any_element()";
+  if (!ctx.outliner || ctx.inAppCx || ctx.tooltipCaptures) {
+    return emitSingleOrColElementInline(children, parentTag, ctx, emitNode);
+  }
+  const weight = estimateIrChildrenWeight(children, ctx.outliner.weightCache);
+  const hasSlot = irChildrenContainSlot(children, ctx.outliner.slotCache);
+  if (weight >= threshold && !hasSlot) {
+    if (children.length === 1 && children[0]!.kind === "node" && children[0]!.node.tag !== "For") {
+      const onlyNode = children[0]!.node;
+      return ctx.outliner.outlineExpr(ctx, "gpui::AnyElement", onlyNode, false, (subCtx) =>
+        emitNode(onlyNode, subCtx),
+      );
+    }
+    return ctx.outliner.outlineExpr(ctx, "gpui::AnyElement", children, false, (subCtx) =>
+      emitSingleOrColElementInline(children, parentTag, subCtx, emitNode),
+    );
+  }
+  if (
+    children.length === 1 &&
+    (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH &&
+    weight >= 4 &&
+    !hasSlot
+  ) {
+    const only = children[0]!;
+    if (only.kind === "node" && only.node.tag !== "For") {
+      return ctx.outliner.outlineExpr(ctx, "gpui::AnyElement", only.node, false, (subCtx) =>
+        emitNode(only.node, subCtx),
+      );
+    }
+  }
+  return emitSingleOrColElementInline(children, parentTag, nextOutlineChainCtx(ctx), emitNode);
+}
 
 export function emitChildElement(
   child: IrChild,
@@ -73,20 +176,27 @@ export function emitSingleOrColElement(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  if (children.length === 0) return "gpui::div().into_any_element()";
-  if (children.length === 1) {
-    const only = children[0]!;
-    if (only.kind === "node" && only.node.tag === "For") {
-      return `gpui::div().flex().flex_col().children(${emitForVecExpr(only.node, ctx, emitNode)}).into_any_element()`;
-    }
-    return emitChildElement(only, parentTag, ctx, emitNode);
-  }
-  let expr = "gpui::div().flex().flex_col()";
-  expr += appendGpuiChildren(children, parentTag, ctx, emitNode);
-  return `${expr}.into_any_element()`;
+  return emitSingleOrColElementInline(children, parentTag, ctx, emitNode);
 }
 
 export function emitForVecExpr(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  outlineThreshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (ctx.outliner && !ctx.inAppCx && !ctx.tooltipCaptures) {
+    const weight = estimateIrNodeWeight(node, ctx.outliner.weightCache);
+    if (weight >= outlineThreshold && !irNodeContainsSlot(node, ctx.outliner.slotCache)) {
+      return ctx.outliner.outlineExpr(ctx, "Vec<gpui::AnyElement>", node, false, (subCtx) =>
+        emitForVecExprInline(node, subCtx, emitNode),
+      );
+    }
+  }
+  return emitForVecExprInline(node, ctx, emitNode);
+}
+
+function emitForVecExprInline(
   node: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
@@ -192,6 +302,7 @@ export function emitForVecExpr(
     loopItemLocalBorrow,
     loopItemOwnedVars: nextOwnedVars,
     loopItemTypes: nextItemTypes,
+    inlineChainDepth: 0,
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
   const keyBindStmt =
@@ -267,35 +378,33 @@ function unwindShowChain(show: IrNode, ctx: EmitViewContext): UnwoundShowChain {
   return { arms, terminalFallback };
 }
 
-/**
- * Emits a `<Show>` arm body (a `gpui::AnyElement` expression) and, when the arm is large
- * and self-contained, outlines it into a `#[inline(never)]` helper so a long `<Show>` chain
- * does not inflate the enclosing view function's stack frame (Debug builds reserve a slot
- * for every arm's temporaries, which overflowed 8 MiB main-thread stacks in practice).
- */
-function emitMaybeOutlinedArm(
-  children: IrChild[],
-  totalArms: number,
+function computeShowArmThreshold(
+  show: IrNode,
+  chain: UnwoundShowChain,
   ctx: EmitViewContext,
-  emit: () => string,
-): string {
-  const body = emit();
-  if (!shouldOutlineShowArm(children, totalArms, ctx)) return body;
-  return outlineShowArmBody(body, ctx) ?? body;
+): number {
+  if (!ctx.outliner || ctx.inAppCx || ctx.tooltipCaptures) {
+    return OUTLINE_SUBTREE_THRESHOLD;
+  }
+  const totalWeight = estimateIrNodeWeight(show, ctx.outliner.weightCache);
+  if (totalWeight >= OUTLINE_SHOW_CHAIN_BUDGET && chain.arms.length + (chain.terminalFallback ? 1 : 0) >= 2) {
+    return OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT;
+  }
+  return Math.max(OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT, OUTLINE_SUBTREE_THRESHOLD - 2);
 }
-
 function emitShowVecExpr(
   show: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const { arms, terminalFallback } = unwindShowChain(show, ctx);
-  const totalArms = arms.length + (terminalFallback ? 1 : 0);
+  const chain = unwindShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeShowArmThreshold(show, chain, ctx);
   const emitArmVec = (children: IrChild[]): string => {
     if (children.length === 0) return "Vec::new()";
     if (children.length === 1 && children[0]?.kind === "node") {
       const only = children[0].node;
-      if (only.tag === "For") return emitForVecExpr(only, ctx, emitNode);
+      if (only.tag === "For") return emitForVecExpr(only, ctx, emitNode, armThreshold);
       if (only.tag === "Show") {
         if (showContainsFor(only)) return emitShowVecExpr(only, ctx, emitNode);
         if (showHasOptionalPath(only)) {
@@ -303,14 +412,22 @@ function emitShowVecExpr(
         }
       }
       if (isUnmountOnExitMotion(only)) {
-        return `${emitMotionOptionExpr(only, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+        return `${maybeOutlineGpuiMotionOption(only, ctx, emitNode, armThreshold)}.into_iter().collect::<Vec<_>>()`;
       }
+      return `vec![${maybeOutlineGpuiNode(only, ctx, emitNode, armThreshold)}]`;
     }
-    return `vec![${children
-      .map((c) =>
-        emitMaybeOutlinedArm([c], totalArms, ctx, () => emitChildElement(c, "Show", ctx, emitNode)),
-      )
-      .join(", ")}]`;
+    if (
+      ctx.outliner &&
+      !ctx.inAppCx &&
+      !ctx.tooltipCaptures &&
+      estimateIrChildrenWeight(children, ctx.outliner.weightCache) >= armThreshold &&
+      !irChildrenContainSlot(children, ctx.outliner.slotCache)
+    ) {
+      return ctx.outliner.outlineExpr(ctx, "Vec<gpui::AnyElement>", children, false, (subCtx) =>
+        emitGpuiChildrenVecExprBody(children, "Show", subCtx, emitNode),
+      );
+    }
+    return `vec![${children.map((c) => emitChildElement(c, "Show", ctx, emitNode)).join(", ")}]`;
   };
   let out = arms
     .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmVec(arm.children)} }`)
@@ -318,16 +435,35 @@ function emitShowVecExpr(
   let elseVec = "Vec::new()";
   if (terminalFallback) {
     if (terminalFallback.tag === "For") {
-      elseVec = emitForVecExpr(terminalFallback, ctx, emitNode);
+      elseVec = emitForVecExpr(terminalFallback, ctx, emitNode, armThreshold);
     } else if (isUnmountOnExitMotion(terminalFallback)) {
-      elseVec = `${emitMotionOptionExpr(terminalFallback, ctx, emitNode)}.into_iter().collect::<Vec<_>>()`;
+      elseVec = `${maybeOutlineGpuiMotionOption(terminalFallback, ctx, emitNode, armThreshold)}.into_iter().collect::<Vec<_>>()`;
     } else {
-      const fb = terminalFallback;
-      elseVec = `vec![${emitMaybeOutlinedArm([{ kind: "node", node: fb }], totalArms, ctx, () => emitNode(fb, ctx))}]`;
+      elseVec = `vec![${maybeOutlineGpuiNode(terminalFallback, ctx, emitNode, armThreshold)}]`;
     }
   }
   out += ` else { ${elseVec} }`;
   return out;
+}
+
+function maybeOutlineGpuiMotionOption(
+  node: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  threshold = OUTLINE_SUBTREE_THRESHOLD,
+): string {
+  if (
+    ctx.outliner &&
+    !ctx.inAppCx &&
+    !ctx.tooltipCaptures &&
+    estimateIrNodeWeight(node, ctx.outliner.weightCache) >= threshold &&
+    !irNodeContainsSlot(node, ctx.outliner.slotCache)
+  ) {
+    return ctx.outliner.outlineExpr(ctx, "Option<gpui::AnyElement>", node, false, (subCtx) =>
+      emitMotionOptionExpr(node, subCtx, emitNode),
+    );
+  }
+  return emitMotionOptionExpr(node, ctx, emitNode);
 }
 
 function emitShowOptionExpr(
@@ -335,20 +471,32 @@ function emitShowOptionExpr(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const { arms, terminalFallback } = unwindShowChain(show, ctx);
-  const totalArms = arms.length + (terminalFallback ? 1 : 0);
+  const chain = unwindShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeShowArmThreshold(show, chain, ctx);
   const emitArmOpt = (children: IrChild[]): string => {
     if (children.length === 0) return "None";
     if (children.length === 1 && children[0]?.kind === "node") {
       const only = children[0].node;
       if (only.tag === "Show" && showHasOptionalPath(only)) {
+        if (
+          ctx.outliner &&
+          !ctx.inAppCx &&
+          !ctx.tooltipCaptures &&
+          estimateIrNodeWeight(only, ctx.outliner.weightCache) >= armThreshold &&
+          !irNodeContainsSlot(only, ctx.outliner.slotCache)
+        ) {
+          return ctx.outliner.outlineExpr(ctx, "Option<gpui::AnyElement>", only, false, (subCtx) =>
+            emitShowOptionExpr(only, subCtx, emitNode),
+          );
+        }
         return emitShowOptionExpr(only, ctx, emitNode);
       }
       if (isUnmountOnExitMotion(only)) {
-        return emitMotionOptionExpr(only, ctx, emitNode);
+        return maybeOutlineGpuiMotionOption(only, ctx, emitNode, armThreshold);
       }
     }
-    return `Some(${emitMaybeOutlinedArm(children, totalArms, ctx, () => emitSingleOrColElement(children, "Show", ctx, emitNode))})`;
+    return `Some(${maybeOutlineGpuiSingleOrCol(children, "Show", ctx, emitNode, armThreshold)})`;
   };
   let out = arms
     .map((arm, idx) => `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitArmOpt(arm.children)} }`)
@@ -356,8 +504,8 @@ function emitShowOptionExpr(
   const elseOpt = !terminalFallback
     ? "None"
     : isUnmountOnExitMotion(terminalFallback)
-      ? emitMotionOptionExpr(terminalFallback, ctx, emitNode)
-      : `Some(${emitMaybeOutlinedArm([{ kind: "node", node: terminalFallback }], totalArms, ctx, () => emitNode(terminalFallback, ctx))})`;
+      ? maybeOutlineGpuiMotionOption(terminalFallback, ctx, emitNode, armThreshold)
+      : `Some(${maybeOutlineGpuiNode(terminalFallback, ctx, emitNode, armThreshold)})`;
   out += ` else { ${elseOpt} }`;
   return out;
 }
@@ -367,21 +515,112 @@ function emitShowFullExpr(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const { arms, terminalFallback } = unwindShowChain(show, ctx);
-  const totalArms = arms.length + (terminalFallback ? 1 : 0);
+  const chain = unwindShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeShowArmThreshold(show, chain, ctx);
   let out = arms
     .map(
       (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${emitMaybeOutlinedArm(arm.children, totalArms, ctx, () => emitSingleOrColElement(arm.children, "Show", ctx, emitNode))} }`,
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode, armThreshold)} }`,
     )
     .join(" ");
   const elseEl = terminalFallback
-    ? emitMaybeOutlinedArm([{ kind: "node", node: terminalFallback }], totalArms, ctx, () =>
-        emitNode(terminalFallback, ctx),
-      )
+    ? maybeOutlineGpuiNode(terminalFallback, ctx, emitNode, armThreshold)
     : "gpui::div().into_any_element()";
   out += ` else { ${elseEl} }`;
   return out;
+}
+
+function emitGpuiChildChainPart(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  allowOutlineSingle: boolean,
+): string {
+  if (child.kind === "node" && child.node.tag === "For") {
+    return `.children(${emitForVecExpr(child.node, ctx, emitNode)})`;
+  }
+  if (child.kind === "node" && child.node.tag === "Show") {
+    const show = child.node;
+    if (showContainsFor(show)) {
+      return `.children(${emitShowVecExpr(show, ctx, emitNode)})`;
+    }
+    if (showHasOptionalPath(show)) {
+      return `.children(${emitShowOptionExpr(show, ctx, emitNode)})`;
+    }
+    return `.child(${emitShowFullExpr(show, ctx, emitNode)})`;
+  }
+  if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
+    return `.children(${maybeOutlineGpuiMotionOption(child.node, ctx, emitNode)})`;
+  }
+  if (child.kind === "node" && allowOutlineSingle) {
+    return `.child(${maybeOutlineGpuiNode(child.node, ctx, emitNode)})`;
+  }
+  return `.child(${emitChildElement(child, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+}
+
+function emitGpuiChildPushStmt(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  vecIdent: string,
+  allowOutlineSingle: boolean,
+): string {
+  if (child.kind === "node" && child.node.tag === "For") {
+    return `${vecIdent}.extend(${emitForVecExpr(child.node, ctx, emitNode)});`;
+  }
+  if (child.kind === "node" && child.node.tag === "Show") {
+    const show = child.node;
+    if (showContainsFor(show)) {
+      return `${vecIdent}.extend(${emitShowVecExpr(show, ctx, emitNode)});`;
+    }
+    if (showHasOptionalPath(show)) {
+      return `${vecIdent}.extend(${emitShowOptionExpr(show, ctx, emitNode)});`;
+    }
+    return `${vecIdent}.push(${emitShowFullExpr(show, ctx, emitNode)});`;
+  }
+  if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
+    return `${vecIdent}.extend(${maybeOutlineGpuiMotionOption(child.node, ctx, emitNode)});`;
+  }
+  if (child.kind === "node" && allowOutlineSingle) {
+    return `${vecIdent}.push(${maybeOutlineGpuiNode(child.node, ctx, emitNode)});`;
+  }
+  return `${vecIdent}.push(${emitChildElement(child, parentTag, nextOutlineChainCtx(ctx), emitNode)});`;
+}
+
+function isPlainSingleElementChild(child: IrChild): boolean {
+  if (child.kind !== "node") return true;
+  const tag = child.node.tag;
+  if (tag === "For" || isUnmountOnExitMotion(child.node)) return false;
+  if (tag === "Show") return !showContainsFor(child.node) && !showHasOptionalPath(child.node);
+  return true;
+}
+
+function emitGpuiChildrenVecExprBody(
+  children: IrChild[],
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (children.length === 0) return "Vec::new()";
+  if (children.every(isPlainSingleElementChild)) {
+    const elems = children.map((c) => {
+      if (c.kind === "node" && c.node.tag === "Show") {
+        return emitShowFullExpr(c.node, ctx, emitNode);
+      }
+      if (c.kind === "node") {
+        return maybeOutlineGpuiNode(c.node, ctx, emitNode);
+      }
+      return emitChildElement(c, parentTag, nextOutlineChainCtx(ctx), emitNode);
+    });
+    return `vec![${elems.join(", ")}]`;
+  }
+  const stmts = children.map((c) =>
+    emitGpuiChildPushStmt(c, parentTag, ctx, emitNode, "__draki_ch", true),
+  );
+  return `{ let mut __draki_ch: Vec<gpui::AnyElement> = Vec::with_capacity(${children.length}); ${stmts.join(" ")} __draki_ch }`;
 }
 
 export function appendGpuiChildren(
@@ -390,30 +629,124 @@ export function appendGpuiChildren(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let out = "";
-  for (const child of children) {
-    if (child.kind === "node" && child.node.tag === "For") {
-      out += `.children(${emitForVecExpr(child.node, ctx, emitNode)})`;
-      continue;
+  if (!ctx.outliner || ctx.inAppCx || ctx.tooltipCaptures) {
+    let out = "";
+    for (const child of children) {
+      out += emitGpuiChildChainPart(child, parentTag, ctx, emitNode, false);
     }
-    if (child.kind === "node" && child.node.tag === "Show") {
-      const show = child.node;
-      if (showContainsFor(show)) {
-        out += `.children(${emitShowVecExpr(show, ctx, emitNode)})`;
-      } else if (showHasOptionalPath(show)) {
-        out += `.children(${emitShowOptionExpr(show, ctx, emitNode)})`;
-      } else {
-        out += `.child(${emitShowFullExpr(show, ctx, emitNode)})`;
-      }
-      continue;
-    }
-    if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
-      out += `.children(${emitMotionOptionExpr(child.node, ctx, emitNode)})`;
-      continue;
-    }
-    out += `.child(${emitChildElement(child, parentTag, ctx, emitNode)})`;
+    return out;
   }
-  return out;
+
+  if (children.length === 0) return "";
+  if (children.length === 1) {
+    const only = children[0]!;
+    if (
+      only.kind === "node" &&
+      only.node.tag !== "For" &&
+      only.node.tag !== "Show" &&
+      !isUnmountOnExitMotion(only.node) &&
+      (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
+    ) {
+      return `.child(${maybeOutlineGpuiNode(only.node, ctx, emitNode, 4)})`;
+    }
+    return emitGpuiChildChainPart(only, parentTag, ctx, emitNode, false);
+  }
+
+  const weightCache = ctx.outliner.weightCache;
+  const slotCache = ctx.outliner.slotCache;
+  let residualWeight = 0;
+  for (const child of children) {
+    if (child.kind !== "node") {
+      residualWeight += 1;
+    } else if (irNodeContainsSlot(child.node, slotCache)) {
+      residualWeight += 4;
+    } else if (estimateIrNodeWeight(child.node, weightCache) >= OUTLINE_SUBTREE_THRESHOLD) {
+      residualWeight += 2;
+    } else {
+      residualWeight += estimateIrNodeWeight(child.node, weightCache);
+    }
+  }
+
+  if (
+    children.length <= OUTLINE_CHILDREN_MAX_INLINE &&
+    residualWeight <= OUTLINE_CHILDREN_CHUNK_WEIGHT
+  ) {
+    let out = "";
+    for (const child of children) {
+      out += emitGpuiChildChainPart(child, parentTag, ctx, emitNode, true);
+    }
+    return out;
+  }
+
+  type Segment = { kind: "single"; child: IrChild } | { kind: "chunk"; items: IrChild[] };
+  const segments: Segment[] = [];
+  let curChunk: IrChild[] = [];
+  let curWeight = 0;
+  const flushChunk = () => {
+    if (curChunk.length > 0) {
+      segments.push({ kind: "chunk", items: curChunk });
+      curChunk = [];
+      curWeight = 0;
+    }
+  };
+
+  for (const child of children) {
+    const isSlot = irChildContainsSlot(child, slotCache);
+    const w = estimateIrChildWeight(child, weightCache);
+    const isStandaloneHeavy = isSlot || w >= OUTLINE_SUBTREE_THRESHOLD;
+    if (isStandaloneHeavy) {
+      flushChunk();
+      segments.push({ kind: "single", child });
+      continue;
+    }
+    if (
+      curChunk.length > 0 &&
+      (curWeight + w > OUTLINE_CHILDREN_CHUNK_WEIGHT ||
+        curChunk.length >= OUTLINE_CHILDREN_MAX_INLINE)
+    ) {
+      flushChunk();
+    }
+    curChunk.push(child);
+    curWeight += w;
+  }
+  flushChunk();
+
+  const allPlainSingle = segments.every(
+    (seg) =>
+      (seg.kind === "single" && isPlainSingleElementChild(seg.child)) ||
+      (seg.kind === "chunk" && seg.items.length === 1 && isPlainSingleElementChild(seg.items[0]!)),
+  );
+  if (allPlainSingle) {
+    const elems = segments.map((seg) => {
+      const child = seg.kind === "single" ? seg.child : seg.items[0]!;
+      if (child.kind === "node" && child.node.tag === "Show") {
+        return emitShowFullExpr(child.node, ctx, emitNode);
+      }
+      if (child.kind === "node") {
+        return maybeOutlineGpuiNode(child.node, ctx, emitNode);
+      }
+      return emitChildElement(child, parentTag, nextOutlineChainCtx(ctx), emitNode);
+    });
+    return `.children(vec![${elems.join(", ")}])`;
+  }
+  const stmts: string[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "single") {
+      stmts.push(emitGpuiChildPushStmt(seg.child, parentTag, ctx, emitNode, "__draki_ch", true));
+    } else if (seg.items.length === 1) {
+      stmts.push(emitGpuiChildPushStmt(seg.items[0]!, parentTag, ctx, emitNode, "__draki_ch", true));
+    } else {
+      const chunkExpr = ctx.outliner.outlineExpr(
+        ctx,
+        "Vec<gpui::AnyElement>",
+        seg.items,
+        false,
+        (subCtx) => emitGpuiChildrenVecExprBody(seg.items, parentTag, subCtx, emitNode),
+      );
+      stmts.push(`__draki_ch.extend(${chunkExpr});`);
+    }
+  }
+  return `.children({ let mut __draki_ch: Vec<gpui::AnyElement> = Vec::new(); ${stmts.join(" ")} __draki_ch })`;
 }
 
 export function emitContainer(
@@ -447,17 +780,48 @@ export function emitStackOverlay(
   emitNode: NodeEmitter,
 ): string {
   let base = `${emitDevToolsDivExpr(node, ctx)}.relative().flex().flex_col()`;
-  for (let i = 0; i < node.children.length; i++) {
-    const child = node.children[i]!;
-    if (i === 0) {
-      base += appendGpuiChildren([child], "Stack", ctx, emitNode);
-    } else if (child.kind === "node" && child.node.tag === "Show") {
-      const cond = emitShowCondition(child.node, ctx);
-      const inner = emitSingleOrColElement(child.node.children, "Show", ctx, emitNode);
-      base += `.children(if ${cond} { Some(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()) } else { None })`;
-    } else {
-      const inner = emitChildElement(child, "Stack", ctx, emitNode);
-      base += `.child(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}))`;
+  const useVec =
+    Boolean(ctx.outliner && !ctx.inAppCx && !ctx.tooltipCaptures) &&
+    node.children.length > OUTLINE_CHILDREN_MAX_INLINE;
+  if (useVec) {
+    const stmts: string[] = [];
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i]!;
+      if (i === 0) {
+        stmts.push(emitGpuiChildPushStmt(child, "Stack", ctx, emitNode, "__draki_ch", true));
+      } else if (child.kind === "node" && child.node.tag === "Show") {
+        const cond = emitShowCondition(child.node, ctx);
+        const inner = maybeOutlineGpuiSingleOrCol(child.node.children, "Show", ctx, emitNode);
+        stmts.push(
+          `if ${cond} { __draki_ch.push(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()); }`,
+        );
+      } else {
+        const inner =
+          child.kind === "node"
+            ? maybeOutlineGpuiNode(child.node, ctx, emitNode)
+            : emitChildElement(child, "Stack", ctx, emitNode);
+        stmts.push(
+          `__draki_ch.push(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element());`,
+        );
+      }
+    }
+    base += `.children({ let mut __draki_ch: Vec<gpui::AnyElement> = Vec::new(); ${stmts.join(" ")} __draki_ch })`;
+  } else {
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i]!;
+      if (i === 0) {
+        base += appendGpuiChildren([child], "Stack", ctx, emitNode);
+      } else if (child.kind === "node" && child.node.tag === "Show") {
+        const cond = emitShowCondition(child.node, ctx);
+        const inner = maybeOutlineGpuiSingleOrCol(child.node.children, "Show", ctx, emitNode);
+        base += `.children(if ${cond} { Some(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()) } else { None })`;
+      } else {
+        const inner =
+          child.kind === "node"
+            ? maybeOutlineGpuiNode(child.node, ctx, emitNode)
+            : emitChildElement(child, "Stack", ctx, emitNode);
+        base += `.child(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}))`;
+      }
     }
   }
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
@@ -800,14 +1164,7 @@ export function emitShowStandalone(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const cond = emitShowCondition(node, ctx);
-  const thenExpr = emitSingleOrColElement(node.children, "Show", ctx, emitNode);
-  const fallback = node.props.fallback;
-  const elseExpr =
-    fallback?.kind === "node"
-      ? emitNode(fallback.node, ctx)
-      : "gpui::div().into_any_element()";
-  return `if ${cond} { ${thenExpr} } else { ${elseExpr} }`;
+  return emitShowFullExpr(node, ctx, emitNode);
 }
 
 export function emitOpaque(

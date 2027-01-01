@@ -14,7 +14,7 @@ import {
   readPadding,
   statePathExpr,
 } from "./primitives.ts";
-import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
+import { emitSingleOrColumnChildren, maybeOutlineIcedNode } from "./widgets_basic.ts";
 
 export function emitOpaque(
   node: IrNode,
@@ -71,17 +71,21 @@ export function emitTable(
 
   const colExprs = spec.columns.map((col) => {
     const headerExpr = col.header_node
-      ? emitNode(col.header_node, ctx)
+      ? maybeOutlineIcedNode(col.header_node, ctx, emitNode)
       : `iced::widget::text(${escapeRustString(col.header_text ?? "")})`;
 
     let viewClosure: string;
     if (spec.rows_state) {
-      const cellExpr = emitNode(col.cell!, { ...ctx, outlinedHelpers: undefined });
+      const innerCtx: EmitViewContext = { ...ctx, inLocalScope: true, inlineChainDepth: 0 };
+      const cellExpr = maybeOutlineIcedNode(col.cell!, innerCtx, emitNode);
       viewClosure = `|row| iced::Element::from(${cellExpr})`;
     } else {
       const cells = col.static_cells ?? [];
       const arms = cells
-        .map((cellNode, idx) => `${idx} => iced::Element::from(${emitNode(cellNode, ctx)})`)
+        .map(
+          (cellNode, idx) =>
+            `${idx} => iced::Element::from(${maybeOutlineIcedNode(cellNode, ctx, emitNode)})`,
+        )
         .join(", ");
       viewClosure = `|row_idx: usize| match row_idx { ${arms}${arms ? ", " : ""}_ => iced::widget::Space::new().into() }`;
     }
@@ -145,7 +149,7 @@ export function emitPaneGrid(
 
   const stateRef = `&${statePathExpr(stateProp.path, ctx, stateProp.source)}`;
   const bodyArms = spec.panes
-    .map((p, idx) => `${idx} => iced::Element::from(${emitNode(p.body, ctx)})`)
+    .map((p, idx) => `${idx} => iced::Element::from(${maybeOutlineIcedNode(p.body, ctx, emitNode)})`)
     .join(", ");
 
   const hasAnyTitle = spec.panes.some((p) => p.title !== undefined);

@@ -28,3 +28,8 @@ raw-window-handle = { version = "0.6", optional = true }
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+iced_runtime = "0.14"
+
+[[test]]
+name = "debug_stack_outlining"
+required-features = ["host"]

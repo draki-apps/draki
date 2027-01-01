@@ -78,6 +78,7 @@ import { clearRegisteredLotties } from "../../core/src/lottie/bake.ts";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { GpuiMarkdown, generateGpuiAppRs, gpui, gpuiTarget } from "../src/index.ts";
 import { emitIrExpr } from "../src/emit/expr.ts";
+import { estimateIrNodeWeight, shouldBoxStateUnit } from "../src/emit/outline.ts";
 import { AutoMessageCollector } from "../src/state_emit.ts";
 
 function assertValidRustSyntax(code: string): void {
@@ -8007,6 +8008,1024 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(
       viewSection,
       /draki_ops::filter\(&state\.ui\.seeded_scoped\.get\(&index\)\.cloned\(\)\.unwrap_or_else\([\s\S]*?\), \|(__u\d+)\| draki_ops::str_contains\(\1, "b"\)\)\.into_iter\(\)/,
+    );
+  });
+
+  test("automatically outlines large multi-branch <Show>, MDX linear <Column>, heavy <For>, layout non-slot chrome, and 20+ shortcuts into #[inline(never)] helpers while keeping small views inline", () => {
+    const smallDoc = runWithEvalContext({}, (ctx) => {
+      const [count, setCount] = useUiState(0, "count");
+      // 5 shortcuts (< SHORTCUT_OUTLINE_THRESHOLD = 16) must stay inline in match_shortcut
+      for (let i = 0; i < 5; i++) {
+        useShortcut(`Alt+${i + 1}`, setCount.inc(1));
+      }
+      const raw = jsxs(Column, {
+        children: [
+          jsx(Text, { children: count }),
+          jsx(Button, { onClick: setCount.inc(1), children: "Inc" }),
+        ],
+      });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        root: validateAndLowerNode(raw),
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+      };
+    });
+
+    const settingsDoc = runWithEvalContext({}, (ctx) => {
+      const [activeTab, setActiveTab] = useUiState("tab_0", "active_tab");
+      const [locale] = useUiState("en", "locale");
+      const [showModal, setShowModal] = useUiState(false, "show_modal");
+      const [items] = useUiState(["alpha", "beta", "gamma"], "items");
+      const isZh = locale.eq("zh-CN");
+
+      // Register 20 distinct shortcuts (>= 16) -> must split into exactly 2 chunks (12 + 8)
+      for (let i = 0; i < 20; i++) {
+        useShortcut(`Alt+${String.fromCharCode(65 + i)}`, setActiveTab(`tab_${i}`));
+      }
+
+      const tabs = Array.from({ length: 16 }, (_, i) =>
+        jsx(Show, {
+          when: activeTab.eq(`tab_${i}`),
+          children: jsxs(Container, {
+            class: "w-full p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800",
+            children: [
+              jsx(Svg, {
+                content: `<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`,
+                class: "w-4 h-4 shrink-0 text-zinc-500 dark:text-zinc-300",
+              }),
+              ...(i === 0
+                ? [
+                    jsx(Image, {
+                      filePath: "/tmp/draki-icon.png",
+                      class: "w-5 h-5",
+                    }),
+                  ]
+                : []),
+              jsx(Text, {
+                class: "text-sm font-semibold text-zinc-900 dark:text-zinc-100",
+                children: isZh.select(`面板 ${i}`, `Panel ${i}`),
+              }),
+              jsx(Text, {
+                class: "text-xs text-zinc-500 dark:text-zinc-400",
+                children: isZh.select(`说明 ${i}`, `Description ${i}`),
+              }),
+              jsx(Button, {
+                class: "px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700",
+                onClick: setShowModal(true),
+                children: `Open Modal ${i}`,
+              }),
+              jsx(Button, {
+                class: "px-3 py-1 rounded bg-zinc-200 dark:bg-zinc-700",
+                onClick: setActiveTab(`tab_${(i + 1) % 16}`),
+                children: `Next ${i}`,
+              }),
+            ],
+          }),
+        }),
+      );
+
+      // Heavy <For> with an inner 10-branch <Show> chain to exercise closure outlining inside loops
+      const buildIconChain = (): any => {
+        let chain: any = jsx(Text, { class: "text-xs dark:text-zinc-200", children: "default" });
+        for (let k = 9; k >= 0; k--) {
+          const nextFallback = chain;
+          chain = jsx(Show, {
+            when: activeTab.eq(`icon_${k}`),
+            fallback: nextFallback,
+            children: jsx(Container, {
+              class: "p-1 rounded bg-zinc-100 dark:bg-zinc-800",
+              children: jsx(Text, { class: "text-xs dark:text-white", children: `Icon ${k}` }),
+            }),
+          });
+        }
+        return chain;
+      };
+
+      const heavyFor = jsx(For, {
+        each: items,
+        children: (item: StrExpr) =>
+          jsx(Container, {
+            class: "w-full p-2 bg-white dark:bg-zinc-900 rounded",
+            children: jsxs(Row, {
+              class: "w-full gap-2 items-center",
+              children: [
+                buildIconChain(),
+                jsx(Text, { class: "text-sm dark:text-zinc-100", children: item }),
+                jsx(Button, {
+                  class: "px-2 py-1 rounded bg-blue-500 hover:bg-blue-600",
+                  onClick: setActiveTab("tab_0"),
+                  children: "Select",
+                }),
+              ],
+            }),
+          }),
+      });
+
+      const modal = jsx(Modal, {
+        open: showModal,
+        onClose: setShowModal(false),
+        children: jsxs(Column, {
+          class: "gap-3 p-4",
+          children: [
+            jsx(Text, { class: "text-base font-bold dark:text-white", children: "Confirm Action" }),
+            jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Modal body details" }),
+            jsx(Button, {
+              class: "px-3 py-2 rounded bg-blue-600 text-white",
+              onClick: setShowModal(false),
+              children: "Done",
+            }),
+          ],
+        }),
+      });
+
+      const raw = jsxs(Stack, {
+        class: "w-full h-full",
+        children: [
+          jsx(ScrollArea, {
+            class: "w-full h-full",
+            children: jsxs(Column, { class: "w-full gap-4 p-4", children: [...tabs, heavyFor] }),
+          }),
+          modal,
+        ],
+      });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/settings/page.tsx",
+        root: validateAndLowerNode(raw),
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+      };
+    });
+
+    // MDX-style linear document with 0 <Show> and 0 <For>
+    const mdxDoc = runWithEvalContext({}, () => {
+      const blocks = Array.from({ length: 40 }, (_, i) =>
+        jsxs(Container, {
+          class: "w-full p-3 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg",
+          children: [
+            jsx(Text, {
+              class: "text-sm font-semibold text-zinc-900 dark:text-zinc-100",
+              children: `Section Heading ${i}`,
+            }),
+            jsx(Text, {
+              class: "text-xs text-zinc-600 dark:text-zinc-400",
+              children: `Body paragraph content for section ${i}.`,
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/docs/page.tsx",
+        root: validateAndLowerNode(jsxs(Column, { class: "w-full gap-3 p-6", children: blocks })),
+      };
+    });
+
+    // Layout with heavy sidebar chrome AND a heavy (>= 14 weight) <Slot /> wrapper so `irNodeContainsSlot` is exercised
+    const layoutDoc = runWithEvalContext({}, () => {
+      const navButtons = Array.from({ length: 12 }, (_, i) =>
+        jsxs(Container, {
+          class: "w-full px-3 py-2 rounded bg-zinc-100 dark:bg-zinc-800",
+          children: [
+            jsx(Text, { class: "text-sm font-medium dark:text-white", children: `Nav Item ${i}` }),
+            jsx(Text, { class: "text-xs text-zinc-500 dark:text-zinc-400", children: `Sub ${i}` }),
+          ],
+        }),
+      );
+      const slotPaneHeader = Array.from({ length: 6 }, (_, i) =>
+        jsx(Text, { class: "text-xs dark:text-zinc-300", children: `Pane Header ${i}` }),
+      );
+      const raw = jsxs(Row, {
+        class: "w-full h-full",
+        children: [
+          jsx(Container, {
+            class: "w-48 h-full p-3 bg-zinc-50 dark:bg-zinc-950",
+            children: jsxs(Column, { class: "w-full gap-2", children: navButtons }),
+          }),
+          jsxs(Container, {
+            class: "flex-1 h-full p-4 bg-white dark:bg-zinc-950",
+            children: [
+              ...slotPaneHeader,
+              {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "children" },
+                rawChildren: [],
+              } as any,
+            ],
+          }),
+        ],
+      });
+      return {
+        version: 1 as const,
+        kind: "layout" as const,
+        source: "app/layout.tsx",
+        root: validateAndLowerNode(raw, { allowSlot: true }),
+      };
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-outline-test/app",
+      layouts: [
+        {
+          tsxPath: "app/layout.tsx",
+          segments: [],
+          params: [],
+          moduleName: "layout_root",
+          viewFnName: "view_layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: layoutDoc,
+        },
+      ],
+      parallelSlots: [],
+      pages: [
+        {
+          tsxPath: "app/page.tsx",
+          segments: [],
+          params: [],
+          variantName: "Home",
+          moduleName: "page_home",
+          viewFnName: "view_page_home",
+          appMsgVariant: "PageHome",
+          layoutIndices: [0],
+          ir: smallDoc,
+        },
+        {
+          tsxPath: "app/settings/page.tsx",
+          segments: [{ kind: "static", name: "settings" }],
+          params: [],
+          variantName: "Settings",
+          moduleName: "page_settings",
+          viewFnName: "view_page_settings",
+          appMsgVariant: "PageSettings",
+          layoutIndices: [0],
+          ir: settingsDoc,
+        },
+        {
+          tsxPath: "app/docs/page.tsx",
+          segments: [{ kind: "static", name: "docs" }],
+          params: [],
+          variantName: "Docs",
+          moduleName: "page_docs",
+          viewFnName: "view_page_docs",
+          appMsgVariant: "PageDocs",
+          layoutIndices: [0],
+          ir: mdxDoc,
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(tree, "/tmp/out", { devtools: true });
+    assertValidRustSyntax(code);
+
+    const extractBalancedBlock = (src: string, openIdx: number, openCh: "{" | "(" = "{"): string => {
+      const closeCh = openCh === "{" ? "}" : ")";
+      assert.equal(src[openIdx], openCh);
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = openIdx; i < src.length; i++) {
+        const ch = src[i]!;
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === "\\") escaped = true;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === openCh) {
+          depth++;
+        } else if (ch === closeCh) {
+          depth--;
+          if (depth === 0) return src.slice(openIdx, i + 1);
+        }
+      }
+      throw new Error(`unbalanced ${openCh}${closeCh} in generated Rust`);
+    };
+
+    const extractHelpers = (prefix: string) => {
+      const re = new RegExp(
+        `#\\[inline\\(never\\)\\]\\n(?:#\\[allow\\([^\\]]*\\)\\]\\n)+fn (${prefix}\\d+)\\(([^)]*)\\) -> ([^{]+)\\{`,
+        "g",
+      );
+      return Array.from(code.matchAll(re), (m) => {
+        const openBrace = m.index! + m[0]!.length - 1;
+        const body = extractBalancedBlock(code, openBrace, "{");
+        return {
+          name: m[1]!,
+          params: m[2]!,
+          ret: m[3]!.trim(),
+          full: code.slice(m.index!, openBrace) + body,
+        };
+      });
+    };
+
+    const extractFnBody = (src: string, fnHeader: string): string => {
+      const start = src.indexOf(fnHeader);
+      assert.ok(start >= 0, `expected ${fnHeader} in generated code`);
+      const openBrace = src.indexOf("{", start);
+      assert.ok(openBrace > start, `expected opening brace for ${fnHeader}`);
+      return src.slice(start, openBrace) + extractBalancedBlock(src, openBrace, "{");
+    };
+
+    // 1. Small page stays inline (zero outlined view helpers); when total app shortcuts >= 16,
+    //    even smaller shortcut pages outline into per-page #[inline(never)] match_page_*_shortcut_0 helpers
+    assert.ok(!code.includes("fn __draki_view_sub_page_home_"));
+    assert.ok(code.includes("fn match_page_page_home_shortcut_0("));
+    // Below-threshold standalone app (< 16 total shortcuts) keeps match_shortcut inline
+    const smallOnlyCode = generateGpuiAppRs(
+      {
+        ...tree,
+        pages: [tree.pages[0]!],
+      },
+      "/tmp/out",
+      { devtools: false },
+    );
+    assertValidRustSyntax(smallOnlyCode);
+    assert.ok(!smallOnlyCode.includes("fn match_page_page_home_shortcut_"));
+
+    // Threshold Box<State>: small 1-field Home stays unboxed; 4-field Settings is Box<State>
+    const pageStateEnum = sliceRustSection(code, "pub enum PageState {", "impl PageState {");
+    assert.ok(pageStateEnum.includes("Home(page_home::State),"));
+    assert.ok(pageStateEnum.includes("Settings(Box<page_settings::State>),"));
+    assert.ok(code.includes("Self::Settings(Box::default())"));
+
+    // Compact #[inline(never)] Svg & Img builders with exact dark/light/dimension/devtools args,
+    // in-place DevTools styling, and outlined poll_devtools_tick
+    assert.match(
+      code,
+      /draki_gpui_core::render_svg_icon_devtools\("__draki_svg_\d+", SVG_ICON_\d+, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None, \d+u32, devtools_active, devtools_hub\)/,
+    );
+    assert.ok(!code.includes("gpui::svg().data("));
+    assert.match(
+      code,
+      /draki_gpui_core::render_img_compact_devtools\(\(std::path::PathBuf::from\("\/tmp\/draki-icon\.png"\.clone\(\)\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), None, None, \d+u32, devtools_active, devtools_hub\)/,
+    );
+    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style_uid_in_place(&mut __el,"));
+    assert.match(code, /#\[inline\(never\)\]\n\s*fn poll_devtools_tick\(/);
+
+    // 2. Large multi-branch <Show> settings page outlines branches & <Modal> into #[inline(never)] helpers
+    const settingsHelpers = extractHelpers("__draki_view_sub_page_settings_");
+    assert.ok(
+      settingsHelpers.length >= 17,
+      `expected >= 17 outlined helpers (16 tabs + Modal/For), got ${settingsHelpers.length}`,
+    );
+    assert.ok(
+      settingsHelpers.some((h) => h.full.includes("Confirm Action")),
+      "expected <Modal> body to be outlined into a #[inline(never)] helper",
+    );
+    const settingsViewBody = extractFnBody(code, "fn view_page_settings(");
+    assert.ok(
+      settingsViewBody.includes("__draki_view_sub_page_settings_0("),
+      "view_page_settings must call its outlined helpers",
+    );
+    assert.ok(
+      !settingsViewBody.includes("Panel 0"),
+      "tab branch must not remain inline inside view_page_settings",
+    );
+
+    // 3. Heavy <For> inner 10-branch <Show> chain emits #[inline(never)] fn __draki_outline for all 10 arms
+    assert.match(
+      code,
+      /#\[inline\(never\)\]\n#\[allow\(dead_code\)\]\nfn __draki_outline<R>\(f: impl FnOnce\(\) -> R\) -> R/,
+    );
+    const closureOutlines = code.match(/__draki_outline\(\|\| -> gpui::AnyElement \{/g) ?? [];
+    assert.ok(
+      closureOutlines.length >= 10,
+      `expected >= 10 __draki_outline calls inside <For>, got ${closureOutlines.length}`,
+    );
+
+    // 4. MDX-style linear <Column> (0 <Show>, 0 <For>) outlines sibling chunks into Vec helpers & calls them
+    const docsHelpers = extractHelpers("__draki_view_sub_page_docs_");
+    const docsVecHelpers = docsHelpers.filter((h) => h.ret === "Vec<gpui::AnyElement>");
+    assert.ok(
+      docsVecHelpers.length >= 4,
+      `expected >= 4 chunked Vec helpers for 40-section MDX page, got ${docsVecHelpers.length}`,
+    );
+    const docsViewBody = extractFnBody(code, "fn view_page_docs(");
+    assert.ok(!docsViewBody.includes("Section Heading 0"), "MDX blocks must be outlined out of view_page_docs");
+    for (const h of docsVecHelpers) {
+      assert.ok(docsViewBody.includes(`${h.name}(`), `view_page_docs must call ${h.name}`);
+    }
+
+    // 5. Layout outlines heavy sidebar chrome while keeping the heavy <Slot> container inline (never moving `children`)
+    const layoutHelpers = extractHelpers("__draki_view_sub_layout_root_");
+    assert.ok(layoutHelpers.length >= 1, "expected layout chrome to be outlined");
+    assert.ok(
+      layoutHelpers.some((h) => h.full.includes("Nav Item 11")),
+      "brace-balanced helper extraction must inspect full layout helper through Nav Item 11",
+    );
+    for (const h of layoutHelpers) {
+      assert.ok(!h.params.includes("children: gpui::AnyElement"));
+      assert.ok(
+        !/\.child\(\s*children\s*\)/.test(h.full),
+        `layout helper must not move owned slot variable into helper body:\n${h.full}`,
+      );
+    }
+    const layoutViewBody = extractFnBody(code, "fn view_layout_root(");
+    assert.ok(layoutViewBody.includes("__draki_view_sub_layout_root_0("));
+    assert.match(layoutViewBody, /\.child\(\s*children\s*\)/);
+
+    // 6. 20 shortcuts (>= 16) chunk into exactly 2 #[inline(never)] helpers (12 + 8) in strict LIFO order
+    const shortcutRe =
+      /#\[inline\(never\)\]\n\s*#\[allow\([^\]]*\)\]\n\s*fn (match_page_page_settings_shortcut_\d+)\([^{]+\{/g;
+    const shortcutHelpers = Array.from(code.matchAll(shortcutRe), (m) => {
+      const openBrace = m.index! + m[0]!.length - 1;
+      return {
+        name: m[1]!,
+        full: code.slice(m.index!, openBrace) + extractBalancedBlock(code, openBrace, "{"),
+      };
+    });
+    assert.equal(
+      shortcutHelpers.length,
+      2,
+      `expected exactly 2 shortcut chunks for 20 shortcuts, got ${shortcutHelpers.length}`,
+    );
+    const [chunk0, chunk1] = shortcutHelpers;
+    assert.equal(
+      (chunk0!.full.match(/KeyCode::Key[A-T]\b/g) ?? []).length,
+      12,
+      "chunk 0 must hold first 12 LIFO shortcuts (KeyT..KeyI)",
+    );
+    assert.equal(
+      (chunk1!.full.match(/KeyCode::Key[A-T]\b/g) ?? []).length,
+      8,
+      "chunk 1 must hold remaining 8 LIFO shortcuts (KeyH..KeyA)",
+    );
+    assert.ok(chunk0!.full.includes("KeyCode::KeyT") && chunk0!.full.includes("KeyCode::KeyI"));
+    assert.ok(chunk1!.full.includes("KeyCode::KeyH") && chunk1!.full.includes("KeyCode::KeyA"));
+    assert.ok(
+      chunk0!.full.indexOf("KeyCode::KeyT") < chunk0!.full.indexOf("KeyCode::KeyI"),
+      "chunk 0 must preserve LIFO declaration order",
+    );
+    const matchShortcutBody = extractFnBody(code, "pub fn match_shortcut(");
+    const call0Idx = matchShortcutBody.indexOf("self.match_page_page_settings_shortcut_0(");
+    const call1Idx = matchShortcutBody.indexOf("self.match_page_page_settings_shortcut_1(");
+    assert.ok(call0Idx > 0 && call1Idx > call0Idx, "match_shortcut must invoke shortcut_0 before shortcut_1");
+
+    // 7. EVERY outlined helper receives DevTools parameters when devtools: true
+    const allHelpers = extractHelpers("__draki_view_sub_[a-z0-9_]+_");
+    assert.ok(allHelpers.length >= 22);
+    for (const h of allHelpers) {
+      assert.ok(
+        h.params.includes("devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub") &&
+          h.params.includes("devtools_active: bool"),
+        `outlined helper ${h.name} missing DevTools params:\n${h.params}`,
+      );
+    }
+  });
+
+  test("enforces GPUI outlining boundaries: root weight 48 vs 49, shortcut 15 vs 16, Box<State> boundaries, compact Svg/Img fallbacks, CSE hoist isolation, Tooltip inAppCx guard, Table inLocalScope, deep wrapper chains, and devtools:false + dynamic [id] params", () => {
+    const extractBalancedBlock = (src: string, openIdx: number, openCh: "{" | "(" = "{"): string => {
+      const closeCh = openCh === "{" ? "}" : ")";
+      assert.equal(src[openIdx], openCh);
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = openIdx; i < src.length; i++) {
+        const ch = src[i]!;
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === "\\") escaped = true;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === openCh) {
+          depth++;
+        } else if (ch === closeCh) {
+          depth--;
+          if (depth === 0) return src.slice(openIdx, i + 1);
+        }
+      }
+      throw new Error(`unbalanced ${openCh}${closeCh} in generated Rust`);
+    };
+
+    const buildExactWeightDoc = (targetWeight: number) =>
+      runWithEvalContext({}, () => {
+        // root Column (1) + heavy container (dark Container 2 + 10 plain Texts 10 = 12) = base weight 13
+        const extraPlainTexts = targetWeight - 13;
+        assert.ok(extraPlainTexts >= 0);
+        const children: any[] = [
+          ...Array.from({ length: extraPlainTexts }, (_, i) => jsx(Text, { children: `T${i}` })),
+          jsxs(Container, {
+            class: "bg-white dark:bg-zinc-900",
+            children: Array.from({ length: 10 }, (_, j) => jsx(Text, { children: `H${j}` })),
+          }),
+        ];
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/boundary/page.tsx",
+          root: validateAndLowerNode(jsxs(Column, { children })),
+        };
+      });
+
+    // Exact boundary: 48 (<= OUTLINE_ROOT_THRESHOLD -> inline) vs 49 (> OUTLINE_ROOT_THRESHOLD -> outlined)
+    const atThresholdDoc = buildExactWeightDoc(48);
+    const overThresholdDoc = buildExactWeightDoc(49);
+    assert.equal(estimateIrNodeWeight(atThresholdDoc.root), 48);
+    assert.equal(estimateIrNodeWeight(overThresholdDoc.root), 49);
+
+    // Exact shortcut boundary: 15 (inline) vs 16 (outlined)
+    const buildShortcutCountDoc = (n: number) =>
+      runWithEvalContext({}, (ctx) => {
+        const [hits, setHits] = useUiState(0, "hits");
+        for (let i = 0; i < n; i++) {
+          useShortcut(`Alt+${String.fromCharCode(65 + i)}`, setHits.inc(1));
+        }
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: `app/sc${n}/page.tsx`,
+          root: validateAndLowerNode(jsx(Text, { children: hits })),
+          local_states: ctx.localStates.decls,
+          shortcuts: ctx.localStates.shortcuts,
+        };
+      });
+    const sc15Code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/sc15",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            tsxPath: "app/page.tsx",
+            segments: [],
+            params: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            viewFnName: "view_page_home",
+            appMsgVariant: "PageHome",
+            layoutIndices: [],
+            ir: buildShortcutCountDoc(15),
+          },
+        ],
+      },
+      "/tmp/out",
+      { devtools: false },
+    );
+    assertValidRustSyntax(sc15Code);
+    assert.ok(!sc15Code.includes("fn match_page_page_home_shortcut_0("), "15 shortcuts must stay inline");
+
+    const sc16Code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/sc16",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            tsxPath: "app/page.tsx",
+            segments: [],
+            params: [],
+            variantName: "Home",
+            moduleName: "page_home",
+            viewFnName: "view_page_home",
+            appMsgVariant: "PageHome",
+            layoutIndices: [],
+            ir: buildShortcutCountDoc(16),
+          },
+        ],
+      },
+      "/tmp/out",
+      { devtools: false },
+    );
+    assertValidRustSyntax(sc16Code);
+    assert.ok(sc16Code.includes("fn match_page_page_home_shortcut_0("), "16 shortcuts must outline into chunks");
+    assert.ok(sc16Code.includes("fn match_page_page_home_shortcut_1("), "16 shortcuts must split into 12 + 4");
+
+    // Exact shouldBoxStateUnit boundaries: 3 vs 4 scalar fields, contract fields/structs, heavy kinds incl. markdown_items
+    const docWithScalars = (count: number) =>
+      runWithEvalContext({}, (ctx) => {
+        for (let i = 0; i < count; i++) {
+          useUiState(i, `f_${i}`);
+        }
+        return {
+          version: 1 as const,
+          kind: "page" as const,
+          source: "app/scalars/page.tsx",
+          root: validateAndLowerNode(jsx(Text, { children: "ok" })),
+          local_states: ctx.localStates.decls,
+        };
+      });
+    const docWithEditor = runWithEvalContext({}, (ctx) => {
+      useTextEditor("init", "ed");
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/ed/page.tsx",
+        root: validateAndLowerNode(jsx(Text, { children: "ed" })),
+        local_states: ctx.localStates.decls,
+      };
+    });
+    const docWithMarkdown = runWithEvalContext({}, (ctx) => {
+      useMarkdown("# Hello", "md");
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/md/page.tsx",
+        root: validateAndLowerNode(jsx(Text, { children: "md" })),
+        local_states: ctx.localStates.decls,
+      };
+    });
+    assert.equal(shouldBoxStateUnit(docWithScalars(3)), false, "3 scalar fields must stay unboxed");
+    assert.equal(shouldBoxStateUnit(docWithScalars(4)), true, "4 scalar fields must box");
+    assert.equal(
+      shouldBoxStateUnit(docWithScalars(2), {
+        rsPath: "page.rs",
+        genTsPath: "page.gen.ts",
+        structName: "PageModel",
+        messageName: "Message",
+        enums: [],
+        fields: [
+          { name: "a", ty: "i32" },
+          { name: "b", ty: "i32" },
+        ],
+        methods: [],
+      }),
+      true,
+      "2 local + 2 contract fields (= 4) must box",
+    );
+    assert.equal(
+      shouldBoxStateUnit(docWithScalars(0), {
+        rsPath: "page.rs",
+        genTsPath: "page.gen.ts",
+        structName: "PageModel",
+        messageName: "Message",
+        enums: [],
+        structs: [{ name: "Row", fields: [{ name: "id", ty: "i32" }] }],
+        fields: [],
+        methods: [],
+      }),
+      true,
+      "contract with structs must box",
+    );
+    assert.equal(shouldBoxStateUnit(docWithEditor), true, "single text_editor state must box");
+    assert.equal(shouldBoxStateUnit(docWithMarkdown), true, "single useMarkdown (markdown_items) state must box");
+
+    const edgeDoc = runWithEvalContext({}, (ctx) => {
+      const params = useParams<{ id: StrExpr }>();
+      const [tab, setTab] = useUiState("a", "tab");
+      const [items] = useUiState(["alpha", "apricot", "beta"], "items");
+      const [_f2] = useUiState(0, "f2");
+      const [_f3] = useUiState(false, "f3");
+
+      // 18 shortcuts on a dynamic [id] route to verify params flow into shortcut chunk helpers
+      for (let i = 0; i < 18; i++) {
+        useShortcut(`Alt+${String.fromCharCode(65 + i)}`, setTab(params.id));
+      }
+
+      // Repeated CSE filter used twice inside the SAME outlined branch AND in a sibling branch
+      const filteredA = items.filter((s) => s.contains("a"));
+
+      const branchA = jsx(Show, {
+        when: tab.eq("a"),
+        children: jsxs(Container, {
+          class: "p-4 bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800",
+          children: [
+            // Compact Svg & Img (devtools: false) + unsupported-prop inline fallbacks (`shrink` / `min-w-4`)
+            jsx(Svg, {
+              content: `<svg viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg>`,
+              class: "w-4 h-4 shrink-0 text-zinc-700 dark:text-zinc-200",
+            }),
+            jsx(Svg, {
+              content: `<svg viewBox="0 0 16 16"><rect width="12" height="12"/></svg>`,
+              class: "w-4 h-4 shrink text-zinc-700",
+            }),
+            jsx(Image, {
+              filePath: "/tmp/compact-no-dt.png",
+              class: "w-6 h-6 opacity-90",
+            }),
+            jsx(Image, {
+              filePath: "/tmp/fallback-minw-img.png",
+              class: "w-6 h-6 min-w-4",
+            }),
+            jsx(Text, { class: "text-sm dark:text-white", children: ["Count1: ", filteredA.len()] }),
+            jsx(Text, { class: "text-sm dark:text-white", children: ["Count2: ", filteredA.len()] }),
+            jsx(Text, { class: "text-xs dark:text-zinc-400", children: ["Route: ", params.id] }),
+            jsx(Button, { class: "px-2 py-1 rounded bg-blue-600", onClick: setTab("b"), children: "B" }),
+            jsx(Button, { class: "px-2 py-1 rounded bg-zinc-200", onClick: setTab("a"), children: "A" }),
+          ],
+        }),
+      });
+
+      const branchB = jsx(Show, {
+        when: tab.eq("b"),
+        children: jsxs(Container, {
+          class: "p-4 bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800",
+          children: [
+            jsx(Text, { class: "text-sm dark:text-white", children: ["OtherCount: ", filteredA.len()] }),
+            jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Branch B details" }),
+            jsx(Button, { class: "px-2 py-1 rounded bg-blue-600", onClick: setTab("a"), children: "Back" }),
+            jsx(Button, { class: "px-2 py-1 rounded bg-zinc-200", onClick: setTab("b"), children: "Stay" }),
+          ],
+        }),
+      });
+
+      // Heavy <Tooltip content={...}> (weight >= 14): MUST stay inline inside tooltip closure (inAppCx / tooltipCaptures)
+      const heavyTooltip = jsx(Tooltip, {
+        content: jsxs(Column, {
+          class: "p-2 gap-1",
+          children: Array.from({ length: 8 }, (_, i) =>
+            jsx(Text, { class: "text-xs dark:text-zinc-200", children: `Tooltip Line ${i}` }),
+          ),
+        }),
+        children: jsx(Text, { children: "Hover me" }),
+      });
+
+      // Dynamic <Table rows={items}> with heavy cell (weight >= 12): MUST use __draki_outline, NOT top-level fn
+      const dynamicTable = jsx(Table, {
+        rows: items,
+        columns: [
+          {
+            header: "Item",
+            render: (row: StrExpr) =>
+              jsxs(Container, {
+                class: "p-2 bg-white dark:bg-zinc-900 rounded border border-zinc-200 dark:border-zinc-800",
+                children: [
+                  jsx(Text, { class: "text-sm font-semibold dark:text-white", children: row }),
+                  jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Cell Meta 1" }),
+                  jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Cell Meta 2" }),
+                  jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Cell Meta 3" }),
+                  jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Cell Meta 4" }),
+                  jsx(Text, { class: "text-xs dark:text-zinc-400", children: "Cell Meta 5" }),
+                ],
+              }),
+          },
+        ],
+      });
+
+      // 9 nested single-child <Container> wrappers (> OUTLINE_SINGLE_WRAPPER_MAX_DEPTH = 6)
+      let deepChain: any = jsxs(Container, {
+        class: "p-2 bg-white dark:bg-zinc-900",
+        children: [
+          jsx(Text, { children: "Deep Leaf 1" }),
+          jsx(Text, { children: "Deep Leaf 2" }),
+          jsx(Text, { children: "Deep Leaf 3" }),
+        ],
+      });
+      for (let d = 0; d < 9; d++) {
+        deepChain = jsx(Container, { class: "p-1", children: deepChain });
+      }
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/items/[id]/page.tsx",
+        root: validateAndLowerNode(
+          jsxs(Column, {
+            class: "w-full gap-4 p-4",
+            children: [branchA, branchB, heavyTooltip, dynamicTable, deepChain],
+          }),
+        ),
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+      };
+    });
+
+    // Boxed static layout (4 fields), boxed dynamic layout (4 fields), and boxed error boundary (markdown_items)
+    const makeBoxedLayoutDoc = (source: string) =>
+      runWithEvalContext({}, (ctx) => {
+        for (let i = 0; i < 4; i++) useUiState(i, `lf_${i}`);
+        return {
+          version: 1 as const,
+          kind: "layout" as const,
+          source,
+          local_states: ctx.localStates.decls,
+          root: validateAndLowerNode(
+            jsx(Container, {
+              children: {
+                [Symbol.for("draki.hnode")]: true,
+                tag: "Slot",
+                spec: { tag: "Slot", allowedProps: new Set(["name"]) },
+                rawProps: { name: "children" },
+                rawChildren: [],
+              } as any,
+            }),
+            { allowSlot: true },
+          ),
+        };
+      });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-edge-test/app",
+      layouts: [
+        {
+          tsxPath: "app/layout.tsx",
+          segments: [],
+          params: [],
+          moduleName: "layout_root",
+          viewFnName: "view_layout_root",
+          fieldName: "root",
+          appMsgVariant: "LayoutRoot",
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: makeBoxedLayoutDoc("app/layout.tsx"),
+        },
+        {
+          tsxPath: "app/items/[id]/layout.tsx",
+          segments: [
+            { kind: "static", name: "items" },
+            { kind: "dynamic", name: "id" },
+          ],
+          params: ["id"],
+          moduleName: "layout_items_id",
+          viewFnName: "view_layout_items_id",
+          fieldName: "items_id",
+          appMsgVariant: "LayoutItemsId",
+          slotNames: [],
+          parallelSlotIndices: [],
+          ir: makeBoxedLayoutDoc("app/items/[id]/layout.tsx"),
+        },
+      ],
+      parallelSlots: [],
+      errorEntries: [
+        {
+          kind: "error",
+          segments: [],
+          tsxPath: "app/error.tsx",
+          moduleName: "error_root",
+          fieldName: "error_root",
+          appMsgVariant: "ErrorRoot",
+          viewFnName: "view_error_root",
+          params: [],
+          layoutIndices: [0],
+          ir: docWithMarkdown,
+        },
+      ],
+      pages: [
+        {
+          tsxPath: "app/under/page.tsx",
+          segments: [{ kind: "static", name: "under" }],
+          params: [],
+          variantName: "Under",
+          moduleName: "page_under",
+          viewFnName: "view_page_under",
+          appMsgVariant: "PageUnder",
+          layoutIndices: [0],
+          ir: atThresholdDoc,
+        },
+        {
+          tsxPath: "app/over/page.tsx",
+          segments: [{ kind: "static", name: "over" }],
+          params: [],
+          variantName: "Over",
+          moduleName: "page_over",
+          viewFnName: "view_page_over",
+          appMsgVariant: "PageOver",
+          layoutIndices: [0],
+          ir: overThresholdDoc,
+        },
+        {
+          tsxPath: "app/items/[id]/page.tsx",
+          segments: [
+            { kind: "static", name: "items" },
+            { kind: "dynamic", name: "id" },
+          ],
+          params: ["id"],
+          variantName: "ItemDetail",
+          moduleName: "page_item_detail",
+          viewFnName: "view_page_item_detail",
+          appMsgVariant: "PageItemDetail",
+          layoutIndices: [0, 1],
+          ir: edgeDoc,
+        },
+      ],
+    };
+
+    const code = generateGpuiAppRs(tree, "/tmp/out", { devtools: false });
+    assertValidRustSyntax(code);
+
+    // 1. Exact root threshold boundary: weight 48 (<= 48) stays inline; weight 49 (> 48) emits outlined helper
+    assert.ok(!code.includes("fn __draki_view_sub_page_under_"));
+    assert.ok(code.includes("fn __draki_view_sub_page_over_0("));
+
+    // Box<State> in dynamic PageState, static + dynamic LayoutStates, and markdown BoundaryStates
+    const pageStateEnum = sliceRustSection(code, "pub enum PageState {", "impl PageState {");
+    assert.ok(
+      pageStateEnum.includes("ItemDetail { state: Box<page_item_detail::State>, __param_id: String },"),
+      "dynamic 4-field page must box PageState.state",
+    );
+    const layoutStatesStruct = sliceRustSection(code, "pub struct LayoutStates {", "impl LayoutStates {");
+    assert.ok(layoutStatesStruct.includes("pub root: Box<layout_root::State>,"));
+    assert.ok(layoutStatesStruct.includes("pub items_id: Option<Box<LayoutItemsIdState>>,"));
+    const boundaryStart = code.indexOf("pub struct BoundaryStates {");
+    assert.ok(boundaryStart >= 0, "expected pub struct BoundaryStates");
+    const boundaryStatesStruct = extractBalancedBlock(
+      code,
+      code.indexOf("{", boundaryStart),
+      "{",
+    );
+    assert.ok(boundaryStatesStruct.includes("pub error_root: Box<error_root::State>,"));
+
+    // Compact Svg/Img (devtools: false) AND unsupported-prop inline fallback (`shrink` on Svg -> static_svg, `min-w-4` on Image -> gpui::img)
+    assert.match(
+      code,
+      /draki_gpui_core::render_svg_icon\("__draki_svg_\d+", SVG_ICON_\d+, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None\)/,
+    );
+    assert.ok(!code.includes("render_svg_icon_devtools("));
+    assert.ok(
+      code.includes('draki_gpui_core::static_svg(gpui::SharedString::new_static("__draki_svg_'),
+      "Svg with flex_shrink != 0 must fall back to inline draki_gpui_core::static_svg(...)",
+    );
+    assert.match(
+      code,
+      /draki_gpui_core::render_img_compact\(\(std::path::PathBuf::from\("\/tmp\/compact-no-dt\.png"\.clone\(\)\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), None, Some\(0\.9_f32\)\)/,
+    );
+    assert.ok(!code.includes("render_img_compact_devtools("));
+    assert.ok(
+      code.includes("gpui::img(") && code.includes("fallback-minw-img.png"),
+      "Image with min-w-4 must fall back to inline gpui::img()",
+    );
+
+    const extractEdgeHelpers = () => {
+      const re =
+        /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)+fn (__draki_view_sub_page_item_detail_\d+)\(([^)]*)\) -> ([^{]+)\{/g;
+      return Array.from(code.matchAll(re), (m) => {
+        const openBrace = m.index! + m[0]!.length - 1;
+        return {
+          name: m[1]!,
+          params: m[2]!,
+          ret: m[3]!.trim(),
+          full: code.slice(m.index!, openBrace) + extractBalancedBlock(code, openBrace, "{"),
+        };
+      });
+    };
+    const edgeHelpers = extractEdgeHelpers();
+    assert.ok(edgeHelpers.length >= 4, `expected >= 4 edge helpers, got ${edgeHelpers.length}`);
+
+    // 2. CSE hoist isolation: brace-balanced scan verifies Count1 AND Count2 AND Route inside branchAHelper
+    const branchAHelper = edgeHelpers.find((h) => h.full.includes("Count1:"));
+    assert.ok(branchAHelper, "expected branchA to be outlined into its own helper");
+    assert.ok(branchAHelper!.full.includes("Count2:"), "brace-balanced extractor must reach Count2:");
+    assert.ok(branchAHelper!.full.includes("Route:"), "brace-balanced extractor must reach Route:");
+    assert.match(branchAHelper!.full, /let __draki_c0 = draki_ops::filter_ref\(/);
+    for (const h of edgeHelpers) {
+      const refs = new Set(h.full.match(/\b__draki_c\d+\b/g) ?? []);
+      for (const ident of refs) {
+        assert.ok(
+          h.full.includes(`let ${ident} =`),
+          `outlined helper ${h.name} references parent CSE binding ${ident} without defining it locally:\n${h.full}`,
+        );
+      }
+    }
+
+    // 3. Heavy <Tooltip content={...}> (inAppCx / tooltipCaptures): mandatory hit across ALL 8 lines
+    const tipIdx = code.indexOf(".tooltip(");
+    assert.ok(tipIdx >= 0, "expected generated .tooltip( closure for heavyTooltip");
+    const tipCall = extractBalancedBlock(code, tipIdx + ".tooltip".length, "(");
+    for (let i = 0; i < 8; i++) {
+      assert.ok(tipCall.includes(`Tooltip Line ${i}`), `missing Tooltip Line ${i} inside tooltip closure`);
+    }
+    assert.ok(!tipCall.includes("__draki_view_sub_"), "tooltip closure must not call top-level outlined helper");
+    assert.ok(!tipCall.includes("__draki_outline("), "tooltip closure must not call __draki_outline");
+
+    // 4. Dynamic <Table> cell (`inLocalScope`): verify __draki_outline wraps Cell Meta 1..5 inside the `for (index, row)` loop
+    const tableHelper = edgeHelpers.find((h) => h.full.includes("Cell Meta 1"));
+    assert.ok(tableHelper, "expected dynamic <Table> to reside in an outlined helper");
+    const forRowIdx = tableHelper!.full.indexOf("for (index, row) in");
+    const outlineIdx = tableHelper!.full.indexOf("__draki_outline(|| -> gpui::AnyElement {", forRowIdx);
+    const meta1Idx = tableHelper!.full.indexOf("Cell Meta 1", outlineIdx);
+    const meta5Idx = tableHelper!.full.indexOf("Cell Meta 5", meta1Idx);
+    assert.ok(
+      forRowIdx >= 0 && outlineIdx > forRowIdx && meta1Idx > outlineIdx && meta5Idx > meta1Idx,
+      `expected for (index, row) -> __draki_outline -> Cell Meta 1..5 inside ${tableHelper!.name}`,
+    );
+
+    // 5. Deep single-child wrapper chain (> 6) breaks MID-CHAIN into a nested outlined helper
+    const deepLeafHelper = edgeHelpers.find((h) => h.full.includes("Deep Leaf 1"));
+    assert.ok(deepLeafHelper, "expected 9-deep wrapper chain leaf to be outlined");
+    const callerHelper = edgeHelpers.find(
+      (h) => h.name !== deepLeafHelper.name && h.full.includes(`${deepLeafHelper.name}(`),
+    );
+    assert.ok(
+      callerHelper,
+      `expected 9-deep single-child chain to break mid-chain (outer helper calling ${deepLeafHelper.name}), not merely outline once at depth 0`,
+    );
+
+    // 6. devtools: false omits DevTools params, while dynamic `[id]` params flow into BOTH view and shortcut helpers
+    assert.ok(!code.includes("devtools_hub:"));
+    assert.ok(!code.includes("devtools_active: bool"));
+    for (const h of edgeHelpers) {
+      assert.ok(
+        h.params.includes("params: ItemDetailParams<'_>"),
+        `outlined helper ${h.name} missing dynamic route params:\n${h.params}`,
+      );
+    }
+    assert.match(
+      code,
+      /fn match_page_page_item_detail_shortcut_0\([^)]*params: ItemDetailParams<'_>/,
     );
   });
 });

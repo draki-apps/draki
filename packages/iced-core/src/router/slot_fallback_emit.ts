@@ -1,7 +1,6 @@
 import type { AppIrTree, ParallelSlotEntry } from "@draki/core";
 import {
   emitPluginDispatchUpdateArm,
-  finalizeRoutedUnitViewBody,
   formatUpdateCallArgs,
   type RouterEmitCollector,
 } from "./helpers.ts";
@@ -111,18 +110,26 @@ export function emitSlotFallback(
     fnParams.push("    markdown_cache: &'a __DrakiMarkdownCache,");
   }
   const returnType = `iced::Element<'a, RouteEvent<${msgType}>>`;
-  const viewBody = finalizeRoutedUnitViewBody(unit, fnParams, returnType, col);
   col.viewFns.push(
     [
-      "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::useless_conversion)]",
+      "#[inline(never)]",
+      "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args)]",
+      col.devtools || unit.outliner
+        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
+        : "#[allow(clippy::unnecessary_cast)]",
       `fn ${fb.viewFnName}<'a>(`,
       ...fnParams,
       `) -> ${returnType} {`,
       ...unit.hoistPool.emitLetStatements("    "),
-      `    (${viewBody}).into()`,
+      `    (${unit.body}).into()`,
       "}",
     ].join("\n"),
   );
+  if (unit.outliner) {
+    col.viewFns.push(
+      ...unit.outliner.materializeHelperFns(fnParams, `RouteEvent<${msgType}>`),
+    );
+  }
 
   const mapClosure = unit.hasMsg
     ? `|event| event.into_app_message(AppMessage::${fb.appMsgVariant})`

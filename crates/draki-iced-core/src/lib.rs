@@ -24,6 +24,45 @@ pub mod recorder;
 
 #[cfg(feature = "devtools")]
 pub use draki_devtools;
+pub use draki_runtime::{
+    BOX_FUTURE_THRESHOLD, box_pin_future, should_box_future, with_boxed_future_if_large,
+};
+
+/// Creates an `iced::Task::perform` task, automatically `Box::pin`-boxing `future` when
+/// `size_of::<F>() > BOX_FUTURE_THRESHOLD` (Tokio-style Debug stack protection).
+#[cfg(feature = "host")]
+#[inline]
+pub fn perform_boxed_if_large<F, T, M>(
+    future: F,
+    map: impl FnOnce(T) -> M + Send + 'static,
+) -> iced::Task<M>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    M: Send + 'static,
+{
+    if should_box_future::<F>() {
+        iced::Task::perform(box_pin_future(future), map)
+    } else {
+        iced::Task::perform(future, map)
+    }
+}
+
+/// Creates an `iced::Task::future` task, automatically `Box::pin`-boxing `future` when
+/// `size_of::<F>() > BOX_FUTURE_THRESHOLD`.
+#[cfg(feature = "host")]
+#[inline]
+pub fn future_boxed_if_large<F, M>(future: F) -> iced::Task<M>
+where
+    F: std::future::Future<Output = M> + Send + 'static,
+    M: Send + 'static,
+{
+    if should_box_future::<F>() {
+        iced::Task::future(box_pin_future(future))
+    } else {
+        iced::Task::future(future)
+    }
+}
 
 /// Platform-safe default [`iced::Font`] for Iced 0.14 (`cosmic-text 0.15` + `fontdb 0.23`).
 ///
