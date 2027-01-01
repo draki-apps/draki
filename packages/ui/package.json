@@ -1,6 +1,6 @@
 {
   "name": "@draki/ui",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Target-agnostic shadcn-style native TSX component library built on @draki/core",
   "type": "module",
   "license": "MIT",

@@ -1,6 +1,6 @@
 {
   "name": "@draki/gpui-core",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "GPUI 0.3 + gpui-component Rust code generator and TSX primitives for Draki",
   "type": "module",
   "license": "MIT",

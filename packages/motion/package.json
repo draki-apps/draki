@@ -1,6 +1,6 @@
 {
   "name": "@draki/motion",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Declarative spring, decay, FLIP, and keyframe motion primitives for Draki",
   "type": "module",
   "license": "MIT",

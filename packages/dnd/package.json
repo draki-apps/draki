@@ -1,6 +1,6 @@
 {
   "name": "@draki/dnd",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Drag-and-drop TSX primitives and compiler plugin for Draki (Iced and GPUI engines)",
   "type": "module",
   "license": "MIT",
