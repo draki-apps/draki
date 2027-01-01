@@ -1140,23 +1140,17 @@ fn wake_synthetic_window_task<M: Send + 'static>(
 ) -> iced::Task<M> {
     #[cfg(target_os = "windows")]
     if let Some(win_id) = target_window {
+        // Post a FIFO `WM_MOUSEMOVE` via `dispatch_window_input_sequence` so `iced_winit` queues
+        // a `WindowEvent::CursorMoved` for `win_id` and runs `FrameBoundsScope::update` even when
+        // `WM_PAINT` is starved on unfocused windows under multi-window software WARP rendering.
         let wake = iced::window::run(win_id, move |win| {
-            if let Ok(handle) = win.window_handle()
-                && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
-            {
-                let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
-                let scale = win32_window_scale(hwnd);
-                let px = (wake_x * scale).round().clamp(0.0, 32000.0) as u16 as usize;
-                let py = (wake_y * scale).round().clamp(0.0, 32000.0) as u16 as usize;
-                let lparam = (py << 16) | px;
-                // SAFETY: `hwnd` is our own live Win32 window on the GUI thread; posting
-                // `WM_MOUSEMOVE` queues a FIFO `WindowEvent::CursorMoved` for `win_id` so
-                // `iced_winit` runs `FrameBoundsScope::update` on `win_id` even when `WM_PAINT`
-                // is starved on unfocused windows under multi-window software WARP rendering.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam);
-                }
-            }
+            dispatch_window_input_sequence(
+                win,
+                vec![DevToolsInputEvent::MouseMove {
+                    x: wake_x,
+                    y: wake_y,
+                }],
+            );
         })
         .discard();
         return iced::Task::batch([wake, iced::Task::done(map_noop())]);
