@@ -55,10 +55,16 @@ pub fn is_truthy_env(value: &str) -> bool {
 const MAX_IPC_DIR_LEN: usize = 60;
 
 /// Returns the default per-user directory used for private DevTools IPC sockets on Unix.
+///
+/// Inside the macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID` set), Seatbelt denies `/tmp` with
+/// `EPERM`, so the compact `<container tmp>/d` directory is used instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn default_ipc_dir() -> PathBuf {
     #[cfg(unix)]
     {
+        if is_macos_app_sandbox() {
+            return sandbox_ipc_dir(&std::env::temp_dir());
+        }
         let dir_name = format!("draki-ipc-{}", current_uid());
         if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             let candidate = PathBuf::from(runtime_dir).join(&dir_name);
@@ -104,8 +110,16 @@ pub fn try_default_ipc_endpoint(engine: &str) -> Result<String, String> {
 
     #[cfg(unix)]
     {
+        if is_macos_app_sandbox() {
+            let sock_path = compact_sandbox_socket_path(&std::env::temp_dir(), pid, seq)?;
+            if let Some(parent) = sock_path.parent() {
+                ensure_secure_export_dir(parent)?;
+            }
+            return Ok(format!("ipc://{}", sock_path.display()));
+        }
         let dir = ensure_secure_export_dir(&default_ipc_dir())?;
         let sock_path = dir.join(format!("draki-{engine_part}-{pid}-{seq}.sock"));
+        check_unix_socket_path_len(&sock_path)?;
         Ok(format!("ipc://{}", sock_path.display()))
     }
     #[cfg(windows)]
@@ -139,8 +153,222 @@ pub fn default_ipc_endpoint(engine: &str) -> String {
     })
 }
 
+/// `sockaddr_un.sun_path` capacity in bytes (including the trailing NUL): 108 on Linux/Android,
+/// 104 on macOS and the BSDs. Socket paths must be strictly shorter than this.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub const SUN_PATH_MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    108
+} else {
+    104
+};
+
+/// Rejects empty Unix socket paths and paths that do not fit `sockaddr_un.sun_path`.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub fn check_unix_socket_path_len(path: &Path) -> Result<(), String> {
+    let len = path.as_os_str().len();
+    if len == 0 {
+        return Err("unix socket path must not be empty".to_string());
+    }
+    if len >= SUN_PATH_MAX {
+        return Err(format!(
+            "unix socket path is {len} bytes, which exceeds the SUN_LEN limit (must be < {SUN_PATH_MAX} bytes): {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when running inside the macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID` set).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn is_macos_app_sandbox() -> bool {
+    is_sandbox_container_id(std::env::var_os("APP_SANDBOX_CONTAINER_ID").as_deref())
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn is_sandbox_container_id(value: Option<&OsStr>) -> bool {
+    cfg!(target_os = "macos") && value.is_some_and(|v| !v.is_empty())
+}
+
+/// Compact App Sandbox IPC directory (`<container tmp>/d`) that keeps socket paths short.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn sandbox_ipc_dir(temp_dir: &Path) -> PathBuf {
+    temp_dir.join("d")
+}
+
+/// Builds the compact App Sandbox socket path `<container tmp>/d/s<pid>-<seq>.sock`, failing with
+/// an actionable error when even the container temp directory exceeds `SUN_LEN`.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn compact_sandbox_socket_path(
+    temp_dir: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<PathBuf, String> {
+    let sock_path = sandbox_ipc_dir(temp_dir).join(format!("s{pid}-{seq}.sock"));
+    check_unix_socket_path_len(&sock_path).map_err(|_| {
+        format!(
+            "macOS App Sandbox container temp directory `{}` is too long for a Unix domain socket \
+             ({} bytes, SUN_LEN requires < {SUN_PATH_MAX}); set DRAKI_DEVTOOLS_ENDPOINT to a \
+             shorter ipc:// path inside an app group container",
+            temp_dir.display(),
+            sock_path.as_os_str().len()
+        )
+    })?;
+    Ok(sock_path)
+}
+
+/// Returns `true` for strict loopback hosts: `127.0.0.1`, `::1`, `[::1]`, or `localhost`.
+///
+/// Wildcards (`0.0.0.0`, `::`), other `127.x` addresses, and remote hosts are never loopback here.
+pub fn is_strict_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Parses `host:port` or `[ipv6]:port`, returning the host on success.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_tcp_host(target: &str) -> Option<&str> {
+    let (host, port) = if let Some(rest) = target.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        (host, after.strip_prefix(':')?)
+    } else {
+        let (host, port) = target.rsplit_once(':')?;
+        if host.contains(':') {
+            // Unbracketed IPv6 literals are ambiguous (`::1:9999`); require `[::1]:9999`.
+            return None;
+        }
+        (host, port)
+    };
+    if host.is_empty() || port.is_empty() {
+        return None;
+    }
+    port.parse::<u16>().ok()?;
+    Some(host)
+}
+
+/// Validates a DevTools endpoint for the current build profile.
+///
+/// Debug builds accept any endpoint. Release builds require `ipc://`; TCP endpoints (`tcp://` or
+/// scheme-less `host:port`) are only accepted when `allow_loopback_tcp` is set AND the host is a
+/// strict loopback address. Wildcard or remote hosts and other schemes (`ws://`, `http://`, ...)
+/// are always refused. Custom Unix `ipc://` paths must be absolute, fit `SUN_LEN`, and live in a
+/// non-symlink, owner-only (`0o700`) directory owned by the current user.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_endpoint_for_release(
+    endpoint: &str,
+    is_debug_build: bool,
+    allow_loopback_tcp: bool,
+) -> Result<(), String> {
+    if is_debug_build {
+        return Ok(());
+    }
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("DevTools endpoint must not be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ipc://") {
+        return validate_release_ipc_target(&trimmed["ipc://".len()..]);
+    }
+
+    let tcp_target = if lower.starts_with("tcp://") {
+        &trimmed["tcp://".len()..]
+    } else if let Some((scheme, _)) = trimmed.split_once("://") {
+        return Err(format!(
+            "release builds only accept ipc:// DevTools endpoints; refusing `{scheme}://` endpoint"
+        ));
+    } else {
+        trimmed
+    };
+
+    let host = parse_tcp_host(tcp_target)
+        .ok_or_else(|| format!("invalid DevTools endpoint `{trimmed}` (expected ipc://<path>)"))?;
+    if !allow_loopback_tcp {
+        return Err(format!(
+            "release builds only accept ipc:// DevTools endpoints; refusing TCP endpoint \
+             `{trimmed}` (set DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1 to allow 127.0.0.1, ::1, or localhost)"
+        ));
+    }
+    if !is_strict_loopback_host(host) {
+        return Err(format!(
+            "release builds refuse non-loopback TCP host `{host}` even with \
+             DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP; only 127.0.0.1, ::1, or localhost are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `endpoint` against release rules, reading `DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP` via `get`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_env_endpoint(
+    endpoint: &str,
+    is_debug_build: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let allow_loopback_tcp =
+        get("DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP").is_some_and(|v| is_truthy_env(&v));
+    validate_endpoint_for_release(endpoint, is_debug_build, allow_loopback_tcp)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_release_ipc_target(target: &str) -> Result<(), String> {
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return Err("ipc:// endpoint must name a non-empty socket without control characters".into());
+    }
+    #[cfg(unix)]
+    {
+        if target.ends_with('/') {
+            return Err(format!(
+                "ipc:// socket path must include a file name: {target}"
+            ));
+        }
+        let sock_path = Path::new(target);
+        if !sock_path.is_absolute() {
+            return Err(format!(
+                "release ipc:// socket path must be absolute: {target}"
+            ));
+        }
+        if sock_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(format!(
+                "release ipc:// socket path must not contain `.` or `..` components: {target}"
+            ));
+        }
+        let file_name = sock_path
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("ipc:// socket path must include a file name: {target}"))?;
+        check_unix_socket_path_len(sock_path)?;
+        if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("ipc:// socket path must not be a symlink: {target}"));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "ipc:// socket path must not be a directory: {target}"
+                ));
+            }
+        }
+        let parent = sock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("ipc:// socket path has no parent directory: {target}"))?;
+        let canonical_parent = ensure_secure_export_dir(parent)
+            .map_err(|err| format!("insecure ipc:// socket directory `{}`: {err}", parent.display()))?;
+        check_unix_socket_path_len(&canonical_parent.join(file_name))?;
+    }
+    Ok(())
+}
+
+/// Resolves whether RPC responses must redact page state, router query/hash values, and typed
+/// key labels: enabled in release [`CapabilityMode::ReadOnly`] unless `expose_state` is set.
+pub fn resolve_redact_sensitive(is_debug_build: bool, mode: CapabilityMode, expose_state: bool) -> bool {
+    !is_debug_build && mode == CapabilityMode::ReadOnly && !expose_state
+}
+
 #[cfg(unix)]
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -1070,6 +1298,221 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "leftover staging files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_redact_sensitive_enables_only_for_release_read_only_unless_opted_out() {
+        assert!(resolve_redact_sensitive(
+            false,
+            CapabilityMode::ReadOnly,
+            false
+        ));
+        assert!(!resolve_redact_sensitive(
+            false,
+            CapabilityMode::ReadOnly,
+            true
+        ));
+        assert!(!resolve_redact_sensitive(
+            false,
+            CapabilityMode::Control,
+            false
+        ));
+        assert!(!resolve_redact_sensitive(
+            true,
+            CapabilityMode::ReadOnly,
+            false
+        ));
+        assert!(!resolve_redact_sensitive(
+            true,
+            CapabilityMode::Control,
+            false
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn validate_endpoint_for_release_enforces_ipc_loopback_sun_len_and_dir_permissions() {
+        // Debug builds permit any endpoint.
+        for ep in [
+            "tcp://0.0.0.0:9999",
+            "0.0.0.0:9999",
+            "ws://127.0.0.1:9999",
+            "ipc:///tmp/any.sock",
+        ] {
+            validate_endpoint_for_release(ep, true, false)
+                .unwrap_or_else(|err| panic!("debug build must accept {ep}: {err}"));
+        }
+
+        // Release builds reject TCP, scheme-less host:port, and non-ipc schemes by default.
+        for rejected in [
+            "",
+            "   ",
+            "tcp://127.0.0.1:9999",
+            "tcp://[::1]:9999",
+            "tcp://localhost:9999",
+            "tcp://0.0.0.0:9999",
+            "127.0.0.1:9999",
+            "[::1]:9999",
+            "0.0.0.0:9999",
+            "[::]:9999",
+            "ws://127.0.0.1:9999",
+            "http://127.0.0.1:9999",
+            "inproc://demo",
+            "ipc://",
+        ] {
+            assert!(
+                validate_endpoint_for_release(rejected, false, false).is_err(),
+                "release build without loopback opt-in must reject {rejected:?}"
+            );
+        }
+
+        // With DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1, ONLY strict loopback TCP endpoints pass.
+        for allowed_loopback in [
+            "tcp://127.0.0.1:9999",
+            "tcp://127.0.0.1:0",
+            "tcp://[::1]:9999",
+            "tcp://localhost:9999",
+            "tcp://LOCALHOST:9999",
+            "127.0.0.1:9999",
+            "[::1]:9999",
+            "localhost:9999",
+        ] {
+            validate_env_endpoint(allowed_loopback, false, |k| {
+                (k == "DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP").then(|| "1".to_string())
+            })
+            .unwrap_or_else(|err| {
+                panic!("release build with loopback opt-in must allow {allowed_loopback}: {err}")
+            });
+        }
+
+        // Wildcard, remote, unbracketed IPv6, and non-TCP schemes remain refused even with opt-in.
+        for always_rejected in [
+            "tcp://0.0.0.0:9999",
+            "0.0.0.0:9999",
+            "tcp://[::]:9999",
+            "[::]:9999",
+            "tcp://192.168.1.5:9999",
+            "192.168.1.5:9999",
+            "tcp://127.0.0.2:9999",
+            "tcp://example.com:9999",
+            "tcp://::1:9999",
+            "ws://127.0.0.1:9999",
+            "http://localhost:9999",
+            "tcp://127.0.0.1:notaport",
+        ] {
+            assert!(
+                validate_endpoint_for_release(always_rejected, false, true).is_err(),
+                "release build must ALWAYS reject {always_rejected:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Short owner-only 0o700 dir passes release ipc:// validation.
+            let short_dir = PathBuf::from(format!("/tmp/dk-sec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&short_dir);
+            ensure_secure_export_dir(&short_dir).expect("create secure short dir");
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(short_dir.clone());
+
+            let ok_ep = format!("ipc://{}/app.sock", short_dir.display());
+            validate_endpoint_for_release(&ok_ep, false, false)
+                .expect("secure short unix ipc path passes release validation");
+
+            // Relative path, parent traversal, trailing slash, existing dir, and over-SUN_LEN fail.
+            for bad_ipc in [
+                "ipc://relative.sock".to_string(),
+                format!("ipc://{}/../escape.sock", short_dir.display()),
+                format!("ipc://{}/", short_dir.display()),
+                format!("ipc://{}", short_dir.display()),
+                format!("ipc://{}/{}.sock", short_dir.display(), "a".repeat(SUN_PATH_MAX)),
+            ] {
+                assert!(
+                    validate_endpoint_for_release(&bad_ipc, false, false).is_err(),
+                    "expected release ipc validation to reject {bad_ipc:?}"
+                );
+            }
+
+            // Symlink socket target rejected.
+            let sock_link = short_dir.join("link.sock");
+            symlink(short_dir.join("real.sock"), &sock_link).expect("create socket symlink");
+            assert!(
+                validate_endpoint_for_release(
+                    &format!("ipc://{}", sock_link.display()),
+                    false,
+                    false
+                )
+                .is_err()
+            );
+
+            // World-writable (0o777) parent directory rejected.
+            let loose_dir = short_dir.join("loose");
+            std::fs::create_dir(&loose_dir).expect("create loose dir");
+            std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod 777");
+            let err = validate_endpoint_for_release(
+                &format!("ipc://{}/app.sock", loose_dir.display()),
+                false,
+                false,
+            )
+            .expect_err("world-writable ipc parent must be rejected");
+            assert!(
+                err.contains("group/world-writable"),
+                "unexpected error: {err}"
+            );
+
+            // Symlink parent directory rejected.
+            let parent_link = short_dir.join("plink");
+            symlink(&short_dir, &parent_link).expect("create parent symlink");
+            let err = validate_endpoint_for_release(
+                &format!("ipc://{}/app.sock", parent_link.display()),
+                false,
+                false,
+            )
+            .expect_err("symlink ipc parent must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn macos_sandbox_compact_socket_path_uses_temp_dir_and_checks_sun_len() {
+        let short_container_tmp = Path::new("/tmp/c");
+        assert_eq!(
+            sandbox_ipc_dir(short_container_tmp),
+            PathBuf::from("/tmp/c/d")
+        );
+        let sock = compact_sandbox_socket_path(short_container_tmp, 4242, 7)
+            .expect("compact sandbox socket path fits SUN_LEN");
+        assert_eq!(sock, PathBuf::from("/tmp/c/d/s4242-7.sock"));
+        assert!(sock.as_os_str().len() < SUN_PATH_MAX);
+        assert!(
+            !sock.display().to_string().contains("draki-ipc-"),
+            "sandbox path must not fall back to /tmp/draki-ipc-<uid>"
+        );
+
+        let too_long_tmp = PathBuf::from(format!("/{}", "x".repeat(SUN_PATH_MAX)));
+        let err = compact_sandbox_socket_path(&too_long_tmp, 4242, 7)
+            .expect_err("overlong container temp dir must fail cleanly");
+        assert!(err.contains("SUN_LEN"), "expected SUN_LEN hint: {err}");
+        assert!(
+            err.contains("DRAKI_DEVTOOLS_ENDPOINT"),
+            "expected actionable DRAKI_DEVTOOLS_ENDPOINT hint: {err}"
+        );
+
+        assert!(!is_sandbox_container_id(None));
+        assert!(!is_sandbox_container_id(Some(OsStr::new(""))));
+        assert_eq!(
+            is_sandbox_container_id(Some(OsStr::new("com.example.App"))),
+            cfg!(target_os = "macos")
         );
     }
 }

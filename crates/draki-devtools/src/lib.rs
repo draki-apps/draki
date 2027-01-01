@@ -7,12 +7,15 @@ pub mod macos_input;
 pub mod protocol;
 pub mod recorder;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod registry;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::all, dead_code, unused_imports, non_snake_case)]
 #[path = "gen.rs"]
 pub mod rpc;
 pub mod security;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
+mod sync;
 
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,28 +34,40 @@ pub use compositor::{
     warm_ffmpeg_availability_async,
 };
 pub use hub::{
-    COMMAND_CHANNEL_CAPACITY, DevToolsHub, FrameNodeGuard, InspectError, LivePollerGuard,
-    MAX_ACTION_LOG_ENTRIES, PendingScreenshotRequest, ScreenshotRequestError,
+    COMMAND_CHANNEL_CAPACITY, DevToolsHub, FRAME_TIMING_WINDOW, FrameNodeGuard,
+    InspectError, InspectorActiveGuard, JANK_THRESHOLD_MS, LivePollerGuard,
+    MAX_ACTION_LOG_ENTRIES, MAX_LIVE_NODES_PER_WINDOW, MAX_SUBSCRIBERS, PendingScreenshotRequest,
+    ScreenshotRequestError,
 };
 pub use protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, InspectNode,
-    InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
-    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride,
-    ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, DiagnosticsSnapshot,
+    InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot,
+    LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation,
+    StyleOverride, ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,
-    LivePointerTrailState, PointerButton, RIPPLE_LIFETIME_MS, RecordedFrame, RecordedInputEvent,
-    RecordedInputKind, RecorderConfig, RecorderStatusSnapshot, RetainPolicy, TRAIL_LIFETIME_MS,
-    TestRecordOptions, TestRecorderGuard, TrailPoint, build_overlay_at_time,
+    LivePointerTrailState, MAX_RECORDER_TOTAL_BYTES, PointerButton, RIPPLE_LIFETIME_MS,
+    RecordedFrame, RecordedInputEvent, RecordedInputKind, RecorderConfig, RecorderStatusSnapshot,
+    RetainPolicy, TRAIL_LIFETIME_MS, TestRecordOptions, TestRecorderGuard, TrailPoint,
+    build_overlay_at_time,
 };
-pub use security::{CapabilityMode, default_export_dir};
 #[cfg(not(target_arch = "wasm32"))]
-pub use security::{default_ipc_dir, default_ipc_endpoint};
+pub use registry::{
+    InstanceDescriptor, InstanceLease, REGISTRY_PROTOCOL_VERSION, default_registry_dir,
+    is_pid_alive, list_live_instances, list_live_instances_in, sweep_stale_instances,
+    sweep_stale_unix_sockets,
+};
+pub use security::{CapabilityMode, default_export_dir, resolve_redact_sensitive};
+#[cfg(not(target_arch = "wasm32"))]
+pub use security::{
+    default_ipc_dir, default_ipc_endpoint, validate_endpoint_for_release, validate_env_endpoint,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    DevToolsServer, ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH, ERR_EXPORT_FAILED,
-    ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND,
+    DEFAULT_DEVTOOLS_MAX_FRAME_LEN, DevToolsServer, ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH,
+    ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND, MAX_INPUT_TEXT_BYTES,
+    live_node_from_dto, live_nodes_from_dto,
 };
 
 /// Active DevTools server session owned by the running Draki application shell.
@@ -198,18 +213,44 @@ impl DevToolsSession {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         let flag_enabled = get("DRAKI_DEVTOOLS").is_some_and(|v| security::is_truthy_env(&v));
-        let env_record = EnvRecordSettings::from_lookup(&get);
+        let mut env_record = EnvRecordSettings::from_lookup(&get);
+        let allow_control =
+            get("DRAKI_DEVTOOLS_CONTROL").is_some_and(|v| security::is_truthy_env(&v));
+        let mode = CapabilityMode::resolve(is_debug_build, allow_control);
+
+        // Release ReadOnly sessions must never write to disk or alter app visuals implicitly:
+        // recording/overlay/auto-export toggles require DRAKI_DEVTOOLS_CONTROL=1.
+        if !is_debug_build
+            && mode == CapabilityMode::ReadOnly
+            && (env_record.auto_start || env_record.overlay || env_record.output_path.is_some())
+        {
+            eprintln!(
+                "[draki-devtools] ignoring DRAKI_DEVTOOLS_RECORD/RECORD_OUT/OVERLAY in release \
+                 read_only mode (set DRAKI_DEVTOOLS_CONTROL=1 to enable recording)"
+            );
+            env_record.auto_start = false;
+            env_record.overlay = false;
+            env_record.output_path = None;
+        }
 
         if !flag_enabled && endpoint_env.is_none() && !env_record.auto_start && !env_record.overlay
         {
             return None;
         }
 
-        let allow_control =
-            get("DRAKI_DEVTOOLS_CONTROL").is_some_and(|v| security::is_truthy_env(&v));
-        let mode = CapabilityMode::resolve(is_debug_build, allow_control);
+        // Best-effort GC of registry entries and sockets left behind by crashed processes.
+        registry::sweep_stale_instances(&registry::default_registry_dir());
+        #[cfg(unix)]
+        registry::sweep_stale_unix_sockets(&security::default_ipc_dir());
+
         let endpoint = match endpoint_env {
-            Some(ep) => ep,
+            Some(ep) => {
+                if let Err(err) = security::validate_env_endpoint(&ep, is_debug_build, &get) {
+                    eprintln!("[draki-devtools] refused DRAKI_DEVTOOLS_ENDPOINT `{ep}`: {err}");
+                    return None;
+                }
+                ep
+            }
             None => match security::try_default_ipc_endpoint(engine) {
                 Ok(ep) => ep,
                 Err(err) => {
@@ -223,6 +264,13 @@ impl DevToolsSession {
             Some(json) => DevToolsHub::new(engine, app_title, json),
             None => DevToolsHub::with_build_id(engine, app_title, build_id),
         };
+        let expose_state =
+            get("DRAKI_DEVTOOLS_EXPOSE_STATE").is_some_and(|v| security::is_truthy_env(&v));
+        hub.set_redact_sensitive(security::resolve_redact_sensitive(
+            is_debug_build,
+            mode,
+            expose_state,
+        ));
         let _ = hub.load_codemap_from_lookup(&get);
         if let Some(export_dir) = get("DRAKI_DEVTOOLS_EXPORT_DIR")
             .map(|v| v.trim().to_string())
@@ -259,6 +307,9 @@ impl DevToolsSession {
     }
 
     /// Explicitly starts a DevTools JSON-RPC server on `endpoint` with `mode` and compact `build_id`.
+    ///
+    /// Release builds enforce the same endpoint rules as `DRAKI_DEVTOOLS_ENDPOINT`
+    /// ([`security::validate_env_endpoint`]) and redact sensitive state in `read_only` mode.
     pub fn start_on_endpoint_with_build_id(
         endpoint: &str,
         mode: CapabilityMode,
@@ -266,7 +317,9 @@ impl DevToolsSession {
         app_title: &str,
         build_id: u64,
     ) -> io::Result<Self> {
+        Self::validate_explicit_endpoint(endpoint)?;
         let hub = DevToolsHub::with_build_id(engine, app_title, build_id);
+        Self::apply_default_redaction(&hub, mode);
         let _ = hub.load_codemap_from_env();
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
         Ok(Self {
@@ -283,12 +336,31 @@ impl DevToolsSession {
         app_title: &str,
         manifest_json: &str,
     ) -> io::Result<Self> {
+        Self::validate_explicit_endpoint(endpoint)?;
         let hub = DevToolsHub::new(engine, app_title, manifest_json);
+        Self::apply_default_redaction(&hub, mode);
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
         Ok(Self {
             server,
             auto_export_path: None,
         })
+    }
+
+    fn validate_explicit_endpoint(endpoint: &str) -> io::Result<()> {
+        security::validate_env_endpoint(endpoint, cfg!(debug_assertions), |key| {
+            std::env::var(key).ok()
+        })
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))
+    }
+
+    fn apply_default_redaction(hub: &DevToolsHub, mode: CapabilityMode) {
+        let expose_state = std::env::var("DRAKI_DEVTOOLS_EXPOSE_STATE")
+            .is_ok_and(|v| security::is_truthy_env(&v));
+        hub.set_redact_sensitive(security::resolve_redact_sensitive(
+            cfg!(debug_assertions),
+            mode,
+            expose_state,
+        ));
     }
 
     pub fn hub(&self) -> &Arc<DevToolsHub> {
@@ -632,5 +704,137 @@ mod tests {
             }
         );
         assert!(mismatch_session.hub().codemap().is_none());
+    }
+
+    #[test]
+    fn release_read_only_fences_recording_overlay_auto_export_and_endpoints() {
+        use std::collections::HashMap;
+
+        let dir = test_support::TempDirGuard::new("release-ro-fence");
+        let out_path = dir.path().join("blocked.draki-trace.json");
+
+        // 1. In Release ReadOnly (no DRAKI_DEVTOOLS_CONTROL), recording/overlay env vars alone
+        // must NOT start a session.
+        for env in [
+            HashMap::from([("DRAKI_DEVTOOLS_RECORD", "1".to_string())]),
+            HashMap::from([("DRAKI_DEVTOOLS_OVERLAY", "1".to_string())]),
+            HashMap::from([(
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                out_path.to_str().expect("utf8").to_string(),
+            )]),
+        ] {
+            assert!(
+                DevToolsSession::start_from_lookup(false, "gpui", "Blocked", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .is_none(),
+                "release read_only must ignore recording/overlay toggles: {env:?}"
+            );
+        }
+
+        // 2. When DRAKI_DEVTOOLS=1 is also set in Release ReadOnly, recording & overlay stay off,
+        // redaction is enabled, and dropping does NOT auto-export to DRAKI_DEVTOOLS_RECORD_OUT.
+        {
+            let env = HashMap::from([
+                ("DRAKI_DEVTOOLS", "1".to_string()),
+                ("DRAKI_DEVTOOLS_RECORD", "1".to_string()),
+                ("DRAKI_DEVTOOLS_OVERLAY", "1".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_RECORD_OUT",
+                    out_path.to_str().expect("utf8").to_string(),
+                ),
+            ]);
+            let session =
+                DevToolsSession::start_from_lookup(false, "gpui", "ROFence", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .expect("release read_only session starts with DRAKI_DEVTOOLS=1");
+            assert_eq!(session.mode(), CapabilityMode::ReadOnly);
+            assert!(!session.hub().is_recording());
+            assert!(!session.hub().is_overlay_enabled());
+            assert!(session.hub().redact_sensitive());
+            // Even if frames/events existed, auto_export_path is None so drop writes nothing.
+            session.hub().start_recording(RecorderConfig::default());
+            session
+                .hub()
+                .record_pointer_down(5.0, 5.0, PointerButton::Left, None);
+        }
+        assert!(
+            !out_path.exists(),
+            "release read_only must never auto-export on drop"
+        );
+
+        // 3. DRAKI_DEVTOOLS_EXPOSE_STATE=1 opts out of redaction while staying ReadOnly.
+        {
+            let env = HashMap::from([
+                ("DRAKI_DEVTOOLS", "1".to_string()),
+                ("DRAKI_DEVTOOLS_EXPOSE_STATE", "1".to_string()),
+            ]);
+            let session =
+                DevToolsSession::start_from_lookup(false, "gpui", "ExposeState", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .expect("release read_only session with expose_state");
+            assert_eq!(session.mode(), CapabilityMode::ReadOnly);
+            assert!(!session.hub().redact_sensitive());
+        }
+
+        // 4. Release + DRAKI_DEVTOOLS_CONTROL=1 lifts the fence and disables redaction.
+        let allowed_out = dir.path().join("allowed.draki-trace.json");
+        {
+            let env = HashMap::from([
+                ("DRAKI_DEVTOOLS_CONTROL", "1".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_RECORD_OUT",
+                    allowed_out.to_str().expect("utf8").to_string(),
+                ),
+            ]);
+            let session =
+                DevToolsSession::start_from_lookup(false, "gpui", "ReleaseCtrlRec", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .expect("release control session starts from RECORD_OUT");
+            assert_eq!(session.mode(), CapabilityMode::Control);
+            assert!(session.hub().is_recording());
+            assert!(!session.hub().redact_sensitive());
+            session
+                .hub()
+                .record_pointer_down(10.0, 20.0, PointerButton::Left, None);
+        }
+        assert!(allowed_out.exists());
+
+        // 5. Release endpoint validation refuses TCP/wildcard without opt-in and allows strict
+        // loopback TCP with DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1.
+        for bad_ep in ["tcp://0.0.0.0:0", "tcp://127.0.0.1:0", "0.0.0.0:9999"] {
+            let env = HashMap::from([("DRAKI_DEVTOOLS_ENDPOINT", bad_ep.to_string())]);
+            assert!(
+                DevToolsSession::start_from_lookup(false, "gpui", "BadEp", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .is_none(),
+                "release session must refuse {bad_ep}"
+            );
+        }
+        let wildcard_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", "tcp://0.0.0.0:0".to_string()),
+            ("DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP", "1".to_string()),
+        ]);
+        assert!(
+            DevToolsSession::start_from_lookup(false, "gpui", "Wildcard", "{}", |k| {
+                wildcard_env.get(k).cloned()
+            })
+            .is_none(),
+            "release session must refuse 0.0.0.0 even with DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1"
+        );
+        let loopback_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", "tcp://127.0.0.1:0".to_string()),
+            ("DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP", "1".to_string()),
+        ]);
+        let loopback_session =
+            DevToolsSession::start_from_lookup(false, "gpui", "Loopback", "{}", |k| {
+                loopback_env.get(k).cloned()
+            })
+            .expect("release session accepts loopback TCP with explicit opt-in");
+        assert!(loopback_session.endpoint().starts_with("tcp://127.0.0.1:"));
     }
 }

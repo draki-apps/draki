@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::Notify;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -21,10 +23,11 @@ use crate::codemap::{
 };
 use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, InspectSnapshot, LiveNodeBounds,
-    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
-    StyleOverride, ThemeSnapshot,
+    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, DiagnosticsSnapshot, InspectSnapshot,
+    LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary,
+    RouterSnapshot, StyleOverride, ThemeSnapshot,
 };
+use crate::sync::{lock_or_recover, read_or_recover, write_or_recover};
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
     RecorderStore,
@@ -38,6 +41,14 @@ pub const MAX_STYLE_OVERRIDES: usize = 1024;
 pub const MAX_DEVTOOLS_ROUTER_HISTORY: usize = 512;
 /// Bounded capacity of the host command channel drained by the native UI engine.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
+/// Maximum live nodes staged per window per frame; excess nodes are dropped to bound memory.
+pub const MAX_LIVE_NODES_PER_WINDOW: usize = 16_384;
+/// Maximum concurrent `watch_snapshots` subscribers (oldest evicted once disconnected ones are pruned).
+pub const MAX_SUBSCRIBERS: usize = 64;
+/// Frame duration (milliseconds) above which a frame counts as janky (60 Hz frame budget).
+pub const JANK_THRESHOLD_MS: f64 = 1000.0 / 60.0;
+/// Number of recent frame durations retained for FPS and percentile diagnostics.
+pub const FRAME_TIMING_WINDOW: usize = 240;
 const RECENT_PERF_WINDOW: usize = 64;
 
 struct HubState {
@@ -56,7 +67,9 @@ struct HubState {
     max_duration_us: u64,
     style_overrides: BTreeMap<String, StyleOverride>,
     style_overrides_by_uid: HashMap<u32, StyleOverride>,
-    style_override_order: VecDeque<String>,
+    /// Insertion order of style overrides paired with the `uid` indexed in
+    /// `style_overrides_by_uid`, so evicting the oldest entry always drops its uid index too.
+    style_override_order: VecDeque<(String, Option<u32>)>,
     selected_node: Option<String>,
     selected_uid: Option<u32>,
     hovered_node: Option<String>,
@@ -121,9 +134,43 @@ struct WindowFrameNodes {
 struct LiveNodesStore {
     windows: BTreeMap<String, WindowFrameNodes>,
     staging_label: String,
-    committed: LiveNodesSnapshot,
+    /// Monotonic merged frame sequence bumped on every window commit or window removal.
+    frame_seq: u64,
+    /// Lazily rebuilt merged snapshot served by [`DevToolsHub::live_nodes`].
+    cached: LiveNodesSnapshot,
+    /// `frame_seq` the cached snapshot was built for (`None` = never built).
+    cached_frame_seq: Option<u64>,
+    /// Number of merged snapshot rebuilds (diagnostics / tests).
+    cache_rebuilds: u64,
     next_commit_seq: u64,
     drained_cmd_frames: VecDeque<(u64, u64)>,
+}
+
+impl LiveNodesStore {
+    fn total_committed_nodes(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|w| w.participating)
+            .map(|w| w.committed_nodes.len())
+            .sum()
+    }
+
+    fn window_count(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|w| w.participating || w.meta_registered)
+            .count()
+    }
+}
+
+/// Rolling frame timing statistics recorded via [`DevToolsHub::record_frame_duration_us`].
+#[derive(Default)]
+struct FrameTimings {
+    samples: VecDeque<(Instant, u64)>,
+    frame_count: u64,
+    total_us: u64,
+    max_us: u64,
+    slow_frame_count: u64,
 }
 
 const MAX_DRAINED_CMD_FRAMES: usize = 128;
@@ -145,6 +192,15 @@ impl PendingScreenshotRequest {
     fn is_disconnected(&self) -> bool {
         self.reply_tx.is_disconnected()
     }
+}
+
+/// Resolved screenshot target plus the optional live-poller reply channel.
+#[cfg(not(target_arch = "wasm32"))]
+struct ScreenshotPlan {
+    explicit: bool,
+    target: String,
+    window_known: bool,
+    reply_rx: Option<flume::Receiver<Result<Vec<u8>, String>>>,
 }
 
 /// Error returned by [`DevToolsHub::request_screenshot`].
@@ -182,7 +238,33 @@ impl Drop for LivePollerGuard {
     fn drop(&mut self) {
         self.hub.live_pollers.fetch_sub(1, Ordering::AcqRel);
         self.hub.refresh_active_flag();
-        self.hub.frame_sync.notify_all();
+        self.hub.notify_frame_waiters();
+    }
+}
+
+/// RAII guard marking an open in-app inspector (for example the GPUI Inspector panel).
+///
+/// While at least one guard is alive, [`DevToolsHub::is_active`] returns `true` so the UI records
+/// live node bounds; dropping the last guard returns the hub to its dormant fast path.
+pub struct InspectorActiveGuard {
+    hub: Arc<DevToolsHub>,
+}
+
+impl Drop for InspectorActiveGuard {
+    fn drop(&mut self) {
+        self.hub.inspector_open_count.fetch_sub(1, Ordering::AcqRel);
+        self.hub.refresh_active_flag();
+    }
+}
+
+/// Resets [`DevToolsHub::export_in_progress`] when a background export finishes (even on panic).
+#[cfg(not(target_arch = "wasm32"))]
+struct ExportInProgressGuard(Arc<DevToolsHub>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ExportInProgressGuard {
+    fn drop(&mut self) {
+        self.0.export_in_progress.store(false, Ordering::Release);
     }
 }
 
@@ -237,10 +319,18 @@ pub struct DevToolsHub {
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
     frame_sync: Condvar,
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_notify: Notify,
+    frame_timings: Mutex<FrameTimings>,
+    created_at: Instant,
     allowed_export_dir: Mutex<Option<PathBuf>>,
     active: AtomicBool,
     server_count: AtomicUsize,
+    inspector_open_count: AtomicUsize,
     inspection_forced: AtomicBool,
+    redact_sensitive: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_in_progress: AtomicBool,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     has_visual_state: AtomicBool,
@@ -254,6 +344,8 @@ pub struct DevToolsHub {
     live_pollers: AtomicUsize,
     latest_window_pngs: Mutex<BTreeMap<String, Vec<u8>>>,
     screenshot_requests: Mutex<VecDeque<PendingScreenshotRequest>>,
+    /// Mirror of `screenshot_requests.len()` so dormant ticks skip the mutex entirely.
+    pending_screenshot_count: AtomicUsize,
     screenshot_handler: Mutex<Option<ScreenshotHandler>>,
     #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
@@ -331,10 +423,18 @@ impl DevToolsHub {
             recorder: Mutex::new(RecorderStore::new(initial_route)),
             live_nodes: Mutex::new(LiveNodesStore::default()),
             frame_sync: Condvar::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            frame_notify: Notify::new(),
+            frame_timings: Mutex::new(FrameTimings::default()),
+            created_at: Instant::now(),
             allowed_export_dir: Mutex::new(None),
             active: AtomicBool::new(false),
             server_count: AtomicUsize::new(0),
+            inspector_open_count: AtomicUsize::new(0),
             inspection_forced: AtomicBool::new(false),
+            redact_sensitive: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            export_in_progress: AtomicBool::new(false),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
             has_visual_state: AtomicBool::new(false),
@@ -348,6 +448,7 @@ impl DevToolsHub {
             live_pollers: AtomicUsize::new(0),
             latest_window_pngs: Mutex::new(BTreeMap::new()),
             screenshot_requests: Mutex::new(VecDeque::new()),
+            pending_screenshot_count: AtomicUsize::new(0),
             screenshot_handler: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             next_sub_id: AtomicU64::new(1),
@@ -384,13 +485,50 @@ impl DevToolsHub {
     }
 
     fn refresh_active_flag(&self) {
+        // Attached pollers intentionally do NOT activate tracking: a dormant poller loop must never
+        // force per-frame instrumentation. Only real consumers (IPC server, recorder, overlay,
+        // visual overrides, an open in-app inspector, or explicit forcing) activate the hub.
         let active = self.server_count.load(Ordering::Acquire) > 0
             || self.recording_active.load(Ordering::Acquire)
             || self.overlay_active.load(Ordering::Acquire)
             || self.has_visual_state.load(Ordering::Acquire)
-            || self.live_pollers.load(Ordering::Acquire) > 0
+            || self.inspector_open_count.load(Ordering::Acquire) > 0
             || self.inspection_forced.load(Ordering::Acquire);
         self.active.store(active, Ordering::Release);
+    }
+
+    /// Marks an in-app inspector as open; tracking stays active until the guard is dropped.
+    pub fn register_inspector_active(self: &Arc<Self>) -> InspectorActiveGuard {
+        self.inspector_open_count.fetch_add(1, Ordering::AcqRel);
+        self.refresh_active_flag();
+        InspectorActiveGuard {
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` while at least one [`InspectorActiveGuard`] is alive.
+    #[inline]
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` when RPC responses must redact page state, router query/hash values, and
+    /// typed key labels (release `read_only` mode unless `DRAKI_DEVTOOLS_EXPOSE_STATE` is set).
+    #[inline]
+    pub fn redact_sensitive(&self) -> bool {
+        self.redact_sensitive.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables PII/secret redaction for RPC responses.
+    pub fn set_redact_sensitive(&self, enabled: bool) {
+        self.redact_sensitive.store(enabled, Ordering::Release);
+    }
+
+    /// Wakes both synchronous (`Condvar`) and asynchronous (`Notify`) frame waiters.
+    fn notify_frame_waiters(&self) {
+        self.frame_sync.notify_all();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.frame_notify.notify_waiters();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -403,15 +541,11 @@ impl DevToolsHub {
     }
 
     fn read_codemap(&self) -> RwLockReadGuard<'_, CodeMapStore> {
-        self.codemap
-            .read()
-            .expect("devtools hub codemap lock poisoned")
+        read_or_recover(&self.codemap)
     }
 
     fn write_codemap(&self) -> RwLockWriteGuard<'_, CodeMapStore> {
-        self.codemap
-            .write()
-            .expect("devtools hub codemap lock poisoned")
+        write_or_recover(&self.codemap)
     }
 
     /// Returns the loaded sidecar [`CodeMap`], if verified and attached.
@@ -543,6 +677,12 @@ impl DevToolsHub {
         for (uid, ov) in entries {
             state.style_overrides_by_uid.insert(uid, ov);
         }
+        let resolved_order: VecDeque<(String, Option<u32>)> = state
+            .style_override_order
+            .iter()
+            .map(|(key, _)| (key.clone(), resolve(key)))
+            .collect();
+        state.style_override_order = resolved_order;
         state.selected_uid = state.selected_node.as_deref().and_then(resolve);
         state.hovered_uid = state.hovered_node.as_deref().and_then(resolve);
     }
@@ -560,70 +700,51 @@ impl DevToolsHub {
 
     /// Updates the directory permitted to receive trace/video exports.
     pub fn set_allowed_export_dir(&self, dir: impl Into<PathBuf>) {
-        let mut guard = self
-            .allowed_export_dir
-            .lock()
-            .expect("devtools hub export dir lock poisoned");
-        *guard = Some(dir.into());
+        *lock_or_recover(&self.allowed_export_dir) = Some(dir.into());
     }
 
     /// Returns the effective confinement directory for trace/video exports.
     pub fn allowed_export_dir(&self) -> PathBuf {
-        let explicit = {
-            self.allowed_export_dir
-                .lock()
-                .expect("devtools hub export dir lock poisoned")
-                .clone()
-        };
+        let explicit = lock_or_recover(&self.allowed_export_dir).clone();
         explicit
             .or_else(|| self.lock_recorder().output_dir())
             .unwrap_or_else(Self::default_export_dir)
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, HubState> {
-        self.state.read().expect("devtools hub state lock poisoned")
+        read_or_recover(&self.state)
     }
 
     fn write_state(&self) -> RwLockWriteGuard<'_, HubState> {
-        self.state
-            .write()
-            .expect("devtools hub state lock poisoned")
+        write_or_recover(&self.state)
     }
 
     fn lock_recorder(&self) -> MutexGuard<'_, RecorderStore> {
-        self.recorder
-            .lock()
-            .expect("devtools hub recorder lock poisoned")
+        lock_or_recover(&self.recorder)
     }
 
     fn lock_live_nodes(&self) -> MutexGuard<'_, LiveNodesStore> {
-        self.live_nodes
-            .lock()
-            .expect("devtools hub live_nodes lock poisoned")
+        lock_or_recover(&self.live_nodes)
     }
 
     fn lock_pending_commands(&self) -> MutexGuard<'_, VecDeque<(u64, DevToolsCommand)>> {
-        self.pending_commands
-            .lock()
-            .expect("devtools hub pending commands lock poisoned")
+        lock_or_recover(&self.pending_commands)
     }
 
     fn lock_focused_window(&self) -> MutexGuard<'_, Option<String>> {
-        self.focused_window
-            .lock()
-            .expect("devtools hub focused window lock poisoned")
+        lock_or_recover(&self.focused_window)
     }
 
     fn lock_latest_window_pngs(&self) -> MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
-        self.latest_window_pngs
-            .lock()
-            .expect("devtools hub latest window pngs lock poisoned")
+        lock_or_recover(&self.latest_window_pngs)
     }
 
     fn lock_screenshot_requests(&self) -> MutexGuard<'_, VecDeque<PendingScreenshotRequest>> {
-        self.screenshot_requests
-            .lock()
-            .expect("devtools hub screenshot requests lock poisoned")
+        lock_or_recover(&self.screenshot_requests)
+    }
+
+    fn lock_frame_timings(&self) -> MutexGuard<'_, FrameTimings> {
+        lock_or_recover(&self.frame_timings)
     }
 
     /// Registers an active window poller loop; dropping the returned guard decrements the count.
@@ -643,7 +764,7 @@ impl DevToolsHub {
 
     /// Returns the monotonically increasing committed live-nodes frame sequence number.
     pub fn frame_seq(&self) -> u64 {
-        self.lock_live_nodes().committed.frame_seq
+        self.lock_live_nodes().frame_seq
     }
 
     pub fn begin_frame_nodes(&self, viewport_width: f32, viewport_height: f32) {
@@ -691,6 +812,13 @@ impl DevToolsHub {
         };
         node.window_label = target_label.clone();
         let entry = store.windows.entry(target_label.clone()).or_default();
+        if entry.staging_nodes.len() >= MAX_LIVE_NODES_PER_WINDOW {
+            return FrameNodeGuard {
+                hub: self,
+                window_label: String::new(),
+                pushed: false,
+            };
+        }
         if node.parent_idx.is_none() {
             node.parent_idx = entry
                 .staging_parent_stack
@@ -732,6 +860,9 @@ impl DevToolsHub {
         };
         node.window_label = target_label.clone();
         let entry = store.windows.entry(target_label).or_default();
+        if entry.staging_nodes.len() >= MAX_LIVE_NODES_PER_WINDOW {
+            return;
+        }
         if node.parent_idx.is_none() {
             node.parent_idx = entry
                 .staging_parent_stack
@@ -748,7 +879,7 @@ impl DevToolsHub {
             let label = normalize_window_label(&store.staging_label);
             Self::commit_window_frame(&mut store, &label);
         }
-        self.frame_sync.notify_all();
+        self.notify_frame_waiters();
     }
 
     /// Commits only `window_label`'s staged nodes into the merged `/api/nodes` snapshot.
@@ -758,7 +889,7 @@ impl DevToolsHub {
             let mut store = self.lock_live_nodes();
             Self::commit_window_frame(&mut store, &label);
         }
-        self.frame_sync.notify_all();
+        self.notify_frame_waiters();
     }
 
     /// Drops committed nodes, window metadata, and cached screenshots for a closed window
@@ -768,7 +899,7 @@ impl DevToolsHub {
         let removed = {
             let mut store = self.lock_live_nodes();
             if store.windows.remove(&label).is_some() {
-                Self::rebuild_live_nodes(&mut store);
+                Self::mark_live_nodes_dirty(&mut store);
                 true
             } else {
                 false
@@ -782,7 +913,7 @@ impl DevToolsHub {
             }
         }
         if removed {
-            self.frame_sync.notify_all();
+            self.notify_frame_waiters();
             self.notify_subscribers();
         }
     }
@@ -942,16 +1073,25 @@ impl DevToolsHub {
 
     /// Registers a fallback screenshot capture handler (used by Linux `XcapBackend` or tests).
     pub fn set_screenshot_handler(&self, handler: ScreenshotHandler) {
-        *self
-            .screenshot_handler
-            .lock()
-            .expect("devtools hub screenshot handler lock poisoned") = Some(handler);
+        *lock_or_recover(&self.screenshot_handler) = Some(handler);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn screenshot_handler(&self) -> Option<ScreenshotHandler> {
+        lock_or_recover(&self.screenshot_handler).clone()
     }
 
     /// Returns `true` when at least one HTTP client is waiting on an on-demand screenshot.
+    ///
+    /// Dormant ticks resolve via a single atomic load without acquiring any mutex.
     pub fn has_pending_screenshot_requests(&self) -> bool {
+        if self.pending_screenshot_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let mut queue = self.lock_screenshot_requests();
         queue.retain(|req| !req.is_disconnected());
+        self.pending_screenshot_count
+            .store(queue.len(), Ordering::Release);
         !queue.is_empty()
     }
 
@@ -960,6 +1100,9 @@ impl DevToolsHub {
         &self,
         window_label: &str,
     ) -> Vec<PendingScreenshotRequest> {
+        if self.pending_screenshot_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         let label = normalize_window_label(window_label);
         let mut queue = self.lock_screenshot_requests();
         let mut mine = Vec::new();
@@ -975,16 +1118,18 @@ impl DevToolsHub {
             }
         }
         *queue = rest;
+        self.pending_screenshot_count
+            .store(queue.len(), Ordering::Release);
         mine
     }
 
-    /// Requests a live PNG screenshot for `window_label` (or focused/primary window when `None`).
+    /// Resolves the screenshot target and, when a live poller can service it, enqueues an
+    /// on-demand request returning its reply receiver.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn request_screenshot(
+    fn begin_screenshot_request(
         &self,
         window_label: Option<&str>,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, ScreenshotRequestError> {
+    ) -> Result<ScreenshotPlan, ScreenshotRequestError> {
         let explicit = nonempty_label(window_label);
         let target = explicit.clone().unwrap_or_else(|| {
             self.focused_window_label()
@@ -1006,45 +1151,44 @@ impl DevToolsHub {
             )));
         }
 
-        if self.has_live_poller() && (window_known || explicit.is_none()) {
+        let reply_rx = if self.has_live_poller() && (window_known || explicit.is_none()) {
             let (reply_tx, reply_rx) = flume::bounded(1);
-            {
-                let mut queue = self.lock_screenshot_requests();
-                queue.retain(|req| !req.is_disconnected());
-                while queue.len() >= MAX_PENDING_SCREENSHOT_REQUESTS {
-                    queue.pop_front();
-                }
-                queue.push_back(PendingScreenshotRequest {
-                    window_label: target.clone(),
-                    reply_tx,
-                });
+            let mut queue = self.lock_screenshot_requests();
+            queue.retain(|req| !req.is_disconnected());
+            while queue.len() >= MAX_PENDING_SCREENSHOT_REQUESTS {
+                queue.pop_front();
             }
-            if let Ok(Ok(png)) = reply_rx.recv_timeout(timeout)
-                && !png.is_empty()
-            {
-                self.set_window_screenshot_png(&target, png.clone());
-                return Ok(png);
-            }
-        }
+            queue.push_back(PendingScreenshotRequest {
+                window_label: target.clone(),
+                reply_tx,
+            });
+            self.pending_screenshot_count
+                .store(queue.len(), Ordering::Release);
+            Some(reply_rx)
+        } else {
+            None
+        };
 
-        let handler = self
-            .screenshot_handler
-            .lock()
-            .expect("devtools hub screenshot handler lock poisoned")
-            .clone();
-        if let Some(handler) = handler
-            && let Ok(png) = handler(&target)
-            && !png.is_empty()
-        {
-            self.set_window_screenshot_png(&target, png.clone());
+        Ok(ScreenshotPlan {
+            explicit: explicit.is_some(),
+            target,
+            window_known,
+            reply_rx,
+        })
+    }
+
+    /// Resolves cached/recorded fallbacks after the live capture path failed (no handler call).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_screenshot_fallback(
+        &self,
+        plan: &ScreenshotPlan,
+    ) -> Result<Vec<u8>, ScreenshotRequestError> {
+        let target = &plan.target;
+        if let Some(png) = self.lock_latest_window_pngs().get(target).cloned() {
             return Ok(png);
         }
 
-        if let Some(png) = self.lock_latest_window_pngs().get(&target).cloned() {
-            return Ok(png);
-        }
-
-        if explicit.is_none() {
+        if !plan.explicit {
             if let Some((_, png)) = self.lock_latest_window_pngs().iter().next() {
                 return Ok(png.clone());
             }
@@ -1056,7 +1200,7 @@ impl DevToolsHub {
             }
         }
 
-        if explicit.is_some() && !window_known {
+        if plan.explicit && !plan.window_known {
             Err(ScreenshotRequestError::WindowNotFound(format!(
                 "window `{target}` is not registered"
             )))
@@ -1065,6 +1209,69 @@ impl DevToolsHub {
                 "no screenshot available for window `{target}`"
             )))
         }
+    }
+
+    /// Requests a live PNG screenshot for `window_label` (or focused/primary window when `None`).
+    ///
+    /// Blocks the calling thread for up to `timeout`; async callers should prefer
+    /// [`Self::request_screenshot_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_screenshot(
+        &self,
+        window_label: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ScreenshotRequestError> {
+        let mut plan = self.begin_screenshot_request(window_label)?;
+        if let Some(reply_rx) = plan.reply_rx.take()
+            && let Ok(Ok(png)) = reply_rx.recv_timeout(timeout)
+            && !png.is_empty()
+        {
+            self.set_window_screenshot_png(&plan.target, png.clone());
+            return Ok(png);
+        }
+
+        if let Some(handler) = self.screenshot_handler()
+            && let Ok(png) = handler(&plan.target)
+            && !png.is_empty()
+        {
+            self.set_window_screenshot_png(&plan.target, png.clone());
+            return Ok(png);
+        }
+
+        self.finish_screenshot_fallback(&plan)
+    }
+
+    /// Async variant of [`Self::request_screenshot`] that awaits the UI poller's reply without
+    /// parking any OS thread (`recv_async` + `tokio::time::timeout`). A registered fallback
+    /// capture handler (which may perform blocking OS capture) runs on the blocking pool.
+    ///
+    /// Must be awaited inside a Tokio runtime with the time driver enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn request_screenshot_async(
+        &self,
+        window_label: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ScreenshotRequestError> {
+        let mut plan = self.begin_screenshot_request(window_label)?;
+        if let Some(reply_rx) = plan.reply_rx.take()
+            && let Ok(Ok(Ok(png))) = tokio::time::timeout(timeout, reply_rx.recv_async()).await
+            && !png.is_empty()
+        {
+            self.set_window_screenshot_png(&plan.target, png.clone());
+            return Ok(png);
+        }
+
+        if let Some(handler) = self.screenshot_handler() {
+            let target = plan.target.clone();
+            if let Ok(Ok(png)) = tokio::task::spawn_blocking(move || handler(&target)).await
+                && !png.is_empty()
+            {
+                self.set_window_screenshot_png(&plan.target, png.clone());
+                return Ok(png);
+            }
+        }
+
+        self.finish_screenshot_fallback(&plan)
     }
 
     fn commit_window_frame(store: &mut LiveNodesStore, window_label: &str) {
@@ -1079,11 +1286,16 @@ impl DevToolsHub {
             entry.commit_seq = seq;
             entry.frame_seq = entry.frame_seq.saturating_add(1);
         }
-        Self::rebuild_live_nodes(store);
+        Self::mark_live_nodes_dirty(store);
     }
 
-    fn rebuild_live_nodes(store: &mut LiveNodesStore) {
-        let mut nodes = Vec::new();
+    /// Bumps the merged frame sequence; the merged snapshot itself is rebuilt lazily on read.
+    fn mark_live_nodes_dirty(store: &mut LiveNodesStore) {
+        store.frame_seq = store.frame_seq.saturating_add(1);
+    }
+
+    fn rebuild_live_nodes_cache(store: &mut LiveNodesStore) {
+        let mut nodes = Vec::with_capacity(store.total_committed_nodes());
         let mut viewport_width: f32 = 0.0;
         let mut viewport_height: f32 = 0.0;
         for window in store.windows.values() {
@@ -1101,35 +1313,51 @@ impl DevToolsHub {
                 nodes.push(rebased);
             }
         }
-        store.committed.frame_seq = store.committed.frame_seq.saturating_add(1);
-        store.committed.viewport_width = viewport_width;
-        store.committed.viewport_height = viewport_height;
-        store.committed.nodes = nodes;
+        store.cached = LiveNodesSnapshot {
+            build_id: 0,
+            build_id_hex: String::new(),
+            frame_seq: store.frame_seq,
+            viewport_width,
+            viewport_height,
+            nodes,
+        };
+        store.cached_frame_seq = Some(store.frame_seq);
+        store.cache_rebuilds = store.cache_rebuilds.saturating_add(1);
     }
 
+    /// Returns the merged live-node snapshot across all participating windows.
+    ///
+    /// The merged snapshot is rebuilt lazily only when a window committed or closed since the last
+    /// read, so painting frames never clones node strings when nobody is inspecting.
     pub fn live_nodes(&self) -> LiveNodesSnapshot {
         let codemap = self.codemap();
-        let mut snap = self.lock_live_nodes().committed.clone();
+        let mut snap = {
+            let mut store = self.lock_live_nodes();
+            if store.cached_frame_seq != Some(store.frame_seq) {
+                Self::rebuild_live_nodes_cache(&mut store);
+            }
+            store.cached.clone()
+        };
         snap.build_id = self.build_id;
         snap.build_id_hex = format_build_id_hex(self.build_id);
-        for node in &mut snap.nodes {
-            *node = enrich_live_node(std::mem::replace(node, LiveNodeBounds {
-                uid: 0,
-                loop_key: None,
-                parent_idx: None,
-                node_id: String::new(),
-                test_id: None,
-                tag: None,
-                text: None,
-                window_label: String::new(),
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-                clip_children: false,
-            }), codemap.as_deref());
+        if codemap.is_some() {
+            snap.nodes = std::mem::take(&mut snap.nodes)
+                .into_iter()
+                .map(|node| enrich_live_node(node, codemap.as_deref()))
+                .collect();
+        } else {
+            for node in &mut snap.nodes {
+                if node.node_id.is_empty() && node.uid != 0 {
+                    node.node_id = format_fallback_node_id(node.uid, node.loop_key.as_deref());
+                }
+            }
         }
         snap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_nodes_cache_rebuilds(&self) -> u64 {
+        self.lock_live_nodes().cache_rebuilds
     }
 
     /// Assembles a hierarchical [`InspectSnapshot`] (raw or CodeMap-symbolized) with cross-engine
@@ -1230,13 +1458,16 @@ impl DevToolsHub {
     }
 
     fn lock_subscribers(&self) -> MutexGuard<'_, Vec<Subscriber>> {
-        self.subscribers
-            .lock()
-            .expect("devtools hub subscribers lock poisoned")
+        lock_or_recover(&self.subscribers)
     }
 
     pub fn engine(&self) -> String {
         self.read_state().engine.clone()
+    }
+
+    /// Returns the application title registered with this hub.
+    pub fn app_title(&self) -> String {
+        self.read_state().app_title.clone()
     }
 
     pub fn update_router(
@@ -1467,8 +1698,16 @@ impl DevToolsHub {
                 match node_id {
                     Some(id) => {
                         state.style_overrides.remove(id);
-                        state.style_override_order.retain(|existing| existing != id);
-                        if let Some(uid) = target_uid {
+                        let mut stored_uids = Vec::new();
+                        state.style_override_order.retain(|(existing, uid)| {
+                            if existing == id {
+                                stored_uids.extend(*uid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for uid in stored_uids.into_iter().chain(target_uid) {
                             state.style_overrides_by_uid.remove(&uid);
                         }
                     }
@@ -1600,7 +1839,7 @@ impl DevToolsHub {
         }
         {
             let mut store = self.lock_live_nodes();
-            let frame_seq = store.committed.frame_seq;
+            let frame_seq = store.frame_seq;
             for &id in ids {
                 if store.drained_cmd_frames.len() >= MAX_DRAINED_CMD_FRAMES {
                     store.drained_cmd_frames.pop_front();
@@ -1608,27 +1847,35 @@ impl DevToolsHub {
                 store.drained_cmd_frames.push_back((id, frame_seq));
             }
         }
-        self.frame_sync.notify_all();
+        self.notify_frame_waiters();
+    }
+
+    /// Evaluates whether the frame following `cmd_id` (or any frame after `seq_before` on a
+    /// standalone hub without pollers) has committed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn command_frame_ready(&self, store: &LiveNodesStore, cmd_id: u64, seq_before: u64) -> bool {
+        if self.has_live_poller() {
+            store
+                .drained_cmd_frames
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == cmd_id)
+                .is_some_and(|(_, drain_frame)| store.frame_seq > *drain_frame)
+        } else {
+            store.frame_seq > seq_before
+        }
     }
 
     /// Waits up to `timeout` until a frame commits after `cmd_id` has been drained (when a live
     /// poller is attached) or until `frame_seq` advances past `seq_before` (standalone hub).
+    ///
+    /// Blocks the calling thread; async callers should prefer [`Self::wait_for_command_frame_async`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_command_frame(&self, cmd_id: u64, seq_before: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = self.lock_live_nodes();
         loop {
-            let ready = if self.has_live_poller() {
-                guard
-                    .drained_cmd_frames
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| *id == cmd_id)
-                    .is_some_and(|(_, drain_frame)| guard.committed.frame_seq > *drain_frame)
-            } else {
-                guard.committed.frame_seq > seq_before
-            };
-            if ready {
+            if self.command_frame_ready(&guard, cmd_id, seq_before) {
                 return true;
             }
             let now = Instant::now();
@@ -1636,22 +1883,37 @@ impl DevToolsHub {
                 return false;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, wait_res) = self
-                .frame_sync
-                .wait_timeout(guard, remaining)
-                .expect("devtools hub frame_sync condvar poisoned");
+            let (next_guard, wait_res) =
+                crate::sync::wait_timeout_or_recover(&self.frame_sync, guard, remaining);
             guard = next_guard;
             if wait_res.timed_out() {
-                return if self.has_live_poller() {
-                    guard
-                        .drained_cmd_frames
-                        .iter()
-                        .rev()
-                        .find(|(id, _)| *id == cmd_id)
-                        .is_some_and(|(_, drain_frame)| guard.committed.frame_seq > *drain_frame)
-                } else {
-                    guard.committed.frame_seq > seq_before
-                };
+                return self.command_frame_ready(&guard, cmd_id, seq_before);
+            }
+        }
+    }
+
+    /// Async variant of [`Self::wait_for_command_frame`] driven by a `tokio::sync::Notify` that
+    /// fires on every frame commit, window close, command drain, or poller detach. Never parks an
+    /// OS thread. Must be awaited inside a Tokio runtime with the time driver enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn wait_for_command_frame_async(
+        &self,
+        cmd_id: u64,
+        seq_before: u64,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.frame_notify.notified();
+            tokio::pin!(notified);
+            // Register interest BEFORE checking readiness so a commit racing between the check and
+            // the await can never be missed.
+            notified.as_mut().enable();
+            if self.command_frame_ready(&self.lock_live_nodes(), cmd_id, seq_before) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.command_frame_ready(&self.lock_live_nodes(), cmd_id, seq_before);
             }
         }
     }
@@ -2108,24 +2370,46 @@ impl DevToolsHub {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_export(&self, format: String, path: Option<String>, draw_cursor: bool) {
+        // At most one detached export thread may run at a time; duplicate triggers are rejected
+        // instead of spawning unbounded OS threads that each snapshot the full recording.
+        if self
+            .export_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.record_export_outcome(&Err(
+                "another background export is already in progress".to_string()
+            ));
+            return;
+        }
         let Some(hub) = self.self_ref.upgrade() else {
             let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+            self.export_in_progress.store(false, Ordering::Release);
             return;
         };
         let format_for_thread = format.clone();
         let path_for_thread = path.clone();
+        let thread_hub = Arc::clone(&hub);
         let spawned = std::thread::Builder::new()
             .name("draki-devtools-export".into())
             .spawn(move || {
-                let _ = hub.export_recording(
+                let _reset = ExportInProgressGuard(Arc::clone(&thread_hub));
+                let _ = thread_hub.export_recording(
                     &format_for_thread,
                     path_for_thread.as_deref().map(Path::new),
                     draw_cursor,
                 );
             });
         if spawned.is_err() {
+            let _reset = ExportInProgressGuard(hub);
             let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
         }
+    }
+
+    /// Returns `true` while a background (`ControlApi` command-driven) export thread is running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_background_export_in_progress(&self) -> bool {
+        self.export_in_progress.load(Ordering::Acquire)
     }
 
     pub fn export_recording(
@@ -2275,13 +2559,126 @@ impl DevToolsHub {
         self.read_state().manifest.clone()
     }
 
+    /// Returns the total base64 PNG bytes currently retained by the recorder.
+    pub fn recorder_bytes(&self) -> u64 {
+        self.lock_recorder().total_frame_bytes() as u64
+    }
+
+    /// Milliseconds elapsed since this hub was created.
+    pub fn uptime_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Number of windows that committed nodes or registered metadata.
+    pub fn window_count(&self) -> u32 {
+        u32::try_from(self.lock_live_nodes().window_count()).unwrap_or(u32::MAX)
+    }
+
+    /// Records the wall-clock duration of one rendered UI frame.
+    ///
+    /// Returns immediately (single relaxed atomic load, no lock) while the hub is dormant.
+    pub fn record_frame_duration_us(&self, duration_us: u64) {
+        if !self.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        let mut timings = self.lock_frame_timings();
+        timings.frame_count = timings.frame_count.saturating_add(1);
+        timings.total_us = timings.total_us.saturating_add(duration_us);
+        timings.max_us = timings.max_us.max(duration_us);
+        if duration_us as f64 / 1000.0 > JANK_THRESHOLD_MS {
+            timings.slow_frame_count = timings.slow_frame_count.saturating_add(1);
+        }
+        while timings.samples.len() >= FRAME_TIMING_WINDOW {
+            timings.samples.pop_front();
+        }
+        timings.samples.push_back((now, duration_us));
+    }
+
+    /// Aggregates frame timing, live node, subscriber, command queue, and recorder memory
+    /// diagnostics into a single [`DiagnosticsSnapshot`].
+    pub fn diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
+        let (frame_count, fps, avg_frame_ms, p95_frame_ms, max_frame_ms, slow_frame_count) = {
+            let timings = self.lock_frame_timings();
+            let avg_frame_ms = if timings.frame_count == 0 {
+                0.0
+            } else {
+                timings.total_us as f64 / timings.frame_count as f64 / 1000.0
+            };
+            let mut recent: Vec<u64> = timings.samples.iter().map(|(_, us)| *us).collect();
+            let p95_frame_ms = if recent.is_empty() {
+                0.0
+            } else {
+                recent.sort_unstable();
+                let rank = ((recent.len() as f64) * 0.95).ceil() as usize;
+                let idx = rank.saturating_sub(1).min(recent.len() - 1);
+                recent[idx] as f64 / 1000.0
+            };
+            let fps = match (timings.samples.front(), timings.samples.back()) {
+                (Some((first, _)), Some((last, _))) if timings.samples.len() >= 2 => {
+                    let span = last.duration_since(*first).as_secs_f64();
+                    if span > 0.0 {
+                        (timings.samples.len() - 1) as f64 / span
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            (
+                timings.frame_count,
+                fps,
+                avg_frame_ms,
+                p95_frame_ms,
+                timings.max_us as f64 / 1000.0,
+                timings.slow_frame_count,
+            )
+        };
+        let (total_live_nodes, window_count) = {
+            let store = self.lock_live_nodes();
+            (store.total_committed_nodes(), store.window_count())
+        };
+        let pending_commands = self.cmd_rx.len() + self.lock_pending_commands().len();
+        DiagnosticsSnapshot {
+            uptime_ms: self.uptime_ms(),
+            frame_count,
+            fps,
+            avg_frame_ms,
+            p95_frame_ms,
+            max_frame_ms,
+            slow_frame_count,
+            jank_threshold_ms: JANK_THRESHOLD_MS,
+            total_live_nodes: total_live_nodes as u64,
+            window_count: u32::try_from(window_count).unwrap_or(u32::MAX),
+            active_subscribers: u32::try_from(self.active_subscribers()).unwrap_or(u32::MAX),
+            pending_commands: pending_commands as u64,
+            recorder_bytes: self.recorder_bytes(),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn subscribe(&self) -> (u64, flume::Receiver<()>) {
         // Capacity 1 coalesces rapid bursts so subscribers always pull the latest snapshot.
         let (tx, rx) = flume::bounded(1);
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        self.lock_subscribers().push(Subscriber { id, tx });
+        let mut subs = self.lock_subscribers();
+        if subs.len() >= MAX_SUBSCRIBERS {
+            subs.retain(|sub| !sub.tx.is_disconnected());
+        }
+        while subs.len() >= MAX_SUBSCRIBERS {
+            // Dropping the sender terminates the oldest subscriber's stream cleanly.
+            subs.remove(0);
+        }
+        subs.push(Subscriber { id, tx });
         (id, rx)
+    }
+
+    /// Returns the number of live (connected) snapshot subscribers.
+    pub fn active_subscribers(&self) -> usize {
+        self.lock_subscribers()
+            .iter()
+            .filter(|sub| !sub.tx.is_disconnected())
+            .count()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2331,34 +2728,53 @@ fn upsert_style_override(
     let is_new = !state.style_overrides.contains_key(&node_id);
     if is_new {
         while state.style_overrides.len() >= MAX_STYLE_OVERRIDES {
-            let Some(oldest) = state.style_override_order.pop_front() else {
+            let Some((oldest, oldest_uid)) = state.style_override_order.pop_front() else {
                 break;
             };
             state.style_overrides.remove(&oldest);
-            if let Some(uid) = resolve_uid_with_codemap(&oldest, codemap) {
+            // Prefer the uid recorded at insertion time; fall back to re-resolution for entries
+            // whose uid could only be resolved after a later CodeMap attach.
+            if let Some(uid) = oldest_uid.or_else(|| resolve_uid_with_codemap(&oldest, codemap)) {
                 state.style_overrides_by_uid.remove(&uid);
             }
         }
     }
     let entry = state.style_overrides.entry(node_id.clone()).or_default();
     entry.merge_from(patch);
-    if entry.is_empty() {
+    let previous_uids: Vec<u32> = state
+        .style_override_order
+        .iter()
+        .filter(|(existing, _)| existing == &node_id)
+        .filter_map(|(_, uid)| *uid)
+        .collect();
+    if state
+        .style_overrides
+        .get(&node_id)
+        .is_none_or(StyleOverride::is_empty)
+    {
         state.style_overrides.remove(&node_id);
         state
             .style_override_order
-            .retain(|existing| existing != &node_id);
-        if let Some(uid) = target_uid {
+            .retain(|(existing, _)| existing != &node_id);
+        for uid in previous_uids.into_iter().chain(target_uid) {
             state.style_overrides_by_uid.remove(&uid);
         }
         return;
     }
-    if let Some(uid) = target_uid {
-        state.style_overrides_by_uid.insert(uid, entry.clone());
+    for uid in previous_uids {
+        if Some(uid) != target_uid {
+            state.style_overrides_by_uid.remove(&uid);
+        }
+    }
+    if let Some(uid) = target_uid
+        && let Some(merged) = state.style_overrides.get(&node_id).cloned()
+    {
+        state.style_overrides_by_uid.insert(uid, merged);
     }
     state
         .style_override_order
-        .retain(|existing| existing != &node_id);
-    state.style_override_order.push_back(node_id);
+        .retain(|(existing, _)| existing != &node_id);
+    state.style_override_order.push_back((node_id, target_uid));
 }
 
 fn parse_export_format(format: &str) -> Result<(&'static str, Option<VideoFormat>), String> {
@@ -3403,5 +3819,350 @@ mod tests {
             hub.style_override_by_uid(2).is_none(),
             "evicted readable-ID style override must be removed from style_overrides_by_uid"
         );
+    }
+
+    #[test]
+    fn hub_dormant_poller_inspector_guard_lazy_nodes_and_atomic_screenshot_check() {
+        let hub = DevToolsHub::with_build_id("gpui", "Dormant Fast Paths", 0x1234);
+        assert!(!hub.is_active());
+        assert!(!hub.is_inspector_open());
+        assert!(!hub.has_pending_screenshot_requests());
+
+        // LivePollerGuard alone MUST NOT force is_active() == true (dormant poller fast path).
+        let poller = hub.register_live_poller();
+        assert!(hub.has_live_poller());
+        assert!(
+            !hub.is_active(),
+            "live poller alone must not activate per-frame instrumentation"
+        );
+
+        // InspectorActiveGuard activates tracking while open and deactivates on drop.
+        let inspector = hub.register_inspector_active();
+        assert!(hub.is_inspector_open());
+        assert!(hub.is_active());
+        drop(inspector);
+        assert!(!hub.is_inspector_open());
+        assert!(!hub.is_active());
+        drop(poller);
+
+        // Lazy live_nodes() rebuild: committing 5 frames without reading performs 0 rebuilds;
+        // reading twice rebuilds once; committing again and reading rebuilds a second time.
+        assert_eq!(hub.live_nodes_cache_rebuilds(), 0);
+        for i in 0..5 {
+            hub.begin_frame_nodes(400.0, 300.0);
+            hub.record_node_bounds(LiveNodeBounds {
+                uid: i + 1,
+                loop_key: None,
+                parent_idx: None,
+                node_id: format!("n-{i}"),
+                test_id: None,
+                tag: Some("Box".into()),
+                text: None,
+                window_label: "main".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                clip_children: false,
+            });
+            hub.commit_frame_nodes();
+        }
+        assert_eq!(hub.frame_seq(), 5);
+        assert_eq!(
+            hub.live_nodes_cache_rebuilds(),
+            0,
+            "commit_frame_nodes must not eagerly rebuild merged snapshot"
+        );
+        let snap1 = hub.live_nodes();
+        assert_eq!(snap1.frame_seq, 5);
+        assert_eq!(snap1.nodes.len(), 1);
+        assert_eq!(hub.live_nodes_cache_rebuilds(), 1);
+        let snap2 = hub.live_nodes();
+        assert_eq!(snap2.frame_seq, 5);
+        assert_eq!(
+            hub.live_nodes_cache_rebuilds(),
+            1,
+            "repeated live_nodes() read on clean frame must hit cache"
+        );
+        hub.begin_frame_nodes(400.0, 300.0);
+        hub.commit_frame_nodes();
+        let snap3 = hub.live_nodes();
+        assert_eq!(snap3.frame_seq, 6);
+        assert_eq!(hub.live_nodes_cache_rebuilds(), 2);
+
+        // Atomic pending_screenshot_count tracks queued/drained/disconnected requests accurately.
+        assert_eq!(hub.pending_screenshot_count.load(Ordering::Acquire), 0);
+        assert!(hub.drain_screenshot_requests_for_window("main").is_empty());
+        let (tx, rx) = flume::bounded(1);
+        {
+            let mut q = hub.lock_screenshot_requests();
+            q.push_back(PendingScreenshotRequest {
+                window_label: "main".into(),
+                reply_tx: tx,
+            });
+            hub.pending_screenshot_count.store(q.len(), Ordering::Release);
+        }
+        assert!(hub.has_pending_screenshot_requests());
+        drop(rx);
+        // Disconnected request is pruned and resets atomic count to 0.
+        assert!(!hub.has_pending_screenshot_requests());
+        assert_eq!(hub.pending_screenshot_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn hub_caps_live_nodes_subscribers_and_style_override_uid_eviction() {
+        let hub = DevToolsHub::new("iced", "Memory Caps", "{}");
+
+        // 1. Live nodes per window cap (MAX_LIVE_NODES_PER_WINDOW) via both push and record.
+        hub.begin_frame_nodes(800.0, 600.0);
+        for i in 0..(MAX_LIVE_NODES_PER_WINDOW + 32) {
+            let node = LiveNodeBounds {
+                uid: (i as u32) + 1,
+                loop_key: None,
+                parent_idx: None,
+                node_id: format!("node-{i}"),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "main".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                clip_children: false,
+            };
+            if i % 2 == 0 {
+                let _g = hub.push_node_bounds(node);
+            } else {
+                hub.record_node_bounds(node);
+            }
+        }
+        hub.commit_frame_nodes();
+        assert_eq!(hub.live_nodes().nodes.len(), MAX_LIVE_NODES_PER_WINDOW);
+
+        // 2. MAX_SUBSCRIBERS cap prunes disconnected subscribers first, then drops oldest live.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut live_rxs = Vec::new();
+            for _ in 0..MAX_SUBSCRIBERS {
+                let (_id, rx) = hub.subscribe();
+                live_rxs.push(rx);
+            }
+            assert_eq!(hub.active_subscribers(), MAX_SUBSCRIBERS);
+            // Adding one more subscriber while all 64 are live drops the oldest (index 0).
+            let (_newest_id, _newest_rx) = hub.subscribe();
+            assert_eq!(hub.active_subscribers(), MAX_SUBSCRIBERS);
+            assert_eq!(live_rxs[0].try_recv(), Err(flume::TryRecvError::Disconnected));
+            // Drop half and verify disconnected ones are pruned cleanly without evicting live ones.
+            live_rxs.drain(0..10);
+            let (_extra_id, extra_rx) = hub.subscribe();
+            assert!(hub.active_subscribers() <= MAX_SUBSCRIBERS);
+            assert_eq!(extra_rx.try_recv(), Err(flume::TryRecvError::Empty));
+            hub.close_subscribers();
+            assert_eq!(hub.active_subscribers(), 0);
+        }
+
+        // 3. style_overrides_by_uid eviction removes stored uid even if CodeMap is detached later.
+        let cm = CodeMap::from_json_str(
+            &serde_json::json!({
+                "version": 1,
+                "buildId": "0000000000000000",
+                "engine": "iced",
+                "nodes": [
+                    {
+                        "uid": 99,
+                        "id": "page:Secret#99",
+                        "scope": "page:Secret",
+                        "tag": "Box",
+                        "componentStack": ["Secret"],
+                        "clipChildren": false,
+                        "props": {},
+                        "hasDark": false,
+                        "hasHover": false,
+                        "dataAttrs": []
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("parse codemap");
+        hub.attach_codemap(cm).expect("attach codemap");
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Secret#99".into(),
+            patch: StyleOverride {
+                bg: Some("#ff0000".into()),
+                ..Default::default()
+            },
+        });
+        assert!(hub.style_override_by_uid(99).is_some());
+        // Detach codemap before eviction: stored (node_id, Some(99)) in style_override_order
+        // MUST still evict uid 99 from style_overrides_by_uid!
+        hub.write_codemap().codemap = None;
+        for idx in 0..MAX_STYLE_OVERRIDES {
+            hub.apply_command(DevToolsCommand::SetStyleOverride {
+                node_id: format!("fill-{idx:04}"),
+                patch: StyleOverride {
+                    bg: Some("#111111".into()),
+                    ..Default::default()
+                },
+            });
+        }
+        assert!(
+            !hub.read_state().style_overrides_by_uid.contains_key(&99),
+            "stored uid must be evicted even without a codemap"
+        );
+    }
+
+    #[test]
+    fn hub_records_frame_timings_only_when_active_and_exposes_diagnostics() {
+        let hub = DevToolsHub::with_build_id("gpui", "Diagnostics", 0x55);
+        // Dormant fast-path ignores frame timing recordings.
+        hub.record_frame_duration_us(20_000);
+        let dormant_diag = hub.diagnostics_snapshot();
+        assert_eq!(dormant_diag.frame_count, 0);
+        assert_eq!(dormant_diag.slow_frame_count, 0);
+        assert_eq!(dormant_diag.window_count, 0);
+        assert_eq!(dormant_diag.recorder_bytes, 0);
+
+        // Activate via inspector guard and record a mix of fast and janky (>16.67ms) frames.
+        let _guard = hub.register_inspector_active();
+        hub.begin_frame_nodes(640.0, 480.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            uid: 1,
+            loop_key: None,
+            parent_idx: None,
+            node_id: "root".into(),
+            test_id: None,
+            tag: None,
+            text: None,
+            window_label: "main".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+            clip_children: false,
+        });
+        hub.commit_frame_nodes();
+        let _ = hub.apply_command(DevToolsCommand::ThemeSet {
+            mode: "light".into(),
+        });
+
+        for &us in &[4_000_u64, 8_000, 10_000, 25_000] {
+            hub.record_frame_duration_us(us);
+        }
+        hub.start_recording(RecorderConfig::default());
+        let png = encode_rgba_to_png(2, 2, &[0xffu8; 16]).expect("encode png");
+        hub.record_frame_png(2, 2, &png);
+
+        let diag = hub.diagnostics_snapshot();
+        assert_eq!(diag.frame_count, 4);
+        assert!((diag.avg_frame_ms - 11.75).abs() < 0.01);
+        assert!((diag.max_frame_ms - 25.0).abs() < 0.01);
+        assert!((diag.p95_frame_ms - 25.0).abs() < 0.01);
+        assert_eq!(diag.slow_frame_count, 1);
+        assert!((diag.jank_threshold_ms - JANK_THRESHOLD_MS).abs() < 0.01);
+        assert_eq!(diag.total_live_nodes, 1);
+        assert_eq!(diag.window_count, 1);
+        assert_eq!(hub.window_count(), 1);
+        assert!(diag.pending_commands >= 1);
+        assert!(diag.recorder_bytes > 0);
+        assert_eq!(diag.recorder_bytes, hub.recorder_bytes());
+        assert!(hub.uptime_ms() <= diag.uptime_ms + 50);
+    }
+
+    #[test]
+    fn hub_recovers_from_poisoned_internal_locks_without_panicking() {
+        let hub = DevToolsHub::new("gpui", "Poison Resilience", "{}");
+        let hub_clone = Arc::clone(&hub);
+        let res = std::thread::spawn(move || {
+            let _state = hub_clone.state.write().expect("lock state");
+            let _nodes = hub_clone.live_nodes.lock().expect("lock nodes");
+            panic!("simulated render-thread panic while holding hub locks");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(hub.state.is_poisoned());
+        assert!(hub.live_nodes.is_poisoned());
+
+        // Subsequent reads/writes recover cleanly instead of cascading panics.
+        hub.update_state("recovered".into(), String::new(), String::new());
+        assert_eq!(hub.snapshot().page_state_debug, "recovered");
+        hub.begin_frame_nodes(100.0, 100.0);
+        hub.commit_frame_nodes();
+        assert_eq!(hub.frame_seq(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hub_async_frame_wait_async_screenshot_and_background_export_guard() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let hub = DevToolsHub::new("gpui", "Async Hub", "{}");
+
+            // 1. wait_for_command_frame_async wakes cleanly on commit_frame_nodes.
+            let poller = hub.register_live_poller();
+            let (_snap, cmd_id, seq_before) = hub.apply_command_tracked(DevToolsCommand::ThemeSet {
+                mode: "light".into(),
+            });
+            let hub_driver = Arc::clone(&hub);
+            let driver = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = hub_driver.drain_commands();
+                hub_driver.begin_frame_nodes(200.0, 100.0);
+                hub_driver.commit_frame_nodes();
+            });
+            assert!(
+                hub.wait_for_command_frame_async(cmd_id, seq_before, Duration::from_secs(1))
+                    .await,
+                "async frame waiter must wake when post-drain frame commits"
+            );
+            driver.await.expect("join driver");
+
+            // Timeout returns false cleanly when no new frame arrives.
+            let (_snap2, cmd_id2, seq2) = hub.apply_command_tracked(DevToolsCommand::ClearLogs);
+            assert!(
+                !hub.wait_for_command_frame_async(cmd_id2, seq2, Duration::from_millis(25))
+                    .await
+            );
+
+            // 2. request_screenshot_async receives PNG from live poller without blocking an OS thread.
+            let expected_png = encode_rgba_to_png(4, 4, &[0x33u8; 64]).expect("png");
+            let png_for_poller = expected_png.clone();
+            let hub_poller = Arc::clone(&hub);
+            let responder = tokio::spawn(async move {
+                for _ in 0..50 {
+                    let reqs = hub_poller.drain_screenshot_requests_for_window("main");
+                    if !reqs.is_empty() {
+                        for req in reqs {
+                            req.respond(Ok(png_for_poller.clone()));
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let captured = hub
+                .request_screenshot_async(Some("main"), Duration::from_secs(1))
+                .await
+                .expect("async screenshot capture");
+            responder.await.expect("join responder");
+            assert_eq!(captured, expected_png);
+            drop(poller);
+
+            // 3. Background export AtomicBool guard rejects overlapping concurrent triggers.
+            hub.export_in_progress.store(true, Ordering::Release);
+            assert!(hub.is_background_export_in_progress());
+            hub.spawn_background_export("mp4".into(), None, true);
+            assert_eq!(
+                hub.recorder_status().last_export_error.as_deref(),
+                Some("another background export is already in progress")
+            );
+            hub.export_in_progress.store(false, Ordering::Release);
+            assert!(!hub.is_background_export_in_progress());
+        });
     }
 }

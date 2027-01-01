@@ -420,7 +420,9 @@ impl FfmpegChildGuard {
     }
 
     fn wait(mut self) -> std::io::Result<ExitStatus> {
-        let mut child = self.child.take().expect("ffmpeg child already waited");
+        let Some(mut child) = self.child.take() else {
+            return Err(std::io::Error::other("ffmpeg child already waited"));
+        };
         match child.wait() {
             Ok(status) => Ok(status),
             Err(err) => {
@@ -470,27 +472,28 @@ fn drain_bounded_stderr(mut stderr: ChildStderr) -> Vec<u8> {
 }
 
 struct StagingFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl StagingFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        self.path.as_deref().expect("staging file already disarmed")
+        &self.path
     }
 
     fn disarm(&mut self) {
-        self.path = None;
+        self.armed = false;
     }
 }
 
 impl Drop for StagingFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }

@@ -21,6 +21,10 @@ pub const DEFAULT_RECORDER_FPS: u32 = 15;
 pub const DEFAULT_MAX_FRAMES: usize = 900;
 /// Default bounded input event capacity retained in memory.
 pub const DEFAULT_MAX_EVENTS: usize = 20_000;
+/// Hard cap on total base64 PNG bytes retained across all recorded frames (oldest evicted first).
+pub const MAX_RECORDER_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Replacement text used when redacting typed key labels in release `read_only` traces.
+pub const REDACTED_KEY_LABEL: &str = "[redacted]";
 /// Minimum interval between stored `PointerMove` events in the trace log.
 pub const POINTER_MOVE_THROTTLE_MS: u64 = 12;
 /// Lifetime of pointer trail samples in milliseconds.
@@ -234,6 +238,36 @@ impl DrakiTraceBundle {
 
     pub fn overlay_at_time(&self, t_ms: u64) -> LivePointerTrailState {
         build_overlay_at_time(&self.events, t_ms)
+    }
+
+    /// Replaces every `KeyDown`/`KeyUp` key label and modifier list with [`REDACTED_KEY_LABEL`]
+    /// so text typed by users (for example passwords) never leaks through release traces.
+    pub fn redact_key_input(&mut self) {
+        for ev in &mut self.events {
+            match &mut ev.event {
+                RecordedInputKind::KeyDown { key, modifiers } => {
+                    *key = REDACTED_KEY_LABEL.to_string();
+                    modifiers.clear();
+                }
+                RecordedInputKind::KeyUp { key } => {
+                    *key = REDACTED_KEY_LABEL.to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Drops the oldest frames until the summed base64 payload fits within `max_frame_bytes`,
+    /// returning the number of frames dropped. Keeps responses under the transport frame limit.
+    pub fn truncate_frames_to_budget(&mut self, max_frame_bytes: usize) -> usize {
+        let mut total: usize = self.frames.iter().map(|f| f.png_base64.len()).sum();
+        let mut dropped = 0;
+        while total > max_frame_bytes && !self.frames.is_empty() {
+            let removed = self.frames.remove(0);
+            total = total.saturating_sub(removed.png_base64.len());
+            dropped += 1;
+        }
+        dropped
     }
 }
 
@@ -551,6 +585,8 @@ pub(crate) struct RecorderStore {
     viewport: (u32, u32),
     events: VecDeque<RecordedInputEvent>,
     frames: VecDeque<RecordedFrame>,
+    total_frame_bytes: usize,
+    max_total_bytes: usize,
     next_frame_seq: u64,
     click_count: u32,
     live_click_seq: u32,
@@ -577,6 +613,8 @@ impl RecorderStore {
             viewport: (0, 0),
             events: VecDeque::new(),
             frames: VecDeque::new(),
+            total_frame_bytes: 0,
+            max_total_bytes: MAX_RECORDER_TOTAL_BYTES,
             next_frame_seq: 1,
             click_count: 0,
             live_click_seq: 0,
@@ -607,6 +645,28 @@ impl RecorderStore {
         self.config.output_dir.clone()
     }
 
+    /// Total base64 PNG bytes retained across stored frames.
+    pub(crate) fn total_frame_bytes(&self) -> usize {
+        self.total_frame_bytes
+    }
+
+    /// Overrides the total frame byte budget (tests and embedders with tighter memory limits).
+    #[cfg(test)]
+    pub(crate) fn set_max_total_bytes(&mut self, max_total_bytes: usize) {
+        self.max_total_bytes = max_total_bytes.max(1);
+        self.evict_frames_over_budget();
+    }
+
+    fn evict_frames_over_budget(&mut self) {
+        let max_frames = self.config.max_frames.max(1);
+        while self.frames.len() > max_frames || self.total_frame_bytes > self.max_total_bytes {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            self.total_frame_bytes = self.total_frame_bytes.saturating_sub(old.png_base64.len());
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn latest_frame_png_base64(&self) -> Option<String> {
         self.frames.back().map(|f| f.png_base64.clone())
@@ -623,6 +683,7 @@ impl RecorderStore {
         self.viewport = (0, 0);
         self.events.clear();
         self.frames.clear();
+        self.total_frame_bytes = 0;
         self.next_frame_seq = 1;
         self.click_count = 0;
         self.live_click_seq = 0;
@@ -645,6 +706,7 @@ impl RecorderStore {
         self.viewport = (0, 0);
         self.events.clear();
         self.frames.clear();
+        self.total_frame_bytes = 0;
         self.next_frame_seq = 1;
         self.click_count = 0;
         self.live_click_seq = 0;
@@ -825,6 +887,11 @@ impl RecorderStore {
         if !self.recording || width == 0 || height == 0 {
             return false;
         }
+        let frame_bytes = png_base64.len();
+        if frame_bytes > self.max_total_bytes {
+            // A single frame larger than the whole budget is never retained.
+            return false;
+        }
         self.viewport = (width, height);
         let seq = self.next_frame_seq;
         self.next_frame_seq = self.next_frame_seq.saturating_add(1);
@@ -837,7 +904,9 @@ impl RecorderStore {
             route: self.current_route.clone(),
             png_base64,
         };
-        push_bounded(&mut self.frames, frame, self.config.max_frames);
+        self.frames.push_back(frame);
+        self.total_frame_bytes = self.total_frame_bytes.saturating_add(frame_bytes);
+        self.evict_frames_over_budget();
 
         let now = Instant::now();
         let should_notify = self
@@ -993,8 +1062,16 @@ impl RecorderStore {
     }
 }
 
+/// Resolves the local auto-export target for `DRAKI_DEVTOOLS_RECORD_OUT`.
+///
+/// Only `.draki-trace.json`/`.json` (trace), `.mp4`, and `.gif` targets are written verbatim.
+/// Any other extension (for example `.plist`, `.toml`, `.sh`) or no extension gets
+/// `.draki-trace.json` appended so the environment toggle can never overwrite arbitrary files.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_auto_export_target(path: &Path) -> (&'static str, PathBuf) {
+    if path.is_dir() {
+        return ("trace", path.join("recording.draki-trace.json"));
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1003,12 +1080,11 @@ pub(crate) fn resolve_auto_export_target(path: &Path) -> (&'static str, PathBuf)
         Some("mp4") => ("mp4", path.to_path_buf()),
         Some("gif") => ("gif", path.to_path_buf()),
         Some("json") => ("trace", path.to_path_buf()),
-        _ if path.is_dir() => ("trace", path.join("recording.draki-trace.json")),
-        None => (
-            "trace",
-            PathBuf::from(format!("{}.draki-trace.json", path.display())),
-        ),
-        Some(_) => ("trace", path.to_path_buf()),
+        _ => {
+            let mut raw = path.as_os_str().to_os_string();
+            raw.push(".draki-trace.json");
+            ("trace", PathBuf::from(raw))
+        }
     }
 }
 
@@ -1343,14 +1419,94 @@ mod tests {
                 ("trace", dir.path().join("a.json"))
             );
             assert_eq!(
+                resolve_auto_export_target(&dir.path().join("a.draki-trace.json")),
+                ("trace", dir.path().join("a.draki-trace.json"))
+            );
+            assert_eq!(
                 resolve_auto_export_target(&dir.path().join("run")),
                 ("trace", dir.path().join("run.draki-trace.json"))
             );
+            // Arbitrary non-media/non-trace extensions must NEVER be overwritten directly.
+            for dangerous in ["Info.plist", "Cargo.toml", "deploy.sh", "notes.txt"] {
+                let target = dir.path().join(dangerous);
+                assert_eq!(
+                    resolve_auto_export_target(&target),
+                    ("trace", dir.path().join(format!("{dangerous}.draki-trace.json"))),
+                    "must append .draki-trace.json to {dangerous}"
+                );
+            }
             assert_eq!(
                 resolve_auto_export_target(dir.path()),
                 ("trace", dir.path().join("recording.draki-trace.json"))
             );
+            // Even an existing directory named *.json resolves inside the directory.
+            let json_dir = dir.path().join("dir.json");
+            std::fs::create_dir(&json_dir).expect("create dir.json");
+            assert_eq!(
+                resolve_auto_export_target(&json_dir),
+                ("trace", json_dir.join("recording.draki-trace.json"))
+            );
         }
+    }
+
+    #[test]
+    fn recorder_store_enforces_total_byte_budget_and_redacts_or_truncates_bundles() {
+        let mut store = RecorderStore::new("/".into());
+        store.set_max_total_bytes(25);
+        store.start(RecorderConfig {
+            max_frames: 100,
+            ..RecorderConfig::default()
+        });
+
+        // Push 3 frames of 10 bytes each under a 25-byte budget -> oldest frame evicted.
+        store.push_frame(4, 4, "a".repeat(10));
+        assert_eq!(store.total_frame_bytes(), 10);
+        store.push_frame(4, 4, "b".repeat(10));
+        assert_eq!(store.total_frame_bytes(), 20);
+        store.push_frame(4, 4, "c".repeat(10));
+        assert_eq!(store.total_frame_bytes(), 20);
+
+        // Single frame larger than the entire budget is rejected cleanly without wiping existing frames.
+        assert!(!store.push_frame(4, 4, "x".repeat(30)));
+        assert_eq!(store.total_frame_bytes(), 20);
+
+        store.record_key_down("s".into(), vec!["Shift".into()]);
+        store.record_key_up("s".into());
+        store.record_pointer_down(10.0, 20.0, PointerButton::Left, Some("pwd".into()));
+
+        let mut bundle = store.build_trace_bundle("gpui".into(), "Budget".into(), Vec::new());
+        assert_eq!(bundle.frames.len(), 2);
+        assert_eq!(bundle.frames[0].png_base64, "b".repeat(10));
+        assert_eq!(bundle.frames[1].png_base64, "c".repeat(10));
+
+        // Redacting key input masks KeyDown/KeyUp without touching pointer events.
+        bundle.redact_key_input();
+        assert_eq!(
+            bundle.events[0].event,
+            RecordedInputKind::KeyDown {
+                key: REDACTED_KEY_LABEL.into(),
+                modifiers: Vec::new(),
+            }
+        );
+        assert_eq!(
+            bundle.events[1].event,
+            RecordedInputKind::KeyUp {
+                key: REDACTED_KEY_LABEL.into(),
+            }
+        );
+        assert!(matches!(
+            bundle.events[2].event,
+            RecordedInputKind::PointerDown { .. }
+        ));
+
+        // Truncating frames to a tighter budget drops oldest frames first.
+        assert_eq!(bundle.truncate_frames_to_budget(12), 1);
+        assert_eq!(bundle.frames.len(), 1);
+        assert_eq!(bundle.frames[0].png_base64, "c".repeat(10));
+
+        // Clear resets retained byte count to 0.
+        store.clear();
+        assert_eq!(store.total_frame_bytes(), 0);
     }
 
     #[test]

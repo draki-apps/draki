@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::ChartOverride;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use xidl_jsonrpc::{Error as RpcError, ErrorCode, Server as RpcServer};
 
 use crate::hub::{ActiveServerGuard, DevToolsHub, InspectError, ScreenshotRequestError};
@@ -22,6 +22,7 @@ use crate::protocol::{
     ThemeSnapshot,
 };
 use crate::recorder::RecorderStatusSnapshot;
+use crate::registry::{InstanceDescriptor, InstanceLease};
 use crate::rpc::{
     ActionLogEntryDto, ControlApi, ControlApiServer, ExportResult, HealthInfo, InspectNodeDto,
     InspectSnapshotDto, LayoutAnomalyDto, LiveNodeBoundsDto, LiveNodesSnapshotDto,
@@ -47,8 +48,26 @@ const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
 const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
-const DEFAULT_DEVTOOLS_MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Default maximum JSON-RPC frame length (overridable via `DRAKI_DEVTOOLS_MAX_FRAME_MB`, `1..=64`).
+pub const DEFAULT_DEVTOOLS_MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+const MAX_FRAME_MB_LIMIT: usize = 64;
+/// Maximum UTF-8 byte length accepted for `InsertText`/`KeyDown.text`/`TypeInto` payloads.
+pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONCURRENT_SCREENSHOTS: usize = 4;
+const MAX_CONCURRENT_EXPORTS: usize = 1;
+/// Headroom reserved for JSON envelope/metadata when trimming `StateApi.trace` frames.
+const TRACE_FRAME_HEADROOM: usize = 1024 * 1024;
+const REDACTED_STATE: &str = "[redacted in release read_only mode]";
+const REDACTED_VALUE: &str = "[redacted]";
+
+/// Resolves the JSON-RPC max frame length from `DRAKI_DEVTOOLS_MAX_FRAME_MB` (clamped `1..=64`).
+pub(crate) fn resolve_max_frame_len(get: impl Fn(&str) -> Option<String>) -> usize {
+    get("DRAKI_DEVTOOLS_MAX_FRAME_MB")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|mb| mb.clamp(1, MAX_FRAME_MB_LIMIT) * 1024 * 1024)
+        .unwrap_or(DEFAULT_DEVTOOLS_MAX_FRAME_LEN)
+}
 
 /// Local JSON-RPC 2.0 DevTools server over IPC (Unix domain socket / Windows named pipe).
 ///
@@ -59,6 +78,7 @@ pub struct DevToolsServer {
     mode: CapabilityMode,
     hub: Arc<DevToolsHub>,
     _active_guard: ActiveServerGuard,
+    instance_lease: Option<InstanceLease>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -89,11 +109,13 @@ impl DevToolsServer {
         match ready_rx.recv() {
             Ok(Ok(bound_endpoint)) => {
                 let active_guard = hub.register_active_server();
+                let instance_lease = Self::publish_instance(&hub, &bound_endpoint, mode);
                 Ok(Self {
                     endpoint: bound_endpoint,
                     mode,
                     hub,
                     _active_guard: active_guard,
+                    instance_lease,
                     shutdown_tx: Some(shutdown_tx),
                     worker_thread: Some(worker_thread),
                 })
@@ -125,10 +147,41 @@ impl DevToolsServer {
     pub fn hub(&self) -> &Arc<DevToolsHub> {
         &self.hub
     }
+
+    /// Returns the discovery descriptor published for this server (only `ipc://` endpoints).
+    pub fn instance_descriptor(&self) -> Option<&InstanceDescriptor> {
+        self.instance_lease.as_ref().map(InstanceLease::descriptor)
+    }
+
+    /// Returns the registry file backing this server's discovery lease, if published.
+    pub fn instance_registry_path(&self) -> Option<&Path> {
+        self.instance_lease.as_ref().map(InstanceLease::path)
+    }
+
+    /// Publishes a discovery registry entry for `ipc://` servers; failures are non-fatal.
+    fn publish_instance(
+        hub: &DevToolsHub,
+        endpoint: &str,
+        mode: CapabilityMode,
+    ) -> Option<InstanceLease> {
+        if !endpoint.to_ascii_lowercase().starts_with("ipc://") {
+            return None;
+        }
+        let descriptor = InstanceDescriptor::for_current_process(
+            hub.engine(),
+            hub.app_title(),
+            endpoint,
+            mode.as_str(),
+            hub.build_id(),
+        );
+        InstanceLease::acquire(&crate::registry::default_registry_dir(), descriptor).ok()
+    }
 }
 
 impl Drop for DevToolsServer {
     fn drop(&mut self) {
+        // Unpublish first so discovery never returns an instance that is shutting down.
+        drop(self.instance_lease.take());
         self.hub.close_subscribers();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -159,22 +212,26 @@ fn run_rpc_runtime(
 
     runtime.block_on(async move {
         let endpoint_slot: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+        let max_frame_len = resolve_max_frame_len(|key| std::env::var(key).ok());
         let state_service = StateService {
             hub: Arc::clone(&hub),
             endpoint: Arc::clone(&endpoint_slot),
             fallback_endpoint: requested_endpoint.clone(),
             mode,
+            max_frame_len,
+            screenshot_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
         };
 
         let mut builder = RpcServer::builder()
             .with_endpoint(&requested_endpoint)
             .with_max_connections(MAX_CONCURRENT_CONNECTIONS)
-            .with_max_frame_len(DEFAULT_DEVTOOLS_MAX_FRAME_LEN)
+            .with_max_frame_len(max_frame_len)
             .with_service(StateApiServer::new(state_service));
 
         if mode == CapabilityMode::Control {
             builder = builder.with_service(ControlApiServer::new(ControlService {
                 hub: Arc::clone(&hub),
+                export_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
             }));
         }
 
@@ -248,6 +305,18 @@ struct StateService {
     endpoint: Arc<std::sync::OnceLock<String>>,
     fallback_endpoint: String,
     mode: CapabilityMode,
+    max_frame_len: usize,
+    screenshot_permits: Arc<Semaphore>,
+}
+
+impl StateService {
+    fn snapshot_dto(&self) -> SnapshotDto {
+        let mut dto = snapshot_to_dto(self.hub.snapshot());
+        if self.hub.redact_sensitive() {
+            redact_snapshot_dto(&mut dto);
+        }
+        dto
+    }
 }
 
 #[async_trait::async_trait]
@@ -270,7 +339,7 @@ impl StateApi for StateService {
     }
 
     async fn snapshot<'a>(&'a self) -> Result<SnapshotDto, RpcError> {
-        Ok(snapshot_to_dto(self.hub.snapshot()))
+        Ok(self.snapshot_dto())
     }
 
     async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, RpcError> {
@@ -294,7 +363,11 @@ impl StateApi for StateService {
     }
 
     async fn windows<'a>(&'a self) -> Result<LiveWindowsSnapshotDto, RpcError> {
-        Ok(windows_to_dto(self.hub.live_windows()))
+        let mut dto = windows_to_dto(self.hub.live_windows());
+        if self.hub.redact_sensitive() {
+            redact_windows_dto(&mut dto);
+        }
+        Ok(dto)
     }
 
     async fn screenshot<'a>(
@@ -303,30 +376,46 @@ impl StateApi for StateService {
         output_path: Option<String>,
         inline_base64: Option<bool>,
     ) -> Result<ScreenshotResult, RpcError> {
-        let hub = Arc::clone(&self.hub);
-        let requested_window = window_label.clone();
-        let png_bytes = tokio::task::spawn_blocking(move || {
-            hub.request_screenshot(requested_window.as_deref(), DEFAULT_SCREENSHOT_TIMEOUT)
-        })
-        .await
-        .map_err(|err| internal_rpc_error(format!("screenshot capture task failed: {err}")))?
-        .map_err(|err| match err {
-            ScreenshotRequestError::WindowNotFound(msg) => {
-                domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg)
-            }
-            ScreenshotRequestError::Unavailable(msg) => {
-                domain_rpc_error(ERR_SCREENSHOT_UNAVAILABLE, msg)
-            }
-        })?;
-
-        let (width, height) = parse_png_dimensions(&png_bytes).unwrap_or((0, 0));
-        let byte_len = png_bytes.len() as u64;
-
         let clean_output = output_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if clean_output.is_some() && self.mode == CapabilityMode::ReadOnly {
+            return Err(domain_rpc_error(
+                ERR_EXPORT_FAILED,
+                "screenshot file export requires control mode",
+            ));
+        }
+
+        let _permit = tokio::time::timeout(
+            DEFAULT_SCREENSHOT_TIMEOUT,
+            Arc::clone(&self.screenshot_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            domain_rpc_error(
+                ERR_SCREENSHOT_UNAVAILABLE,
+                "too many concurrent screenshot requests",
+            )
+        })?
+        .map_err(|_| internal_rpc_error("screenshot limiter closed"))?;
+
+        let png_bytes = self
+            .hub
+            .request_screenshot_async(window_label.as_deref(), DEFAULT_SCREENSHOT_TIMEOUT)
+            .await
+            .map_err(|err| match err {
+                ScreenshotRequestError::WindowNotFound(msg) => {
+                    domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg)
+                }
+                ScreenshotRequestError::Unavailable(msg) => {
+                    domain_rpc_error(ERR_SCREENSHOT_UNAVAILABLE, msg)
+                }
+            })?;
+
+        let (width, height) = parse_png_dimensions(&png_bytes).unwrap_or((0, 0));
+        let byte_len = png_bytes.len() as u64;
 
         let saved_path = if let Some(raw_path) = clean_output {
             let hub_for_io = Arc::clone(&self.hub);
@@ -364,9 +453,18 @@ impl StateApi for StateService {
 
     async fn trace<'a>(&'a self) -> Result<serde_json::Value, RpcError> {
         let hub = Arc::clone(&self.hub);
-        let bundle = tokio::task::spawn_blocking(move || hub.export_trace_bundle())
-            .await
-            .map_err(|err| internal_rpc_error(format!("trace export task failed: {err}")))?;
+        let redact = self.hub.redact_sensitive();
+        let frame_budget = self.max_frame_len.saturating_sub(TRACE_FRAME_HEADROOM).max(self.max_frame_len / 2);
+        let bundle = tokio::task::spawn_blocking(move || {
+            let mut bundle = hub.export_trace_bundle();
+            bundle.truncate_frames_to_budget(frame_budget);
+            if redact {
+                redact_trace_bundle(&mut bundle);
+            }
+            bundle
+        })
+        .await
+        .map_err(|err| internal_rpc_error(format!("trace export task failed: {err}")))?;
         serde_json::to_value(bundle).map_err(RpcError::Json)
     }
 
@@ -380,13 +478,20 @@ impl StateApi for StateService {
                 hub: Arc::clone(&hub),
                 sub_id,
             };
+            let make_dto = || {
+                let mut dto = snapshot_to_dto(hub.snapshot());
+                if hub.redact_sensitive() {
+                    redact_snapshot_dto(&mut dto);
+                }
+                dto
+            };
             let initial = StateApiwatchSnapshotsResult {
-                snapshot: snapshot_to_dto(hub.snapshot()),
+                snapshot: make_dto(),
             };
             yield serde_json::to_value(initial)?;
             while notify_rx.recv_async().await.is_ok() {
                 let next = StateApiwatchSnapshotsResult {
-                    snapshot: snapshot_to_dto(hub.snapshot()),
+                    snapshot: make_dto(),
                 };
                 yield serde_json::to_value(next)?;
             }
@@ -397,6 +502,17 @@ impl StateApi for StateService {
 
 struct ControlService {
     hub: Arc<DevToolsHub>,
+    export_permits: Arc<Semaphore>,
+}
+
+fn check_input_text_len(field: &str, text: &str) -> Result<(), RpcError> {
+    if text.len() > MAX_INPUT_TEXT_BYTES {
+        return Err(RpcError::invalid_params(format!(
+            "{field} is {} bytes; maximum is {MAX_INPUT_TEXT_BYTES} bytes",
+            text.len()
+        )));
+    }
+    Ok(())
 }
 
 impl ControlService {
@@ -417,16 +533,11 @@ impl ControlService {
             return Ok(snapshot_to_dto(snap));
         }
 
-        let hub = Arc::clone(&self.hub);
-        let updated = tokio::task::spawn_blocking(move || {
-            let _ =
-                hub.wait_for_command_frame(cmd_id, seq_before, Duration::from_millis(timeout_ms));
-            hub.snapshot()
-        })
-        .await
-        .map_err(|err| internal_rpc_error(format!("await_frame task failed: {err}")))?;
-
-        Ok(snapshot_to_dto(updated))
+        let _ = self
+            .hub
+            .wait_for_command_frame_async(cmd_id, seq_before, Duration::from_millis(timeout_ms))
+            .await;
+        Ok(snapshot_to_dto(self.hub.snapshot()))
     }
 }
 
@@ -645,6 +756,14 @@ impl ControlApi for ControlService {
     ) -> Result<ExportResult, RpcError> {
         let hub = Arc::clone(&self.hub);
         let draw = draw_cursor.unwrap_or(true);
+        let _permit = Arc::clone(&self.export_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                domain_rpc_error(
+                    ERR_EXPORT_FAILED,
+                    "another recording export is already in progress",
+                )
+            })?;
         let saved = tokio::task::spawn_blocking(move || {
             hub.export_recording(&format, path.as_deref().map(Path::new), draw)
         })
@@ -667,6 +786,13 @@ impl ControlApi for ControlService {
     ) -> Result<SnapshotDto, RpcError> {
         let parsed: DevToolsInputEvent = serde_json::from_value(event)
             .map_err(|err| RpcError::invalid_params(format!("invalid input event: {err}")))?;
+        match &parsed {
+            DevToolsInputEvent::InsertText { text } => check_input_text_len("InsertText.text", text)?,
+            DevToolsInputEvent::KeyDown {
+                text: Some(text), ..
+            } => check_input_text_len("KeyDown.text", text)?,
+            _ => {}
+        }
         self.apply(
             DevToolsCommand::InjectInput {
                 event: parsed,
@@ -732,6 +858,7 @@ impl ControlApi for ControlService {
         window_label: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, RpcError> {
+        check_input_text_len("TypeInto.text", &text)?;
         self.apply(
             DevToolsCommand::TypeInto {
                 test_id,
@@ -974,6 +1101,129 @@ fn window_to_dto(w: LiveWindowInfo) -> LiveWindowInfoDto {
         viewport_height: f64::from(w.viewport_height),
         frame_seq: w.frame_seq,
         page_state_debug: w.page_state_debug,
+    }
+}
+
+fn redact_url(url: &str) -> String {
+    let (before_hash, hash) = match url.split_once('#') {
+        Some((prefix, frag)) => (prefix, Some(frag)),
+        None => (url, None),
+    };
+    let (path, query) = match before_hash.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_hash, None),
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(path);
+    if let Some(q) = query {
+        out.push('?');
+        for (idx, pair) in q.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if pair.is_empty() {
+                continue;
+            }
+            match pair.split_once('=') {
+                Some((key, _)) => {
+                    out.push_str(key);
+                    out.push('=');
+                    out.push_str(REDACTED_VALUE);
+                }
+                None => out.push_str(pair),
+            }
+        }
+    }
+    if let Some(frag) = hash {
+        out.push('#');
+        if !frag.is_empty() {
+            out.push_str(REDACTED_VALUE);
+        }
+    }
+    out
+}
+
+fn redact_snapshot_dto(dto: &mut SnapshotDto) {
+    if !dto.page_state_debug.is_empty() {
+        dto.page_state_debug = REDACTED_STATE.to_string();
+    }
+    if !dto.layouts_state_debug.is_empty() {
+        dto.layouts_state_debug = REDACTED_STATE.to_string();
+    }
+    if !dto.slots_state_debug.is_empty() {
+        dto.slots_state_debug = REDACTED_STATE.to_string();
+    }
+    for val in dto.router.query.values_mut() {
+        *val = REDACTED_VALUE.to_string();
+    }
+    if let Some(ref mut hash) = dto.router.hash
+        && !hash.is_empty()
+    {
+        *hash = REDACTED_VALUE.to_string();
+    }
+    dto.router.current_url = redact_url(&dto.router.current_url);
+    for entry in &mut dto.router.history {
+        *entry = redact_url(entry);
+    }
+    for action in &mut dto.actions {
+        action.route_before = redact_url(&action.route_before);
+        action.route_after = redact_url(&action.route_after);
+    }
+}
+
+fn redact_windows_dto(dto: &mut LiveWindowsSnapshotDto) {
+    for win in &mut dto.windows {
+        if !win.page_state_debug.is_empty() {
+            win.page_state_debug = REDACTED_STATE.to_string();
+        }
+        win.route = redact_url(&win.route);
+    }
+}
+
+fn redact_trace_bundle(bundle: &mut crate::recorder::DrakiTraceBundle) {
+    bundle.redact_key_input();
+    for ev in &mut bundle.events {
+        ev.route = redact_url(&ev.route);
+    }
+    for frame in &mut bundle.frames {
+        frame.route = redact_url(&frame.route);
+    }
+    for action in &mut bundle.actions {
+        action.route_before = redact_url(&action.route_before);
+        action.route_after = redact_url(&action.route_after);
+    }
+}
+
+/// Converts a wire [`LiveNodeBoundsDto`] back into [`LiveNodeBounds`].
+pub fn live_node_from_dto(dto: &LiveNodeBoundsDto) -> LiveNodeBounds {
+    LiveNodeBounds {
+        uid: dto.uid,
+        loop_key: dto.loop_key.clone(),
+        parent_idx: dto.parent_idx,
+        node_id: dto.node_id.clone(),
+        test_id: dto.test_id.clone(),
+        tag: dto.tag.clone(),
+        text: dto.text.clone(),
+        window_label: dto.window_label.clone(),
+        x: dto.x as f32,
+        y: dto.y as f32,
+        width: dto.width as f32,
+        height: dto.height as f32,
+        clip_children: dto.clip_children,
+    }
+}
+
+/// Converts a wire [`LiveNodesSnapshotDto`] returned by `StateApi.nodes` into
+/// [`LiveNodesSnapshot`] so external tools (such as `draki-cli`) can pass RPC responses directly
+/// to [`crate::CodeMap::symbolize_live_nodes`].
+pub fn live_nodes_from_dto(dto: &LiveNodesSnapshotDto) -> LiveNodesSnapshot {
+    LiveNodesSnapshot {
+        build_id: dto.build_id,
+        build_id_hex: dto.build_id_hex.clone(),
+        frame_seq: dto.frame_seq,
+        viewport_width: dto.viewport_width as f32,
+        viewport_height: dto.viewport_height as f32,
+        nodes: dto.nodes.iter().map(live_node_from_dto).collect(),
     }
 }
 
@@ -1588,5 +1838,314 @@ mod tests {
 
         drop(server);
         assert!(!hub.is_active(), "dropping server returns hub to dormant");
+    }
+
+    #[test]
+    fn ipc_server_enforces_readonly_screenshot_fence_pii_redaction_input_caps_registry_and_dto_conversion()
+    {
+        let _guard = RuntimeDebugGuard::lock();
+        let export_dir = TempDirGuard::new("rpc-sec-hardening");
+        let build_id = 0xaabb_ccdd_1122_3344_u64;
+        let hub = DevToolsHub::with_build_id("gpui", "Redacted App", build_id)
+            .with_allowed_export_dir(export_dir.path());
+        hub.set_redact_sensitive(true);
+
+        let mut router = draki_runtime::Router::new(draki_runtime::Location::parse(
+            "/auth?token=supersecret&tab=profile#session-xyz",
+        ));
+        router.push(draki_runtime::Location::parse(
+            "/vault?api_key=live_999&view=all#anchor-secret",
+        ));
+        hub.update_router(&router, Some("/vault".into()), vec![], vec![]);
+        hub.update_state(
+            "PageState { password: \"hunter2\" }".into(),
+            "LayoutState { token: \"abc\" }".into(),
+            String::new(), // empty fields stay empty even when redacted
+        );
+        hub.record_action(
+            "nav",
+            "Navigate".into(),
+            50,
+            "/auth?token=supersecret#session-xyz".into(),
+            "/vault?api_key=live_999#anchor-secret".into(),
+        );
+        hub.upsert_window_info(LiveWindowInfo {
+            label: "main".into(),
+            title: "Main".into(),
+            route: "/vault?api_key=live_999#anchor-secret".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 800.0,
+            viewport_height: 600.0,
+            frame_seq: 1,
+            page_state_debug: "WindowSecret { pin: 1234 }".into(),
+        });
+        hub.begin_frame_nodes(800.0, 600.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            uid: 7,
+            loop_key: Some("row-0".into()),
+            parent_idx: None,
+            node_id: String::new(),
+            test_id: None,
+            tag: None,
+            text: Some("Submit".into()),
+            window_label: "main".into(),
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 30.0,
+            clip_children: false,
+        });
+        hub.commit_frame_nodes();
+        let sample_png = encode_rgba_to_png(8, 8, &[0x77u8; 8 * 8 * 4]).expect("png");
+        hub.set_window_screenshot_png("main", sample_png.clone());
+
+        // Record keyboard + pointer input for trace redaction verification.
+        hub.start_recording(crate::RecorderConfig::default());
+        hub.record_key_down("P".into(), vec!["Shift".into()]);
+        hub.record_key_up("P".into());
+        hub.record_pointer_down(15.0, 25.0, crate::PointerButton::Left, Some("login".into()));
+        hub.stop_recording();
+
+        let ep_ro = TestEndpointGuard::new("ro-sec");
+        let ro_server = DevToolsServer::start_with_mode(
+            ep_ro.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start readonly hardened server");
+        let ro_bound = ro_server.endpoint().to_string();
+
+        // 1. IPC server publishes a live InstanceLease discoverable via list_live_instances().
+        let lease_path = ro_server
+            .instance_registry_path()
+            .expect("ipc server must acquire instance lease")
+            .to_path_buf();
+        assert!(lease_path.exists());
+        let desc = ro_server
+            .instance_descriptor()
+            .expect("descriptor present")
+            .clone();
+        assert_eq!(desc.pid, std::process::id());
+        assert_eq!(desc.endpoint, ro_bound);
+        assert_eq!(desc.mode, "read_only");
+        assert_eq!(desc.build_id, build_id);
+        assert_eq!(desc.protocol_version, "1.0.0");
+        assert!(
+            crate::registry::list_live_instances()
+                .iter()
+                .any(|item| item.endpoint == ro_bound),
+            "live server must appear in list_live_instances()"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let client = StateApiClient::builder()
+                .with_endpoint(&ro_bound)
+                .build()
+                .await
+                .expect("connect ro client");
+
+            // 2. ReadOnly screenshot rejects file export with ERR_EXPORT_FAILED, allows inline_base64.
+            match client
+                .screenshot(
+                    Some("main".into()),
+                    Some("forbidden.png".into()),
+                    Some(false),
+                )
+                .await
+                .expect_err("ReadOnly screenshot file export must be rejected")
+            {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code.code(), ERR_EXPORT_FAILED);
+                    assert_eq!(message, "screenshot file export requires control mode");
+                }
+                other => panic!("expected ERR_EXPORT_FAILED, got {other:?}"),
+            }
+            assert!(!export_dir.path().join("forbidden.png").exists());
+
+            let inline_shot = client
+                .screenshot(Some("main".into()), None, Some(true))
+                .await
+                .expect("ReadOnly inline_base64 screenshot must succeed");
+            assert!(inline_shot.path.is_none());
+            assert!(inline_shot.png_base64.is_some());
+
+            // 3. Snapshot redacts non-empty state debug strings, query values (keeping keys), and hash.
+            let snap = client.snapshot().await.expect("snapshot");
+            assert_eq!(snap.page_state_debug, REDACTED_STATE);
+            assert_eq!(snap.layouts_state_debug, REDACTED_STATE);
+            assert_eq!(snap.slots_state_debug, "");
+            assert_eq!(snap.router.pathname, "/vault");
+            assert_eq!(
+                snap.router.query.get("api_key").map(String::as_str),
+                Some(REDACTED_VALUE)
+            );
+            assert_eq!(
+                snap.router.query.get("view").map(String::as_str),
+                Some(REDACTED_VALUE)
+            );
+            assert_eq!(snap.router.hash.as_deref(), Some(REDACTED_VALUE));
+            assert!(!snap.router.current_url.contains("live_999"));
+            assert!(!snap.router.current_url.contains("anchor-secret"));
+            assert!(snap.router.history.iter().all(|h| !h.contains("supersecret")));
+
+            // 4. Windows redacts non-empty page_state_debug and route query/hash.
+            let wins = client.windows().await.expect("windows");
+            let main_win = wins
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .expect("main window");
+            assert_eq!(main_win.page_state_debug, REDACTED_STATE);
+            assert!(!main_win.route.contains("live_999"));
+
+            // 5. Trace redacts keyboard input keys while preserving pointer events.
+            let trace_val = client.trace().await.expect("trace");
+            let trace_bundle: crate::DrakiTraceBundle =
+                serde_json::from_value(trace_val).expect("deserialize trace");
+            assert_eq!(trace_bundle.events.len(), 3);
+            assert_eq!(
+                trace_bundle.events[0].event,
+                crate::RecordedInputKind::KeyDown {
+                    key: REDACTED_VALUE.into(),
+                    modifiers: Vec::new(),
+                }
+            );
+            assert_eq!(
+                trace_bundle.events[1].event,
+                crate::RecordedInputKind::KeyUp {
+                    key: REDACTED_VALUE.into(),
+                }
+            );
+            assert!(matches!(
+                trace_bundle.events[2].event,
+                crate::RecordedInputKind::PointerDown { .. }
+            ));
+            assert!(!trace_bundle.events[2].route.contains("live_999"));
+
+            // 6. Reverse DTO converter (`live_nodes_from_dto`) roundtrips cleanly into CodeMap::symbolize_live_nodes.
+            let nodes_dto = client.nodes().await.expect("nodes");
+            let local_nodes = live_nodes_from_dto(&nodes_dto);
+            assert_eq!(local_nodes.build_id, build_id);
+            assert_eq!(local_nodes.nodes.len(), 1);
+            assert_eq!(local_nodes.nodes[0].uid, 7);
+            let cm = crate::CodeMap::from_json_str(
+                &serde_json::json!({
+                    "version": 1,
+                    "buildId": format!("{build_id:016x}"),
+                    "engine": "gpui",
+                    "nodes": [
+                        {
+                            "uid": 7,
+                            "id": "page:Vault#7",
+                            "testId": "submit-btn",
+                            "scope": "page:Vault",
+                            "tag": "Button",
+                            "componentStack": ["VaultPage"],
+                            "clipChildren": false,
+                            "props": {},
+                            "hasDark": false,
+                            "hasHover": false,
+                            "dataAttrs": []
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .expect("parse codemap");
+            let inspected = cm
+                .symbolize_live_nodes("gpui", &local_nodes, None)
+                .expect("symbolize converted live nodes");
+            assert!(inspected.symbolized);
+            assert_eq!(inspected.nodes.len(), 1);
+            assert_eq!(inspected.nodes[0].node_id, "page:Vault#7[row-0]");
+            assert_eq!(inspected.nodes[0].test_id.as_deref(), Some("submit-btn"));
+            assert_eq!(inspected.nodes[0].tag.as_deref(), Some("Button"));
+        });
+
+        drop(ro_server);
+        assert!(
+            !lease_path.exists(),
+            "dropping DevToolsServer must remove its instance lease file"
+        );
+
+        // 7. ControlService input text length cap + TCP server does not publish an IPC lease.
+        let ctrl_server = DevToolsServer::start_with_mode(
+            "tcp://127.0.0.1:0",
+            Arc::clone(&hub),
+            CapabilityMode::Control,
+        )
+        .expect("start tcp control server");
+        assert!(
+            ctrl_server.instance_descriptor().is_none(),
+            "non-ipc servers must not publish an IPC discovery lease"
+        );
+        let ctrl_bound = ctrl_server.endpoint().to_string();
+        rt.block_on(async {
+            let control_client = ControlApiClient::builder()
+                .with_endpoint(&ctrl_bound)
+                .build()
+                .await
+                .expect("connect control client");
+            let oversized = "x".repeat(MAX_INPUT_TEXT_BYTES + 1);
+            match control_client
+                .type_into("field".into(), oversized.clone(), None, None, None)
+                .await
+                .expect_err("oversized TypeInto text must fail with InvalidParams")
+            {
+                RpcError::Rpc { code, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code())
+                }
+                other => panic!("expected InvalidParams, got {other:?}"),
+            }
+            match control_client
+                .inject_input(
+                    serde_json::json!({ "action": "insert_text", "text": oversized }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("oversized InsertText must fail with InvalidParams")
+            {
+                RpcError::Rpc { code, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code())
+                }
+                other => panic!("expected InvalidParams, got {other:?}"),
+            }
+            // Exact cap succeeds cleanly.
+            let at_limit = "a".repeat(MAX_INPUT_TEXT_BYTES);
+            control_client
+                .type_into("field".into(), at_limit, Some(true), None, None)
+                .await
+                .expect("text at MAX_INPUT_TEXT_BYTES succeeds");
+        });
+        drop(ctrl_server);
+    }
+
+    #[test]
+    fn resolve_max_frame_len_defaults_to_16mb_and_clamps_env_override() {
+        assert_eq!(DEFAULT_DEVTOOLS_MAX_FRAME_LEN, 16 * 1024 * 1024);
+        assert_eq!(resolve_max_frame_len(|_| None), 16 * 1024 * 1024);
+        assert_eq!(
+            resolve_max_frame_len(|_| Some("not-a-number".into())),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_frame_len(|_| Some("0".into())),
+            1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_frame_len(|_| Some("32".into())),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_frame_len(|_| Some("999".into())),
+            64 * 1024 * 1024
+        );
     }
 }

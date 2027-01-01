@@ -429,6 +429,37 @@ pub struct DevToolsSnapshot {
     pub recorder: RecorderStatusSnapshot,
 }
 
+/// Aggregate perf/memory diagnostics returned by [`crate::DevToolsHub::diagnostics_snapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticsSnapshot {
+    /// Milliseconds since the hub was created.
+    pub uptime_ms: u64,
+    /// Total frames recorded via `record_frame_duration_us` while active.
+    pub frame_count: u64,
+    /// Frames per second over the recent timing window.
+    pub fps: f64,
+    /// Mean frame duration across all recorded frames (milliseconds).
+    pub avg_frame_ms: f64,
+    /// 95th percentile frame duration over the recent timing window (milliseconds).
+    pub p95_frame_ms: f64,
+    /// Longest recorded frame duration (milliseconds).
+    pub max_frame_ms: f64,
+    /// Frames exceeding `jank_threshold_ms`.
+    pub slow_frame_count: u64,
+    /// Jank threshold used to classify slow frames (milliseconds).
+    pub jank_threshold_ms: f64,
+    /// Committed live nodes across all participating windows.
+    pub total_live_nodes: u64,
+    /// Windows that committed nodes or registered metadata.
+    pub window_count: u32,
+    /// Connected `watch_snapshots` subscribers.
+    pub active_subscribers: u32,
+    /// Host commands queued but not yet drained by the UI engine.
+    pub pending_commands: u64,
+    /// Base64 PNG bytes retained by the recorder.
+    pub recorder_bytes: u64,
+}
+
 /// Synthetic input event dispatched to the active app window via `DevToolsCommand::InjectInput`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
