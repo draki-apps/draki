@@ -16,7 +16,7 @@ description: Official plugins for clipboard, native dialogs, URL/file opener, de
 
 ## Declaring Bundle Permissions in `draki.json`
 
-Listing plugins in `draki.json` enables automatic OS permission and URL scheme merging during `draki bundle`:
+Listing plugins in `draki.json` enables automatic OS permission, entitlement, and URL scheme merging during `draki bundle`:
 
 ```json
 {
@@ -25,10 +25,17 @@ Listing plugins in `draki.json` enables automatic OS permission and URL scheme m
     "screenshot",
     "deep-link:drakimark",
     "notification",
-    "global-hotkey"
+    "global-hotkey",
+    "secret-store"
   ]
 }
 ```
 
 - `deep-link:drakimark` adds `drakimark` to macOS `CFBundleURLTypes`, Windows registry URL handlers, and Linux `.desktop` `x-scheme-handler/drakimark`.
 - `screenshot` adds `NSScreenCaptureUsageDescription` to macOS `Info.plist`.
+- `global-hotkey` and `notification` add `NSAppleEventsUsageDescription` and `NSUserNotificationAlertStyle` to macOS `Info.plist`.
+- `secret-store` registers `keychain-access-groups` in bundle entitlements.
+
+## Deterministic `MockIoHub` Support
+
+Every plugin above routes cleanly through `draki_runtime::mock_io::MockIoHub` during unit and BDD tests (`DRAKI_MOCK_IO=1` / `DRAKI_MOCK_IO_SEED`), including FIFO dialog cancel queues (`null`), one-shot notification error injection (`fail_next`), synthetic RGBA screenshot captures, and secret-redacted JSONL audit journals for `draki-plugin-secret-store`.

@@ -1,20 +1,28 @@
 ---
 title: Typed View Operators (draki_ops)
-description: Derive filtered lists, conditional strings, and branched UI subtrees with 1:1 Rust draki_ops operators, automatic CSE hoisting, and compile-time Proxy guards.
+description: Derive filtered lists, zero-allocation Unicode case-insensitive matches, conditional strings, and branched UI subtrees with 1:1 Rust draki_ops operators and zero-copy filter_ref hoisting.
 ---
 
 In Draki, `model.*` fields and `useUiState` values are symbolic **`Expr<T>` handles** (`BoolExpr`, `StrExpr`, `NumExpr`, `ListExpr<T>`, `OptionExpr<T>`). Every method maps **1-to-1** to a pure Rust function in the zero-dependency `crates/draki-ops` crate.
 
 ## Common Operators
 
-### String & Comparison Operators
+### String & Zero-Allocation Case-Insensitive Matching
 
 ```tsx
 const trimmed = searchQuery.trim();
 const isEmpty = trimmed.isEmpty();
-const isMatch = entry.containsCi(trimmed); // case-insensitive substring match
+const isMatch = entry.containsCi(trimmed); // zero-allocation Unicode case-folded substring match
 const isSplit = viewMode.eq("split");
 ```
+
+In `crates/draki-ops`, all three case-insensitive string operators run with **zero heap allocations** (enforced in CI via a counting global allocator in `cargo test --release -p draki-ops --test zero_alloc_ci`):
+
+- **`draki_ops::str_contains_ci(haystack, needle)`**: ASCII inputs use a byte-window `eq_ignore_ascii_case` fast path; non-ASCII inputs stream over a stack-only Unicode `CaseFolding.txt` (`C` + `F`) iterator (`FoldedStrIter`) supporting multi-character expansions and mid-expansion substring matches (e.g. `"Straße"` ↔ `"STRASSE"`, `"eﬃcient"` ↔ `"EFFICIENT"`, Greek sigma forms `"ς"` ↔ `"Σ"`).
+- **`draki_ops::str_eq_ci(a, b)`**: Zero-allocation ASCII + full Unicode case-folded equality check.
+- **`draki_ops::str_starts_with_ci(haystack, prefix)`**: Zero-allocation ASCII + full Unicode case-folded prefix test.
+
+Furthermore, when `.trim()` or `.select(a, b)` is passed directly into a string operator (`impl AsRef<str>`), both `@draki/gpui-core` and `@draki/iced-core` fold the argument into a borrowed `&str` slice (`query.trim()`, `if cond { "A" } else { "B" }`) with zero intermediate `String` allocations.
 
 ### Boolean Logic & Selection
 
@@ -38,23 +46,47 @@ return (
     <Text>{visibleEntries.len()} matching entries</Text>
     {visibleEntries.isEmpty().branch(
       <Text>No matches</Text>,
-      visibleEntries.each((item) => <Text>{item}</Text>),
+      <For each={visibleEntries}>{(item) => <Text>{item}</Text>}</For>,
     )}
   </Column>
 );
 ```
 
-## Automatic CSE Hoisting
+## Zero-Copy `draki_ops::filter_ref` & Automatic Borrowed Emission
 
-When the same derived expression (`visibleEntries`) is referenced multiple times in a single `view()`—for example `.len()`, `.isEmpty()`, and `.each()`—Draki's `ViewHoistPool` automatically hoists it once to the top of the generated Rust `view()` function:
+In Rust, `draki_ops` provides two filtering primitives:
 
 ```rust
-let __draki_c0 = draki_ops::filter(&self.data.entries, |entry| {
-    draki_ops::is_empty(&__draki_trimmed) || draki_ops::contains_ci(entry, &__draki_trimmed)
+// Borrowing filter: returns Vec<&'a T> with NO T: Clone bound and zero element clones
+pub fn filter_ref<'a, T>(list: &'a [T], pred: impl Fn(&T) -> bool) -> Vec<&'a T>;
+
+// Owned fallback when an owned Vec<T> value is required
+pub fn filter<T: Clone>(list: impl AsRef<[T]>, pred: impl Fn(&T) -> bool) -> Vec<T>;
+```
+
+`filter_ref` accepts `&Vec<T>`, `&[T]`, `&&[T]`, `&&Vec<T>`, and `&[T; N]` while preserving the underlying storage lifetime `'a`, so non-`Clone` domain structs can be filtered at zero element-cloning cost.
+
+Both `@draki/gpui-core` and `@draki/iced-core` analyze every `.filter(...)` chain in a view and **automatically emit `draki_ops::filter_ref`** whenever all consumers are read-only:
+
+- `<For each={list.filter(...)}>` and `list.filter(...).each(...)`
+- `list.filter(...).len()` and `list.filter(...).isEmpty()`
+- `list.filter(...).any(...)`, `list.filter(...).all(...)`, and `list.filter(...).count(...)`
+- Chained filters (`list.filter(predA).filter(predB)`) and `<Show when={...}>` / `data-*` conditions
+
+If any call site requires an owned `Vec<T>`, codegen falls back transparently to `draki_ops::filter` (or materializes `.iter().copied().cloned().collect::<Vec<_>>()` from a shared hoisted `filter_ref` binding).
+
+## Automatic CSE & Loop-Invariant Hoisting
+
+When the same derived expression (`visibleEntries`) is referenced multiple times in a single `view()`—or when a loop-invariant expression is evaluated unconditionally inside a `<For>` body—Draki's `ViewHoistPool` automatically hoists it once to the top of the generated Rust `view()` function:
+
+```rust
+let __draki_c0 = draki_ops::filter_ref(&self.data.entries, |__u0| {
+    draki_ops::str_is_empty(self.ui.search_query.trim())
+        || draki_ops::str_contains_ci(__u0, self.ui.search_query.trim())
 });
 ```
 
-That guarantees `O(1)` evaluation per frame with zero redundant clones and passes `cargo clippy -- -D warnings`.
+Downstream call sites (`draki_ops::len(&__draki_c0)`, `draki_ops::is_empty(&__draki_c0)`, and `__draki_c0.iter().copied()` inside `<For>`) share that single `Vec<&T>` per frame with zero element clones and zero `cargo clippy -- -D warnings` diagnostics.
 
 ## Compile-Time Proxy Guards
 
@@ -65,6 +97,7 @@ JavaScript operators like `!expr`, `expr === "foo"`, or `` `${expr}` `` cannot b
 | `!cond` | `cond.not()` |
 | `a && b` / `a \|\| b` | `a.and(b)` / `a.or(b)` |
 | `x === "tab"` | `x.eq("tab")` |
+| `str.toLowerCase().includes(q.toLowerCase())` | `str.containsCi(q)` |
 | `cond ? "Yes" : "No"` | `cond.select("Yes", "No")` |
 | `cond ? <A /> : <B />` | `cond.branch(<A />, <B />)` or `<Show when={cond} fallback={<B />}><A /></Show>` |
-| `list.map(...)` | `list.each((item) => ...)` |
+| `list.map(...)` | `list.each((item) => ...)` or `<For each={list}>{(item) => ...}</For>` |

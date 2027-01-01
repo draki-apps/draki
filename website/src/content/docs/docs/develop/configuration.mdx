@@ -1,6 +1,6 @@
 ---
 title: Configuration (draki.json)
-description: Configure rendering engines, initial themes, window chrome, DevTools, MDX prose/Shiki options, plugins, and bundle metadata in draki.json.
+description: Configure rendering engines, initial themes, window chrome, object-form DevTools & sidecar CodeMaps, MDX prose/Shiki options, plugins, and bundle metadata in draki.json.
 ---
 
 Every Draki app is driven by a declarative `draki.json` file at the project root. The Rust CLI (`crates/draki-cli`) parses and validates it upfront with typed error diagnostics.
@@ -15,7 +15,11 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
   "defaultTheme": "dark",
   "fileName": "mod.rs",
   "format": true,
-  "devtools": false,
+  "devtools": {
+    "enabled": false,
+    "codemap": true,
+    "stripAbsPaths": true
+  },
   "window": {
     "title": "Draki Studio",
     "width": 1280,
@@ -26,7 +30,9 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
     "resizable": true,
     "alwaysOnTop": false,
     "transparentTitlebar": true,
-    "blurredBackground": false
+    "blurredBackground": false,
+    "accessory": false,
+    "excludeFromSwitcher": false
   },
   "plugins": ["screenshot", "deep-link:drakistudio", "notification"],
   "mdx": {
@@ -56,6 +62,25 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
 }
 ```
 
+## Boolean & Object-Form `devtools` Configuration
+
+`devtools` accepts either a shorthand boolean (`"devtools": true`) or a structured object (`DevToolsOptions`) at the top level and per target under `"targets.<engine>"`:
+
+```json
+{
+  "engine": "gpui",
+  "devtools": {
+    "enabled": true,
+    "codemap": true,
+    "stripAbsPaths": true
+  }
+}
+```
+
+- `enabled` (default `true` when an object is supplied, `false` when `devtools` is omitted): compiles dormant zero-manifest DevTools hooks (`DRAKI_DEVTOOLS_BUILD_ID`) into the generated router.
+- `codemap` (default `true`): emits `.draki/<engine>/<app>.draki-codemap.json` during codegen and packages sanitized sidecar symbols under `<out_dir>/symbols/` during `draki bundle --devtools`.
+- `stripAbsPaths` (default stripped; always enforced when `DRAKI_RELEASE=1` or `NODE_ENV=production`): strips host `absFile` paths from the emitted CodeMap.
+
 ## Multi-Engine `targets` Configuration
 
 A single `draki.json` can target multiple rendering engines (`gpui`, `iced`) with shared defaults at the top level and per-engine overrides under `"targets"`:
@@ -65,6 +90,7 @@ A single `draki.json` can target multiple rendering engines (`gpui`, `iced`) wit
   "engine": "gpui",
   "appDir": "./app",
   "defaultTheme": "dark",
+  "devtools": { "enabled": true, "codemap": true, "stripAbsPaths": true },
   "targets": {
     "gpui": {
       "outDir": "./src/generated/gpui",
@@ -72,7 +98,8 @@ A single `draki.json` can target multiple rendering engines (`gpui`, `iced`) wit
     },
     "iced": {
       "outDir": "./src/generated/iced",
-      "window": { "title": "Draki Studio (Iced)" }
+      "window": { "title": "Draki Studio (Iced)" },
+      "devtools": { "enabled": false }
     }
   }
 }
@@ -89,7 +116,7 @@ draki dev --engine gpui
 
 ## Declarative Window Inheritance
 
-Settings in `draki.json` under `"window"` are emitted directly into `App::builder()`, so `App::run()` automatically inherits size, min-size, decorations, transparent titlebars, and vibrancy without duplicating Rust window configuration.
+Settings in `draki.json` under `"window"` are emitted directly into `App::builder()`, so `App::run()` automatically inherits size, min-size, decorations, transparent titlebars, vibrancy, and GPUI macOS launcher flags (`accessory`, `excludeFromSwitcher`) without duplicating Rust window configuration.
 
 You can still override any property fluently in `src/main.rs`:
 

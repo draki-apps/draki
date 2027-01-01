@@ -1,34 +1,63 @@
 ---
 title: CI/CD Pipelines
-description: Run cross-platform Rust/TypeScript CI, compile GPUI WASM examples, and deploy the Draki Astro + Starlight site automatically to GitHub Pages.
+description: Run cross-platform Rust/TypeScript CI, DevTools OpenRPC drift checks, zero-allocation perf gates, 3-OS dual-engine BDD video recording, and GitHub Pages deployment.
 ---
 
-Draki ships three GitHub Actions workflows under `.github/workflows/`:
+Draki ships automated GitHub Actions workflows under `.github/workflows/`:
 
 | Workflow | Trigger | Purpose |
 | :--- | :--- | :--- |
-| `ci.yml` | Push to `main`, PRs | Runs `pnpm test:ts`, cross-OS Rust tests & clippy (Ubuntu, macOS, Windows), GPUI WASM build, and Astro website check + build |
+| `ci.yml` | Push to `main`, PRs | Verifies `xidl` DevTools IDL/OpenRPC sync (`pnpm check:devtools-rpc`), runs `pnpm test:ts`, incremental `mtime` benchmark gate, 3-OS Rust tests & release counting-allocator perf gates (`zero_alloc_ci`, `perf_alloc_budget`), GPUI WASM lint/build, and Astro website check + build |
+| `bdd.yml` | Push to `main`/`feat/**`, PRs | Runs 23 executable Gherkin BDD scenarios across a **6-job matrix** (`Linux`, `macOS`, `Windows` × `iced`, `gpui`) with `MockIoHub` journals and enforces non-empty `.mp4` video artifacts for every scenario |
 | `pages.yml` | Push to `main`, manual dispatch | Compiles all GPUI WASM examples, builds the Astro + Starlight + React website, and deploys to GitHub Pages |
-| `release-please.yml` & `release-artifacts.yml` | Push to `main` / release | Automates version bumps, builds cross-platform CLI archives, and packages desktop app bundles |
+| `release-please.yml` & `release-artifacts.yml` | Push to `main` / release | Automates version bumps, builds 3-OS `draki`/`cargo-draki` CLI archives, and packages signed/updater desktop bundles |
+| `publish-crates.yml` & `publish-npm.yml` | Release tags | Publishes workspace crates to crates.io and `@draki/*` packages to npm |
+
+## Deterministic CI Gates (`ci.yml` & `bdd.yml`)
+
+Key verification gates you can mirror in your own Draki application pipelines:
+
+```bash
+# 1. Fail on drift between devtools.idl and generated Rust / OpenRPC 1.3.2 schema
+pnpm check:devtools-rpc
+
+# 2. Verify incremental builds preserve src/generated/mod.rs mtime when unchanged
+pnpm exec tsx scripts/bench-compiler.mjs --quick --filter incremental --json
+
+# 3. Enforce release-mode zero-allocation & per-frame allocation budgets
+pnpm test:perf
+
+# 4. Verify packaged sidecar CodeMaps contain zero host absFile paths
+draki codemap verify --require-stripped ./dist/symbols/my-app.draki-codemap.json
+```
 
 ## GitHub Pages Workflow Highlights
 
 `pages.yml` compiles fresh WebAssembly bundles before building the static documentation site so binary `.wasm` files never bloat Git history:
 
 ```yaml
-- name: Install Rust wasm32 target & wasm-bindgen-cli
-  run: |
-    rustup target add wasm32-unknown-unknown
-    cargo binstall --no-confirm wasm-bindgen-cli@0.2.131
+- name: Install Rust toolchain with wasm32 target
+  uses: dtolnay/rust-toolchain@master
+  with:
+    toolchain: "1.100.1"
+    targets: wasm32-unknown-unknown
+    components: rustfmt, clippy
 
-- name: Build GPUI WASM examples
+- name: Install wasm-bindgen-cli
+  uses: taiki-e/install-action@v2
+  with:
+    tool: wasm-bindgen-cli@0.2.131
+
+- name: Compile GPUI WASM examples
   run: pnpm build:wasm-examples
 
-- name: Build Astro + Starlight documentation site
+- name: Build Astro + Starlight + React website
   env:
     SITE_URL: https://draki-apps.github.io
     BASE_PATH: /draki
-  run: pnpm --filter draki-website check && pnpm --filter draki-website build
+  run: |
+    pnpm website:check
+    pnpm website:build
 ```
 
 Finally, `actions/upload-pages-artifact@v5` and `actions/deploy-pages@v5` publish `website/dist` directly to `https://draki-apps.github.io/draki/`.

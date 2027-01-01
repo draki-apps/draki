@@ -1,10 +1,10 @@
 # Draki 零 JS 前后端分离架构设计
 
-> 状态说明：核心架构、运行时/组件 crate 剥离与全部示例落地已完成；文中标注 `[Phase 2]` 的条目为下一阶段演进设计，尚未合入代码。
+> 状态说明：核心架构、双原生引擎（Iced 0.14 & GPUI 0.3，覆盖桌面端与 `wasm32-unknown-unknown` WebAssembly）、零拷贝 `draki_ops` 推导、Debug 栈帧自动拆分（Outlining）、19 个插件 `MockIoHub` 确定性测试及生产级 JSON-RPC 2.0 IPC DevTools 已全部落地；文中标注 `[Phase 2]` 的条目为下一阶段演进设计。
 
 ## 1. 问题定义
 
-Draki 采用编译期部分求值（Partial Evaluation）将 TSX 视图编译为原生 Rust（Iced 0.14），终产物**零 JS 运行时**。在缺少 JS 执行引擎的约束下，传统前后端分离会撞上三难困境：
+Draki 采用编译期部分求值（Partial Evaluation）将 TSX 视图编译为原生 Rust（**Iced 0.14** 与 **GPUI 0.3**，直接编译至 macOS / Linux / Windows 桌面端与 `wasm32-unknown-unknown` WebAssembly，无独立 DOM/Web 引擎），终产物**零 JS 运行时**。在缺少 JS 执行引擎的约束下，传统前后端分离会撞上三难困境：
 
 1. **编译器膨胀与语法幻觉**：若尝试把任意 JS 表达式和状态变更翻译为 Rust，编译器必须维护庞大的 JS AST 重写逻辑，同时制造“看似在写 JS、实则随时触发不支持错误”的语法幻觉。
 2. **Rust 后端 UI 污染**：若因前端无法执行逻辑而把所有状态与过滤函数下沉到 Rust，业务结构体会被 `sidebar_open`、`modal_open`、`draft_name`、`query`、`pane_grid::State` 等纯视图字段和 `filtered_*` getter 污染。
@@ -27,47 +27,49 @@ Draki 采用编译期部分求值（Partial Evaluation）将 TSX 视图编译为
 
 ### 2.2 零 AST 前端推导与防幻觉（编译器与类型安全视角）
 
-- **1:1 算子直译**：不解析 JS 表达式，不发明独立 DSL。TS 侧提供强类型链式句柄 `BoolExpr` / `StrExpr<T>` / `NumExpr` / `ListExpr<T>` / `OptionExpr<T>`，每个方法直接构造 IR 节点 `op_call`，由 `@draki/iced-core` 1:1 打印为无依赖纯 Rust 库 `crates/draki-ops` 的函数调用。
+- **1:1 算子直译**：不解析 JS 表达式，不发明独立 DSL。TS 侧提供强类型链式句柄 `BoolExpr` / `StrExpr<T>` / `NumExpr` / `ListExpr<T>` / `OptionExpr<T>`，每个方法直接构造 IR 节点 `op_call`，由 `@draki/gpui-core` 与 `@draki/iced-core` 1:1 打印为无依赖纯 Rust 库 `crates/draki-ops` 的函数调用。
 - **消除语法幻觉**：所有受支持能力均收敛在类型方法签名中（如 `.filter()`、`.containsCi()`、`.eq()`、`.select()`、`.branch()`、`.each()`）。若用户在 TSX 中对 `Expr` 误用原生 JS 运算（`===`、`!`、模板字符串插值），`Proxy` 的隐式转换守卫在编译期立即抛出 `StaticEvalError` 阻断构建。
 
 ### 2.3 声明式动态样式（样式与组件 UX 视角）
 
 - **废除分叉模板与 LISP 算子**：既不复制整棵 JSX 子树来切换高亮样式，也不引入 `when(cond, clsA, clsB)` 这类嵌套算子。
 - **复用标准 Tailwind `data-*` 变体**：组件通过 `data-active={cond}` 或 `data-mode={mode}` 绑定条件，样式直接书写 `data-[active]:bg-zinc-900`、`dark:data-[active]:text-white`、`hover:data-[active]:...`（任意修饰符顺序，100% 兼容 `cva` 与 `twMerge`）。
-- **静态折叠与线性覆写**：字面量 `data-*` 在编译期常量折叠为零运行时开销；动态 `data-*` 在 Iced `.style(move |...|)` 闭包外部提前求值 `let __draki_dN: bool`，闭包内按规则列表线性覆写样式，复杂度 $O(N)$，避免状态组合爆炸。
+- **静态折叠与线性覆写**：字面量 `data-*` 在编译期常量折叠为零运行时开销；动态 `data-*` 在样式构造前提前求值 `let __draki_dN: bool`，按规则列表线性覆写样式，复杂度 $O(N)$，避免状态组合爆炸。
 
 ### 2.4 响应式闭环、推送与防抖（状态与并发视角）
 
-- **推导自动蔓延**：Iced 每次执行 `update(&mut self, msg)` 后自动触发 `view(&self)` 重算。前端 `draki_ops` 推导值类似 SQL View，不在内存中保留二次副本，天然与 `state.data`、`state.ui` 保持强一致。
-- **异步与外部推送（替代轮询）**：业务异步方法通过 `#[draki(then = "callback")]` 映射为 `iced::Task::perform`；文件监听、定时任务、IPC 等外部变更由 Rust 通过 `iced::Subscription` 主动推入 `Message::Data`，彻底消除 WebView 时代的前端轮询。
+- **推导自动蔓延**：引擎每次执行状态变更后自动触发 `view()` 重算。前端 `draki_ops` 推导值类似 SQL View，不在内存中保留二次副本，天然与 `state.data`、`state.ui` 保持强一致。
+- **异步与外部推送（替代轮询）**：业务异步方法通过 `#[draki(then = "callback")]` 映射为原生异步任务（`iced::Task::perform` / `GpuiEffect::Spawn`）；文件监听、定时任务、IPC 等外部变更由 Rust 通过 `AppHandle` / `Subscription` 主动推入应用消息流，彻底消除 WebView 时代的前端轮询。
 - **显式副作用（替代 `useEffect`/`watch`）**：禁止隐式状态侦听器。前端交互走显式事件与 `batch()`；后端需要触发界面反馈（如提示、跳转、剪贴板）时，采用一次性 UI Effect 显式派发。
-- **值级防抖 `[Phase 2]`**：将防抖绑定在轻量标量 `Expr` 上：`const debounced = query.trim().debounce(300, { onCommit?: actions.search })`。编译器在 `UiState` 中仅分配一份防抖槽位与 `iced::Task::abortable()` 句柄，下游多组件共用同一防抖值而不重复计时；禁止对大型 `ListExpr` 启用值级防抖，避免整表克隆。
+- **值级防抖 `[Phase 2]`**：将防抖绑定在轻量标量 `Expr` 上：`const debounced = query.trim().debounce(300, { onCommit?: actions.search })`。编译器在 `UiState` 中仅分配一份防抖槽位与可取消任务句柄，下游多组件共用同一防抖值而不重复计时；禁止对大型 `ListExpr` 启用值级防抖，避免整表克隆。
 
-### 2.5 公共子表达式提升与所有权消除（性能与 Rust 语义视角）
+### 2.5 公共子表达式提升、零拷贝算子与 Debug 栈帧收敛（性能与 Rust 语义视角）
 
-- **自动 CSE 提升**：当同一 `op_call` / `method_call`（如 `visibleProjects`）在同一 `view()` 中同时被 `.len()`、`.isEmpty()`、`.each()` 引用时，`ViewHoistPool` 自动在 `view()` 顶部生成 `let __draki_cN = ...;`，确保单帧仅求值一次。
-- **泛型借用吸收**：`crates/draki-ops` 统一以 `impl AsRef<str>` 与 `impl AsRef<[T]>` 定义参数签名，屏蔽 `&String`、`&str`、`Vec<T>`、slice 之间的借用差异；循环发射区分 owned 项与 CSE 提升的局部借用（`&String`），生成代码零冗余 `.clone()` 且通过 `clippy -D warnings`。
+- **自动 CSE 提升与循环不变量外提**：当同一 `op_call` / `method_call`（如 `visibleProjects`）在同一 `view()` 中出现 `>= 2` 次，或位于 `<For>` 循环体内但与循环项无关时，`ViewHoistPool` 自动在 `view()` 顶部生成 `let __draki_cN = ...;`，确保单帧仅求值一次。
+- **零拷贝只读过滤（`draki_ops::filter_ref`）与零分配大小写折叠**：当 `.filter(...)` 仅用于只读链路（`<For each={list.filter(...)}>`、`.each()`、`.len()`、`.isEmpty()`、`.any()`、`.all()`、`.count()` 或链式 `.filter().filter()`）时，编译器自动发射 `draki_ops::filter_ref(&list, ...)` 返回 `Vec<&'a T>`，**无需元素实现 `Clone` 且零元素克隆**；`str_contains_ci`、`str_eq_ci`、`str_starts_with_ci` 采用 ASCII 字节窗口快路径 + 纯栈上 Unicode `CaseFolding.txt` 流式折叠器（`FoldedStrIter`），实现**零堆内存分配**。
+- **泛型借用吸收**：`crates/draki-ops` 统一以 `impl AsRef<str>` 与 `impl AsRef<[T]>` 定义参数签名，嵌套 `.trim()` / `.select()` 在字符串算子参数位自动折叠为 `&str` 借用切片；生成代码零冗余 `.clone()` 且通过 `clippy -D warnings`。
+- **Debug 栈帧自动拆分（`#[inline(never)]` Outlining）与大状态装箱**：双引擎代码生成器按子树权重自动将大型 `<Show>` 分支、`<For>` 循环体、弹窗/分屏容器、长 MDX 兄弟块及快捷键匹配块拆分为 `#[inline(never)]` 辅助函数，配合 `render_svg_icon` 紧凑静态 SVG 构造器、阈值化 `Box<State>` 与 `BOX_FUTURE_THRESHOLD` 大 Future 自动装箱，消除 Windows（1 MiB 栈）与 macOS（8 MiB 栈）Debug 模式栈溢出。
 
 ---
 
 ## 3. 模块化架构（数据流视图）
 
-系统以单向编译流水线驱动：手写 Rust 业务契约生成类型安全的 TS 句柄，TSX 部分求值产出目标无关 IR，最终发射为纯原生 Iced Rust 模块。
+系统以单向编译流水线驱动：手写 Rust 业务契约生成类型安全的 TS 句柄，TSX 部分求值产出目标无关 IR，最终发射为纯原生 GPUI 0.3 或 Iced 0.14 Rust 模块（同时支持桌面端与 WebAssembly）。
 
 | 阶段 | 模块路径 | 输入 | 核心职责 | 输出 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 契约宏 | `crates/draki-contract` | 手写 `app/**/{page,layout}.rs` | 提供 `#[draki_model]` / `#[draki_actions]` / `#[draki_enum]`，剥离 `#[draki(...)]` 属性 | 可独立编译单测的纯业务 Rust 模块 | 已实现 |
-| 算子库 | `crates/draki-ops` | 运行期 `data` / `ui` 引用 | 提供集合、字符串、数值、逻辑、Option 纯函数算子（零外部依赖） | 衍生视图值（供 `view()` 消费） | 已实现 |
+| 算子库 | `crates/draki-ops` | 运行期 `data` / `ui` 引用 | 提供 `filter_ref` 零拷贝过滤、零分配 Unicode 大小写折叠及数值/逻辑/Option 纯函数算子 | 衍生视图值（供 `view()` 消费） | 已实现 |
 | 契约生成 | `packages/core/src/contract*.ts` | Rust 源码 AST 扫描 | 解析字段、枚举与方法签名，生成 `RustContractSpec` | `app/**/.draki/{page,layout}.gen.ts` | 已实现 |
-| 视图求值 | `packages/core/src/{ops,state,desugar,guard}.ts` | TSX 页面 + `.gen.ts` | 执行部分求值：收集 `useUiState`、`batch()`、`Expr<T>`、`data-[...]:` 并校验守卫 | Canonical H-Tree IR（`IrDocument`） | 已实现 |
-| Iced 代码生成 | `packages/iced-core/src/{contract_emit,emit/*,router/combined_emit}.ts` | `IrDocument` + `RustContractSpec` | 发射 `*_msg`、`*_ui`、`*_combined`、CSE 提升、1:1 `draki_ops` 及动态样式闭包 | `src/generated/mod.rs`（经 `rustfmt`） | 已实现 |
-| 核心运行时 | `crates/draki-runtime` | 无外部依赖（纯 Rust `std`） | 提供目标无关的 `Location` / `Router` / `DrakiRoute` / `RouteEvent` / `ThemeMode` / `ThemeContext` / `AnimClock` | 可跨 Iced / GPUI / Web 复用的共享运行时 | 已实现 |
-| Iced 配套组件 | `crates/draki-iced-core` | 按需 feature（`default = []`） | 提供 `motion` / `chart` / `lottie` 可选组件模块，彻底剥离编译器内的 Rust 字符串模板 | 零多余编译开销的原生 Iced 0.14 扩展组件 | 已实现 |
-| 落地验证 | `examples/{profile-demo,app-router-demo,markdown-editor}` | 全 App Router 示例矩阵 | 验证后端去 UI 化、`#[draki(on_mount)]`、并行路由槽契约、按需 feature 矩阵与零警告生成 | 60 TS 测试 + 22 Rust 测试 + Clippy 零警告 | 已实现 |
+| 视图求值 | `packages/core/src/{ops,state,desugar,guard}.ts` | TSX 页面 + `.gen.ts` | 执行惰性自顶向下部分求值：收集 `useUiState`、`batch()`、`Expr<T>`、`data-[...]:` 并校验守卫 | Canonical H-Tree IR（`IrDocument`） | 已实现 |
+| 双引擎代码生成 | `packages/{gpui-core,iced-core}/src/**` | `IrDocument` + `RustContractSpec` | 发射 `*_msg`、`*_ui`、`*_combined`、只读 `filter_ref` CSE 提升、`#[inline(never)]` Outlining 及动态样式 | `src/generated/mod.rs`（经 `rustfmt`） | 已实现 |
+| 核心运行时 | `crates/draki-runtime` | 纯 Rust 核心库 | 提供目标无关 `Location` / `Router` / `ThemeContext` / `AnimClock` / `MockIoHub`（19 插件确定性测试）与栈安全原语 | 跨 Iced / GPUI（桌面端与 WASM）复用的共享运行时 | 已实现 |
+| 原生配套与诊断 | `crates/{draki-gpui-core,draki-iced-core,draki-devtools}` | 按需 Cargo feature | 提供 GPUI 0.3 / Iced 0.14 宿主、`motion` / `chart` / `lottie` 渲染适配及休眠零开销 JSON-RPC 2.0 IPC DevTools | 原生桌面与 `wasm32-unknown-unknown` 产物 | 已实现 |
+| 落地验证 | `examples/*`（11 个示例）+ `tests/bdd` | 全双引擎与 WASM 示例矩阵 | TS/Rust 套件、`pnpm test:perf` 零分配预算门禁、3 OS × 2 引擎 23 场景 BDD 视频录制验证 | 全矩阵测试 + Clippy 零警告 | 已实现 |
 
 **数据流转关键边界**：
 1. `*.rs` → `.draki/*.gen.ts`：单向契约投影。Rust 是业务模型与 Action 签名的唯一真相源；TS 侧仅消费自动生成的只读 `model` 与强类型 `actions`。
-2. `*.tsx` → `IrDocument`：编译期一次性执行。所有 React 组件嵌套、`cva`、`twMerge`、静态样式与常量条件在此阶段完全折叠，不进入终产物。
+2. `*.tsx` → `IrDocument`：编译期一次性执行。所有组件嵌套、`cva`、`twMerge`、静态样式与常量条件在此阶段完全折叠，不进入终产物。
 3. `IrDocument` → `*_combined` + `view()`：物理隔离 `self.data` 与 `self.ui` 的写路径，仅在 `view()` 阶段按只读引用汇合推导最终渲染树。
 
 ---
@@ -85,7 +87,7 @@ flowchart LR
         TSX["TSX 视图: useUiState / Expr / data-* / batch"]
         EVAL["@draki/core: Partial Eval + Guard"]
         IR["Canonical H-Tree IR (IrDocument)"]
-        EMIT["@draki/iced-core: Combined + Ops + DataStyle"]
+        EMIT["@draki/gpui-core & @draki/iced-core: Combined + Ops + Outliner"]
         OUT["src/generated/mod.rs (Pure Rust)"]
 
         RS --> PARSER --> GEN --> TSX
@@ -93,14 +95,14 @@ flowchart LR
         PARSER --> EMIT
     end
 
-    subgraph Runtime["运行期（Native Iced 0.14）"]
-        SUB["iced::Subscription (外部推送)"]
+    subgraph Runtime["运行期（Native GPUI 0.3 / Iced 0.14 · Desktop & WASM）"]
+        SUB["AppHandle / Subscription (外部推送)"]
         MSG["Message::{Data, Ui, Batch}"]
         UPD["State::update(&mut self)"]
         DATA["state.data (业务态)"]
         UI["state.ui (视图瞬态)"]
-        VIEW["view(&self): CSE + draki_ops + data-*"]
-        GPU["Iced 渲染引擎"]
+        VIEW["view(&self): CSE filter_ref + draki_ops + data-*"]
+        GPU["GPUI / Iced GPU 渲染引擎"]
 
         SUB --> MSG
         GPU -- "显式事件 / batch()" --> MSG
@@ -120,27 +122,27 @@ flowchart LR
 ```kroki-plantuml
 @startuml
 actor User
-participant "Iced View\n(view + draki_ops)" as View
+participant "Native View\n(view + draki_ops)" as View
 participant "Combined State\n(state.data + state.ui)" as State
 participant "Business Model\n(app/projects/page.rs)" as Data
 participant "UiState\n(generated *_ui)" as Ui
-participant "Subscription / Task\n(Async Backend)" as Async
+participant "Async Task / AppHandle\n(Async Backend)" as Async
 
 User -> View: 点击 Create 按钮
 View -> State: Message::Batch([Data(CreateProject(draft)), Ui(ClearDraft), Ui(SetOpen(false))])
 activate State
 State -> Data: update(CreateProject(name, desc, tpl))
-Data --> State: 更新 projects / status，返回 Task
+Data --> State: 更新 projects / status，返回异步任务
 State -> Ui: update(ClearDraft) & update(SetOpen(false))
 Ui --> State: 清空草稿并关闭弹窗
 State -> View: 触发 view(&self) 重算
 deactivate State
 
-View -> View: CSE 提升 let __draki_c0 = draki_ops::filter(...)
+View -> View: CSE 提升 let __draki_c0 = draki_ops::filter_ref(...)
 View -> View: 计算 let __draki_d0 = ... (data-* 样式条件)
 View --> User: 渲染最新列表与已关闭的弹窗
 
-Async -> State: Subscription / then 回调推入 Message::Data(...)
+Async -> State: 异步回调推入 Message::Data(...)
 State -> Data: 更新业务状态
 State -> View: 自动触发 view(&self) 蔓延更新
 @enduml
@@ -160,11 +162,11 @@ Feature: Draki 零 JS 前后端分离与单向数据流
     When 剥离所有 TSX 视图与 UI 依赖并执行 cargo test
     Then 业务结构体不包含任何弹窗、草稿或控件内部字段，且全部业务单测通过
 
-  Scenario: 链式 draki_ops 推导自动 CSE 提升并阻断 JS 语法幻觉
+  Scenario: 只读链式 draki_ops 推导自动提升为零拷贝 filter_ref 并阻断 JS 语法幻觉
     Given 页面通过 model.projects.filter(...containsCi(query.trim())) 构造 visibleProjects
     And visibleProjects 同时用于 .len()、.isEmpty() 与 .each()
     When 执行 draki build 编译页面
-    Then view() 顶部生成唯一一条 let __draki_c0 = draki_ops::filter(...) 供三处复用
+    Then view() 顶部生成唯一一条 let __draki_c0 = draki_ops::filter_ref(...) 供三处零克隆复用
     And 若 TSX 中对 Expr 使用 "===" 或 "!" 隐式求值，编译器抛出 StaticEvalError
 
   Scenario: Tailwind data-* 静态折叠与动态覆写
@@ -172,18 +174,18 @@ Feature: Draki 零 JS 前后端分离与单向数据流
     When data-active 绑定静态布尔常量 true
     Then 编译期直接折叠为静态样式，不生成运行时条件分支
     When data-active 绑定动态 BoolExpr
-    Then 闭包外提前计算 let __draki_d0: bool，闭包内按规则线性覆写样式
+    Then 提前计算 let __draki_d0: bool，按规则线性覆写样式
 
   Scenario: 混合 batch() 原子更新业务态与 UI 态
     Given 表单提交按钮绑定 batch(actions.createProject(draftName), setDraftName.clear, setOpen(false))
     When 用户触发点击事件
     Then 运行期派发单一 Message::Batch，依次执行 state.data.update 与 state.ui.update
-    And 所有 Task 通过 iced::Task::batch 合并返回，Rust 后端不感知草稿与弹窗状态
+    And 所有异步副作用合并派发，Rust 后端不感知草稿与弹窗状态
 
   Scenario: [Phase 2] 标量表达式值级防抖在多组件间共享
     Given 搜索输入定义 const q = query.trim().debounce(300) 且被列表与计数徽章共同引用
     When 用户 100ms 内连续输入 3 个字符
-    Then 仅在 UiState 中维护一个共享防抖槽与 abortable Task，前两次计时被中止
+    Then 仅在 UiState 中维护一个共享防抖槽与可取消任务，前两次计时被中止
     And 300ms 静默后仅提交一次更新并同步蔓延至全部消费组件
 ```
 
@@ -200,11 +202,13 @@ fn State::update(&mut self, msg: Message) -> Task<Message>:
       Task::batch(items.into_iter().map(|sub| self.update(sub)))
 ```
 
-**2) `draki_ops` 1:1 发射与 CSE 公共子表达式提升**
+**2) `draki_ops` 只读零拷贝 `filter_ref` 与 CSE 公共子表达式提升**
 
 ```text
 fn emit_op_call(expr, pool, ctx):
-  if pool.is_eligible(expr):          // 非循环内且在当前 view() 出现 >= 2 次
+  if expr.op == "filter" and pool.is_read_only_eligible(expr):
+    return pool.intern(expr, || render_filter_ref_call(expr, ctx)) // -> "__draki_cN: Vec<&T>"
+  if pool.is_eligible(expr):          // 非循环内出现 >= 2 次，或循环体内不变量
     return pool.intern(expr, || render_draki_ops_call(expr, ctx))  // -> "__draki_cN"
   return render_draki_ops_call(expr, ctx) // -> "draki_ops::<op>(&arg0, |u| ...)"
 ```
@@ -254,7 +258,7 @@ export interface IrDataStyleRule {
 }
 ```
 
-**3) Iced 正交双状态生成骨架（`packages/iced-core/src/router/combined_emit.ts`）**
+**3) 正交双状态生成骨架（`packages/{iced-core,gpui-core}/src/...`）**
 
 ```rust
 pub struct State {

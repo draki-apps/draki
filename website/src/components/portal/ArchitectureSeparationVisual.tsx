@@ -91,8 +91,8 @@ export default function ArchitectureSeparationVisual() {
           draki_ops + CSE
         </text>
         <rect x="356" y="182" width="156" height="32" rx="8" fill="#0d0e13" stroke="rgba(255,255,255,0.08)" />
-        <text x="434" y="202" textAnchor="middle" fill="#d4d7e2" fontSize="11" fontFamily="JetBrains Mono Variable, monospace">
-          let __c0 = filter(...)
+        <text x="434" y="202" textAnchor="middle" fill="#d4d7e2" fontSize="10.5" fontFamily="JetBrains Mono Variable, monospace">
+          let __c0 = filter_ref(...)
         </text>
         <rect x="356" y="224" width="156" height="32" rx="8" fill="#0d0e13" stroke="rgba(255,255,255,0.08)" />
         <text x="434" y="244" textAnchor="middle" fill="#d4d7e2" fontSize="11" fontFamily="JetBrains Mono Variable, monospace">
@@ -189,7 +189,7 @@ export default function ArchitectureSeparationVisual() {
 
         <rect x="12" y="364" width="316" height="74" rx="12" fill="#12141c" stroke="rgba(255,255,255,0.12)" />
         <text x="170" y="392" textAnchor="middle" fill="#f8f8fa" fontSize="13.5" fontWeight="600">
-          GPUI 0.3 · Iced 0.14 · Desktop & WASM
+          GPUI 0.3 · Iced 0.14 · Desktop &amp; WASM
         </text>
         <text x="170" y="416" textAnchor="middle" fill="#8e94a7" fontSize="11" fontFamily="JetBrains Mono Variable, monospace">
           Zero JavaScript runtime shipped

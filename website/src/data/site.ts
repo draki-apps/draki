@@ -27,12 +27,13 @@ export const ENGINE_SPECS: EngineSpec[] = [
     wasmSupport: true,
     rawWindowHandle: true,
     cfgFlag: '#[cfg(engine = "gpui")]',
-    emittedRust: `gpui::div()
+    emittedRust: `let __draki_c0 = draki_ops::filter_ref(&self.data.items, |it| {
+    draki_ops::str_contains_ci(it, self.ui.query.trim())
+});
+gpui::div()
   .flex().flex_col().gap(gpui::px(12.0))
   .bg(draki_gpui_core::rgb_u8(20, 22, 29))
-  .child(draki_ops::filter(&self.data.items, |it| {
-      draki_ops::contains_ci(it, &self.ui.query)
-  }))`,
+  .child(format!("{} matches", draki_ops::len(&__draki_c0)))`,
   },
   {
     id: 'iced',
@@ -47,10 +48,12 @@ export const ENGINE_SPECS: EngineSpec[] = [
     wasmSupport: true,
     rawWindowHandle: true,
     cfgFlag: '#[cfg(engine = "iced")]',
-    emittedRust: `iced::widget::column![
-  iced::widget::text(format!("Count: {}", self.data.count)),
-  iced::widget::button("Increment")
-    .on_press(Message::Data(page_msg::Message::Increment)),
+    emittedRust: `let __draki_c0 = draki_ops::filter_ref(&self.data.items, |it| {
+    draki_ops::str_contains_ci(it, self.ui.query.trim())
+});
+iced::widget::column![
+  iced::widget::text(format!("{} matches", draki_ops::len(&__draki_c0))),
+  iced::widget::button("+").on_press(Message::Data(page_msg::Message::Increment)),
 ].spacing(12)`,
   },
 ];
@@ -99,7 +102,7 @@ export const FAQ_ITEMS = [
   {
     question: 'Does Draki embed V8, QuickJS, or a WebView inside my app?',
     answer:
-      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI or Iced (for native desktop and WebAssembly).',
+      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI 0.3 or Iced 0.14 across native desktop and WebAssembly.',
   },
   {
     question: 'How do the live GPUI demos on this site run without COOP/COEP headers?',
@@ -107,8 +110,13 @@ export const FAQ_ITEMS = [
       'draki-gpui-core compiles against gpui_platform::single_threaded_web() on wasm32-unknown-unknown, using browser WebGPU with an automatic WebGL2 fallback — zero SharedArrayBuffer headers required on GitHub Pages.',
   },
   {
+    question: 'Can I inspect production Release builds without shipping source maps inside the binary?',
+    answer:
+      'Yes. Release binaries embed only a 64-bit buildId and keep DevTools dormant behind a single relaxed atomic load until DRAKI_DEVTOOLS=1 is set. Component locations live in an external .draki-codemap.json sidecar symbolized offline via draki inspect tree --codemap.',
+  },
+  {
     question: 'Can I switch rendering engines without rewriting my business logic?',
     answer:
-      'Yes. Your #[draki_model] and #[draki_actions] modules stay 100% GUI-free Rust. Switching engines only updates "engine" in draki.json and the target UI package, with #[cfg(engine = "...")] injected automatically by the CLI.',
+      'Yes. Your #[draki_model] and #[draki_actions] modules stay 100% GUI-free Rust, and MockIoHub tests all 19 official plugins deterministically across both GPUI and Iced.',
   },
 ];

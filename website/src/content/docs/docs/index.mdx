@@ -1,6 +1,6 @@
 ---
 title: Draki Documentation
-description: Complete guide to building zero-JS native Rust UI applications with Draki across GPUI, Iced, and WebAssembly.
+description: Complete guide to building zero-JS native Rust UI applications with Draki across GPUI 0.3, Iced 0.14, and WebAssembly.
 ---
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
@@ -9,19 +9,19 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 <CardGrid>
   <Card title="Start Building" icon="rocket">
-    Install prerequisites, scaffold your first flat Draki project with `draki init`, and choose between GPUI, Iced, or WebAssembly.
+    Install prerequisites, scaffold your first flat Draki project with `draki init`, and choose between GPUI 0.3 and Iced 0.14 across desktop and WebAssembly.
     [Get started →](./start/what-is-draki/)
   </Card>
   <Card title="Core Concepts" icon="open-book">
-    Understand compile-time partial evaluation, orthogonal dual-state separation, `draki_ops` CSE hoisting, and the file-based App Router.
+    Understand compile-time partial evaluation, orthogonal dual-state separation, zero-copy `draki_ops` CSE hoisting, `#[inline(never)]` view outlining, and the file-based App Router.
     [Explore architecture →](./concept/architecture/)
   </Card>
   <Card title="Live GPUI WASM Tutorials" icon="laptop">
     Run real GPUI 0.3 examples compiled to `wasm32-unknown-unknown` directly in your browser alongside their TSX and Rust contract code.
     [Try Reactive Workbench →](./learn/counter-workbench/)
   </Card>
-  <Card title="Plugins & Reference" icon="puzzle">
-    Integrate 19+ official plugins (`window`, `multi-window`, `tray`, `dialog`, `updater`, `virtual`, `dnd`, `a11y`, `i18n`, `mdx`) and inspect the CLI schema.
+  <Card title="Plugins, DevTools & Reference" icon="puzzle">
+    Integrate 19 official plugins tested via `MockIoHub`, inspect live Release builds over `xidl` JSON-RPC 2.0 IPC (`draki inspect`), and browse the CLI schema.
     [Browse plugins →](./plugin/overview/)
   </Card>
 </CardGrid>
@@ -33,12 +33,12 @@ Draki's documentation is organized into seven progressive sections:
 | Section | Focus |
 | :--- | :--- |
 | **Start** | Overview, toolchain setup, `draki init`, flat project layout, and engine selection |
-| **Core Concepts** | Partial evaluation, Rust contracts, `draki_ops`, Tailwind `data-*`, and App Router |
-| **Develop** | `draki.json`, async Rust actions, UI kits, physics motion, GPU charts, DevTools, testing |
-| **Distribute** | Desktop bundles (`.app`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), GPUI WASM, CI |
+| **Core Concepts** | Partial evaluation, stack outlining, Rust contracts, zero-copy `draki_ops`, Tailwind `data-*`, App Router |
+| **Develop** | `draki.json`, async Rust actions, UI kits, physics motion, GPU charts, Release DevTools, `MockIoHub` & BDD |
+| **Distribute** | Desktop bundles (`.app`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), sidecar CodeMaps, WASM, CI |
 | **Learn** | End-to-end walkthroughs with interactive GPUI WebAssembly demos and multi-window guides |
-| **Plugins** | `DrakiPlugin` lifecycle, automatic crate manifest sync, and official plugin catalog |
-| **Reference** | Complete `draki` CLI flags, `draki.json` schema, and workspace crates/packages index |
+| **Plugins** | `DrakiPlugin` lifecycle, automatic crate manifest sync, `MockIoHub` determinism, and 19 official plugins |
+| **Reference** | Complete `draki` CLI flags (`inspect`, `codemap`, `bundle`), `draki.json` schema, and workspace crates/packages |
 
 <LinkCard
   title="Jump Straight into Live GPUI WASM Examples"

@@ -208,9 +208,10 @@ draki inspect anomalies --fail-on-anomalies
 # Frame timings, jank (> 16.67 ms), and diagnostic counters
 draki inspect diagnostics
 
-# List live windows and raw tracked nodes
+# List live windows, raw tracked nodes, and router/theme/action snapshot
 draki inspect windows
 draki inspect nodes
+draki inspect snapshot
 
 # Capture an inline base64 screenshot and write it locally from the CLI (works in ReadOnly!)
 draki inspect screenshot --out ./capture.png
@@ -229,6 +230,27 @@ draki inspect openrpc
 # Verify a sidecar CodeMap in CI (valid schema, non-zero buildId, zero absFile leaks)
 draki codemap verify --require-stripped ./symbols/my-app-1.2.0-aarch64-apple-darwin-a1b2c3d4e5f60708.draki-codemap.json
 ```
+
+### Complete `draki inspect` & `draki codemap` Subcommand Matrix
+
+All `draki inspect` subcommands accept global `--endpoint <URI>`, `--pid <PID>` (mutually exclusive with `--endpoint`), and `--json` (structured JSON, or NDJSON for `watch`).
+
+| Command | Key Flags | RPC / Action |
+| --- | --- | --- |
+| `draki inspect ps` *(alias: `list`)* | `--json` | Sweeps dead PIDs, lists active local leases, and probes `StateApi.health()` (500 ms timeout). |
+| `draki inspect health` | `--endpoint`, `--pid`, `--json` | Queries server identity, `mode`, `build_id_hex`, `codemap_status`, `window_count`, and `capabilities`. |
+| `draki inspect tree` | `--window <LABEL>`, `--codemap <PATH>`, `--strict`, `--anomalies-only`, `--depth <N>` | Renders live UI hierarchy via `StateApi.inspect()` or offline symbolization over `StateApi.nodes()`. |
+| `draki inspect anomalies` | `--window <LABEL>`, `--codemap <PATH>`, `--strict`, `--fail-on-anomalies` | Filters nodes with `clipped`, `overflow`, or `zero_size`; exits non-zero when `--fail-on-anomalies` triggers. |
+| `draki inspect diagnostics` | `--endpoint`, `--pid`, `--json` | Reports FPS, avg/p95/max frame ms, slow frames (`> 16.67 ms`), live node/window counts, and `recorder_bytes`. |
+| `draki inspect windows` | `--endpoint`, `--pid`, `--json` | Lists registered windows (`label`, `title`, `route`, `visible`, `focused`, `viewport`, `frame_seq`). |
+| `draki inspect nodes` | `--window <LABEL>` | Dumps raw tracked live UI node bounds (`uid`, `node_id`, `tag`, `test_id`, `window`, `bounds`, `clip`). |
+| `draki inspect snapshot` | `--endpoint`, `--pid`, `--json` | Queries active router URL/history, theme mode/preference, action latency summary, inspector, and recorder status. |
+| `draki inspect screenshot` | `--window <LABEL>`, `--out <FILE.png>` | Requests `StateApi.screenshot` (`inline_base64: true`, allowed in `ReadOnly`) and optionally writes PNG to `--out`. |
+| `draki inspect watch` | `--mode inspect\|snapshots`, `--window <LABEL>`, `--anomalies-only`, `--interval-ms <50..=10000>`, `--limit <N>` | Streams `@server_stream` `StateApi.watch_inspect` or `StateApi.watch_snapshots` frames until `--limit` or Ctrl-C. |
+| `draki inspect trace` | `--out <FILE.json>` | Pulls recorded input/frame trace bundle from `StateApi.trace()` (PII-redacted in Release `ReadOnly`). |
+| `draki inspect call` | `<METHOD> [PARAMS_JSON]`, `--params <JSON>` | Invokes any raw JSON-RPC method (e.g. `StateApi.health`, or `ControlApi.theme_set` in `Control` mode). |
+| `draki inspect openrpc` | `--json` | Prints the embedded OpenRPC 1.3.2 method table (or raw `openrpc.json` specification with `--json`). |
+| `draki codemap verify` | `<PATH>`, `--endpoint <URI> \| --pid <PID>`, `--build-id <HEX>`, `--require-stripped`, `--json` | Validates schema `version == 1`, non-zero 64-bit `buildId` (against live app or `--build-id`), and zero `absFile` leaks. |
 
 ---
 

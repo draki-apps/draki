@@ -1,6 +1,6 @@
 ---
 title: CLI Reference
-description: Complete command and flag reference for the pure-Rust draki and cargo-draki CLI binaries.
+description: Complete command and flag reference for the pure-Rust draki and cargo-draki CLI binaries, including draki inspect and draki codemap.
 ---
 
 Both `draki` and `cargo draki` expose the exact same subcommand interface (`crates/draki-cli`).
@@ -31,7 +31,7 @@ draki sync [--engine iced|gpui] [--dry-run] [--project-dir <DIR>]
 
 ## `draki build`
 
-Run TSX → Rust code generation (`src/generated/mod.rs`) and compile via `cargo build` with automatic `--cfg engine="<name>"` injection. Use `--engine` (`-e`) to select one target from `draki.json`'s `targets` map, or `--all-engines` to build every configured engine.
+Run TSX → Rust code generation (`src/generated/mod.rs`) and compile via `cargo build` with automatic `--cfg engine="<name>"` injection. Use `--engine` (`-e`) to select one target from `draki.json`'s `targets` map, or `--all-engines` to build every configured engine. Passing `--release --devtools` compiles dormant zero-manifest Release DevTools and strips `absFile` from the sidecar `.draki-codemap.json`.
 
 ```bash
 draki build [--config draki.json] [--engine iced|gpui | --all-engines] \
@@ -50,7 +50,7 @@ draki run [--config draki.json] [--engine iced|gpui] [--release] [--debug] [--de
 
 ## `draki dev`
 
-Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live.
+Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live over local JSON-RPC 2.0 IPC.
 
 ```bash
 draki dev [--config draki.json] [--engine iced|gpui] [--devtools-endpoint <URI>] \
@@ -68,15 +68,55 @@ draki targets [--engine iced|gpui] [--json]
 
 ## `draki bundle`
 
-Compile and package native desktop installers or static WebAssembly web bundles.
+Compile and package native desktop installers or static WebAssembly web bundles. Passing `--devtools` compiles dormant Release DevTools and packages sanitized `<product>-<version>-<triple>-<build_id_hex>.draki-codemap.json` (+ `.sha256`) symbols under `<out_dir>/symbols/`.
 
 ```bash
 draki bundle [--config draki.json] [--engine iced|gpui] [--target <TRIPLE_OR_PLATFORM>] \
              [--bundles app,dmg|deb,rpm,appimage|zip,nsis,msi|wasm] \
              [--runner auto|cargo|cross|cargo-xwin] [--out-dir <DIR>] \
-             [--binary <PATH>] [--skip-codegen] [--debug] [--no-sign] \
+             [--binary <PATH>] [--skip-codegen] [--debug] \
+             [--devtools] [--codemap <PATH>] [--no-sign] \
              [--updater] [--dry-run]
 ```
+
+## `draki inspect`
+
+Attach to a live running Draki application over DevTools JSON-RPC 2.0 IPC (`DRAKI_DEVTOOLS=1`). Auto-discovers single running instances via the local lease registry, or targets a specific process via `--pid` or `--endpoint`.
+
+```bash
+draki inspect [--endpoint <URI> | --pid <PID>] [--json] <SUBCOMMAND>
+```
+
+### Subcommands
+
+| Subcommand | Options | Description |
+| :--- | :--- | :--- |
+| `ps` *(alias: `list`)* | `[--json]` | Sweeps stale dead-PID leases/sockets, lists active local Draki instances, and probes `StateApi.health()` (500 ms timeout) |
+| `health` | `[--json]` | Queries `StateApi.health()` (`app_title`, `engine`, `pid`, `protocol_version`, `mode`, `build_id_hex`, `codemap_status`, `window_count`, `capabilities`) |
+| `tree` | `[--window <LABEL>] [--codemap <PATH>] [--strict] [--anomalies-only] [--depth <N>]` | Renders the live UI element hierarchy via `StateApi.inspect()` or symbolizes raw `StateApi.nodes()` offline with `--codemap` |
+| `anomalies` | `[--window <LABEL>] [--codemap <PATH>] [--strict] [--fail-on-anomalies]` | Lists only nodes flagged with `clipped`, `overflow`, or `zero_size`; exits non-zero when `--fail-on-anomalies` detects any anomaly |
+| `diagnostics` | `[--json]` | Queries FPS, frame count, `avg` / `p95` / `max` frame ms, slow frames (`> 16.67 ms`), live node/window counts, subscribers, and `recorder_bytes` |
+| `windows` | `[--json]` | Lists registered windows (`label`, `title`, `route`, `visible`, `focused`, `viewport`, `frame_seq`) |
+| `nodes` | `[--window <LABEL>] [--json]` | Queries raw tracked live UI node geometry bounds (`uid`, `node_id`, `tag`, `test_id`, `window`, `bounds`, `clip`) |
+| `snapshot` | `[--json]` | Queries active router URL/history, theme mode/preference, action latency metrics, inspector selection/overrides, and recorder status |
+| `screenshot` | `[--window <LABEL>] [--out <FILE.png>] [--json]` | Captures an inline PNG via `StateApi.screenshot` (`inline_base64: true`, works in Release `ReadOnly`) and optionally writes to `--out` |
+| `watch` | `[--mode inspect\|snapshots] [--window <LABEL>] [--anomalies-only] [--interval-ms <50..=10000>] [--limit <N>]` | Streams `@server_stream` `watch_inspect` or `watch_snapshots` frames (NDJSON when `--json` is passed) until `--limit` or Ctrl-C |
+| `trace` | `[--out <FILE.json>] [--json]` | Fetches the bounded input/frame trace bundle from `StateApi.trace()` (PII-redacted in Release `ReadOnly`) |
+| `call` | `<METHOD> [PARAMS_JSON] \| [--params <JSON>]` | Invokes any arbitrary JSON-RPC method (e.g. `StateApi.health`, or `ControlApi.theme_set` in `Control` mode) |
+| `openrpc` | `[--json]` | Prints a summary table of all OpenRPC 1.3.2 methods, or dumps the raw embedded `openrpc.json` schema with `--json` |
+
+## `draki codemap`
+
+Validate sidecar `.draki-codemap.json` symbol files offline or against a live running Draki process.
+
+```bash
+draki codemap verify <PATH> [--endpoint <URI> | --pid <PID>] \
+                     [--build-id <16_HEX>] [--require-stripped] [--json]
+```
+
+- Verifies schema `version == 1`, file safety (regular file, no symlinks or `..`, `<= 32 MiB`), and non-zero 64-bit `buildId`.
+- Optionally cross-checks `buildId` against an explicit `--build-id` hex string and/or a live running endpoint (`--pid` / `--endpoint` via `StateApi.health()`).
+- `--require-stripped` fails with a non-zero exit code if any `absFile` key remains anywhere in the CodeMap JSON.
 
 ## `draki eval`
 

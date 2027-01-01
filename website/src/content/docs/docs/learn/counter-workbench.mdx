@@ -1,6 +1,6 @@
 ---
 title: Reactive State Workbench (GPUI WASM)
-description: Walk through a live GPUI 0.3 WebAssembly app demonstrating #[draki_model], useUiState, atomic batch(), CSE-hoisted draki_ops filtering, and Tailwind data-* styling.
+description: Walk through a live GPUI 0.3 WebAssembly app demonstrating #[draki_model], useUiState, atomic batch(), zero-copy CSE-hoisted draki_ops::filter_ref, and Tailwind data-* styling.
 ---
 
 import WasmEmbed from '../../../../components/docs/WasmEmbed.astro';
@@ -53,7 +53,7 @@ impl State {
 }
 ```
 
-## 2. Transient View State & `draki_ops` CSE (`app/page.tsx`)
+## 2. Transient View State & Zero-Copy `draki_ops` CSE (`app/page.tsx`)
 
 The search query, category filter tab, and snapshot draft stay inside TSX `useUiState`:
 
@@ -73,7 +73,7 @@ const visibleEntries = model.entries.filter((entry) => {
 });
 ```
 
-Because `visibleEntries` is used in `{visibleEntries.len()}`, `visibleEntries.isEmpty()`, and `visibleEntries.each(...)`, `@draki/gpui-core` hoists it once into `let __draki_c0 = draki_ops::filter(...);` at the top of `view()`.
+Because `visibleEntries` is consumed strictly in read-only positions (`{visibleEntries.len()}`, `visibleEntries.isEmpty()`, and `visibleEntries.each(...)`), `@draki/gpui-core` hoists it once into `let __draki_c0 = draki_ops::filter_ref(...);` at the top of `view()` using zero-allocation `draki_ops::str_contains_ci`—borrowing matching entries (`Vec<&String>`) with zero per-frame element clones.
 
 ## 3. Atomic Cross-Layer `batch()`
 

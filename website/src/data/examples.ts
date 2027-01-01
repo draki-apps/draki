@@ -20,12 +20,12 @@ export const GPUI_WASM_EXAMPLES: GpuiWasmExample[] = [
     shortTitle: 'Reactive Counter',
     eyebrow: 'STATE · BATCH · DRAKI_OPS',
     summary:
-      'Orthogonal Rust business state and TSX useUiState compiled into pure GPUI 0.3. Filter activity streams via CSE-hoisted draki_ops, dispatch atomic batch() updates, and toggle themes live on WebGPU/WebGL2.',
+      'Orthogonal Rust business state and TSX useUiState compiled into pure GPUI 0.3. Filter activity streams via zero-copy CSE-hoisted draki_ops::filter_ref, dispatch atomic batch() updates, and toggle themes live on WebGPU/WebGL2.',
     docPath: '/docs/learn/counter-workbench/',
     highlights: [
       '#[draki_model] + #[draki_actions] pure Rust contract',
       'Atomic batch(actions.recordNote(draft), setDraft.clear)',
-      'draki_ops filter + containsCi with automatic CSE hoisting',
+      'Zero-copy draki_ops::filter_ref + zero-alloc str_contains_ci CSE hoisting',
       'Tailwind data-[active]: variants compiled to linear Rust style rules',
     ],
     tsxSnippet: `const [draftNote, setDraftNote] = useUiState("", "draftNote");

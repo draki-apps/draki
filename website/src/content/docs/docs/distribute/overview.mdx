@@ -1,6 +1,6 @@
 ---
 title: Bundling Overview
-description: Inspect supported targets per engine with draki targets and build native installers or WebAssembly bundles with draki bundle.
+description: Inspect supported targets per engine with draki targets, build native installers or WebAssembly bundles with draki bundle, and archive sanitized sidecar CodeMap symbols.
 ---
 
 Draki includes a built-in pure-Rust packager (`crates/draki-bundler`) exposed via `draki targets` and `draki bundle`.
@@ -32,6 +32,10 @@ draki bundle --dry-run
 # Build specific formats and emit updater metadata
 draki bundle --bundles app,dmg --updater
 
+# Compile dormant Release DevTools + archive sanitized sidecar CodeMap under <out_dir>/symbols/
+draki bundle --devtools
+draki bundle --devtools --codemap .draki/gpui/my-app.draki-codemap.json
+
 # Cross-compile with cross or cargo-xwin
 draki bundle --target x86_64-pc-windows-msvc --runner cargo-xwin --bundles zip,nsis
 
@@ -39,10 +43,17 @@ draki bundle --target x86_64-pc-windows-msvc --runner cargo-xwin --bundles zip,n
 draki bundle --target wasm --bundles wasm
 ```
 
+## Production DevTools Sidecar Symbols & Resource Denylist
+
+When `--devtools` (or `"devtools": true` / `{ "enabled": true, "codemap": true }` in `draki.json`) is active during bundling, `draki-bundler` enforces strict separation between user-facing installers and internal debug symbols:
+
+1. **Fail-closed resource denylist**: Scans `bundle.resources`, `bundle.macos.frameworks`, and `bundle.wasm.publicDir` across macOS, Linux, Windows, and WASM targets—failing the build if any path (including symlinks) contains `.draki` or ends with `.draki-codemap.json` / `.draki-codemap.json.sha256`.
+2. **Sanitized `<out_dir>/symbols/` output**: Strips all `absFile` fields, validates schema `version == 1` and non-zero 64-bit `buildId`, and writes `<product>-<version>-<triple>-<build_id_hex>.draki-codemap.json` plus its `.sha256` digest under `<out_dir>/symbols/` (never included in `update-manifest.json`). Verify archived sidecars in CI with `draki codemap verify --require-stripped <PATH>`.
+
 ## Plugin Bundle Metadata Merging
 
 Installed plugins contribute OS metadata automatically during `draki bundle`—for example:
 
 - `screenshot` adds `NSScreenCaptureUsageDescription` to macOS `Info.plist`.
 - `deep-link` registers custom URL schemes on macOS (`CFBundleURLTypes`), Windows registry entries, and Linux `.desktop` `x-scheme-handler/*` MIME types.
-- `notification` and `global-hotkey` merge required platform permissions cleanly.
+- `notification`, `secret-store`, and `global-hotkey` merge required platform permissions and entitlements cleanly.

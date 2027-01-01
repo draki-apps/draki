@@ -1,33 +1,60 @@
 ---
 title: Crates & npm Packages Reference
-description: Complete index of Draki Rust workspace crates, plugin crates, and @draki/* compile-time TypeScript packages.
+description: Complete index of Draki Rust workspace crates, 19 official plugin crates, @draki/* compile-time TypeScript packages, and 11 workspace examples.
 ---
 
 ## Core Rust Crates (`crates/`)
 
 | Crate | Purpose |
 | :--- | :--- |
-| `draki-cli` | Pure-Rust dual CLI (`draki` & `cargo-draki`) |
-| `draki-bundler` | Native macOS/Linux/Windows & WASM static packager |
+| `draki` | Top-level Rust facade re-exporting `draki-contract`, `draki-ops`, `draki-runtime`, and `draki::prelude` |
+| `draki-cli` | Pure-Rust dual CLI (`draki` & `cargo-draki`), including `draki inspect` and `draki codemap` |
+| `draki-bundler` | Native macOS/Linux/Windows & WASM packager, fail-closed `.draki` resource denylist, and `<out_dir>/symbols/` sidecar CodeMap archiver |
 | `draki-contract` | Zero-dep proc macros: `#[draki_model]`, `#[draki_actions]`, `#[draki_enum]` |
-| `draki-ops` | Zero-dep view operators (`filter`, `map`, `reduce`, `contains_ci`, `select_str`, etc.) |
-| `draki-runtime` | Engine-agnostic `Router`, `Location`, `ThemeContext`, `AppLifecycle`, `DrakiPlugin`, shortcuts |
+| `draki-ops` | Zero-dep view operators: zero-copy `filter_ref`, zero-allocation ASCII/Unicode case-folding (`str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`), `filter`, `map`, `reduce`, `select_str` |
+| `draki-runtime` | Engine-agnostic `Router`, `Location`, `ThemeContext`, `AppLifecycle`, `DrakiPlugin`, shortcuts, `MockIoHub`, and `BOX_FUTURE_THRESHOLD` stack helpers |
 | `draki-motion` | Analytical spring physics, decay, FLIP layout tracking, keyframe curves |
 | `draki-chart` | Engine-agnostic scene-graph chart kernel (12 chart types + SVG export) |
-| `draki-devtools` | Embedded JSON-RPC 2.0 IPC DevTools server (`xidl-jsonrpc` + OpenRPC), trace recorder, RGBA overlay compositor |
-| `draki-gpui-core` | GPUI 0.3 + `gpui-component` 1.1 runtime, GPU vector `DrakiLottie`, & single-threaded `wasm32` bootstrap |
+| `draki-devtools` | Dormant zero-manifest JSON-RPC 2.0 IPC DevTools runtime (`xidl-jsonrpc` + OpenRPC 1.3.2), `ReadOnly`/`Control` isolation, instance lease discovery, sidecar `CodeMap`, trace recorder |
+| `draki-gpui-core` | GPUI 0.3 + `gpui-component` 1.1 runtime, compact `render_svg_icon` / `render_img_compact`, GPU vector `DrakiLottie`, zero-permission `devtools` bridge, & single-threaded `wasm32` bootstrap |
 | `draki-iced-core` | Iced 0.14 companion runtime (`host`, `motion`, `chart`, `lottie`, `devtools`) |
+
+## Official Plugin Crates (`plugins/`)
+
+All 19 official plugin crates integrate with `draki_runtime::mock_io::MockIoHub` for deterministic zero-OS-side-effect unit and BDD testing:
+
+| Plugin Crate | Purpose |
+| :--- | :--- |
+| `draki-plugin-window` | Window title, size, visibility, focus, decorations, state persistence, vibrancy |
+| `draki-plugin-multi-window` | Named secondary windows with independent App Router histories and lifecycle policies |
+| `draki-plugin-clipboard` | Cross-platform clipboard read/write/clear & change watcher |
+| `draki-plugin-dialog` | Native open/save file pickers, folder pickers, and confirmation dialogs |
+| `draki-plugin-opener` | Policy-checked external URL launcher and local file reveal |
+| `draki-plugin-screenshot` | Native desktop capture (`xcap`) & browser canvas capture |
+| `draki-plugin-tray` | System tray icon, tooltip, and dynamic context menu updates |
+| `draki-plugin-menu` | Native OS menu bar and popup context menus (`@draki/menu`) |
+| `draki-plugin-global-hotkey` | System-wide hotkey registration with conflict policies (`WarnAndContinue`, etc.) |
+| `draki-plugin-notification` | OS desktop notifications & web notification bridge |
+| `draki-plugin-updater` | Signed differential application updates (`.blockmap` + SHA-256 `update-manifest.json`) |
+| `draki-plugin-single-instance` | Single-process lock & CLI argument forwarding |
+| `draki-plugin-deep-link` | Custom URL scheme registration and startup/runtime deep-link routing |
+| `draki-plugin-autostart` | Launch-at-login integration across macOS, Linux, and Windows |
+| `draki-plugin-secret-store` | OS keychain vault with `zeroize` memory protection and redacted `MockIoHub` journals |
+| `draki-plugin-dnd` | Cross-engine drag-and-drop runtime adapter (`@draki/dnd`) |
+| `draki-plugin-virtual` | Runtime-windowed virtual list/grid/table kernel with `MeasuredSizeCache` (`@draki/virtual`) |
+| `draki-plugin-a11y` | AccessKit accessibility tree, announcements, focus management, and WCAG auditor (`@draki/a11y`) |
+| `draki-plugin-i18n` | Compile-time message folding & dynamic runtime locale catalog engine (`@draki/i18n`) |
 
 ## Compile-Time npm Packages (`packages/`)
 
 | Package | Purpose |
 | :--- | :--- |
 | `draki` | Top-level facade package re-exporting `@draki/core` |
-| `@draki/core` | Lazy top-down partial evaluator, contract parser, `draki_ops`, `createContext`, `structSchema`, `useEngine`, App Router, JSX runtime |
+| `@draki/core` | Lazy top-down partial evaluator, contract parser, `draki_ops`, `createContext`, `structSchema`, `useEngine`, sidecar CodeMap emitter, App Router, JSX runtime |
 | `@draki/tailwind` | Tailwind CSS & `data-[...]:` compile-time style lowering |
-| `@draki/gpui-core` | GPUI 0.3 code generator & GPUI primitives |
+| `@draki/gpui-core` | GPUI 0.3 code generator (with zero-copy `filter_ref` CSE hoisting & `#[inline(never)]` view outlining) & GPUI primitives |
 | `@draki/gpui-kit` | High-craft Liquid Glass & Typora Markdown component kit for GPUI |
-| `@draki/iced-core` | Iced 0.14 code generator & Iced primitives |
+| `@draki/iced-core` | Iced 0.14 code generator (with zero-copy `filter_ref` CSE hoisting & `#[inline(never)]` view outlining) & Iced primitives |
 | `@draki/ui` | Cross-engine shadcn-style native component kit |
 | `@draki/motion` | Declarative `Motion`, `AnimatePresence`, `Collapsible`, `MotionGroup` |
 | `@draki/chart` | 12 declarative chart components, accessible palettes, and value formatters |
@@ -45,9 +72,11 @@ description: Complete index of Draki Rust workspace crates, plugin crates, and @
 | `examples/gpui-wasm-counter` | `gpui` | Desktop + Browser GPUI WASM |
 | `examples/gpui-wasm-charts` | `gpui` | Desktop + Browser GPUI WASM |
 | `examples/gpui-wasm-studio` | `gpui` | Desktop + Browser GPUI WASM |
-| `examples/markdown-editor-gpui` | `gpui` | Desktop Liquid Glass Studio |
-| `examples/markdown-editor` | `iced` | Desktop Liquid Glass Studio |
-| `examples/multi-window-gpui` | `gpui` | Multi-Window Desktop |
-| `examples/multi-window-iced` | `iced` | Multi-Window Desktop |
-| `examples/app-router-demo` | `iced` | Nested App Router & Slots |
+| `examples/showcase-gpui` | `gpui` | Full Feature & BDD Parity Showcase (Desktop + DevTools + `MockIoHub`) |
+| `examples/showcase-iced` | `iced` | Full Feature & BDD Parity Showcase (Desktop + DevTools + `MockIoHub`) |
+| `examples/markdown-editor-gpui` | `gpui` | Desktop Liquid Glass Markdown Studio |
+| `examples/markdown-editor` | `iced` | Desktop Liquid Glass Markdown Studio |
+| `examples/multi-window-gpui` | `gpui` | Multi-Window Desktop + DevTools |
+| `examples/multi-window-iced` | `iced` | Multi-Window Desktop + DevTools |
+| `examples/app-router-demo` | `iced` | Nested App Router & Parallel `@inspector` Slot |
 | `examples/profile-demo` | `iced` | Minimal Single-Page Contract |

@@ -1,9 +1,9 @@
 ---
-title: Testing & BDD
-description: Verify Draki apps across compile-time TSX evaluation tests, pure-Rust contract tests, and Gherkin BDD scenarios.
+title: Testing, MockIoHub & Benchmarks
+description: Verify Draki apps across GUI-free Rust contract tests, TypeScript lowering tests, deterministic MockIoHub plugin harnesses, 3-OS dual-engine BDD video suites, and zero-allocation performance gates.
 ---
 
-Because Draki cleanly separates compile-time view lowering from GUI-free Rust state, you can test nearly 100% of application behavior without launching a display server.
+Because Draki separates compile-time view lowering from GUI-free Rust contracts and routes OS side effects through a deterministic runtime mock layer, you can test both pure business logic and full cross-engine desktop interactions reproducibly.
 
 ## 1. Pure-Rust Business Contract Tests
 
@@ -22,7 +22,7 @@ fn counter_contract_and_theme_transitions() {
 }
 ```
 
-Run the entire Rust workspace test suite and lint gate:
+Run the full Rust workspace test suite and lint gate:
 
 ```bash
 pnpm build:demos
@@ -38,12 +38,89 @@ Run all TypeScript compiler, Tailwind, motion, chart, shortcut, virtual, a11y, i
 pnpm test:ts
 ```
 
-Inspect evaluated IR for any TSX page directly from the CLI:
+Inspect evaluated Canonical H-Tree IR for any TSX page or layout directly from the CLI:
 
 ```bash
 draki eval --entry examples/profile-demo/app/page.tsx --xml
 ```
 
-## 3. Executable Gherkin BDD Suites
+## 3. Deterministic Plugin Testing with `MockIoHub`
 
-Draki maintains executable `.feature` suites under `tests/bdd/features/` covering cross-engine keyboard shortcuts, drag-and-drop, and multi-window lifecycle flows across GPUI and Iced.
+`draki_runtime::mock_io::MockIoHub` (`crates/draki-runtime/src/mock_io.rs`) provides a unified, thread-safe, zero-OS-side-effect mock layer wired across all **19 official Draki plugins** (`clipboard`, `dialog`, `notification`, `opener`, `secret-store`, `autostart`, `screenshot`, `i18n`, `tray`, `menu`, `global-hotkey`, `single-instance`, `updater`, `window`, `deep-link`, `a11y`, plus `multi-window`, `dnd`, and `virtual`).
+
+### Activation Precedence (`draki_runtime::mock_io::global_hub()`)
+
+1. **Thread-local scoped RAII override (`install_scoped`)**: Nestable LIFO `MockIoScopeGuard` (`!Send`) for parallel Rust unit tests without cross-thread interference.
+2. **Process-level override (`set_process_hub`)**: Explicit in-process `Arc<MockIoHub>` override.
+3. **Environment activation (non-WASM binaries)**: Enabled automatically when `DRAKI_MOCK_IO` is `1` / `true` / `yes` / `on` or when `DRAKI_MOCK_IO_SEED` points to a JSON seed file.
+
+### Parallel Rust Unit Test Example
+
+```rust
+use std::sync::Arc;
+use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+#[test]
+fn dialog_cancel_and_secret_redaction_are_deterministic() {
+    let hub = Arc::new(
+        MockIoHub::from_seed_json(r#"{
+            "clipboard": { "text": "seeded-token" },
+            "dialog": { "pick_file": ["/mock/notes.md", null] },
+            "secret_store": { "api_token": "top-secret-42" }
+        }"#)
+        .expect("valid MockIoSeed"),
+    );
+    let _guard = install_scoped(Arc::clone(&hub));
+
+    // FIFO dialog queue: first call pops seeded path, second pops `null` (user cancel),
+    // subsequent calls fall back to deterministic `/mock/file.txt`.
+    assert_eq!(hub.dialog_pick_file().as_deref(), Some("/mock/notes.md"));
+    assert_eq!(hub.dialog_pick_file(), None);
+    assert_eq!(hub.secret_get("dev.draki.app", "api_token").as_deref(), Some("top-secret-42"));
+
+    // Every operation is recorded in a monotonic sequence journal; secret values are never logged.
+    let journal = hub.journal();
+    assert_eq!(journal.len(), 3);
+    assert!(!serde_json::to_string(&journal[2]).unwrap().contains("top-secret-42"));
+}
+```
+
+### Subprocess & BDD Environment Variables
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DRAKI_MOCK_IO=1` | Activates `MockIoHub` with default deterministic state in compiled native binaries |
+| `DRAKI_MOCK_IO_SEED` | Path to a `MockIoSeed` JSON file seeding clipboard, dialog queues, opener paths, secrets, i18n, updater, etc. |
+| `DRAKI_MOCK_IO_JOURNAL` | Flushed JSONL output path appending every `MockIoJournalEntry` (`{ seq, plugin, op, request, response }`) |
+| `DRAKI_MOCK_IO_DIR` | Directory for deterministic synthetic RGBA screenshot captures (`screenshot-0001.png`, ...) |
+| `DRAKI_NOTIFICATION_LOG` | Optional TSV tee log (`<title>\t<body>`) for successful mock notifications |
+
+## 4. Dual-Engine Parity & 3-OS CI BDD Video Suites
+
+Draki maintains **23 executable Gherkin scenarios** under `tests/bdd/features/` (tracked in `tests/bdd/BDD_STATUS.md`) exercising `examples/showcase-gpui`, `examples/showcase-iced`, `examples/multi-window-gpui`, and `examples/multi-window-iced` out-of-process over DevTools JSON-RPC 2.0 IPC:
+
+- **Cross-engine behavioral parity**: Routing, parallel `@inspector` slots, Rust contracts & async actions, `batch()` + `draki_ops` filtering, forms & `data-*` styling, modals/tabs/tooltips/QR/scroll areas, spring motion, compile-time MDX + Shiki, GPU charts, DevTools `click_node` / `focus_input` / `type_into` / style overrides, multi-window lifecycle (`ExitOnPrimaryClose` & `ExitWhenAllClosed`), and seeded `MockIoHub` verification across OS plugins (`features/19_plugins_mock_io.feature`).
+- **6-Job 3-OS × 2-Engine CI Matrix (`.github/workflows/bdd.yml`)**: Every push/PR runs the native showcase and multi-window suites across **`ubuntu-24.04` (Xvfb + Vulkan), `macos-latest`, and `windows-latest`** for both **`iced`** and **`gpui`**.
+- **Verified MP4 Video Artifacts**: `tests/bdd/scripts/ci_summary.py --verify-videos` fails CI if any scenario fails **or** if a non-empty `.mp4` video recording is missing for any executed scenario, uploading `videos/*.mp4`, `review.html`, `results.json`, `logs/`, and `mock-io/` journals as downloadable build artifacts.
+
+## 5. Anti-Regression Performance Gates & Benchmarks
+
+Draki enforces deterministic zero-allocation and compiler throughput gates in CI alongside standalone benchmark suites:
+
+```bash
+# 1. Release-mode counting-allocator gates + incremental write & codegen perf assertions
+pnpm test:perf
+
+# 2. Pure-Rust microbenchmarks (ops, runtime, motion, chart, virtual)
+pnpm bench:rust
+
+# 3. TypeScript compiler pipeline & incremental mtime benchmark suite
+pnpm bench:ts
+pnpm exec tsx scripts/bench-compiler.mjs --quick --filter incremental --json
+```
+
+- **`pnpm test:perf`**:
+  - Runs release-mode counting-allocator suites verifying zero heap allocations in `draki-ops` (`zero_alloc_ci` for ASCII/Unicode `str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`) and strict per-frame allocation budgets (`perf_alloc_budget`) across `draki-runtime`, `draki-motion`, `draki-chart`, `draki-plugin-virtual`, and `draki-gpui-core`.
+  - Runs TypeScript incremental mtime preservation (`incremental_write.test.ts`) and GPUI/Iced codegen outlining & zero-copy operator tests (`perf_codegen*.test.ts`).
+- **`pnpm bench:rust`**: Runs zero-dependency `cargo bench` suites (`ops_bench`, `runtime_bench`, `motion_bench`, `chart_bench`, `virtual_bench`).
+- **`pnpm bench:ts` (`scripts/bench-compiler.mjs`)**: Measures Tailwind v4 cold init & 500-node token resolution, 50 KiB static/dynamic source guards, 500-node style transforms, 12-file MDX/Shiki cold/warm prep & highlighting, GPUI/Iced showcase codegen, and `build.incrementalMtime` (verifying unchanged builds preserve `src/generated/mod.rs` `mtime` with `mtimeDeltaMs === 0`).

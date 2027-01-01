@@ -1,49 +1,134 @@
 ---
 title: DevTools & Recording
-description: Inspect element trees, live state, router history, style overrides, pointer trails, and export MP4/GIF/trace recordings over JSON-RPC 2.0 IPC with Draki DevTools.
+description: Ship dormant zero-manifest Release DevTools over local JSON-RPC 2.0 IPC (xidl + OpenRPC), symbolize UI trees offline with external sidecar CodeMaps, run draki inspect / draki codemap, and export MP4/GIF/trace recordings.
 ---
 
-Draki ships an embedded **JSON-RPC 2.0 over IPC** DevTools server (`draki-devtools`) powered by `xidl-jsonrpc` with a checked-in OpenRPC 1.3 specification (`crates/draki-devtools/openrpc.json`) and native GPUI Inspector integration.
+import { Aside } from '@astrojs/starlight/components';
 
-## Launching DevTools
+Draki ships an embedded **JSON-RPC 2.0 over local IPC** DevTools server (`crates/draki-devtools`) generated from `crates/draki-devtools/idl/devtools.idl` via `xidl-jsonrpc` + OpenRPC 1.3.2 (`crates/draki-devtools/openrpc.json`). It is engineered to run both in local interactive development and safely inside **production Release builds** as a dormant, zero-manifest, read-only-by-default diagnostics bridge.
 
-Start any Draki app in dev mode or pass `--devtools` to `draki run`:
+## 1. Zero-Manifest Release Architecture & Dormant Fast Path
+
+Release binaries compiled with `--release --devtools` never embed TSX component manifests, host file paths, or OpenRPC JSON schemas:
+
+- **64-bit Build ID only**: Codegen emits `const DRAKI_DEVTOOLS_BUILD_ID: u64` (first 8 bytes of SHA-256 over canonical sorted CodeMap JSON excluding `absFile` and `buildId`) into the generated router.
+- **External sidecar CodeMap**: Component source locations (`file:line:col`, `componentStack`, `className`, `props`, routes, charts, motions) live strictly outside the binary in `.draki/<engine>/<app>.draki-codemap.json` (and `<out_dir>/symbols/` when bundled).
+- **Zero-overhead dormant gate**: When `DRAKI_DEVTOOLS` is unset at runtime, `DevToolsHub::is_active()` short-circuits behind a single `AtomicBool::load(Ordering::Relaxed)` check—skipping node wrapper allocations, `loop_key` closures, frame timing locks, chart snapshots, and sidecar disk I/O.
+- **Zero TCC screen-recording prompts on GPUI Release**: `draki build --release --devtools` enables `draki-gpui-core/devtools` (zero OS permissions) rather than debug-only `gpui/inspector` or `devtools-xcap` (`ScreenCaptureKit`).
+
+## 2. Launching DevTools in Dev & Production Release
+
+### Local Development
 
 ```bash
-# Watch TSX + Rust sources, regenerate on change, launch with DevTools over per-user IPC
+# Watch TSX + Rust sources, regenerate on save, and launch with DevTools over local IPC
 draki dev
 
-# One-shot run with DevTools on a custom IPC endpoint
-draki run --devtools --devtools-endpoint ipc:///tmp/my-app.sock
+# One-shot run with DevTools on an explicit IPC endpoint and sidecar CodeMap
+draki run --devtools --devtools-endpoint ipc:///tmp/draki-ipc-501/my-app.sock
 
 # Iced-specific Comet F12 debugger & time-travel
 draki run --iced-debug --time-travel
 ```
 
-When enabled, `draki-devtools` binds a private per-user Unix domain socket (`0600` + peer UID check on macOS/Linux) or local Windows named pipe and prints its `ipc://...` endpoint URI. Release builds are supported safely in `read_only` mode (`StateApi` only) by default and can opt into `control` mode (`ControlApi`) via `DRAKI_DEVTOOLS_CONTROL=1`.
+### Building, Bundling & Activating Release DevTools
 
-When DevTools is dormant (no IPC server, recorder, overlay, or visual override active), view instrumentation stays behind a single frame-entry atomic check (`hub.is_active()`) with zero per-node heap allocations.
+```bash
+# 1. Compile a Release binary with dormant DevTools (unconditionally strips absFile)
+draki build --release --devtools
 
-## Sidecar CodeMap & `StateApi.inspect`
+# 2. Package native installers + sanitized sidecar symbols under <out_dir>/symbols/
+draki bundle --devtools
+draki bundle --devtools --codemap .draki/gpui/my-app.draki-codemap.json
 
-Draki keeps compiled binaries lean by embedding only a deterministic 64-bit `DRAKI_DEVTOOLS_BUILD_ID` and compact per-node `uid: u32` IDs (plus runtime `<For>` loop indices), while writing full TSX source metadata (`file:line:col`, `componentStack`, `className`, `props`, routes, charts, motions) to a sidecar file at `.draki/<engine>/<app>.draki-codemap.json` (with host absolute paths stripped by default).
+# 3. Launch in Release ReadOnly mode (StateApi only, automatic PII redaction)
+DRAKI_DEVTOOLS=1 ./my-app
 
-- **In-process symbolization**: `draki dev` and `draki run --devtools` automatically pass `DRAKI_CODEMAP` when the sidecar exists (override with `--codemap <PATH>` or `DRAKI_CODEMAP=/path/to/app.draki-codemap.json`). `StateApi.inspect(window_label?, strict?)` validates path safety (regular `.json` file, no symlinks or `..`, max 32 MiB) and checks `build_id`, returning a symbolized parent-child tree with TSX `source`, `component_stack`, `props`, and layout anomaly flags (`clipped`, `overflow_x`, `overflow_y`, `zero_size`).
-- **Offline symbolization & graceful mismatch handling**: When `DRAKI_CODEMAP` is unset, `StateApi.inspect()` returns the compact raw geometry tree + `build_id` + layout anomalies so external CLIs or BDD clients can join the sidecar CodeMap offline. If `DRAKI_CODEMAP` has a mismatched `build_id` or cannot be read, `StateApi.inspect()` degrades safely to the unsymbolized tree with `codemap_status` / `codemap_error` by default, or returns JSON-RPC `-32005` (`build_id_mismatch`) / `-32004` (`codemap_error`) when `strict: true`.
+# Optional: opt into Control mode for QA/staging automation
+DRAKI_DEVTOOLS=1 DRAKI_DEVTOOLS_CONTROL=1 ./my-app
+```
 
-## Capabilities
+<Aside type="note" title="Fail-Closed Bundler Denylist">
+  `draki bundle` rejects any bundle resource under `resources`, `macos.frameworks`, or `wasm.public_dir` containing `.draki` or ending with `.draki-codemap.json` / `.sha256`. Sanitized symbols are written separately to `<out_dir>/symbols/<product>-<version>-<triple>-<build_id_hex>.draki-codemap.json` (+ `.sha256`) and excluded from `update-manifest.json`.
+</Aside>
 
-- **Full-Tree Geometry & Layout Anomalies**: Tracks every rendered widget (not only `data-testid` nodes), captures exact runtime parent-child hierarchy, and detects `clipped`, `overflow_x` / `overflow_y`, and `zero_size` layout anomalies.
-- **TSX Source & Component Stack Mapping**: Maps every native widget back to its exact `app/page.tsx:line:col` location and component breadcrumb (`HomePage > GlassSidebar > KitButton`) via the sidecar CodeMap.
-- **Live Style Overrides & Layout Explain**: Override background, border, padding, radius, and opacity live or toggle bounding outlines.
-- **Router & Theme Controls**: Push/replace/jump route history and switch Light/Dark/System themes remotely.
-- **Action & Performance Timeline**: Records every dispatched `AppMessage` with microsecond latency and p95 summary.
-- **Animation & Chart Overrides**: Pause, scrub, scale time (`0.25x`–`2x`), or replay `draki-motion` and `draki-chart` timelines.
-- **OpenRPC Contract & Streaming**: Generated offline from `crates/draki-devtools/idl/devtools.idl` via `scripts/gen-devtools-rpc.sh`, exposing `StateApi` (including `StateApi.inspect` and `StateApi.watch_snapshots` server streaming) and `ControlApi`.
+## 3. Security Model & Transport Isolation
 
-## Trace & Video Recording
+| Capability Mode | Wire Label | Default In | Mounted Services | Behavior on `ControlApi.*` |
+| :--- | :--- | :--- | :--- | :--- |
+| `ReadOnly` | `"read_only"` | Release builds | `StateApi` only | Rejected with `-32601` (`Method not found`) |
+| `Control` | `"control"` | Debug builds, or Release with `DRAKI_DEVTOOLS_CONTROL=1` | `StateApi` + `ControlApi` | Allowed |
 
-Capture passive pointer trails, click ripples, keypress HUD badges, and desktop window frames directly from the CLI:
+- **Local same-user IPC**:
+  - **Unix (`macOS` / `Linux`)**: Resolves `$XDG_RUNTIME_DIR/draki-ipc-<uid>` → `$TMPDIR/draki-ipc-<uid>` → `/tmp/draki-ipc-<uid>` as a verified non-symlink `0o700` directory owned by `geteuid()`, enforcing `peer_cred()` UID matching on accept. Under macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID`), relocates to `<container $TMPDIR>/d/s<pid>-<seq>.sock` within the 104-byte `sun_path` limit.
+  - **Windows**: Named pipes `ipc://draki-<engine>-<pid>-<seq>` with owner-only `D:P(A;;GA;;;<sid>)` DACL and `PIPE_REJECT_REMOTE_CLIENTS`.
+  - **Loopback TCP opt-in**: Non-IPC endpoints are refused in Release unless `DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1` is set **and** the bind host is strictly `127.0.0.1`, `::1`, `[::1]`, or `localhost`.
+- **Automatic PII Redaction in Release `ReadOnly`** (opt out via `DRAKI_DEVTOOLS_EXPOSE_STATE=1`): Redacts `page_state_debug` / `layouts_state_debug` / `slots_state_debug`, router URL query values and `#hash` fragments, and `KeyDown` / `KeyUp` payloads in `StateApi.trace`. Inline PNG capture (`draki inspect screenshot --out ./capture.png` using `inline_base64: true`) works in `ReadOnly`, while server-side file export (`output_path`) requires `Control` mode (`-32003`) and is confined to `DRAKI_DEVTOOLS_EXPORT_DIR`.
+
+## 4. Live CLI Inspection (`draki inspect` & `draki codemap`)
+
+Every active `ipc://` server registers a `0o600` JSON lease under `<ipc_dir>/instances/draki-<pid>-<seq>.instance.json` (`%LOCALAPPDATA%\draki\devtools\instances\` on Windows), automatically sweeping dead PIDs before discovery.
+
+All `draki inspect` commands accept `--endpoint <URI>`, `--pid <PID>`, and `--json`:
+
+```bash
+# 1. Discover running local Draki instances and probe health (alias: draki inspect list)
+draki inspect ps
+
+# 2. Query server identity, capability mode, build_id, codemap_status & window count
+draki inspect health
+
+# 3. Render live UI tree (online or symbolized offline via --codemap without restarting app)
+draki inspect tree
+draki inspect tree --window main --depth 4 --codemap ./symbols/my-app.draki-codemap.json
+
+# 4. Detect clipped / overflow / zero-size layout anomalies (non-zero exit for CI gates)
+draki inspect anomalies --fail-on-anomalies
+
+# 5. Query frame timings, FPS, slow frames (> 16.67 ms), and memory counters
+draki inspect diagnostics
+
+# 6. Inspect windows, raw live node bounds, and router/theme/action snapshot
+draki inspect windows
+draki inspect nodes --window main
+draki inspect snapshot
+
+# 7. Capture an inline PNG screenshot locally (works in Release ReadOnly mode!)
+draki inspect screenshot --window main --out ./capture.png
+
+# 8. Stream real-time UI tree / anomaly updates or state snapshots (NDJSON with --json)
+draki inspect watch --mode inspect --anomalies-only --interval-ms 250 --limit 20
+draki inspect watch --mode snapshots
+
+# 9. Fetch recorded input/frame trace JSON, invoke raw JSON-RPC, or print OpenRPC 1.3.2 spec
+draki inspect trace --out ./trace.json
+draki inspect call StateApi.health '{}'
+draki inspect openrpc --json
+
+# 10. Validate sidecar CodeMap schema, buildId (vs --build-id, --pid, or --endpoint) & absFile stripping
+draki codemap verify --require-stripped ./symbols/my-app.draki-codemap.json
+```
+
+## 5. OpenRPC Schema (`StateApi` & `ControlApi`)
+
+Regenerate or check drift against `crates/draki-devtools/idl/devtools.idl` with:
+
+```bash
+pnpm gen:devtools-rpc
+pnpm check:devtools-rpc
+```
+
+- **`StateApi` (ReadOnly & Control)**: `health`, `snapshot`, `nodes`, `inspect`, `windows`, `screenshot`, `diagnostics`, `trace`, plus `@server_stream` `watch_snapshots` and `watch_inspect`.
+- **`ControlApi` (Control mode only)**:
+  - Router & theme: `router_push`, `router_replace`, `router_back`, `router_forward`, `router_jump`, `theme_set`
+  - Visual & timeline debugging: `set_style_override`, `clear_style_override`, `select_element`, `hover_element`, `toggle_layout_explain`, `clear_logs`, `anim_set_paused`, `anim_set_time_scale`, `anim_set_scrub`, `anim_replay`, `anim_reset`, `chart_set_override`, `chart_clear_override`
+  - Recording: `record_start`, `record_stop`, `record_clear`, `record_toggle_overlay`, `record_export`
+  - Multi-window & OOP UI automation (with optional `SyncOptions { await_frame, timeout_ms }`): `focus_window`, `close_window`, `inject_input`, `focus_input`, `click_node`, `type_into`
+- **Error codes**: `-32001` (`ERR_WINDOW_NOT_FOUND`), `-32002` (`ERR_SCREENSHOT_UNAVAILABLE`), `-32003` (`ERR_EXPORT_FAILED`), `-32004` (`ERR_CODEMAP_ERROR`), `-32005` (`ERR_CODEMAP_MISMATCH`), `-32601` (`Method not found`), `-32602` (`Invalid params`), `-32603` (`Internal error`).
+
+## 6. Trace & Video Recording
+
+Capture passive pointer trails, click ripples, keypress HUD badges, and desktop window frames in `Control` / dev mode:
 
 ```bash
 # Auto-record session and export a .draki-trace.json, .mp4, or .gif on exit
@@ -53,4 +138,15 @@ draki run --record --record-out ./demo.mp4 --record-fps 30
 draki run --pointer-overlay
 ```
 
-Trace bundles (`.draki-trace.json`) can also be driven deterministically from automated tests via `TestRecorderGuard` with `RetainPolicy::OnFailure`.
+## 7. Environment Variable Summary
+
+| Variable | Effect |
+| :--- | :--- |
+| `DRAKI_DEVTOOLS=1` | Activates the embedded DevTools JSON-RPC 2.0 IPC server at runtime |
+| `DRAKI_DEVTOOLS_ENDPOINT` | Explicit endpoint URI (`ipc://...`; `tcp://127.0.0.1:...` requires `DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1` in Release) |
+| `DRAKI_DEVTOOLS_CONTROL=1` | Opts Release builds into `CapabilityMode::Control` (`ControlApi`, recording, overlays, confined file export) |
+| `DRAKI_DEVTOOLS_EXPOSE_STATE=1` | Disables automatic PII redaction of state/URLs/keystrokes in Release `ReadOnly` |
+| `DRAKI_DEVTOOLS_EXPORT_DIR` | Confined directory for `Control`-mode screenshot/trace exports |
+| `DRAKI_DEVTOOLS_MAX_FRAME_MB` | Max JSON-RPC frame size in MiB (default `16`, clamped `1..=64`) |
+| `DRAKI_CODEMAP` | Path to `.draki-codemap.json` for online runtime symbolization |
+| `DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS=1` | Retains `absFile` in non-release CodeMaps (ignored when `DRAKI_RELEASE=1` or `NODE_ENV=production`) |

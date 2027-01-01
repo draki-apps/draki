@@ -1,6 +1,6 @@
 ---
 title: Desktop Installers & Updater
-description: Package Draki apps into macOS .app/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, and generate SHA-256 updater manifests.
+description: Package Draki apps into macOS .app/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, archive sidecar CodeMaps, and generate SHA-256 updater manifests.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -34,7 +34,7 @@ Configure packaging metadata under `"bundle"` in `draki.json`:
 <Tabs>
   <TabItem label="macOS">
     - Formats: `app`, `dmg`
-    - Generates `.app` bundle with `Info.plist`, generated `.icns` app icon, URL schemes, file associations, and DMG disk image with `.DS_Store` layout.
+    - Generates `.app` bundle with `Info.plist`, generated `.icns` app icon, URL schemes, file associations, inside-out Mach-O codesigning, AppleDouble hygiene, and DMG disk image layout.
     - Pass `--no-sign` to skip local `codesign` when testing unsigned builds.
 
     ```bash
@@ -62,3 +62,5 @@ Configure packaging metadata under `"bundle"` in `draki.json`:
 ## Differential Updates & `update-manifest.json`
 
 Pass `--updater` (or set `"bundle.updater.enabled": true`) to generate `update-manifest.json` alongside `.blockmap` rsyncable delta indexes and SHA-256 digests compatible with `draki-plugin-updater`.
+
+When combined with `--devtools` (`draki bundle --bundles app,dmg --devtools --updater`), sanitized `.draki-codemap.json` symbol files are emitted under `<out_dir>/symbols/` for archiving in your CI symbol store and are automatically excluded from `update-manifest.json`.

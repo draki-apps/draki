@@ -14,9 +14,9 @@ Available across GPUI and Iced engines:
 - **Controls**: `Button`, `Input`, `TextEditor`, `Checkbox`, `Switch`, `Radio`, `Select`, `ComboBox`, `Slider`, `Progress`, `Link`, `Tooltip`, `Modal`, `MouseArea`
 - **Flow & Hooks**: `Show`, `For` (keyed & unkeyed), `batch()`, `useUiState`, `structSchema`, `createContext`, `useContext`, `useEngine`, `useTarget`, `useRoute`, `useTheme`, `useWindowTitle`, `useShortcut`, `useTextEditor`, `useMarkdown`
 
-### Rich Interactive Primitives Across Desktop & Web
+### Rich Interactive Primitives Across Desktop & WebAssembly
 
-Both engines (`gpui` and `iced`) share unified rich primitives:
+Both engines (`gpui` and `iced`) share unified rich primitives across native desktop and `wasm32-unknown-unknown` targets:
 
 ```tsx
 import {

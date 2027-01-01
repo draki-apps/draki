@@ -14,7 +14,7 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `defaultTheme` | `"light" \| "dark" \| "system"` | `"dark"` | Initial theme mode emitted into `AppBuilder` |
 | `fileName` | `string` | `"mod.rs"` | Generated Rust module filename inside `outDir` |
 | `format` | `boolean` | `true` | Format generated Rust output with `rustfmt` |
-| `devtools` | `boolean` | `false` | Emit dormant-zero-cost DevTools instrumentation, `build_id`, and sidecar `.draki-codemap.json` |
+| `devtools` | `boolean \| DevToolsOptions` | `false` | Emit dormant zero-manifest DevTools instrumentation (`DRAKI_DEVTOOLS_BUILD_ID`) and external sidecar `.draki-codemap.json` |
 | `window` | `WindowConfig` | `null` | Declarative initial window size, title, and chrome |
 | `plugins` | `string[]` | `[]` | Enabled plugins (supports inline `"deep-link:scheme"` shorthand) |
 | `mdx` | `MdxConfig` | `null` | Compile-time `@draki/mdx` prose and Shiki theme settings |
@@ -22,6 +22,16 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `stylePlugin` | `string` | `null` | Optional custom style lowering plugin path |
 | `bundle` | `BundleConfig` | `null` | Cross-platform desktop and WASM packaging metadata |
 | `targets` | `Record<"iced" \| "gpui", TargetEngineOverride>` | `{}` | Per-engine configuration overrides selected via `--engine` or `--all-engines` |
+
+## `devtools` (`boolean | DevToolsOptions`)
+
+`devtools` accepts either a boolean (`"devtools": true`) or an object (`{ "enabled": true, "codemap": true, "stripAbsPaths": true }`) both at the top level and under `targets.<engine>` (where partial fields deep-merge cleanly):
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` *(when object form is used)* | Compile dormant DevTools hooks and `DRAKI_DEVTOOLS_BUILD_ID` into generated Rust output |
+| `codemap` | `boolean` | `true` | Emit `.draki/<engine>/<app>.draki-codemap.json` and package sanitized `<out_dir>/symbols/` sidecars on `draki bundle --devtools` |
+| `stripAbsPaths` | `boolean` | `true` *(always enforced in Release)* | Strip host `absFile` paths from emitted/packaged CodeMaps |
 
 ## `window` (`WindowConfig`)
 
@@ -35,6 +45,8 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `alwaysOnTop` | `boolean` | Float window above normal desktop windows |
 | `transparentTitlebar` | `boolean` | macOS/Windows unified transparent titlebar |
 | `blurredBackground` | `boolean` | Enable OS vibrancy / blurred translucent surface |
+| `accessory` | `boolean` | macOS accessory activation policy without Dock icon (GPUI; ignored on non-GPUI targets) |
+| `excludeFromSwitcher` | `boolean` | Exclude window from macOS window switcher cycling and Window menu (GPUI; ignored on non-GPUI targets) |
 
 ## `targets` (`Record<Engine, TargetEngineOverride>`)
 
@@ -51,5 +63,5 @@ Each key under `targets` (`"iced"` or `"gpui"`) may override any top-level proje
 - `targets`: array of `"app"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`, `"zip"`, `"nsis"`, `"msi"`, `"wasm"`
 - `urlSchemes`: custom URL schemes registered across OS bundles
 - `fileAssociations`: array of `{ ext, name, mimeType }`
-- `updater`: `{ enabled, channel }`
+- `updater`: `{ enabled, channel, pubDate, flatAssetUrls, endpoints, pubkey, signing }`
 - `wasm`: `{ title, themeColor, backgroundColor, canvasId, mountId, publicDir, optimize }`
