@@ -325,6 +325,7 @@ pub struct DevToolsHub {
     created_at: Instant,
     allowed_export_dir: Mutex<Option<PathBuf>>,
     active: AtomicBool,
+    chart_debug_registered: Mutex<bool>,
     server_count: AtomicUsize,
     inspector_open_count: AtomicUsize,
     inspection_forced: AtomicBool,
@@ -429,6 +430,7 @@ impl DevToolsHub {
             created_at: Instant::now(),
             allowed_export_dir: Mutex::new(None),
             active: AtomicBool::new(false),
+            chart_debug_registered: Mutex::new(false),
             server_count: AtomicUsize::new(0),
             inspector_open_count: AtomicUsize::new(0),
             inspection_forced: AtomicBool::new(false),
@@ -485,6 +487,7 @@ impl DevToolsHub {
     }
 
     fn refresh_active_flag(&self) {
+        let mut registered = lock_or_recover(&self.chart_debug_registered);
         // Attached pollers intentionally do NOT activate tracking: a dormant poller loop must never
         // force per-frame instrumentation. Only real consumers (IPC server, recorder, overlay,
         // visual overrides, an open in-app inspector, or explicit forcing) activate the hub.
@@ -495,6 +498,13 @@ impl DevToolsHub {
             || self.inspector_open_count.load(Ordering::Acquire) > 0
             || self.inspection_forced.load(Ordering::Acquire);
         self.active.store(active, Ordering::Release);
+        if active && !*registered {
+            *registered = true;
+            chart_debug::increment_active_chart_debug();
+        } else if !active && *registered {
+            *registered = false;
+            chart_debug::decrement_active_chart_debug();
+        }
     }
 
     /// Marks an in-app inspector as open; tracking stays active until the guard is dropped.
@@ -933,7 +943,7 @@ impl DevToolsHub {
         entry.route = info.route;
         entry.visible = info.visible;
         entry.page_state_debug = info.page_state_debug;
-        if viewport.0 > 0.0 || viewport.1 > 0.0 || !entry.participating {
+        if viewport.0 > 0.0 || viewport.1 > 0.0 {
             entry.viewport = viewport;
         }
     }
@@ -2880,6 +2890,19 @@ fn nonempty_label(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+impl Drop for DevToolsHub {
+    fn drop(&mut self) {
+        let registered = match self.chart_debug_registered.get_mut() {
+            Ok(flag) => flag,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *registered {
+            *registered = false;
+            chart_debug::decrement_active_chart_debug();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4164,5 +4187,64 @@ mod tests {
             hub.export_in_progress.store(false, Ordering::Release);
             assert!(!hub.is_background_export_in_progress());
         });
+    }
+
+    #[test]
+    fn hub_active_transitions_and_drop_refcount_chart_debug_gate_and_preserve_viewport() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
+        chart_debug::reset_chart_debug_active();
+
+        let hub_a = DevToolsHub::with_build_id("gpui", "Chart Gate A", 0x11);
+        let hub_b = DevToolsHub::with_build_id("iced", "Chart Gate B", 0x22);
+        assert!(!*lock_or_recover(&hub_a.chart_debug_registered));
+        assert!(!*lock_or_recover(&hub_b.chart_debug_registered));
+
+        // Known non-zero window viewport before first draw must not be overwritten by 0x0 upsert.
+        hub_a.upsert_window_info(LiveWindowInfo {
+            label: "main".into(),
+            title: "Chart Gate A".into(),
+            route: "/".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 960.0,
+            viewport_height: 600.0,
+            frame_seq: 0,
+            page_state_debug: String::new(),
+        });
+        hub_a.upsert_window_info(LiveWindowInfo {
+            label: "main".into(),
+            title: "Chart Gate A Updated".into(),
+            route: "/next".into(),
+            visible: true,
+            focused: true,
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            frame_seq: 0,
+            page_state_debug: String::new(),
+        });
+        let wins = hub_a.live_windows();
+        assert_eq!(
+            (wins.windows[0].viewport_width, wins.windows[0].viewport_height),
+            (960.0, 600.0)
+        );
+
+        let inspector_a = hub_a.register_inspector_active();
+        assert!(*lock_or_recover(&hub_a.chart_debug_registered));
+        assert!(chart_debug::active_chart_debug_count() >= 1);
+        assert!(chart_debug::is_chart_debug_active());
+
+        // Activating a second hub increments refcount; deactivating hub_a keeps chart_debug active.
+        hub_b.set_inspection_active(true);
+        assert!(*lock_or_recover(&hub_b.chart_debug_registered));
+        assert!(chart_debug::active_chart_debug_count() >= 2);
+        drop(inspector_a);
+        assert!(!hub_a.is_active());
+        assert!(!*lock_or_recover(&hub_a.chart_debug_registered));
+        assert!(chart_debug::active_chart_debug_count() >= 1);
+        assert!(chart_debug::is_chart_debug_active());
+
+        // Dropping an active hub without explicitly deactivating it releases its refcount slot cleanly.
+        drop(hub_b);
     }
 }

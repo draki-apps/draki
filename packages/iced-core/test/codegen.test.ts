@@ -2953,10 +2953,26 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /let devtools_active = devtools_hub\.is_active\(\);/);
     assert.match(code, /draki_iced_core::devtools::maybe_explain\(root_el,\s*devtools_hub\)/);
     assertValidRustSyntax(code);
-    assert.match(code, /\.with_debug_id\(\s*"page:Home#3"\s*\)/);
+    assert.doesNotMatch(code, /page:Home#/);
+    assert.match(code, /\.with_debug_id\(\s*"u:\d+"\s*\)/);
+    assert.match(code, /pub surface_sync: std::sync::Arc<draki_iced_core::devtools::IcedSurfaceSync>/);
+    assert.match(code, /sec\.surface_sync\.as_ref\(\)/);
+    assert.match(code, /fn resolve_devtools_capture_target\(/);
+    assert.match(code, /fn fallback_secondary_window\(/);
     assert.match(code, /draki_iced_core::devtools::track_node_if_active\(/);
     assert.match(code, /\|\| Some\(format!\("\{\}", index\)\)/);
     assert.match(code, /devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub/);
+
+    // Verify `options.projectDir` overrides `ctx.projectDir` for CodeMap output path.
+    const customDirFiles = iced({
+      outDir: "./src/generated",
+      projectDir: "/tmp/custom-root",
+      format: false,
+    }).emitAppRouter(makeTree(), {
+      projectDir: "/tmp/demo",
+      devtools: true,
+    });
+    assert.equal(customDirFiles[1]!.path, resolveCodeMapOutputPath("/tmp/custom-root", "iced"));
 
     // Verify sidecar CodeMap JSON reflects engine/routes/charts/motions/nodes, matches buildId,
     // preserves relative source.file, and strips host absFile paths by default.
@@ -8471,7 +8487,11 @@ describe("@draki/iced-core codegen", () => {
     const captureBody = extractBraceBlock(code, code.indexOf("{", captureStart)).body;
     assert.match(
       captureBody,
-      /let Some\(token\) = self\.devtools\.surface_sync\(\)\.clean_token\(hub\) else \{\s*return iced::Task::none\(\);\s*\};/,
+      /let Some\(\(target_window, target_sync\)\) = self\.resolve_devtools_capture_target\(\) else \{\s*return iced::Task::none\(\);\s*\};/,
+    );
+    assert.match(
+      captureBody,
+      /let Some\(token\) = target_sync\.clean_token\(hub\) else \{\s*return iced::Task::none\(\);\s*\};/,
     );
     assert.ok(
       !captureBody.includes("self.devtools_last_frame_at = Some("),
@@ -8486,7 +8506,7 @@ describe("@draki/iced-core codegen", () => {
     assert.match(updateBody, /AppMessage::Noop\s*=>\s*iced::Task::none\(\),/);
     assert.match(
       updateBody,
-      /other\s*=>\s*\{\s*if !self\.devtools\.hub\(\)\.is_active\(\)\s*\{\s*return self\.apply_message\(other\);\s*\}\s*self\.devtools\.surface_sync\(\)\.mark_dirty\(\);/,
+      /other\s*=>\s*\{\s*if !self\.devtools\.hub\(\)\.is_active\(\)\s*\{\s*return self\.apply_message\(other\);\s*\}\s*match &other\s*\{[\s\S]*?sec\.surface_sync\.mark_dirty\(\);[\s\S]*?self\.devtools\.surface_sync\(\)\.mark_dirty\(\);/,
     );
 
     const frameStart = updateBody.indexOf("AppMessage::DevToolsFrame(shot) =>");

@@ -741,4 +741,84 @@ export const Hello = () => <Text>Hi</Text>;
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("buildProject skips MDX development runtime in DRAKI_RELEASE / production builds even with devtools: true", async () => {
+    const testRoot = dirname(fileURLToPath(import.meta.url));
+    const dir = await mkdtemp(join(testRoot, "tmp-mdx-release-gate-"));
+    const prevRelease = process.env.DRAKI_RELEASE;
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      await mkdir(join(dir, "app"), { recursive: true });
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({
+          name: "mdx-release-gate",
+          private: true,
+          type: "module",
+          dependencies: { "@draki/tailwind": "workspace:*" },
+        }),
+        "utf8",
+      );
+      const mdxPage = join(dir, "app", "page.mdx");
+      await writeFile(mdxPage, "# Release Safe MDX\n\nClean output.\n", "utf8");
+
+      // 1. Release mode (`DRAKI_RELEASE=1`) with `devtools: true` must NOT emit jsxDEV.
+      process.env.DRAKI_RELEASE = "1";
+      process.env.NODE_ENV = "development";
+      await buildProject(
+        {
+          appDir: "./app",
+          devtools: true,
+          target: iced({ outDir: join(dir, "out-release"), format: false }),
+        },
+        dir,
+      );
+      const releaseMdxJs = getCompiledMdxSource(mdxPage);
+      assert.ok(releaseMdxJs, "expected compiled MDX source in loader cache");
+      assert.ok(
+        !releaseMdxJs.includes("jsxDEV"),
+        "DRAKI_RELEASE=1 with devtools: true must not emit MDX jsxDEV runtime",
+      );
+
+      // 2. NODE_ENV=production with `devtools: true` must also NOT emit jsxDEV.
+      delete process.env.DRAKI_RELEASE;
+      process.env.NODE_ENV = "production";
+      await buildProject(
+        {
+          appDir: "./app",
+          devtools: true,
+          target: iced({ outDir: join(dir, "out-prod"), format: false }),
+        },
+        dir,
+      );
+      const prodMdxJs = getCompiledMdxSource(mdxPage);
+      assert.ok(prodMdxJs && !prodMdxJs.includes("jsxDEV"));
+
+      // 3. Positive control: non-release dev build with `devtools: true` emits jsxDEV metadata.
+      delete process.env.DRAKI_RELEASE;
+      process.env.NODE_ENV = "development";
+      await buildProject(
+        {
+          appDir: "./app",
+          devtools: true,
+          target: iced({ outDir: join(dir, "out-dev"), format: false }),
+        },
+        dir,
+      );
+      const devMdxJs = getCompiledMdxSource(mdxPage);
+      assert.ok(devMdxJs && devMdxJs.includes("jsxDEV"));
+    } finally {
+      if (prevRelease !== undefined) {
+        process.env.DRAKI_RELEASE = prevRelease;
+      } else {
+        delete process.env.DRAKI_RELEASE;
+      }
+      if (prevNodeEnv !== undefined) {
+        process.env.NODE_ENV = prevNodeEnv;
+      } else {
+        delete process.env.NODE_ENV;
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

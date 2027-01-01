@@ -112,6 +112,15 @@ pub fn resolve_local_program(project_dir: &Path, program: &str) -> String {
 /// Invokes `@draki/core`'s runner directly via `node` for compiled `dist/runner.js`
 /// or via `tsx` (or detected package manager fallback) for monorepo `src/runner.ts`.
 pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()> {
+    invoke_ts_runner_with_env(project_dir, runner_args, &[])
+}
+
+/// Invokes `@draki/core`'s runner with extra environment variables (e.g. `DRAKI_RELEASE=1`).
+pub fn invoke_ts_runner_with_env(
+    project_dir: &Path,
+    runner_args: &[String],
+    extra_envs: &[(&str, &str)],
+) -> Result<()> {
     let abs_project = resolve_abs_dir(project_dir);
     let runner_path = find_runner_script(&abs_project)?;
     let runner_str = runner_path.to_string_lossy().into_owned();
@@ -143,22 +152,33 @@ pub fn invoke_ts_runner(project_dir: &Path, runner_args: &[String]) -> Result<()
     };
     args.extend(runner_args.iter().cloned());
 
-    let status = Command::new(&program)
-        .args(&args)
-        .current_dir(&abs_project)
-        .status()
-        .with_context(|| {
-            format!(
-                "failed to execute `{program} {}` in {}",
-                args.join(" "),
-                abs_project.display()
-            )
-        })?;
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).current_dir(&abs_project);
+    for &(key, value) in extra_envs {
+        cmd.env(key, value);
+    }
+
+    let status = cmd.status().with_context(|| {
+        format!(
+            "failed to execute `{program} {}` in {}",
+            args.join(" "),
+            abs_project.display()
+        )
+    })?;
 
     if !status.success() {
         bail!("Draki TSX runner failed with status {status}");
     }
     Ok(())
+}
+
+/// Builds environment variables passed to the TypeScript codegen runner (`DRAKI_RELEASE=1` in release mode).
+pub fn build_codegen_runner_env(release: bool) -> Vec<(&'static str, &'static str)> {
+    if release {
+        vec![("DRAKI_RELEASE", "1")]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Builds the argument list for `@draki/core`'s `runner.ts build` invocation.
@@ -321,8 +341,19 @@ pub fn prepare_resolved_codegen_config(
 
 /// Runs TSX-to-Rust codegen via `@draki/core`'s `runner.ts`, forwarding `--devtools` when enabled.
 pub fn run_codegen(project_dir: &Path, abs_config: &Path, devtools: bool) -> Result<()> {
+    run_codegen_with_mode(project_dir, abs_config, devtools, false)
+}
+
+/// Runs TSX-to-Rust codegen, passing `DRAKI_RELEASE=1` when `release` is `true`.
+pub fn run_codegen_with_mode(
+    project_dir: &Path,
+    abs_config: &Path,
+    devtools: bool,
+    release: bool,
+) -> Result<()> {
     let runner_args = build_codegen_runner_args(abs_config, devtools);
-    invoke_ts_runner(project_dir, &runner_args)
+    let extra_envs = build_codegen_runner_env(release);
+    invoke_ts_runner_with_env(project_dir, &runner_args, &extra_envs)
 }
 
 /// Runs TSX-to-Rust codegen for a resolved engine configuration, materializing a temporary
@@ -334,9 +365,28 @@ pub fn run_codegen_for_config(
     resolved_config: Option<&DrakiConfig>,
     devtools: bool,
 ) -> Result<()> {
+    run_codegen_for_config_with_mode(
+        project_dir,
+        abs_config,
+        raw_config,
+        resolved_config,
+        devtools,
+        false,
+    )
+}
+
+/// Same as [`run_codegen_for_config`], forwarding `DRAKI_RELEASE=1` to TS codegen when `release` is `true`.
+pub fn run_codegen_for_config_with_mode(
+    project_dir: &Path,
+    abs_config: &Path,
+    raw_config: Option<&DrakiConfig>,
+    resolved_config: Option<&DrakiConfig>,
+    devtools: bool,
+    release: bool,
+) -> Result<()> {
     let prepared =
         prepare_resolved_codegen_config(project_dir, abs_config, raw_config, resolved_config)?;
-    run_codegen(project_dir, prepared.path(), devtools)
+    run_codegen_with_mode(project_dir, prepared.path(), devtools, release)
 }
 
 /// Executes a `cargo` subcommand (`build`, `run`, `add`, etc.) inside `project_dir`.
@@ -966,5 +1016,21 @@ fn main() {
             fs::canonicalize(find_runner_script(published.path()).unwrap()).unwrap(),
             fs::canonicalize(&dist_runner).unwrap()
         );
+
+        assert!(build_codegen_runner_env(false).is_empty());
+        assert_eq!(build_codegen_runner_env(true), vec![("DRAKI_RELEASE", "1")]);
+
+        // Verify `run_codegen_with_mode(..., true)` actually forwards `DRAKI_RELEASE=1` to the JS runner.
+        let env_probe_out = published.path().join("release_env.txt");
+        fs::write(
+            &dist_runner,
+            "import { writeFileSync } from 'node:fs';\nwriteFileSync('release_env.txt', process.env.DRAKI_RELEASE ?? 'unset');\n",
+        )
+        .unwrap();
+        let dummy_cfg = published.path().join("draki.json");
+        fs::write(&dummy_cfg, "{}").unwrap();
+        run_codegen_with_mode(published.path(), &dummy_cfg, true, true)
+            .expect("release codegen invocation should succeed");
+        assert_eq!(fs::read_to_string(&env_probe_out).unwrap(), "1");
     }
 }

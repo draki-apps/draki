@@ -154,11 +154,11 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
         Engine::Gpui => {
             if spec.devtools {
                 if spec.release {
-                    // Release builds need `inspector` (which implies `devtools` + `gpui/inspector`)
-                    // so the native GPUI Inspector remains enabled alongside DevTools.
-                    features.push("draki-gpui-core/inspector");
-                } else {
+                    // Release builds enable only the zero-overhead dormant IPC bridge (`devtools`),
+                    // excluding the in-app GPUI Inspector UI and ScreenCaptureKit/xcap dependencies.
                     features.push("draki-gpui-core/devtools");
+                } else {
+                    features.push("draki-gpui-core/inspector");
                 }
             }
         }
@@ -1496,7 +1496,7 @@ mod tests {
                 time_travel: true,
                 ..base_iced
             }),
-            vec!["run", "--features", "draki-gpui-core/devtools"]
+            vec!["run", "--features", "draki-gpui-core/inspector"]
         );
         assert_eq!(
             build_cargo_debug_args(&CargoDebugArgs {
@@ -1510,7 +1510,7 @@ mod tests {
                 "run",
                 "--release",
                 "--features",
-                "draki-gpui-core/inspector"
+                "draki-gpui-core/devtools"
             ]
         );
         assert_eq!(
@@ -1525,7 +1525,7 @@ mod tests {
                 "build",
                 "--release",
                 "--features",
-                "draki-gpui-core/inspector"
+                "draki-gpui-core/devtools"
             ]
         );
 

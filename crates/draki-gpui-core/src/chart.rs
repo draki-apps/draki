@@ -215,7 +215,9 @@ impl Element for DrakiChart {
             } else {
                 Arc::new(effective_cow.into_owned())
             };
-            if let Some(id) = self.debug_id.as_deref() {
+            if draki_runtime::chart_debug::is_chart_debug_active()
+                && let Some(id) = self.debug_id.as_deref()
+            {
                 st.inner
                     .report_devtools_if_changed(id, &effective_spec, self.is_dark);
             }
@@ -753,5 +755,51 @@ mod tests {
         let _ = st.tick(&spec2, t1 + Duration::from_millis(100));
         let scene3 = cached_or_render(&mut st, &spec2, bounds, false);
         assert!(!Rc::ptr_eq(&scene2, &scene3));
+    }
+
+    #[test]
+    fn gpui_chart_skips_live_snapshot_reporting_when_dormant_and_reports_when_active() {
+        use gpui::{Render, TestAppContext};
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+        assert!(!draki_runtime::chart_debug::is_chart_debug_active());
+
+        struct ChartHost;
+        impl Render for ChartHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let spec = ChartSpec {
+                    kind: ChartKind::Line,
+                    labels: vec!["A".into(), "B".into()],
+                    series: vec![ChartSeries {
+                        label: "Ops".into(),
+                        values: vec![12.0, 24.0],
+                        ..ChartSeries::default()
+                    }],
+                    animate: false,
+                    ..ChartSpec::default()
+                };
+                DrakiChart::new("chart-u2", spec, true).with_debug_id("u:2")
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let (_view, visual_cx) = cx.add_window_view(|_window, _cx| ChartHost);
+        visual_cx.run_until_parked();
+        assert!(
+            draki_runtime::chart_debug::live_charts().is_empty(),
+            "dormant chart must not allocate or report LiveChartSnapshot"
+        );
+
+        draki_runtime::chart_debug::set_chart_debug_active(true);
+        visual_cx.update(|window, _app| window.refresh());
+        visual_cx.run_until_parked();
+        let live = draki_runtime::chart_debug::live_charts();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].chart_id, "u:2");
     }
 }

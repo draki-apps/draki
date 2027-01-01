@@ -17,7 +17,7 @@ use crate::manifest::{
 use crate::pm::detect_package_manager;
 use crate::runner::{
     AmbientRustflags, apply_cargo_actions, build_engine_cfg_env, invoke_ts_runner,
-    resolve_abs_path, run_cargo_with_env, run_codegen_for_config,
+    resolve_abs_path, run_cargo_with_env, run_codegen_for_config_with_mode,
 };
 use crate::scaffold::init_project;
 
@@ -641,12 +641,13 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         let launches =
             plan_multi_engine_build_launches(raw, opts.release, opts.devtools, &ambient)?;
         for (resolved, plan) in launches {
-            run_codegen_for_config(
+            run_codegen_for_config_with_mode(
                 &project_dir,
                 &abs_config,
                 Some(raw),
                 Some(&resolved),
                 plan.effective_devtools,
+                opts.release,
             )?;
             if !opts.codegen_only {
                 run_cargo_with_env(&project_dir, &plan.cargo_args, &plan.env_vars)?;
@@ -663,12 +664,13 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
     let plan = plan_build_launch(resolved_cfg.as_ref(), opts.release, opts.devtools, &ambient);
-    run_codegen_for_config(
+    run_codegen_for_config_with_mode(
         &project_dir,
         &abs_config,
         raw_cfg.as_ref(),
         resolved_cfg.as_ref(),
         plan.effective_devtools,
+        opts.release,
     )?;
 
     if !opts.codegen_only {
@@ -745,12 +747,13 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
     let ambient = AmbientRustflags::from_env();
     let mut plan = plan_run_launch(opts, resolved_cfg.as_ref(), &ambient);
 
-    run_codegen_for_config(
+    run_codegen_for_config_with_mode(
         &project_dir,
         &abs_config,
         raw_cfg.as_ref(),
         resolved_cfg.as_ref(),
         plan.effective_devtools,
+        opts.release,
     )?;
     if plan.effective_devtools || opts.codemap.is_some() {
         let effective_codemap = resolve_effective_codemap_path(
@@ -1189,7 +1192,7 @@ mod tests {
         assert!(gpui_from_rustflags.effective_devtools);
         assert_eq!(
             gpui_from_rustflags.cargo_args,
-            vec!["build", "--features", "draki-gpui-core/devtools"]
+            vec!["build", "--features", "draki-gpui-core/inspector"]
         );
         assert_eq!(gpui_from_rustflags.env_vars.len(), 1);
         assert_eq!(gpui_from_rustflags.env_vars[0].0, "CARGO_ENCODED_RUSTFLAGS");
@@ -1261,13 +1264,13 @@ mod tests {
                     "build".to_string(),
                     "--release".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/inspector".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
                 ],
                 env_vars: vec![gpui_cfg_env.clone()],
             }
         );
 
-        // Negative control: GPUI release without devtools omits `draki-gpui-core/inspector`.
+        // Negative control: GPUI release without devtools omits `draki-gpui-core/devtools`.
         assert_eq!(
             plan_build_launch(Some(&gpui_plain_cfg), true, false, &empty),
             BuildLaunchPlan {
@@ -1278,7 +1281,7 @@ mod tests {
             }
         );
 
-        // CLI `--devtools` on GPUI release enables `draki-gpui-core/inspector` even when `draki.json` has `devtools: false`.
+        // CLI `--devtools` on GPUI release enables `draki-gpui-core/devtools` (not `inspector`).
         assert_eq!(
             plan_build_launch(Some(&gpui_plain_cfg), true, true, &empty),
             BuildLaunchPlan {
@@ -1288,7 +1291,7 @@ mod tests {
                     "build".to_string(),
                     "--release".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/inspector".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
                 ],
                 env_vars: vec![gpui_cfg_env],
             }
@@ -1325,7 +1328,7 @@ mod tests {
                 cargo_args: vec![
                     "run".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/devtools".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1352,7 +1355,7 @@ mod tests {
                     "run".to_string(),
                     "--release".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/inspector".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1376,7 +1379,7 @@ mod tests {
             }
         );
 
-        // CLI `--devtools` on GPUI release enables `draki-gpui-core/inspector`.
+        // CLI `--devtools` on GPUI release enables `draki-gpui-core/devtools`.
         let gpui_cli_devtools_release = RunOptions {
             release: true,
             devtools: true,
@@ -1391,7 +1394,7 @@ mod tests {
                     "run".to_string(),
                     "--release".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/inspector".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1476,7 +1479,7 @@ mod tests {
                 cargo_args: vec![
                     "run".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/devtools".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1730,7 +1733,7 @@ mod tests {
                 cargo_args: vec![
                     "run".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/devtools".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1743,7 +1746,7 @@ mod tests {
             }
         );
 
-        // `--record` on GPUI release auto-enables devtools and forwards `draki-gpui-core/inspector`.
+        // `--record` on GPUI release auto-enables devtools and forwards `draki-gpui-core/devtools`.
         let record_gpui_release = RunOptions {
             release: true,
             record: RecordEnvConfig {
@@ -1761,7 +1764,7 @@ mod tests {
                     "run".to_string(),
                     "--release".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/inspector".to_string(),
+                    "draki-gpui-core/devtools".to_string(),
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
@@ -1957,7 +1960,7 @@ mod tests {
                 cargo_args: vec![
                     "build".to_string(),
                     "--features".to_string(),
-                    "draki-gpui-core/devtools".to_string(),
+                    "draki-gpui-core/inspector".to_string(),
                 ],
                 env_vars: vec![build_engine_cfg_env(Engine::Gpui, &empty)],
             }
@@ -1971,7 +1974,7 @@ mod tests {
                 "build",
                 "--release",
                 "--features",
-                "draki-gpui-core/inspector"
+                "draki-gpui-core/devtools"
             ]
         );
 

@@ -1,7 +1,7 @@
 //! Shared lightweight chart debug registry decoupling UI chart renderers from DevTools.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -225,6 +225,64 @@ impl ChartOverrideRegistry {
 }
 
 static HAS_CHART_OVERRIDES: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CHART_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
+const CHART_DEBUG_OVERRIDE_AUTO: u8 = 0;
+const CHART_DEBUG_OVERRIDE_INACTIVE: u8 = 1;
+const CHART_DEBUG_OVERRIDE_ACTIVE: u8 = 2;
+static CHART_DEBUG_OVERRIDE: AtomicU8 = AtomicU8::new(CHART_DEBUG_OVERRIDE_AUTO);
+
+/// Increments the global active chart-debug consumer refcount (called when a DevTools hub activates).
+pub fn increment_active_chart_debug() {
+    ACTIVE_CHART_DEBUG_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Decrements the global active chart-debug consumer refcount, saturating at zero.
+pub fn decrement_active_chart_debug() {
+    let mut current = ACTIVE_CHART_DEBUG_COUNT.load(Ordering::Relaxed);
+    while current > 0 {
+        match ACTIVE_CHART_DEBUG_COUNT.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Returns the current global active chart-debug consumer refcount.
+#[inline]
+pub fn active_chart_debug_count() -> usize {
+    ACTIVE_CHART_DEBUG_COUNT.load(Ordering::Acquire)
+}
+
+/// Explicitly forces global chart-debug snapshot reporting on or off (for isolated widget unit tests).
+/// Call [`reset_chart_debug_active`] to restore automatic refcount-driven gating.
+pub fn set_chart_debug_active(active: bool) {
+    let mode = if active {
+        CHART_DEBUG_OVERRIDE_ACTIVE
+    } else {
+        CHART_DEBUG_OVERRIDE_INACTIVE
+    };
+    CHART_DEBUG_OVERRIDE.store(mode, Ordering::Release);
+}
+
+/// Restores automatic refcount-driven chart-debug gating after [`set_chart_debug_active`].
+pub fn reset_chart_debug_active() {
+    CHART_DEBUG_OVERRIDE.store(CHART_DEBUG_OVERRIDE_AUTO, Ordering::Release);
+}
+
+/// Fast atomic gate checked by chart widgets before building or locking [`LiveChartSnapshot`]s.
+#[inline(always)]
+pub fn is_chart_debug_active() -> bool {
+    match CHART_DEBUG_OVERRIDE.load(Ordering::Relaxed) {
+        CHART_DEBUG_OVERRIDE_AUTO => ACTIVE_CHART_DEBUG_COUNT.load(Ordering::Relaxed) > 0,
+        CHART_DEBUG_OVERRIDE_ACTIVE => true,
+        _ => false,
+    }
+}
 
 fn overrides_store() -> &'static RwLock<ChartOverrideRegistry> {
     static STORE: OnceLock<RwLock<ChartOverrideRegistry>> = OnceLock::new();
@@ -239,7 +297,7 @@ fn live_charts_store() -> &'static RwLock<LiveChartsRegistry> {
 pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
     let mut reg = overrides_store()
         .write()
-        .expect("chart overrides registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.upsert(chart_id, patch, MAX_CHART_OVERRIDES);
     HAS_CHART_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
 }
@@ -247,7 +305,7 @@ pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
 pub fn clear_chart_override(chart_id: Option<&str>) {
     let mut reg = overrides_store()
         .write()
-        .expect("chart overrides registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     match chart_id {
         Some(id) => {
             reg.entries.remove(id);
@@ -266,14 +324,14 @@ pub fn get_chart_override(chart_id: &str) -> Option<ChartOverride> {
     }
     let reg = overrides_store()
         .read()
-        .expect("chart overrides registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.entries.get(chart_id).map(|entry| entry.patch.clone())
 }
 
 pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
     let reg = overrides_store()
         .read()
-        .expect("chart overrides registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.entries
         .iter()
         .map(|(id, entry)| (id.clone(), entry.patch.clone()))
@@ -283,14 +341,14 @@ pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
 pub fn report_live_chart(snapshot: LiveChartSnapshot) {
     let mut reg = live_charts_store()
         .write()
-        .expect("live charts registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.upsert(snapshot, MAX_LIVE_CHARTS);
 }
 
 pub fn live_charts() -> Vec<LiveChartSnapshot> {
     let reg = live_charts_store()
         .read()
-        .expect("live charts registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.entries.values().map(|e| e.snapshot.clone()).collect()
 }
 
@@ -299,14 +357,14 @@ pub fn live_charts() -> Vec<LiveChartSnapshot> {
 pub fn remove_live_chart(chart_id: &str) -> bool {
     let mut reg = live_charts_store()
         .write()
-        .expect("live charts registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.entries.remove(chart_id).is_some()
 }
 
 pub fn clear_live_charts() {
     let mut reg = live_charts_store()
         .write()
-        .expect("live charts registry lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     reg.entries.clear();
     reg.next_seq = 0;
 }
@@ -328,16 +386,24 @@ mod tests {
             let guard = CHART_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            overrides_store().clear_poison();
+            live_charts_store().clear_poison();
             clear_chart_override(None);
             clear_live_charts();
+            reset_chart_debug_active();
+            ACTIVE_CHART_DEBUG_COUNT.store(0, Ordering::Release);
             Self { _guard: guard }
         }
     }
 
     impl Drop for ChartDebugTestGuard {
         fn drop(&mut self) {
+            overrides_store().clear_poison();
+            live_charts_store().clear_poison();
             clear_chart_override(None);
             clear_live_charts();
+            reset_chart_debug_active();
+            ACTIVE_CHART_DEBUG_COUNT.store(0, Ordering::Release);
         }
     }
 
@@ -559,5 +625,65 @@ mod tests {
         assert!(reg.entries.contains_key("m-newer"));
         assert!(reg.entries.contains_key("a-newest"));
         assert!(reg.entries["m-newer"].seq < reg.entries["a-newest"].seq);
+    }
+
+    #[test]
+    fn chart_debug_active_refcount_saturates_and_recovers_poisoned_stores() {
+        let _guard = ChartDebugTestGuard::lock();
+        assert!(!is_chart_debug_active());
+
+        // Saturating decrement at zero must never underflow into active.
+        decrement_active_chart_debug();
+        assert!(!is_chart_debug_active());
+
+        increment_active_chart_debug();
+        assert!(is_chart_debug_active());
+        increment_active_chart_debug();
+        assert!(is_chart_debug_active());
+
+        decrement_active_chart_debug();
+        assert!(is_chart_debug_active());
+        decrement_active_chart_debug();
+        assert!(!is_chart_debug_active());
+
+        set_chart_debug_active(true);
+        assert!(is_chart_debug_active());
+        increment_active_chart_debug();
+        set_chart_debug_active(false);
+        assert!(!is_chart_debug_active());
+        reset_chart_debug_active();
+        assert!(is_chart_debug_active());
+        decrement_active_chart_debug();
+        assert!(!is_chart_debug_active());
+
+        // Poison both global RwLocks on a worker thread and verify all operations recover cleanly.
+        assert!(!overrides_store().is_poisoned());
+        assert!(!live_charts_store().is_poisoned());
+        let poisoned = std::thread::spawn(|| {
+            let _ov = overrides_store().write().unwrap_or_else(|e| e.into_inner());
+            let _live = live_charts_store().write().unwrap_or_else(|e| e.into_inner());
+            panic!("simulated panic holding chart_debug locks");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(overrides_store().is_poisoned());
+        assert!(live_charts_store().is_poisoned());
+
+        set_chart_override(
+            "u:7".to_string(),
+            ChartOverride {
+                smooth: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            get_chart_override("u:7").and_then(|ov| ov.smooth),
+            Some(false)
+        );
+        report_live_chart(sample_snapshot("u:7"));
+        assert_eq!(live_charts().len(), 1);
+        assert!(remove_live_chart("u:7"));
+        clear_chart_override(None);
+        assert!(all_chart_overrides().is_empty());
     }
 }

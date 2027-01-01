@@ -44,6 +44,8 @@ export interface IcedTargetOptions {
   format?: boolean;
   /** Enable embedded DevTools instrumentation in generated Rust code (default: false). */
   devtools?: boolean;
+  /** Project root directory used to relativize DevTools source paths and CodeMap output. */
+  projectDir?: string;
   /** Declarative initial window settings from `draki.json`. */
   window?: DrakiWindowConfig;
 }
@@ -59,9 +61,10 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
       const devtools = options.devtools ?? Boolean(ctx.devtools);
+      const effectiveProjectDir = options.projectDir ?? ctx.projectDir;
       const raw = generateAppRouterRs(tree, absOutDir, options.defaultTheme ?? "dark", {
         devtools,
-        projectDir: ctx.projectDir,
+        projectDir: effectiveProjectDir,
         ...(options.window ? { window: options.window } : {}),
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
@@ -82,11 +85,11 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
       const codeMapFiles: GeneratedFile[] = devtools
         ? [
             {
-              path: resolveCodeMapOutputPath(ctx.projectDir, "iced"),
+              path: resolveCodeMapOutputPath(effectiveProjectDir, "iced"),
               content: stringifyDevToolsCodeMap(
                 collectDevToolsCodeMap(tree, {
                   engine: "iced",
-                  projectDir: ctx.projectDir,
+                  projectDir: effectiveProjectDir,
                 }),
               ),
             },

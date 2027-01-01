@@ -22,14 +22,15 @@ pub fn init(_cx: &mut App) {}
 
 #[cfg(all(feature = "devtools", any(feature = "inspector", debug_assertions)))]
 mod detail {
-    use std::sync::Arc;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    use draki_devtools::{DevToolsCommand, DevToolsHub, DevToolsSnapshot};
+    use draki_devtools::{CodeMapStatus, DevToolsCommand, DevToolsHub, DevToolsSnapshot};
     use draki_runtime::anim_debug;
     use gpui::{
-        AnyElement, Context, Inspector, InteractiveElement as _, IntoElement, ParentElement as _,
-        SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-        prelude::FluentBuilder as _, px,
+        AnyElement, Context, EntityId, Inspector, InteractiveElement as _, IntoElement,
+        ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+        div, prelude::FluentBuilder as _, px,
     };
     use gpui_component::{
         ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
@@ -45,13 +46,18 @@ mod detail {
     use crate::color::{rgb_u8, rgba_f32};
     use crate::devtools::{
         ManifestRouteInfo, NodeDebugMeta, active_hub, active_node_index, extract_inspector_routes,
-        resolve_node_meta_from_global_id,
+        register_active_hub, resolve_node_meta_from_global_id,
     };
     use crate::theme::{apply_theme, from_gpui_theme_mode};
 
     const RECENT_ACTIONS_LIMIT: usize = 8;
     const MAX_STATE_PREVIEW_CHARS: usize = 420;
     const ANIM_SPEED_PRESETS: &[(&str, f32)] = &[("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0)];
+
+    fn registered_inspectors() -> &'static Mutex<HashSet<EntityId>> {
+        static SET: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
+        SET.get_or_init(|| Mutex::new(HashSet::new()))
+    }
 
     pub(super) fn render_draki_inspector(
         inspector: &mut Inspector,
@@ -67,6 +73,31 @@ mod detail {
             .map(|id| SharedString::new(format!("{}", id.path.global_id)));
 
         let hub = active_hub();
+        if let Some(ref hub_arc) = hub {
+            let entity_id = cx.entity_id();
+            let newly_opened = registered_inspectors()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(entity_id);
+            if newly_opened {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(hub_arc.codemap_status(), CodeMapStatus::None)
+                    && let Some(Ok(_)) = hub_arc.load_codemap_from_env()
+                {
+                    register_active_hub(Arc::clone(hub_arc));
+                }
+                let active_guard = hub_arc.register_inspector_active();
+                cx.on_release(move |_, _cx| {
+                    drop(active_guard);
+                    registered_inspectors()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&entity_id);
+                })
+                .detach();
+                window.refresh();
+            }
+        }
         let node_meta = active_el.as_ref().and_then(|id| {
             let index = active_node_index()?;
             resolve_node_meta_from_global_id(&id.path.global_id, &index).cloned()

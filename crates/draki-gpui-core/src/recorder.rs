@@ -3,10 +3,17 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "devtools-xcap")]
+use std::sync::{Condvar, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(any(
+    all(feature = "devtools-xcap", not(target_arch = "wasm32")),
+    all(
+        feature = "devtools-capture",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 use std::thread::{self, JoinHandle};
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use web_time::Instant;
 
@@ -14,10 +21,13 @@ use draki_devtools::{
     ClickRipple, DevToolsHub, DevToolsInputEvent, KEY_BADGE_LIFETIME_MS, LivePointerTrailState,
     PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
 use draki_plugin_screenshot::WebCanvasCaptureBackend;
-use draki_plugin_screenshot::{CaptureBackend, WindowCaptureInfo};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "devtools-xcap")]
+use draki_plugin_screenshot::CaptureBackend;
+#[cfg(feature = "devtools-xcap")]
+pub use draki_plugin_screenshot::WindowCaptureInfo;
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 use draki_plugin_screenshot::{
     CapturedImage, MonitorInfo, ScreenshotClient, ScreenshotError, XcapBackend,
 };
@@ -32,12 +42,23 @@ use gpui::{
 
 use crate::color::{rgb_u8, rgba_f32};
 
+/// Lightweight window metadata matched by [`select_target_window`] when `devtools-xcap` is disabled.
+#[cfg(not(feature = "devtools-xcap"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCaptureInfo {
+    pub id: u32,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 const TRAIL_COLOR: (u8, u8, u8) = (56, 189, 248); // #38bdf8 cyan
 const LEFT_RIPPLE_COLOR: (u8, u8, u8) = (56, 189, 248); // #38bdf8 cyan
 const RIGHT_RIPPLE_COLOR: (u8, u8, u8) = (245, 158, 11); // #f59e0b amber
 const MIDDLE_RIPPLE_COLOR: (u8, u8, u8) = (167, 139, 250); // #a78bfa violet
 const OTHER_RIPPLE_COLOR: (u8, u8, u8) = (52, 211, 153); // #34d399 emerald
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 5;
 
 /// Maps a GPUI [`MouseButton`] into a [`draki_devtools::PointerButton`].
@@ -617,7 +638,7 @@ pub fn extract_window_capture_rect(window: &Window) -> Option<WindowCaptureRect>
 }
 
 /// Crops a captured monitor image to the overlapping physical-pixel bounds of `rect`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 pub fn crop_monitor_to_window_bounds(
     monitor_img: &CapturedImage,
     monitor: &MonitorInfo,
@@ -647,7 +668,7 @@ pub fn crop_monitor_to_window_bounds(
         .ok()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 fn select_monitor_for_rect(
     monitors: &[MonitorInfo],
     rect: WindowCaptureRect,
@@ -678,7 +699,7 @@ fn select_monitor_for_rect(
         .or_else(|| monitors.first())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 fn capture_monitor_crop_fallback(
     client: &ScreenshotClient,
     rect: WindowCaptureRect,
@@ -696,12 +717,14 @@ struct CaptureTargetState {
     bounds: Option<WindowCaptureRect>,
 }
 
+#[cfg(feature = "devtools-xcap")]
 struct StopSignal {
     stopped: AtomicBool,
     lock: Mutex<bool>,
     cvar: Condvar,
 }
 
+#[cfg(feature = "devtools-xcap")]
 impl StopSignal {
     #[cfg(not(target_arch = "wasm32"))]
     fn new() -> Self {
@@ -715,7 +738,7 @@ impl StopSignal {
     fn request_stop(&self) {
         self.stopped.store(true, Ordering::Release);
         {
-            let mut guard = self.lock.lock().expect("capturer stop lock poisoned");
+            let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             *guard = true;
         }
         self.cvar.notify_all();
@@ -731,31 +754,32 @@ impl StopSignal {
         if self.is_stopped() {
             return true;
         }
-        let guard = self.lock.lock().expect("capturer stop lock poisoned");
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
             return true;
         }
         let (guard, _) = self
             .cvar
             .wait_timeout(guard, duration)
-            .expect("capturer stop condvar poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         *guard || self.is_stopped()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 struct CapturerWorker {
     session_id: u64,
     stop_signal: Arc<StopSignal>,
     join_handle: JoinHandle<()>,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
 struct CapturerWorker {
     session_id: u64,
     stop_signal: Arc<StopSignal>,
 }
 
+#[cfg(feature = "devtools-xcap")]
 impl CapturerWorker {
     fn is_finished(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -775,6 +799,7 @@ impl CapturerWorker {
     }
 }
 
+#[cfg(feature = "devtools-xcap")]
 #[derive(Default)]
 struct WorkerSlot {
     active: Option<CapturerWorker>,
@@ -1370,10 +1395,12 @@ pub fn inject_type_into_node(
 /// signals + joins its worker thread automatically on [`Drop`].
 pub struct GpuiFrameCapturer {
     hub: Arc<DevToolsHub>,
-    backend: Arc<dyn CaptureBackend>,
+    #[cfg(feature = "devtools-xcap")]
+    backend: OnceLock<Arc<dyn CaptureBackend>>,
     target: Arc<RwLock<CaptureTargetState>>,
     monitor_crop_fallback: Arc<AtomicBool>,
     missed_window_matches: Arc<AtomicU64>,
+    #[cfg(feature = "devtools-xcap")]
     worker: Mutex<WorkerSlot>,
     use_gpu_capture: bool,
     last_gpu_capture: Mutex<Option<Instant>>,
@@ -1386,15 +1413,52 @@ pub struct GpuiFrameCapturer {
 }
 
 impl GpuiFrameCapturer {
-    /// Creates a frame capturer backed by in-process GPU capture (when `devtools-capture` is
-    /// enabled on macOS/Windows), native desktop `XcapBackend`, or `WebCanvasCaptureBackend`
-    /// on `wasm32`.
+    fn new_uninitialized(hub: Arc<DevToolsHub>, initial_title: impl Into<String>) -> Self {
+        Self {
+            hub,
+            #[cfg(feature = "devtools-xcap")]
+            backend: OnceLock::new(),
+            target: Arc::new(RwLock::new(CaptureTargetState {
+                label: PRIMARY_WINDOW_LABEL.to_string(),
+                title: initial_title.into(),
+                native_window_id: None,
+                bounds: None,
+            })),
+            monitor_crop_fallback: Arc::new(AtomicBool::new(false)),
+            missed_window_matches: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "devtools-xcap")]
+            worker: Mutex::new(WorkerSlot::default()),
+            use_gpu_capture: false,
+            last_gpu_capture: Mutex::new(None),
+            last_pump_tick: Mutex::new(None),
+            #[cfg(all(
+                feature = "devtools-capture",
+                any(target_os = "macos", target_os = "windows")
+            ))]
+            gpu_encoder: Mutex::new(None),
+        }
+    }
+
+    #[cfg(feature = "devtools-xcap")]
+    fn backend(&self) -> &Arc<dyn CaptureBackend> {
+        self.backend.get_or_init(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Arc::new(XcapBackend::new())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Arc::new(WebCanvasCaptureBackend::new())
+            }
+        })
+    }
+
+    /// Creates a lazy frame capturer backed by in-process GPU capture (when `devtools-capture` is
+    /// enabled on macOS/Windows), native desktop `XcapBackend` (when `devtools-xcap` is enabled),
+    /// or `WebCanvasCaptureBackend` on `wasm32`. Does not initialize `XcapBackend` until capture
+    /// actually starts.
     pub fn new(hub: Arc<DevToolsHub>, initial_title: impl Into<String>) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let backend: Arc<dyn CaptureBackend> = Arc::new(XcapBackend::new());
-        #[cfg(target_arch = "wasm32")]
-        let backend: Arc<dyn CaptureBackend> = Arc::new(WebCanvasCaptureBackend::new());
-        let mut capturer = Self::with_backend(hub, initial_title, backend);
+        let mut capturer = Self::new_uninitialized(hub, initial_title);
         capturer.use_gpu_capture = cfg!(all(
             feature = "devtools-capture",
             any(target_os = "macos", target_os = "windows")
@@ -1406,32 +1470,15 @@ impl GpuiFrameCapturer {
     }
 
     /// Creates a frame capturer with a custom [`CaptureBackend`] (useful for deterministic tests).
+    #[cfg(feature = "devtools-xcap")]
     pub fn with_backend(
         hub: Arc<DevToolsHub>,
         initial_title: impl Into<String>,
         backend: Arc<dyn CaptureBackend>,
     ) -> Self {
-        Self {
-            hub,
-            backend,
-            target: Arc::new(RwLock::new(CaptureTargetState {
-                label: PRIMARY_WINDOW_LABEL.to_string(),
-                title: initial_title.into(),
-                native_window_id: None,
-                bounds: None,
-            })),
-            monitor_crop_fallback: Arc::new(AtomicBool::new(false)),
-            missed_window_matches: Arc::new(AtomicU64::new(0)),
-            worker: Mutex::new(WorkerSlot::default()),
-            use_gpu_capture: false,
-            last_gpu_capture: Mutex::new(None),
-            last_pump_tick: Mutex::new(None),
-            #[cfg(all(
-                feature = "devtools-capture",
-                any(target_os = "macos", target_os = "windows")
-            ))]
-            gpu_encoder: Mutex::new(None),
-        }
+        let capturer = Self::new_uninitialized(hub, initial_title);
+        let _ = capturer.backend.set(backend);
+        capturer
     }
 
     /// Enables or disables cropping the primary monitor to the active window's bounds when
@@ -1448,7 +1495,7 @@ impl GpuiFrameCapturer {
         native_window_id: Option<u32>,
         bounds: Option<WindowCaptureRect>,
     ) {
-        let mut guard = self.target.write().expect("capturer target lock poisoned");
+        let mut guard = self.target.write().unwrap_or_else(|e| e.into_inner());
         let norm_label = if label.trim().is_empty() {
             PRIMARY_WINDOW_LABEL
         } else {
@@ -1485,7 +1532,7 @@ impl GpuiFrameCapturer {
             *self
                 .last_pump_tick
                 .lock()
-                .expect("capturer last_pump_tick lock poisoned") = None;
+                .unwrap_or_else(|e| e.into_inner()) = None;
             return false;
         }
 
@@ -1513,7 +1560,7 @@ impl GpuiFrameCapturer {
             let mut last = self
                 .last_pump_tick
                 .lock()
-                .expect("capturer last_pump_tick lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = *last
                 && now.saturating_duration_since(prev) < interval
             {
@@ -1552,7 +1599,7 @@ impl GpuiFrameCapturer {
             *self
                 .last_gpu_capture
                 .lock()
-                .expect("capturer last_gpu_capture lock poisoned") = None;
+                .unwrap_or_else(|e| e.into_inner()) = None;
             return false;
         }
 
@@ -1563,7 +1610,7 @@ impl GpuiFrameCapturer {
             let mut last = self
                 .last_gpu_capture
                 .lock()
-                .expect("capturer last_gpu_capture lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = *last
                 && now.saturating_duration_since(prev) < interval
             {
@@ -1596,7 +1643,7 @@ impl GpuiFrameCapturer {
         let mut encoder_guard = self
             .gpu_encoder
             .lock()
-            .expect("capturer gpu_encoder lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let encoder =
             encoder_guard.get_or_insert_with(|| GpuFrameEncoder::new(Arc::clone(&self.hub)));
         encoder.try_send(frame)
@@ -1620,8 +1667,7 @@ impl GpuiFrameCapturer {
     /// Captures a single on-demand PNG screenshot for `window` (`GET /api/screenshot`).
     ///
     /// Uses GPUI's native GPU `window.render_to_image()` on macOS/Windows when `devtools-capture`
-    /// is enabled, and falls back to `CaptureBackend` (matching exact native window ID, then
-    /// title, then monitor crop on Linux Xvfb) otherwise.
+    /// is enabled, and falls back to `CaptureBackend` (when `devtools-xcap` is enabled).
     pub fn capture_window_png_now(
         &self,
         window: &Window,
@@ -1647,7 +1693,7 @@ impl GpuiFrameCapturer {
                 .map_err(|err| format!("png encode failed: {err}"));
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
         {
             self.capture_backend_png_now(
                 extract_native_window_id(window),
@@ -1655,23 +1701,31 @@ impl GpuiFrameCapturer {
                 extract_window_capture_rect(window),
             )
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
         {
-            let _ = title;
+            let _ = (window, title);
             Err("screenshot capture is unsupported on wasm32".to_string())
+        }
+        #[cfg(not(feature = "devtools-xcap"))]
+        {
+            let _ = (window, title);
+            Err(
+                "screenshot capture requires the `draki-gpui-core/devtools-xcap` or `devtools-capture` feature"
+                    .to_string(),
+            )
         }
     }
 
     /// Captures a single PNG via the configured [`CaptureBackend`] (matching native ID -> title ->
     /// optional Linux Xvfb monitor crop fallback).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     pub fn capture_backend_png_now(
         &self,
         native_window_id: Option<u32>,
         expected_title: &str,
         bounds: Option<WindowCaptureRect>,
     ) -> Result<Vec<u8>, String> {
-        let client = ScreenshotClient::new(Arc::clone(&self.backend));
+        let client = ScreenshotClient::new(Arc::clone(self.backend()));
         if !client.has_screen_permission() {
             return Err("screen capture permission denied".to_string());
         }
@@ -1689,7 +1743,7 @@ impl GpuiFrameCapturer {
 
     /// Updates the target window title matched when enumerating desktop windows.
     pub fn set_window_title(&self, title: &str) {
-        let mut guard = self.target.write().expect("capturer target lock poisoned");
+        let mut guard = self.target.write().unwrap_or_else(|e| e.into_inner());
         if guard.title.as_str() != title {
             guard.title.clear();
             guard.title.push_str(title);
@@ -1700,7 +1754,7 @@ impl GpuiFrameCapturer {
     pub fn window_title(&self) -> String {
         self.target
             .read()
-            .expect("capturer target lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .title
             .clone()
     }
@@ -1717,23 +1771,25 @@ impl GpuiFrameCapturer {
     /// handles are never leaked, avoids spin-respawning within the same failed session, and
     /// restarts cleanly when a new recording session begins.
     pub fn sync(&self) {
-        if self.use_gpu_capture {
-            if !self.hub.is_recording() {
-                self.stop();
-            }
-            return;
-        }
         if !self.hub.is_recording() {
             self.stop();
-            return;
+        } else if !self.use_gpu_capture {
+            #[cfg(feature = "devtools-xcap")]
+            self.sync_xcap_worker();
         }
+    }
 
+    #[cfg(feature = "devtools-xcap")]
+    fn sync_xcap_worker(&self) {
         let session_id = self.hub.recording_session_id();
         let (reaped_worker, should_spawn) = {
-            let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
-            match guard.active.as_ref() {
-                Some(worker) if worker.is_finished() => {
-                    let finished = guard.active.take().expect("finished worker just checked");
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(CapturerWorker::is_finished)
+            {
+                if let Some(finished) = guard.active.take() {
                     let respawn = finished.session_id != session_id;
                     guard.finished_session_id = if respawn {
                         None
@@ -1741,16 +1797,21 @@ impl GpuiFrameCapturer {
                         Some(finished.session_id)
                     };
                     (Some(finished), respawn)
+                } else {
+                    (None, false)
                 }
-                Some(worker) if worker.session_id == session_id => (None, false),
-                Some(_) => {
-                    guard.finished_session_id = None;
-                    (guard.active.take(), true)
-                }
-                None if guard.finished_session_id == Some(session_id) => (None, false),
-                None => {
-                    guard.finished_session_id = None;
-                    (None, true)
+            } else {
+                match guard.active.as_ref() {
+                    Some(worker) if worker.session_id == session_id => (None, false),
+                    Some(_) => {
+                        guard.finished_session_id = None;
+                        (guard.active.take(), true)
+                    }
+                    None if guard.finished_session_id == Some(session_id) => (None, false),
+                    None => {
+                        guard.finished_session_id = None;
+                        (None, true)
+                    }
                 }
             }
         };
@@ -1772,7 +1833,7 @@ impl GpuiFrameCapturer {
         };
 
         let discarded = {
-            let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             let still_valid = guard.active.is_none()
                 && guard.finished_session_id != Some(session_id)
                 && self.hub.is_recording()
@@ -1792,13 +1853,16 @@ impl GpuiFrameCapturer {
 
     /// Stops and joins the background capture worker if one was spawned.
     pub fn stop(&self) {
-        let worker = {
-            let mut guard = self.worker.lock().expect("capturer worker lock poisoned");
-            guard.finished_session_id = None;
-            guard.active.take()
-        };
-        if let Some(worker) = worker {
-            worker.stop_and_join();
+        #[cfg(feature = "devtools-xcap")]
+        {
+            let worker = {
+                let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                guard.finished_session_id = None;
+                guard.active.take()
+            };
+            if let Some(worker) = worker {
+                worker.stop_and_join();
+            }
         }
         #[cfg(all(
             feature = "devtools-capture",
@@ -1809,7 +1873,7 @@ impl GpuiFrameCapturer {
                 let mut guard = self
                     .gpu_encoder
                     .lock()
-                    .expect("capturer gpu_encoder lock poisoned");
+                    .unwrap_or_else(|e| e.into_inner());
                 guard.take()
             };
             drop(encoder);
@@ -1818,29 +1882,43 @@ impl GpuiFrameCapturer {
 
     /// Returns `true` when a capture worker thread handle is currently retained.
     pub fn has_worker(&self) -> bool {
-        self.worker
-            .lock()
-            .expect("capturer worker lock poisoned")
-            .active
-            .is_some()
+        #[cfg(feature = "devtools-xcap")]
+        {
+            self.worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active
+                .is_some()
+        }
+        #[cfg(not(feature = "devtools-xcap"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` when a capture worker thread is actively running.
     pub fn is_worker_running(&self) -> bool {
-        self.worker
-            .lock()
-            .expect("capturer worker lock poisoned")
-            .active
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+        #[cfg(feature = "devtools-xcap")]
+        {
+            self.worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        }
+        #[cfg(not(feature = "devtools-xcap"))]
+        {
+            false
+        }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     fn spawn_worker(&self, session_id: u64) -> Option<CapturerWorker> {
         let stop_signal = Arc::new(StopSignal::new());
         let worker_stop = Arc::clone(&stop_signal);
         let hub = Arc::clone(&self.hub);
-        let backend = Arc::clone(&self.backend);
+        let backend = Arc::clone(self.backend());
         let target = Arc::clone(&self.target);
         let monitor_crop_fallback = Arc::clone(&self.monitor_crop_fallback);
         let missed_window_matches = Arc::clone(&self.missed_window_matches);
@@ -1867,7 +1945,7 @@ impl GpuiFrameCapturer {
         })
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
     fn spawn_worker(&self, _session_id: u64) -> Option<CapturerWorker> {
         let _ = (&self.backend, &self.target);
         None
@@ -1880,7 +1958,7 @@ impl Drop for GpuiFrameCapturer {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 fn capture_once_with_fallback(
     client: &ScreenshotClient,
     native_window_id: Option<u32>,
@@ -1901,7 +1979,7 @@ fn capture_once_with_fallback(
     None
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
 fn run_capture_loop(
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,
@@ -1923,7 +2001,7 @@ fn run_capture_loop(
         && hub.recording_session_id() == session_id
     {
         let (target_label, expected_title, native_window_id, bounds) = {
-            let guard = target.read().expect("capturer target lock poisoned");
+            let guard = target.read().unwrap_or_else(|e| e.into_inner());
             (
                 guard.label.clone(),
                 guard.title.clone(),
@@ -2007,16 +2085,17 @@ fn run_capture_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "devtools-xcap", target_arch = "wasm32"))]
     use draki_devtools::RecorderConfig;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     use draki_plugin_screenshot::{CapturedImage, MonitorInfo};
     use gpui::NavigationDirection;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     use std::sync::atomic::AtomicUsize;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     use std::sync::mpsc::{self, SyncSender};
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     struct MockCaptureBackend {
         permission_granted: Arc<AtomicBool>,
         monitors: Vec<MonitorInfo>,
@@ -2030,7 +2109,7 @@ mod tests {
         on_permission_check: Option<Mutex<SyncSender<()>>>,
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     impl CaptureBackend for MockCaptureBackend {
         fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
             Ok(self.monitors.clone())
@@ -2051,7 +2130,7 @@ mod tests {
             if let Some(tx) = &self.on_list_windows {
                 let _ = tx
                     .lock()
-                    .expect("on_list_windows lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .try_send(());
             }
             Ok(self.windows.clone())
@@ -2060,7 +2139,7 @@ mod tests {
         fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError> {
             self.capture_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = &self.on_capture {
-                let _ = tx.lock().expect("on_capture lock poisoned").try_send(());
+                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).try_send(());
             }
             if !self.permission_granted.load(Ordering::SeqCst) {
                 return Err(ScreenshotError::PermissionDenied);
@@ -2080,14 +2159,14 @@ mod tests {
             if let Some(tx) = &self.on_permission_check {
                 let _ = tx
                     .lock()
-                    .expect("on_permission_check lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .try_send(());
             }
             granted
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     fn sample_rgba_frame(width: u32, height: u32) -> CapturedImage {
         let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for _ in 0..(width * height) {
@@ -2226,6 +2305,12 @@ mod tests {
         assert!(!capturer.has_worker());
         assert!(!capturer.is_worker_running());
 
+        #[cfg(feature = "devtools-xcap")]
+        assert!(
+            capturer.backend.get().is_none(),
+            "GpuiFrameCapturer::new must not initialize XcapBackend while idle"
+        );
+
         #[cfg(target_arch = "wasm32")]
         {
             hub.start_recording(RecorderConfig::default());
@@ -2239,7 +2324,7 @@ mod tests {
         assert!(!capturer.is_worker_running());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn frame_capturer_skips_unmatched_windows_without_leaking_foreign_or_desktop_captures() {
         let hub = DevToolsHub::new("gpui", "My Private Draki App", "{}");
@@ -2308,7 +2393,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn frame_capturer_spawns_lazily_records_frames_and_stops_cleanly_on_stop_and_drop() {
         let hub = DevToolsHub::new("gpui", "Capture Test", "{}");
@@ -2394,7 +2479,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn frame_capturer_respawns_for_new_session_after_stop_and_start_without_intermediate_sync() {
         let hub = DevToolsHub::new("gpui", "Session Restart", "{}");
@@ -2465,7 +2550,7 @@ mod tests {
         capturer.stop();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn frame_capturer_bails_out_after_consecutive_capture_failures() {
         let hub = DevToolsHub::new("gpui", "Failing Backend", "{}");
@@ -2515,7 +2600,7 @@ mod tests {
         assert_eq!(hub.recorder_status().frame_count, 0);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn frame_capturer_reaps_finished_worker_and_restarts_when_permission_is_granted() {
         let hub = DevToolsHub::new("gpui", "Permission Test", "{}");
@@ -2672,7 +2757,7 @@ mod tests {
         assert!(normalize_gpui_keystroke("", &[], None).is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
     #[test]
     fn select_target_window_with_id_and_monitor_crop_fallback_handle_linux_xvfb_and_multi_window() {
         let windows = vec![

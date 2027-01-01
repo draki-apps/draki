@@ -18,7 +18,7 @@ impl GpuiGlobalGuard {
     fn acquire() -> Self {
         let lock = GPUI_GLOBAL_LOCK
             .lock()
-            .expect("GPUI_GLOBAL_LOCK mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         Self::reset_globals();
         Self { _lock: lock }
     }
@@ -28,6 +28,7 @@ impl GpuiGlobalGuard {
         draki_runtime::anim_debug::reset_anim_debug();
         draki_runtime::chart_debug::clear_chart_override(None);
         draki_runtime::chart_debug::clear_live_charts();
+        draki_runtime::chart_debug::reset_chart_debug_active();
     }
 }
 
@@ -500,7 +501,7 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             );
         }
         "select_target_window matches exact, case-insensitive, partial, app-name, zero-dimension, and unmatched candidates" => {
-            use draki_plugin_screenshot::WindowCaptureInfo;
+            use draki_gpui_core::recorder::WindowCaptureInfo;
 
             let windows = vec![
                 WindowCaptureInfo {
@@ -737,4 +738,33 @@ fn bdd_gpui_chart_scenarios() {
         }
     });
     assert_eq!(executed, 1);
+}
+
+#[test]
+fn hub_refcount_drives_chart_debug_active_gate_to_zero_on_drop() {
+    use draki_runtime::chart_debug::{active_chart_debug_count, is_chart_debug_active};
+
+    let _guard = GpuiGlobalGuard::acquire();
+    assert_eq!(active_chart_debug_count(), 0);
+    assert!(!is_chart_debug_active());
+
+    let hub_a = DevToolsHub::with_build_id("gpui", "Gate A", 0x101);
+    let hub_b = DevToolsHub::with_build_id("gpui", "Gate B", 0x202);
+    assert_eq!(active_chart_debug_count(), 0);
+    assert!(!is_chart_debug_active());
+
+    let inspector_a = hub_a.register_inspector_active();
+    assert_eq!(active_chart_debug_count(), 1);
+    assert!(is_chart_debug_active());
+
+    hub_b.set_inspection_active(true);
+    assert_eq!(active_chart_debug_count(), 2);
+
+    drop(inspector_a);
+    assert_eq!(active_chart_debug_count(), 1);
+    assert!(is_chart_debug_active());
+
+    drop(hub_b);
+    assert_eq!(active_chart_debug_count(), 0);
+    assert!(!is_chart_debug_active());
 }

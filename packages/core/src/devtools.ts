@@ -921,14 +921,17 @@ export function formatRustBuildIdLiteral(buildIdHex: string): string {
 
 /**
  * Serializes a {@link DevToolsCodeMap} to JSON for sidecar `<app>.draki-codemap.json` output,
- * stripping local `absFile` paths unless `DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS=1`.
+ * stripping local `absFile` paths unless `DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS=1` in a non-release build.
  */
 export function stringifyDevToolsCodeMap(
   codeMap: DevToolsCodeMap,
   options?: { includeAbsPaths?: boolean; pretty?: boolean },
 ): string {
+  const isReleaseBuild =
+    process.env.NODE_ENV === "production" || process.env.DRAKI_RELEASE === "1";
   const includeAbs =
-    options?.includeAbsPaths ?? process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1";
+    !isReleaseBuild &&
+    (options?.includeAbsPaths ?? process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1");
   const payload = includeAbs ? codeMap : stripAbsFileForCodeMap(codeMap);
   return options?.pretty === false
     ? JSON.stringify(payload)

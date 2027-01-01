@@ -162,17 +162,35 @@ struct ActiveDevToolsSlot {
 struct SharedDevToolsLease {
     session: Option<DevToolsSession>,
     active_hub: Arc<DevToolsHub>,
-    capturer: Arc<crate::recorder::GpuiFrameCapturer>,
+    initial_title: String,
+    capturer: OnceLock<Arc<crate::recorder::GpuiFrameCapturer>>,
+}
+
+impl SharedDevToolsLease {
+    fn capturer(&self) -> &Arc<crate::recorder::GpuiFrameCapturer> {
+        self.capturer.get_or_init(|| {
+            shared_capturer().unwrap_or_else(|| {
+                let created = Arc::new(crate::recorder::GpuiFrameCapturer::new(
+                    Arc::clone(&self.active_hub),
+                    &self.initial_title,
+                ));
+                register_shared_capturer(&created);
+                created
+            })
+        })
+    }
 }
 
 impl Drop for SharedDevToolsLease {
     fn drop(&mut self) {
-        self.capturer.stop();
+        if let Some(capturer) = self.capturer.get() {
+            capturer.stop();
+        }
         if std::thread::panicking() {
             return;
         }
         if let Some(slots) = ACTIVE_DEVTOOLS.get() {
-            let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+            let mut guard = slots.write().unwrap_or_else(|e| e.into_inner());
             guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &self.active_hub));
         }
     }
@@ -184,22 +202,27 @@ static SHARED_CAPTURER: Mutex<Weak<crate::recorder::GpuiFrameCapturer>> = Mutex:
 static SHARED_LEASE: Mutex<Weak<SharedDevToolsLease>> = Mutex::new(Weak::new());
 
 fn register_shared_lease(lease: &Arc<SharedDevToolsLease>) {
-    let mut guard = SHARED_LEASE.lock().expect("SHARED_LEASE lock poisoned");
+    let mut guard = SHARED_LEASE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(lease);
 }
 
 fn shared_lease() -> Option<Arc<SharedDevToolsLease>> {
     SHARED_LEASE
         .lock()
-        .expect("SHARED_LEASE lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .upgrade()
+}
+
+/// Returns `true` when a process-wide shared GPUI DevTools lease is currently alive.
+pub fn has_shared_lease() -> bool {
+    shared_lease().is_some()
 }
 
 /// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
 pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
     let mut guard = SHARED_HTTP_HUB
         .lock()
-        .expect("SHARED_HTTP_HUB lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(hub);
 }
 
@@ -207,7 +230,7 @@ pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
 pub fn shared_http_hub() -> Option<Arc<DevToolsHub>> {
     let upgraded = SHARED_HTTP_HUB
         .lock()
-        .expect("SHARED_HTTP_HUB lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .upgrade();
     upgraded.or_else(active_hub)
 }
@@ -220,14 +243,14 @@ pub fn global_hub() -> Option<Arc<DevToolsHub>> {
 fn register_shared_capturer(capturer: &Arc<crate::recorder::GpuiFrameCapturer>) {
     let mut guard = SHARED_CAPTURER
         .lock()
-        .expect("SHARED_CAPTURER lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(capturer);
 }
 
 fn shared_capturer() -> Option<Arc<crate::recorder::GpuiFrameCapturer>> {
     SHARED_CAPTURER
         .lock()
-        .expect("SHARED_CAPTURER lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .upgrade()
 }
 
@@ -256,7 +279,7 @@ fn register_active_hub_with_index(
 ) {
     let mut guard = active_slots()
         .write()
-        .expect("ACTIVE_DEVTOOLS lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &hub));
     guard.push(ActiveDevToolsSlot { hub, node_index });
 }
@@ -264,7 +287,7 @@ fn register_active_hub_with_index(
 /// Clears all globally registered active [`DevToolsHub`] entries.
 pub fn clear_active_hub() {
     if let Some(slots) = ACTIVE_DEVTOOLS.get() {
-        let mut guard = slots.write().expect("ACTIVE_DEVTOOLS lock poisoned");
+        let mut guard = slots.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
 }
@@ -272,14 +295,14 @@ pub fn clear_active_hub() {
 /// Returns the most recently registered active [`DevToolsHub`], if any GPUI DevTools instance is active.
 pub fn active_hub() -> Option<Arc<DevToolsHub>> {
     let slots = ACTIVE_DEVTOOLS.get()?;
-    let guard = slots.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    let guard = slots.read().unwrap_or_else(|e| e.into_inner());
     guard.last().map(|entry| Arc::clone(&entry.hub))
 }
 
 /// Returns the O(1) [`NodeDebugMeta`] lookup table for the active DevTools manifest.
 pub fn active_node_index() -> Option<Arc<HashMap<String, NodeDebugMeta>>> {
     let slots = ACTIVE_DEVTOOLS.get()?;
-    let guard = slots.read().expect("ACTIVE_DEVTOOLS lock poisoned");
+    let guard = slots.read().unwrap_or_else(|e| e.into_inner());
     guard.last().map(|entry| Arc::clone(&entry.node_index))
 }
 
@@ -555,15 +578,11 @@ impl GpuiDevTools {
         let node_index = Arc::new(build_node_debug_index(&active_hub));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
         register_shared_http_hub(&active_hub);
-        let capturer = Arc::new(crate::recorder::GpuiFrameCapturer::new(
-            Arc::clone(&active_hub),
-            app_title,
-        ));
-        register_shared_capturer(&capturer);
         let lease = Arc::new(SharedDevToolsLease {
             session,
             active_hub,
-            capturer,
+            initial_title: app_title.to_string(),
+            capturer: OnceLock::new(),
         });
         register_shared_lease(&lease);
         Self {
@@ -585,21 +604,25 @@ impl GpuiDevTools {
         Self::from_hub_and_session(session, active_hub, app_title)
     }
 
+    /// Constructs a dormant [`GpuiDevTools`] identified by `build_id` without consulting
+    /// process environment variables, performing zero sidecar disk I/O and zero capturer startup.
+    pub fn dormant_with_build_id(app_title: &str, build_id: u64) -> Self {
+        let active_hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
+        Self::from_hub_and_session(None, active_hub, app_title)
+    }
+
     /// Initializes GPUI DevTools with a compact deterministic `build_id` (zero embedded manifest).
-    /// Starts dormant (`hub().is_active() == false`) unless `DRAKI_DEVTOOLS` / `DRAKI_DEVTOOLS_ENDPOINT`
-    /// or recording/overlay toggles are active, and loads `DRAKI_CODEMAP` when set.
+    /// Starts dormant (`hub().is_active() == false`) with zero sidecar disk I/O and zero capturer
+    /// initialization unless `DRAKI_DEVTOOLS` / `DRAKI_DEVTOOLS_ENDPOINT` or recording/overlay
+    /// toggles start an active [`DevToolsSession`].
     pub fn with_build_id(app_title: &str, build_id: u64) -> Self {
-        let session = DevToolsSession::start_from_env_with_build_id("gpui", app_title, build_id);
-        let active_hub = match &session {
-            Some(sess) => Arc::clone(sess.hub()),
-            None => {
-                let hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = hub.load_codemap_from_env();
-                hub
+        match DevToolsSession::start_from_env_with_build_id("gpui", app_title, build_id) {
+            Some(sess) => {
+                let active_hub = Arc::clone(sess.hub());
+                Self::from_hub_and_session(Some(sess), active_hub, app_title)
             }
-        };
-        Self::from_hub_and_session(session, active_hub, app_title)
+            None => Self::dormant_with_build_id(app_title, build_id),
+        }
     }
 
     /// Explicitly starts GPUI DevTools on `endpoint` with a compact deterministic `build_id`.
@@ -619,21 +642,16 @@ impl GpuiDevTools {
     /// Attaches a secondary window to the process-wide shared DevTools lease using `build_id`.
     pub fn attach_shared_with_build_id(app_title: &str, build_id: u64) -> Self {
         let lease = shared_lease().unwrap_or_else(|| {
-            let active_hub = shared_http_hub().unwrap_or_else(|| {
-                let hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = hub.load_codemap_from_env();
-                hub
-            });
-            let capturer = shared_capturer().unwrap_or_else(|| {
-                Arc::new(crate::recorder::GpuiFrameCapturer::new(
-                    Arc::clone(&active_hub),
-                    app_title,
-                ))
-            });
+            let active_hub = shared_http_hub()
+                .unwrap_or_else(|| DevToolsHub::with_build_id("gpui", app_title, build_id));
+            let capturer = OnceLock::new();
+            if let Some(existing) = shared_capturer() {
+                let _ = capturer.set(existing);
+            }
             Arc::new(SharedDevToolsLease {
                 session: None,
                 active_hub,
+                initial_title: app_title.to_string(),
                 capturer,
             })
         });
@@ -677,15 +695,14 @@ impl GpuiDevTools {
         let lease = shared_lease().unwrap_or_else(|| {
             let active_hub = shared_http_hub()
                 .unwrap_or_else(|| DevToolsHub::new("gpui", app_title, manifest_json));
-            let capturer = shared_capturer().unwrap_or_else(|| {
-                Arc::new(crate::recorder::GpuiFrameCapturer::new(
-                    Arc::clone(&active_hub),
-                    app_title,
-                ))
-            });
+            let capturer = OnceLock::new();
+            if let Some(existing) = shared_capturer() {
+                let _ = capturer.set(existing);
+            }
             Arc::new(SharedDevToolsLease {
                 session: None,
                 active_hub,
+                initial_title: app_title.to_string(),
                 capturer,
             })
         });
@@ -698,23 +715,36 @@ impl GpuiDevTools {
         }
     }
 
-    /// Returns `true` when `window_label` should drive the shared video recorder (either it is
-    /// currently focused/active, or it is the primary window while no window reports focus).
+    /// Returns `true` when `window_label` should drive the shared video recorder (focused/active
+    /// window first, then primary window if live, then the first remaining live window).
     pub fn should_capture_window(&self, window: &Window, window_label: &str) -> bool {
         if window.is_window_active() {
             return true;
         }
-        match self.lease.active_hub.focused_window_label() {
-            Some(focused) => focused == window_label,
-            None => window_label == PRIMARY_WINDOW_LABEL,
+        let live = self.lease.active_hub.live_windows();
+        if let Some(ref focused) = live.focused_window
+            && live.windows.iter().any(|w| w.label == *focused)
+        {
+            return focused == window_label;
         }
+        if live.windows.iter().any(|w| w.label == PRIMARY_WINDOW_LABEL) {
+            return window_label == PRIMARY_WINDOW_LABEL;
+        }
+        live.windows
+            .first()
+            .map(|w| w.label == window_label)
+            .unwrap_or(window_label == PRIMARY_WINDOW_LABEL)
     }
 
     /// Synchronizes the background window frame capturer with the current recording state and
-    /// active window title.
+    /// active window title, skipping capturer initialization when recording is inactive.
     pub fn sync_recorder(&self, window_title: &str) {
-        self.lease.capturer.set_window_title(window_title);
-        self.lease.capturer.sync();
+        if !self.lease.active_hub.is_recording() && self.lease.capturer.get().is_none() {
+            return;
+        }
+        let capturer = self.lease.capturer();
+        capturer.set_window_title(window_title);
+        capturer.sync();
     }
 
     /// Updates the shared capture target (label, title, X11 window ID, bounds) when this window
@@ -725,34 +755,48 @@ impl GpuiDevTools {
         window_label: &str,
         window_title: &str,
     ) {
-        if self.should_capture_window(window, window_label) {
-            self.lease
-                .capturer
-                .update_capture_target_from_window(window, window_label, window_title);
+        if !self.lease.active_hub.is_recording() && self.lease.capturer.get().is_none() {
+            return;
         }
-        self.lease.capturer.sync();
+        let capturer = self.lease.capturer();
+        if self.should_capture_window(window, window_label) {
+            capturer.update_capture_target_from_window(window, window_label, window_title);
+        }
+        capturer.sync();
     }
 
     /// Captures a zero-permission GPU framebuffer frame directly from GPUI's Metal/D3D11 scene
     /// when `devtools-capture` is enabled on macOS/Windows and recording is active, and pumps
     /// occluded frames on all 3 OSes.
     pub fn capture_gpu_frame_if_due(&self, window: &mut Window) -> bool {
-        self.lease.capturer.capture_window_frame_if_due(window)
+        if !self.lease.active_hub.is_recording()
+            && !self.lease.active_hub.is_overlay_enabled()
+            && self.lease.capturer.get().is_none()
+        {
+            return false;
+        }
+        self.lease.capturer().capture_window_frame_if_due(window)
     }
 
     /// Multi-window counterpart to [`Self::capture_gpu_frame_if_due`]: captures frames from
-    /// whichever window is currently active/focused (or primary if none focused) into the shared
-    /// recording session, and pumps occluded frames across all 3 OSes.
+    /// whichever window is currently active/focused (or primary/first live if none focused) into
+    /// the shared recording session, and pumps occluded frames across all 3 OSes.
     pub fn capture_gpu_frame_for_window_if_due(
         &self,
         window: &mut Window,
         window_label: &str,
     ) -> bool {
+        if !self.lease.active_hub.is_recording()
+            && !self.lease.active_hub.is_overlay_enabled()
+            && self.lease.capturer.get().is_none()
+        {
+            return false;
+        }
         if !self.should_capture_window(window, window_label) {
             return false;
         }
         self.lease
-            .capturer
+            .capturer()
             .capture_window_frame_for_label_if_due(window, window_label)
     }
 
@@ -764,6 +808,9 @@ impl GpuiDevTools {
         window_label: &str,
         window_title: &str,
     ) {
+        if !self.lease.active_hub.has_pending_screenshot_requests() {
+            return;
+        }
         let requests = self
             .lease
             .active_hub
@@ -773,7 +820,7 @@ impl GpuiDevTools {
         }
         let result = self
             .lease
-            .capturer
+            .capturer()
             .capture_window_png_now(window, window_label, window_title);
         if let Ok(ref png) = result {
             self.lease
@@ -797,11 +844,14 @@ impl GpuiDevTools {
         self.lease.session.is_some()
     }
 
-    /// Returns `true` when background DevTools polling should run (active JSON-RPC server or
-    /// native GPUI Inspector compiled in).
+    /// Returns `true` when background DevTools polling should run (active JSON-RPC server,
+    /// active hub consumer such as an open GPUI Inspector / recording / overlay, or pending
+    /// screenshot request). Stays `false` while dormant even when `inspector` is compiled in.
     #[inline]
     pub fn should_poll(&self) -> bool {
-        self.lease.session.is_some() || cfg!(feature = "inspector")
+        self.lease.session.is_some()
+            || self.lease.active_hub.is_active()
+            || self.lease.active_hub.has_pending_screenshot_requests()
     }
 
     /// Returns the running JSON-RPC IPC [`DevToolsSession`] if DevTools is active.
@@ -1104,7 +1154,7 @@ struct FrameBoundsScopeElement {
 }
 
 impl Element for FrameBoundsScopeElement {
-    type RequestLayoutState = AnyElement;
+    type RequestLayoutState = Option<AnyElement>;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -1122,12 +1172,14 @@ impl Element for FrameBoundsScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self
-            .child
-            .take()
-            .expect("FrameBoundsScopeElement laid out once");
-        let layout_id = child.request_layout(window, cx);
-        (layout_id, child)
+        if let Some(mut child) = self.child.take() {
+            let layout_id = child.request_layout(window, cx);
+            (layout_id, Some(child))
+        } else {
+            let mut fallback = gpui::Empty.into_any_element();
+            let layout_id = fallback.request_layout(window, cx);
+            (layout_id, None)
+        }
     }
 
     fn prepaint(
@@ -1139,7 +1191,9 @@ impl Element for FrameBoundsScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        child.prepaint(window, cx);
+        if let Some(child) = child.as_mut() {
+            child.prepaint(window, cx);
+        }
     }
 
     fn paint(
@@ -1152,6 +1206,10 @@ impl Element for FrameBoundsScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let Some(child) = child.as_mut() else {
+            return;
+        };
+        let paint_start = self.hub.is_active().then(web_time::Instant::now);
         self.hub.begin_frame_nodes_for(
             &self.window_label,
             f32::from(bounds.size.width),
@@ -1159,6 +1217,10 @@ impl Element for FrameBoundsScopeElement {
         );
         child.paint(window, cx);
         self.hub.commit_frame_nodes_for(&self.window_label);
+        if let Some(started) = paint_start {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.hub.record_frame_duration_us(elapsed_us);
+        }
     }
 }
 
@@ -1175,7 +1237,7 @@ struct TrackedBoundsElement {
 }
 
 impl Element for TrackedBoundsElement {
-    type RequestLayoutState = AnyElement;
+    type RequestLayoutState = Option<AnyElement>;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -1193,12 +1255,14 @@ impl Element for TrackedBoundsElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self
-            .child
-            .take()
-            .expect("TrackedBoundsElement laid out once");
-        let layout_id = child.request_layout(window, cx);
-        (layout_id, child)
+        if let Some(mut child) = self.child.take() {
+            let layout_id = child.request_layout(window, cx);
+            (layout_id, Some(child))
+        } else {
+            let mut fallback = gpui::Empty.into_any_element();
+            let layout_id = fallback.request_layout(window, cx);
+            (layout_id, None)
+        }
     }
 
     fn prepaint(
@@ -1210,7 +1274,9 @@ impl Element for TrackedBoundsElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        child.prepaint(window, cx);
+        if let Some(child) = child.as_mut() {
+            child.prepaint(window, cx);
+        }
     }
 
     fn paint(
@@ -1223,6 +1289,9 @@ impl Element for TrackedBoundsElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let Some(child) = child.as_mut() else {
+            return;
+        };
         let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
             uid: self.uid,
             loop_key: self.loop_key.clone(),
@@ -1339,18 +1408,18 @@ mod tests {
         clear_active_hub();
         *SHARED_HTTP_HUB
             .lock()
-            .expect("SHARED_HTTP_HUB lock poisoned") = Weak::new();
+            .unwrap_or_else(|e| e.into_inner()) = Weak::new();
         *SHARED_CAPTURER
             .lock()
-            .expect("SHARED_CAPTURER lock poisoned") = Weak::new();
-        *SHARED_LEASE.lock().expect("SHARED_LEASE lock poisoned") = Weak::new();
+            .unwrap_or_else(|e| e.into_inner()) = Weak::new();
+        *SHARED_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
     }
 
     impl ActiveHubGuard {
         fn acquire() -> Self {
             let guard = GLOBAL_SLOT_LOCK
                 .lock()
-                .expect("GLOBAL_SLOT_LOCK mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             clear_all_shared_slots();
             Self(guard)
         }
@@ -1910,7 +1979,14 @@ mod tests {
             let secondary = GpuiDevTools::attach_shared("Settings", SAMPLE_MANIFEST);
             assert!(secondary.session().is_none());
             assert!(Arc::ptr_eq(secondary.hub(), primary.hub()));
-            assert!(Arc::ptr_eq(&secondary.lease.capturer, &primary.lease.capturer));
+            assert!(
+                primary.lease.capturer.get().is_none(),
+                "capturer must stay uninitialized until recording or screenshot capture runs"
+            );
+            assert!(Arc::ptr_eq(
+                secondary.lease.capturer(),
+                primary.lease.capturer()
+            ));
         }
 
         // Dropping secondary must keep primary registered and active.
@@ -2081,5 +2157,128 @@ mod tests {
                 .expect("solid bg override via uid"),
         );
         assert_rgba_eq(bg, 0x10, 0xb9, 0x81, 1.0);
+    }
+
+    #[test]
+    fn dormant_gpui_devtools_skips_polling_and_capturer_and_handles_repeated_layout_and_frame_timings()
+    {
+        use draki_devtools::CodeMapStatus;
+        use gpui::{Render, TestAppContext};
+
+        let _guard = ActiveHubGuard::acquire();
+        assert!(!has_shared_lease());
+
+        // Dormant instance (no IPC server) skips codemap I/O, skips capturer init, and does not poll.
+        let dt = GpuiDevTools::dormant_with_build_id("Dormant App", 0x9988_7766);
+        assert!(has_shared_lease());
+        assert!(!dt.is_server_active());
+        assert!(!dt.hub().is_active());
+        assert!(!dt.should_poll());
+        assert!(dt.lease.capturer.get().is_none());
+        assert!(matches!(dt.hub().codemap_status(), CodeMapStatus::None));
+
+        // Idle sync_recorder must NOT initialize capturer while not recording.
+        dt.sync_recorder("Dormant App");
+        assert!(dt.lease.capturer.get().is_none());
+
+        // Opening the in-app inspector activates polling; dropping the guard returns to dormant.
+        let inspector_guard = dt.hub().register_inspector_active();
+        assert!(dt.hub().is_active());
+        assert!(dt.should_poll());
+        drop(inspector_guard);
+        assert!(!dt.hub().is_active());
+        assert!(!dt.should_poll());
+
+        // Repeated request_layout on FrameBoundsScopeElement and TrackedBoundsElement must not panic,
+        // and painting while active must record frame durations into hub diagnostics.
+        struct LayoutSafetyView {
+            hub: Arc<DevToolsHub>,
+        }
+        impl Render for LayoutSafetyView {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let mut tracked = TrackedBoundsElement {
+                    child: Some(div().w(px(40.0)).h(px(20.0)).into_any_element()),
+                    uid: 1,
+                    loop_key: None,
+                    node_id: Some("page:Home#1"),
+                    test_id: Some("safe-box"),
+                    tag: Some("Container"),
+                    text: None,
+                    clip_children: false,
+                    hub: Arc::clone(&self.hub),
+                };
+                let (_, tracked_state1) = tracked.request_layout(None, None, window, cx);
+                let (_, mut tracked_state2) = tracked.request_layout(None, None, window, cx);
+                assert!(tracked_state1.is_some());
+                assert!(tracked_state2.is_none());
+                tracked.prepaint(None, None, Bounds::default(), &mut tracked_state2, window, cx);
+                tracked.paint(
+                    None,
+                    None,
+                    Bounds::default(),
+                    &mut tracked_state2,
+                    &mut (),
+                    window,
+                    cx,
+                );
+
+                let mut scope = FrameBoundsScopeElement {
+                    child: Some(div().w(px(80.0)).h(px(40.0)).into_any_element()),
+                    hub: Arc::clone(&self.hub),
+                    window_label: "main".to_string(),
+                };
+                let (_, scope_state1) = scope.request_layout(None, None, window, cx);
+                let (_, mut scope_state2) = scope.request_layout(None, None, window, cx);
+                assert!(scope_state1.is_some());
+                assert!(scope_state2.is_none());
+                scope.prepaint(None, None, Bounds::default(), &mut scope_state2, window, cx);
+                scope.paint(
+                    None,
+                    None,
+                    Bounds::default(),
+                    &mut scope_state2,
+                    &mut (),
+                    window,
+                    cx,
+                );
+
+                wrap_frame_bounds_scope_for_window(
+                    track_node_bounds_with_hub(
+                        div().w(px(100.0)).h(px(50.0)).into_any_element(),
+                        "page:Home#2",
+                        Some("live-box"),
+                        "Container",
+                        None,
+                        Arc::clone(&self.hub),
+                    ),
+                    Arc::clone(&self.hub),
+                    "main",
+                )
+            }
+        }
+
+        let hub = Arc::clone(dt.hub());
+        let mut cx = TestAppContext::single();
+        let (_view, visual_cx) = cx.add_window_view(|_w, _cx| LayoutSafetyView {
+            hub: Arc::clone(&hub),
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            hub.diagnostics_snapshot().frame_count,
+            0,
+            "dormant FrameBoundsScopeElement must not record frame timings"
+        );
+
+        let _active = hub.register_inspector_active();
+        visual_cx.update(|window, _app| window.refresh());
+        visual_cx.run_until_parked();
+        assert!(
+            hub.diagnostics_snapshot().frame_count >= 1,
+            "active FrameBoundsScopeElement::paint must record frame duration"
+        );
     }
 }

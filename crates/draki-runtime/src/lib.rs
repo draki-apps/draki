@@ -18,8 +18,10 @@ pub use anim_debug::{
     trigger_anim_replay,
 };
 pub use chart_debug::{
-    ChartOverride, LiveChartSeries, LiveChartSnapshot, all_chart_overrides, clear_chart_override,
-    clear_live_charts, get_chart_override, live_charts, report_live_chart, set_chart_override,
+    ChartOverride, LiveChartSeries, LiveChartSnapshot, active_chart_debug_count,
+    all_chart_overrides, clear_chart_override, clear_live_charts, decrement_active_chart_debug,
+    get_chart_override, increment_active_chart_debug, is_chart_debug_active, live_charts,
+    report_live_chart, reset_chart_debug_active, set_chart_debug_active, set_chart_override,
 };
 pub use clock::AnimClock;
 pub use lifecycle::{

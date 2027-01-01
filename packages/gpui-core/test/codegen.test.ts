@@ -1974,8 +1974,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(code, /\.width\(gpui::px\(480\.0_f32\)\)/);
     assert.match(code, /\.height\(gpui::px\(240\.0_f32\)\)/);
     assert.match(code, /\.height\(gpui::px\(220\.0_f32\)\)/);
-    assert.match(code, /\.with_debug_id\("page:Home#1"\)/);
-    assert.match(code, /\.with_debug_id\("page:Home#2"\)/);
+    assert.match(code, /\.with_debug_id\("u:2"\)/);
+    assert.match(code, /\.with_debug_id\("u:3"\)/);
+    assert.doesNotMatch(code, /page:Home#/);
     assert.match(
       code,
       /AppMessage::PageHome\(page_home::Message::SetSelected\(__ev\.label\)\)/,

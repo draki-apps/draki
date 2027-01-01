@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::config::{DrakiConfig, Engine};
 use crate::manifest::discover_project_draki_packages;
 use crate::runner::{
-    AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config,
+    AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config_with_mode,
 };
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
@@ -336,12 +336,13 @@ fn cmd_bundle_with_tool_paths(
     let mut binary_path = resolved.plan.binary_path.clone();
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
-            run_codegen_for_config(
+            run_codegen_for_config_with_mode(
                 &resolved.project_dir,
                 &resolved.abs_config,
                 Some(&resolved.raw_config),
                 Some(&resolved.config),
                 resolved.config.devtools,
+                !args.debug,
             )?;
         }
         println!("Running: {}", build_spec.display_command());

@@ -55,8 +55,14 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
   } else {
     expr += `.height(gpui::px(220.0_f32))`;
   }
-  if (ctx.devtools && node.debug?.id) {
-    expr += `.with_debug_id(${escapeRustString(node.debug.id)})`;
+  const chartDebugId =
+    ctx.devtools && node.debug
+      ? node.debug.uid && node.debug.uid > 0
+        ? `u:${node.debug.uid}`
+        : node.debug.id
+      : undefined;
+  if (chartDebugId) {
+    expr += `.with_debug_id(${escapeRustString(chartDebugId)})`;
   }
   const onPointClick = node.props.on_point_click;
   if (onPointClick) {

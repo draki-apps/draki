@@ -1315,22 +1315,56 @@ export default defineConfig({
 
       // Default serialization strips local absFile paths so sidecar JSON never leaks host paths.
       const prevIncludeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevDrakiRelease = process.env.DRAKI_RELEASE;
       delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      delete process.env.DRAKI_RELEASE;
       try {
         const serialized = stringifyDevToolsCodeMap(codeMap1);
         assert.ok(!serialized.includes('"absFile"'));
         assert.ok(!serialized.includes(dir));
         assert.equal(JSON.parse(serialized).buildId, codeMap1.buildId);
 
+        process.env.NODE_ENV = "development";
         const withAbs = stringifyDevToolsCodeMap(codeMap1, {
           includeAbsPaths: true,
           pretty: false,
         });
         assert.ok(withAbs.includes('"absFile"'));
         assert.ok(!withAbs.includes("\n"));
+
+        // Release / production guards MUST strip absFile even if DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS=1
+        // or includeAbsPaths: true is accidentally set in a CI shell.
+        process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = "1";
+        process.env.DRAKI_RELEASE = "1";
+        const releaseSerialized = stringifyDevToolsCodeMap(codeMap1, {
+          includeAbsPaths: true,
+        });
+        assert.ok(!releaseSerialized.includes('"absFile"'));
+        assert.ok(!releaseSerialized.includes(dir));
+
+        delete process.env.DRAKI_RELEASE;
+        process.env.NODE_ENV = "production";
+        const prodSerialized = stringifyDevToolsCodeMap(codeMap1, {
+          includeAbsPaths: true,
+        });
+        assert.ok(!prodSerialized.includes('"absFile"'));
+        assert.ok(!prodSerialized.includes(dir));
       } finally {
         if (prevIncludeAbs !== undefined) {
           process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbs;
+        } else {
+          delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+        }
+        if (prevNodeEnv !== undefined) {
+          process.env.NODE_ENV = prevNodeEnv;
+        } else {
+          delete process.env.NODE_ENV;
+        }
+        if (prevDrakiRelease !== undefined) {
+          process.env.DRAKI_RELEASE = prevDrakiRelease;
+        } else {
+          delete process.env.DRAKI_RELEASE;
         }
       }
 

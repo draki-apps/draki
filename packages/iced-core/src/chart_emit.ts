@@ -43,8 +43,14 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
 
   const chartSpecRust = emitChartSpecRust(NS, spec, ctx, emitIrExpr, "clone");
   let programExpr = `${NS}::DrakiChartProgram::new(${chartSpecRust})`;
-  if (ctx.devtools && node.debug?.id) {
-    programExpr += `.with_debug_id(${escapeRustString(node.debug.id)})`;
+  const chartDebugId =
+    ctx.devtools && node.debug
+      ? node.debug.uid && node.debug.uid > 0
+        ? `u:${node.debug.uid}`
+        : node.debug.id
+      : undefined;
+  if (chartDebugId) {
+    programExpr += `.with_debug_id(${escapeRustString(chartDebugId)})`;
   }
   const onPointClick = node.props.on_point_click;
   if (onPointClick) {

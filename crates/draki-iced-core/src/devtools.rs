@@ -125,11 +125,21 @@ impl std::fmt::Debug for IcedDevTools {
 }
 
 impl IcedDevTools {
+    /// Constructs a dormant [`IcedDevTools`] identified by `build_id` without consulting
+    /// process environment variables, performing zero sidecar disk I/O, sockets, or threads.
+    pub fn dormant_with_build_id(app_title: &str, build_id: u64) -> Self {
+        Self {
+            session: None,
+            hub: DevToolsHub::with_build_id("iced", app_title, build_id),
+            surface_sync: Arc::new(IcedSurfaceSync::new()),
+        }
+    }
+
     /// Starts a live DevTools JSON-RPC IPC session identified by a compact deterministic `build_id`
-    /// (zero embedded manifest JSON). Loads `DRAKI_CODEMAP` when set; otherwise stays dormant with
-    /// zero sockets, zero background threads, and `hub().is_active() == false`.
+    /// (zero embedded manifest JSON) when `DRAKI_DEVTOOLS` / `DRAKI_DEVTOOLS_ENDPOINT` or
+    /// recording/overlay toggles are set; otherwise stays dormant with zero disk I/O, zero sockets,
+    /// zero background threads, and `hub().is_active() == false`.
     pub fn with_build_id(app_title: &str, build_id: u64) -> Self {
-        let surface_sync = Arc::new(IcedSurfaceSync::new());
         if let Some(session) =
             DevToolsSession::start_from_env_with_build_id("iced", app_title, build_id)
         {
@@ -137,17 +147,10 @@ impl IcedDevTools {
             Self {
                 session: Some(session),
                 hub,
-                surface_sync,
+                surface_sync: Arc::new(IcedSurfaceSync::new()),
             }
         } else {
-            let hub = DevToolsHub::with_build_id("iced", app_title, build_id);
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = hub.load_codemap_from_env();
-            Self {
-                session: None,
-                hub,
-                surface_sync,
-            }
+            Self::dormant_with_build_id(app_title, build_id)
         }
     }
 
@@ -942,6 +945,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
         cursor: iced::mouse::Cursor,
         viewport: &iced::Rectangle,
     ) {
+        let draw_start = self.hub.is_active().then(std::time::Instant::now);
         let bounds = layout.bounds();
         self.hub
             .begin_frame_nodes_for(self.window_label, bounds.width, bounds.height);
@@ -955,6 +959,10 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             viewport,
         );
         self.hub.commit_frame_nodes_for(self.window_label);
+        if let Some(started) = draw_start {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.hub.record_frame_duration_us(elapsed_us);
+        }
         let state = tree.state.downcast_ref::<FrameBoundsScopeState>();
         state
             .last_drawn_layout_hash
@@ -2176,5 +2184,57 @@ mod tests {
             resolve_wrap_style_uid(2, &hub),
             ResolvedWrapAction::Wrap(_)
         ));
+    }
+
+    #[test]
+    fn dormant_iced_devtools_skips_codemap_and_frame_scope_records_timings_only_when_active() {
+        use draki_devtools::CodeMapStatus;
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+
+        let dt = IcedDevTools::dormant_with_build_id("Dormant Iced", 0x4433_2211);
+        assert!(!dt.is_server_active());
+        assert!(!dt.hub().is_active());
+        assert!(matches!(dt.hub().codemap_status(), CodeMapStatus::None));
+
+        let hub = dt.hub();
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let viewport = iced::Rectangle::with_size(iced::Size::new(320.0, 200.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+
+        let mut root: iced::Element<'_, ()> =
+            wrap_frame_bounds_scope(iced::widget::text("Hello").into(), hub);
+        let mut tree = Tree::new(&root);
+        let layout_node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        // Dormant draw must not record frame timings.
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&layout_node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        assert_eq!(hub.diagnostics_snapshot().frame_count, 0);
+
+        // Active draw records frame timing duration into hub diagnostics.
+        hub.set_inspection_active(true);
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&layout_node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        assert_eq!(hub.diagnostics_snapshot().frame_count, 1);
     }
 }

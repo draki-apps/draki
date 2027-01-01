@@ -152,11 +152,14 @@ impl DrakiChartState {
     }
 
     fn report_devtools_if_changed(&self, chart_id: &str, spec: &ChartSpec, is_dark: bool) {
+        if !draki_runtime::chart_debug::is_chart_debug_active() {
+            return;
+        }
         let to_report = {
             let mut last = self
                 .last_reported_snapshot
                 .lock()
-                .expect("chart devtools snapshot mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if last
                 .as_ref()
                 .is_some_and(|snap| snapshot_matches_spec(snap, chart_id, spec, is_dark))
@@ -208,7 +211,7 @@ impl DrakiChartState {
             let cache = self
                 .scene_cache
                 .lock()
-                .expect("iced chart scene cache poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.as_ref()
                 && cached.key == key
             {
@@ -225,7 +228,7 @@ impl DrakiChartState {
         let mut cache = self
             .scene_cache
             .lock()
-            .expect("iced chart scene cache poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         *cache = Some(CachedChartScene {
             key,
             scene: Arc::clone(&rendered),
@@ -244,7 +247,7 @@ impl DrakiChartState {
         let mut drawn = self
             .last_drawn_key
             .lock()
-            .expect("iced chart drawn key mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let dirty = drawn.as_ref() != Some(&key);
         if dirty {
             *drawn = Some(key);
@@ -607,7 +610,7 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             let cache = state
                 .scene_cache
                 .lock()
-                .expect("iced chart scene cache poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             cache
                 .as_ref()
                 .filter(|c| c.key.layout == layout)
@@ -915,6 +918,16 @@ mod tests {
         assert!(draki_runtime::chart_debug::live_charts().is_empty());
 
         let effective = effective_chart_spec_cow(&prog.spec, prog.debug_id.as_deref());
+        // Dormant fast-path: while chart debug is inactive, zero snapshots are allocated/reported.
+        assert!(!draki_runtime::chart_debug::is_chart_debug_active());
+        assert!(!state.sync_theme_and_report_devtools(
+            prog.debug_id.as_deref(),
+            &effective,
+            &iced::Theme::Light,
+        ));
+        assert!(draki_runtime::chart_debug::live_charts().is_empty());
+
+        draki_runtime::chart_debug::set_chart_debug_active(true);
         assert!(!state.sync_theme_and_report_devtools(
             prog.debug_id.as_deref(),
             &effective,
@@ -1069,6 +1082,7 @@ mod tests {
     fn devtools_snapshot_tracks_iced_theme_dark_mode_dedup_overrides_and_no_debug_id() {
         let _anim_guard = crate::test_support::AnimDebugGuard::lock();
         let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+        draki_runtime::chart_debug::set_chart_debug_active(true);
 
         let bounds = iced::Rectangle::with_size(iced::Size::new(320.0, 200.0));
         let redraw_ev = || {

@@ -693,7 +693,7 @@ pub fn fulfill_screenshot_requests_task<M: Send + 'static>(
         }
         if let Some(pending) = reqs
             .lock()
-            .expect("iced screenshot requests mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             for req in pending {

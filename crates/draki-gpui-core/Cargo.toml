@@ -12,11 +12,12 @@ categories = ["gui", "rendering"]
 
 [features]
 default = ["motion"]
-devtools = ["dep:draki-devtools", "dep:draki-plugin-screenshot"]
+devtools = ["dep:draki-devtools"]
+devtools-xcap = ["devtools", "dep:draki-plugin-screenshot"]
 inspector = ["devtools", "gpui/inspector", "gpui-component/inspector"]
 motion = ["dep:draki-motion"]
 chart = ["dep:draki-chart"]
-devtools-capture = ["devtools", "gpui/test-support", "gpui_platform/test-support"]
+devtools-capture = ["devtools-xcap", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 draki-chart = { workspace = true, optional = true }

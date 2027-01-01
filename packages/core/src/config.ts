@@ -73,15 +73,18 @@ export async function buildProject(
         return norm === "mdx" || norm === "@draki/mdx" || norm === "draki-plugin-mdx";
       }),
     );
-  const effectiveMdxConfig: DrakiMdxConfig | undefined = config.devtools
-    ? {
-        ...config.mdx,
-        compile: {
-          development: true,
-          ...config.mdx?.compile,
-        },
-      }
-    : config.mdx;
+  const isReleaseBuild =
+    process.env.NODE_ENV === "production" || process.env.DRAKI_RELEASE === "1";
+  const effectiveMdxConfig: DrakiMdxConfig | undefined =
+    config.devtools && !isReleaseBuild
+      ? {
+          ...config.mdx,
+          compile: {
+            development: true,
+            ...config.mdx?.compile,
+          },
+        }
+      : config.mdx;
   await tryPrepareMdxProject(absProjectDir, effectiveMdxConfig, explicitMdx);
   await prepareStylePluginForProject(absProjectDir, {
     ...(config.css ? { cssPath: config.css } : {}),

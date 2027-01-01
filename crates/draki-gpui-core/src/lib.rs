@@ -78,9 +78,7 @@ pub(crate) mod test_support {
 
     impl AnimDebugGuard {
         pub(crate) fn lock() -> Self {
-            let guard = ANIM_DEBUG_LOCK
-                .lock()
-                .expect("gpui anim debug lock poisoned");
+            let guard = ANIM_DEBUG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             draki_runtime::anim_debug::reset_anim_debug();
             Self { _guard: guard }
         }
@@ -98,11 +96,10 @@ pub(crate) mod test_support {
 
     impl ChartDebugGuard {
         pub(crate) fn lock() -> Self {
-            let guard = CHART_DEBUG_LOCK
-                .lock()
-                .expect("gpui chart debug lock poisoned");
+            let guard = CHART_DEBUG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             draki_runtime::chart_debug::clear_chart_override(None);
             draki_runtime::chart_debug::clear_live_charts();
+            draki_runtime::chart_debug::set_chart_debug_active(false);
             Self { _guard: guard }
         }
     }
@@ -111,6 +108,7 @@ pub(crate) mod test_support {
         fn drop(&mut self) {
             draki_runtime::chart_debug::clear_chart_override(None);
             draki_runtime::chart_debug::clear_live_charts();
+            draki_runtime::chart_debug::reset_chart_debug_active();
         }
     }
 }
