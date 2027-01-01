@@ -48,10 +48,10 @@ Feature: DevTools Hub, Trace Recorder, Compositor, Embedded Server, and Manifest
     Then PNG roundtrip preserves exact pixels, 2x downsampling averages blocks accurately, and compositing modifies pixels at the cursor and trail
 
   @devtools-rs
-  Scenario: Live DevToolsServer serves HTTP API endpoints on ephemeral port 0 and shuts down cleanly on Drop
-    Given a DevToolsHub started on DevToolsServer ephemeral port 0
-    When HTTP requests hit GET /api/health, GET /api/snapshot, POST /api/command, GET /api/nodes, and GET /api/trace
-    Then every endpoint returns HTTP 200 with valid JSON reflecting live commands and dropping the server closes the listening port cleanly
+  Scenario: Live DevToolsServer serves JSON-RPC IPC endpoints and shuts down cleanly on Drop
+    Given a DevToolsHub started on DevToolsServer over a private IPC endpoint
+    When JSON-RPC requests hit StateApi.health, StateApi.snapshot, ControlApi.theme_set, StateApi.nodes, and StateApi.trace
+    Then every RPC method returns valid typed payloads reflecting live commands and dropping the server closes the IPC endpoint cleanly
 
   @devtools-ts
   Scenario: assignDebugNodeIds assigns deterministic and idempotent IDs across layouts, pages, and parallel slots

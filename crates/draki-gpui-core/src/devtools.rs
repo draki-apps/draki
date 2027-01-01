@@ -6,8 +6,8 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draki_devtools::{
-    DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
-    PointerButton, parse_hex_rgba, parse_pointer_button,
+    CapabilityMode, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
+    LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
 };
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 use gpui::{
@@ -425,7 +425,7 @@ pub fn resolve_node_meta_from_id_path<'a>(
     None
 }
 
-/// GPUI application DevTools controller owning an optional live HTTP+WebSocket [`DevToolsSession`],
+/// GPUI application DevTools controller owning an optional live JSON-RPC IPC [`DevToolsSession`],
 /// an in-memory [`DevToolsHub`] registered for the native GPUI Inspector, and a lazy background
 /// window frame capturer for test recording.
 pub struct GpuiDevTools {
@@ -465,24 +465,29 @@ impl GpuiDevTools {
         }
     }
 
-    /// Initializes GPUI DevTools. Starts the embedded HTTP+WebSocket server only when
-    /// `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set, while always populating the in-memory
-    /// hub and global inspector registry.
+    /// Initializes GPUI DevTools. Starts the embedded JSON-RPC IPC server only when
+    /// `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_ENDPOINT` is set, while always populating the
+    /// in-memory hub and global inspector registry.
     pub fn new(app_title: &str, manifest_json: &str) -> Self {
         let session = DevToolsSession::start_from_env("gpui", app_title, manifest_json);
         Self::from_session(session, app_title, manifest_json)
     }
 
-    /// Initializes GPUI DevTools with an explicit HTTP+WebSocket server bound to `port`
-    /// (`0` selects an ephemeral port).
-    pub fn start_on_port(port: u16, app_title: &str, manifest_json: &str) -> io::Result<Self> {
-        let session = DevToolsSession::start_on_port(port, "gpui", app_title, manifest_json)?;
+    /// Initializes GPUI DevTools with an explicit JSON-RPC server bound to `endpoint`.
+    pub fn start_on_endpoint(
+        endpoint: &str,
+        mode: CapabilityMode,
+        app_title: &str,
+        manifest_json: &str,
+    ) -> io::Result<Self> {
+        let session =
+            DevToolsSession::start_on_endpoint(endpoint, mode, "gpui", app_title, manifest_json)?;
         Ok(Self::from_session(Some(session), app_title, manifest_json))
     }
 
     /// Attaches a secondary window to the process-wide shared [`DevToolsHub`],
     /// [`DevToolsSession`] lease, and [`crate::recorder::GpuiFrameCapturer`] without starting a
-    /// duplicate HTTP/WebSocket server.
+    /// duplicate JSON-RPC IPC server.
     ///
     /// Primary and secondary windows co-own the shared session lease via RAII `Arc`: closing
     /// either window keeps DevTools alive until the last window attached to the lease closes
@@ -570,7 +575,7 @@ impl GpuiDevTools {
             .capture_window_frame_for_label_if_due(window, window_label)
     }
 
-    /// Drains and fulfills any pending on-demand `GET /api/screenshot` requests targeting
+    /// Drains and fulfills any pending on-demand `StateApi.screenshot` requests targeting
     /// `window_label` using GPU capture on macOS/Windows or backend capture on Linux.
     pub fn fulfill_screenshot_requests(
         &self,
@@ -599,13 +604,26 @@ impl GpuiDevTools {
         }
     }
 
-    /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
+    /// Returns the shared [`DevToolsHub`] used by both the JSON-RPC IPC server and the native GPUI Inspector.
     #[inline]
     pub fn hub(&self) -> &Arc<DevToolsHub> {
         &self.lease.active_hub
     }
 
-    /// Returns the running HTTP+WebSocket [`DevToolsSession`] if Web DevTools is active.
+    /// Returns `true` when the embedded JSON-RPC IPC server is running.
+    #[inline]
+    pub fn is_server_active(&self) -> bool {
+        self.lease.session.is_some()
+    }
+
+    /// Returns `true` when background DevTools polling should run (active JSON-RPC server or
+    /// native GPUI Inspector compiled in).
+    #[inline]
+    pub fn should_poll(&self) -> bool {
+        self.lease.session.is_some() || cfg!(feature = "inspector")
+    }
+
+    /// Returns the running JSON-RPC IPC [`DevToolsSession`] if DevTools is active.
     #[inline]
     pub fn session(&self) -> Option<&DevToolsSession> {
         if self.owns_hub {
@@ -615,9 +633,9 @@ impl GpuiDevTools {
         }
     }
 
-    /// Returns the local HTTP URL of the embedded Web DevTools server, if started.
-    pub fn url(&self) -> Option<String> {
-        self.lease.session.as_ref().map(DevToolsSession::url)
+    /// Returns the local JSON-RPC IPC endpoint URI of the embedded DevTools server, if started.
+    pub fn endpoint(&self) -> Option<&str> {
+        self.lease.session.as_ref().map(DevToolsSession::endpoint)
     }
 
     /// Looks up static TSX debug metadata by Draki node ID in O(1).
@@ -1113,14 +1131,20 @@ mod tests {
     }
 
     #[test]
-    fn gpui_devtools_starts_on_ephemeral_port_and_registers_active_hub() {
+    fn gpui_devtools_starts_on_ipc_endpoint_and_registers_active_hub() {
         let _guard = ActiveHubGuard::acquire();
         assert!(active_hub().is_none());
 
-        let dt = GpuiDevTools::start_on_port(0, "GPUI Studio", SAMPLE_MANIFEST)
-            .expect("start devtools session");
+        let ep = draki_devtools::default_ipc_endpoint("gpui-unit");
+        let dt = GpuiDevTools::start_on_endpoint(
+            &ep,
+            CapabilityMode::Control,
+            "GPUI Studio",
+            SAMPLE_MANIFEST,
+        )
+        .expect("start devtools session");
         assert!(dt.session().is_some());
-        assert!(dt.url().is_some_and(|u| u.starts_with("http://127.0.0.1:")));
+        assert_eq!(dt.endpoint(), Some(ep.as_str()));
         assert_eq!(dt.hub().snapshot().engine, "gpui");
         assert_eq!(
             dt.node_meta("page:Home#1").map(|m| m.tag.as_str()),
@@ -1143,8 +1167,14 @@ mod tests {
         assert!(active_node_index().is_none());
 
         // Dropping a superseded GpuiDevTools leaves the newer registered hub intact.
-        let dt_old = GpuiDevTools::start_on_port(0, "Old Studio", SAMPLE_MANIFEST)
-            .expect("start old devtools session");
+        let ep_old = draki_devtools::default_ipc_endpoint("gpui-old");
+        let dt_old = GpuiDevTools::start_on_endpoint(
+            &ep_old,
+            CapabilityMode::Control,
+            "Old Studio",
+            SAMPLE_MANIFEST,
+        )
+        .expect("start old devtools session");
         let standalone = DevToolsHub::new("gpui", "Standalone", SAMPLE_MANIFEST);
         register_active_hub(Arc::clone(&standalone));
         drop(dt_old);
@@ -1398,8 +1428,14 @@ mod tests {
                 "children": []
             }]
         }"#;
-        let primary = GpuiDevTools::start_on_port(0, "Primary Window", SAMPLE_MANIFEST)
-            .expect("start primary devtools");
+        let ep_primary = draki_devtools::default_ipc_endpoint("gpui-mw-primary");
+        let primary = GpuiDevTools::start_on_endpoint(
+            &ep_primary,
+            CapabilityMode::Control,
+            "Primary Window",
+            SAMPLE_MANIFEST,
+        )
+        .expect("start primary devtools");
         assert!(
             active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())),
             "primary hub should be active"
@@ -1411,9 +1447,14 @@ mod tests {
             "primary manifest index should be active"
         );
         {
-            let secondary =
-                GpuiDevTools::start_on_port(0, "Secondary Window", secondary_manifest)
-                    .expect("start secondary devtools");
+            let ep_secondary = draki_devtools::default_ipc_endpoint("gpui-mw-secondary");
+            let secondary = GpuiDevTools::start_on_endpoint(
+                &ep_secondary,
+                CapabilityMode::Control,
+                "Secondary Window",
+                secondary_manifest,
+            )
+            .expect("start secondary devtools");
             assert!(
                 active_hub().is_some_and(|h| Arc::ptr_eq(&h, secondary.hub())),
                 "secondary hub should become top of stack"
@@ -1457,8 +1498,14 @@ mod tests {
     #[test]
     fn shared_http_hub_merges_window_nodes_and_routes_input_by_label() {
         let _guard = ActiveHubGuard::acquire();
-        let primary = GpuiDevTools::start_on_port(0, "Primary", SAMPLE_MANIFEST)
-            .expect("start primary devtools");
+        let ep = draki_devtools::default_ipc_endpoint("gpui-shared");
+        let primary = GpuiDevTools::start_on_endpoint(
+            &ep,
+            CapabilityMode::Control,
+            "Primary",
+            SAMPLE_MANIFEST,
+        )
+        .expect("start primary devtools");
         let hub = shared_http_hub().expect("primary http hub");
         assert!(Arc::ptr_eq(&hub, primary.hub()));
 
@@ -1525,8 +1572,14 @@ mod tests {
     #[test]
     fn attach_shared_shares_hub_and_capturer_and_dropping_secondary_keeps_primary_active() {
         let _guard = ActiveHubGuard::acquire();
-        let primary = GpuiDevTools::start_on_port(0, "Primary Studio", SAMPLE_MANIFEST)
-            .expect("primary devtools");
+        let ep = draki_devtools::default_ipc_endpoint("gpui-attach");
+        let primary = GpuiDevTools::start_on_endpoint(
+            &ep,
+            CapabilityMode::Control,
+            "Primary Studio",
+            SAMPLE_MANIFEST,
+        )
+        .expect("primary devtools");
         assert!(global_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
 
         {
@@ -1541,11 +1594,11 @@ mod tests {
         assert!(global_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
 
         // Closing primary while a secondary window remains open (ExitWhenAllClosed) must keep
-        // the shared HTTP DevTools server and hub alive until the secondary also drops.
+        // the shared DevTools IPC server and hub alive until the secondary also drops.
         let surviving_secondary = GpuiDevTools::attach_shared("Inspector", SAMPLE_MANIFEST);
-        let shared_url = primary.url().expect("primary devtools URL");
+        let shared_endpoint = primary.endpoint().expect("primary devtools endpoint").to_string();
         drop(primary);
-        assert_eq!(surviving_secondary.url().as_deref(), Some(shared_url.as_str()));
+        assert_eq!(surviving_secondary.endpoint(), Some(shared_endpoint.as_str()));
         assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, surviving_secondary.hub())));
         drop(surviving_secondary);
         assert!(active_hub().is_none());

@@ -44,7 +44,7 @@ Draki projects use a **flat directory layout** with no `build.rs` npm hooks. The
    draki dev
    ```
 
-   `draki dev` watches `app/` and Rust sources, regenerates `src/generated/mod.rs` on save, injects the active engine's `--cfg` flags, and starts the embedded DevTools server on port `9229`.
+   `draki dev` watches `app/` and Rust sources, regenerates `src/generated/mod.rs` on save, injects the active engine's `--cfg` flags, and starts the embedded JSON-RPC 2.0 IPC DevTools server.
 
 4. **Build a release binary or bundle**
 

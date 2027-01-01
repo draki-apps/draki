@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import io
+import itertools
 import json
 import os
+import socket
+import sys
+import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -16,6 +20,7 @@ from PIL import Image
 
 from draki_bdd import config
 from draki_bdd.devtools_client import (
+    ERR_WINDOW_NOT_FOUND,
     BaseDevToolsClient,
     DevToolsClient,
     DevToolsError,
@@ -24,6 +29,7 @@ from draki_bdd.devtools_client import (
     LiveNodesResponse,
     LiveWindowInfo,
     LiveWindowsResponse,
+    normalize_windows_pipe_name,
 )
 from draki_bdd.drivers import (
     BaseAppDriver,
@@ -44,11 +50,19 @@ FAKE_PNG = _make_png(128, 82)
 FAKE_INSPECTOR_PNG = _make_png(104, 84)
 
 
-class _MockDevToolsServer:
-    """In-process HTTP server mimicking the draki-devtools v2 API for client tests."""
+_MOCK_SOCK_SEQ = itertools.count(1)
 
-    def __init__(self) -> None:
-        self.commands: list[dict[str, Any]] = []
+
+class _MockDevToolsServer:
+    """In-process NDJSON JSON-RPC 2.0 server mimicking draki-devtools for client tests."""
+
+    def __init__(self, *, transport: str = "ipc", read_only: bool = False) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.read_only = read_only
+        self._lock = threading.Lock()
+        self._conns: set[socket.socket] = set()
+        self._workers: list[threading.Thread] = []
+        self._thread: threading.Thread | None = None
         self.windows_payload: dict[str, Any] = {
             "focused_window": "main",
             "windows": [
@@ -119,76 +133,181 @@ class _MockDevToolsServer:
             "live_charts": [],
         }
 
-        state = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            def _send_json(self, status: int, body: dict[str, Any]) -> None:
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_GET(self) -> None:  # noqa: N802
-                path, _, query = self.path.partition("?")
-                if path == "/api/health":
-                    self._send_json(200, {"ok": True, "engine": "iced", "port": state.port})
-                elif path == "/api/snapshot":
-                    self._send_json(200, state.snapshot_payload)
-                elif path == "/api/nodes":
-                    self._send_json(200, state.nodes_payload)
-                elif path == "/api/windows":
-                    self._send_json(200, state.windows_payload)
-                elif path == "/api/screenshot":
-                    target = "main"
-                    for pair in query.split("&"):
-                        if pair.startswith("window="):
-                            target = pair.split("=", 1)[1]
-                    if target == "error-500":
-                        self._send_json(500, {"error": "capture backend crashed"})
-                        return
-                    known = {w["label"] for w in state.windows_payload["windows"]}
-                    if target not in known:
-                        self._send_json(404, {"error": f"window `{target}` not found"})
-                    else:
-                        payload = FAKE_INSPECTOR_PNG if target == "inspector" else FAKE_PNG
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/png")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-                elif path == "/api/trace":
-                    self._send_json(200, {"frames": [], "events": []})
-                else:
-                    self._send_json(404, {"error": "not found"})
-
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                payload = json.loads(raw.decode("utf-8"))
-                if self.path == "/api/command":
-                    state.commands.append(payload)
-                    self._send_json(200, state.snapshot_payload)
-                else:
-                    self._send_json(404, {"error": "not found"})
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self.port = int(self._httpd.server_address[1])
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._stop = threading.Event()
+        self._sock_path: Path | None = None
+        use_tcp = transport == "tcp" or sys.platform == "win32"
+        if use_tcp:
+            self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._server_sock.bind(("127.0.0.1", 0))
+            port = int(self._server_sock.getsockname()[1])
+            self.endpoint = f"tcp://127.0.0.1:{port}"
+        else:
+            raw_tmp = tempfile.gettempdir()
+            sock_dir = Path(raw_tmp) if len(raw_tmp) <= 60 else Path("/tmp")
+            self._sock_path = sock_dir / f"dm-{os.getpid()}-{next(_MOCK_SOCK_SEQ)}.sock"
+            self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self._server_sock.bind(str(self._sock_path))
+            except OSError:
+                self._server_sock.close()
+                self._sock_path.unlink(missing_ok=True)
+                raise
+            self.endpoint = f"ipc://{self._sock_path}"
+        try:
+            self._server_sock.listen(8)
+            self._server_sock.settimeout(0.1)
+        except OSError:
+            self.close()
+            raise
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.2)
+            worker = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True)
+            with self._lock:
+                self._conns.add(conn)
+                self._workers.append(worker)
+            worker.start()
+
+    def drop_active_connections(self) -> None:
+        """Close all currently accepted client sockets to test reconnect-on-EOF."""
+        with self._lock:
+            active = list(self._conns)
+        for conn in active:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
+        if req.get("jsonrpc") != "2.0" or "id" not in req:
+            return {
+                "jsonrpc": "2.0",
+                "id": req.get("id"),
+                "error": {"code": -32600, "message": "invalid jsonrpc 2.0 request"},
+            }
+        req_id = req["id"]
+        method = str(req.get("method", ""))
+        params = dict(req.get("params") or {})
+        with self._lock:
+            self.calls.append((method, params))
+
+        if method == "StateApi.health":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "return": {
+                        "ok": True,
+                        "engine": "iced",
+                        "endpoint": self.endpoint,
+                        "mode": "read_only" if self.read_only else "control",
+                    }
+                },
+            }
+        if method == "StateApi.snapshot":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.snapshot_payload}}
+        if method == "StateApi.nodes":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.nodes_payload}}
+        if method == "StateApi.windows":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.windows_payload}}
+        if method == "StateApi.trace":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": {"frames": [], "events": []}}}
+        if method == "StateApi.screenshot":
+            target = params.get("window_label") or "main"
+            if target == "error-500":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32002, "message": "capture backend crashed"},
+                }
+            known = {w["label"] for w in self.windows_payload["windows"]}
+            if target not in known:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": ERR_WINDOW_NOT_FOUND, "message": f"window `{target}` not found"},
+                }
+            payload = FAKE_INSPECTOR_PNG if target == "inspector" else FAKE_PNG
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "return": {
+                        "width": 104 if target == "inspector" else 128,
+                        "height": 84 if target == "inspector" else 82,
+                        "byte_len": len(payload),
+                        "png_base64": base64.b64encode(payload).decode("ascii"),
+                    }
+                },
+            }
+        if method.startswith("ControlApi.") and not self.read_only:
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.snapshot_payload}}
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"method not found: {method}"},
+        }
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        try:
+            with conn:
+                buf = bytearray()
+                while not self._stop.is_set():
+                    try:
+                        chunk = conn.recv(65536)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl == -1:
+                            break
+                        line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        if not line.strip():
+                            continue
+                        req = json.loads(line.decode("utf-8"))
+                        resp = self._dispatch(req)
+                        conn.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+        finally:
+            with self._lock:
+                self._conns.discard(conn)
 
     def close(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        self._thread.join(timeout=2.0)
+        self._stop.set()
+        try:
+            self._server_sock.close()
+        except OSError:
+            pass
+        self.drop_active_connections()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join(timeout=2.0)
+        if self._sock_path is not None:
+            try:
+                self._sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class _StubDevToolsClient(BaseDevToolsClient):
@@ -336,11 +455,31 @@ class _StubAppDriver(BaseAppDriver):
 
 
 class DriverAndDevToolsUnitTests(unittest.TestCase):
-    def test_http_devtools_client_v2_endpoints_and_high_level_commands(self) -> None:
+    def test_jsonrpc_ipc_devtools_client_and_high_level_commands(self) -> None:
+        self.assertEqual(normalize_windows_pipe_name("draki-1"), r"\\.\pipe\draki-1")
+        self.assertEqual(normalize_windows_pipe_name(r"\\.\pipe\draki-2"), r"\\.\pipe\draki-2")
+        self.assertEqual(normalize_windows_pipe_name(r"C:\tmp\a.sock"), r"\\.\pipe\C--tmp-a.sock")
+        for invalid_pipe in ("", "   ", r"\\.\pipe\\", "///"):
+            with self.assertRaisesRegex(ValueError, "empty windows named pipe name"):
+                normalize_windows_pipe_name(invalid_pipe)
+
+        for bad_endpoint, pattern in (
+            ("http://127.0.0.1:9229", "Unsupported DevTools endpoint scheme"),
+            ("tcp://127.0.0.1", "Invalid TCP DevTools endpoint"),
+        ):
+            bad_client = DevToolsClient(bad_endpoint, timeout=0.5)
+            try:
+                with self.assertRaisesRegex(DevToolsError, pattern):
+                    bad_client.health()
+            finally:
+                bad_client.close()
+
         srv = _MockDevToolsServer()
-        client = DevToolsClient(srv.url)
+        client = DevToolsClient(srv.endpoint)
         try:
-            self.assertEqual(client.health()["engine"], "iced")
+            health = client.health()
+            self.assertEqual(health["engine"], "iced")
+            self.assertEqual(health["mode"], "control")
 
             wins = client.windows()
             self.assertEqual(wins.focused_window, "main")
@@ -354,47 +493,93 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
 
             self.assertEqual(client.screenshot(), FAKE_PNG)
             self.assertEqual(client.screenshot(window_label="inspector"), FAKE_INSPECTOR_PNG)
-            with self.assertRaises(DevToolsWindowNotFoundError):
+            with self.assertRaisesRegex(DevToolsWindowNotFoundError, "does-not-exist"):
                 client.screenshot(window_label="does-not-exist")
-            with self.assertRaises(DevToolsError) as err_ctx:
+            with self.assertRaisesRegex(DevToolsError, r"-32002.*capture backend crashed") as err_ctx:
                 client.screenshot(window_label="error-500")
             self.assertNotIsInstance(err_ctx.exception, DevToolsWindowNotFoundError)
+
+            screenshot_calls = [(m, p) for m, p in srv.calls if m == "StateApi.screenshot"]
+            self.assertEqual(
+                screenshot_calls[:2],
+                [
+                    ("StateApi.screenshot", {"inline_base64": True}),
+                    ("StateApi.screenshot", {"inline_base64": True, "window_label": "inspector"}),
+                ],
+            )
 
             client.click_node("inspector-inc-btn", button="right", window_label="inspector", await_frame=True)
             client.type_into("search-input", "你好 rust", clear=True, window_label="main", await_frame=True)
             client.focus_window("inspector", await_frame=True)
             client.close_window("inspector")
+            client.command({"type": "theme_set", "mode": "light"}, await_frame=True, timeout_ms=750)
+            with self.assertRaisesRegex(DevToolsError, "Missing command type"):
+                client.command({})
 
+            control_calls = [(m, p) for m, p in srv.calls if m.startswith("ControlApi.")]
             self.assertEqual(
-                srv.commands[0],
-                {
-                    "type": "click_node",
-                    "test_id": "inspector-inc-btn",
-                    "button": "right",
-                    "window_label": "inspector",
-                    "await_frame": True,
-                },
+                control_calls,
+                [
+                    (
+                        "ControlApi.click_node",
+                        {
+                            "test_id": "inspector-inc-btn",
+                            "button": "right",
+                            "window_label": "inspector",
+                            "sync": {"await_frame": True},
+                        },
+                    ),
+                    (
+                        "ControlApi.type_into",
+                        {
+                            "test_id": "search-input",
+                            "text": "你好 rust",
+                            "clear": True,
+                            "window_label": "main",
+                            "sync": {"await_frame": True},
+                        },
+                    ),
+                    (
+                        "ControlApi.focus_window",
+                        {"label": "inspector", "sync": {"await_frame": True}},
+                    ),
+                    ("ControlApi.close_window", {"label": "inspector"}),
+                    (
+                        "ControlApi.theme_set",
+                        {"mode": "light", "sync": {"await_frame": True, "timeout_ms": 750}},
+                    ),
+                ],
             )
-            self.assertEqual(
-                srv.commands[1],
-                {
-                    "type": "type_into",
-                    "test_id": "search-input",
-                    "text": "你好 rust",
-                    "clear": True,
-                    "window_label": "main",
-                    "await_frame": True,
-                },
-            )
-            self.assertEqual(
-                srv.commands[2],
-                {"type": "focus_window", "label": "inspector", "await_frame": True},
-            )
-            self.assertEqual(srv.commands[3], {"type": "close_window", "label": "inspector"})
+
+            # Peer disconnect mid-session recovers transparently on the retry attempt.
+            srv.drop_active_connections()
+            self.assertTrue(client.health()["ok"])
         finally:
             client.close()
             srv.close()
 
+        # ReadOnly server rejects ControlApi calls with JSON-RPC -32601 Method not found.
+        ro_srv = _MockDevToolsServer(read_only=True)
+        ro_client = DevToolsClient(ro_srv.endpoint, timeout=0.5)
+        try:
+            self.assertEqual(ro_client.health()["mode"], "read_only")
+            with self.assertRaisesRegex(DevToolsError, r"-32601.*method not found"):
+                ro_client.command({"type": "theme_set", "mode": "dark"})
+        finally:
+            ro_client.close()
+            ro_srv.close()
+
+        # TCP transport works on Unix too, and a closed endpoint raises a transport DevToolsError.
+        tcp_srv = _MockDevToolsServer(transport="tcp")
+        tcp_client = DevToolsClient(tcp_srv.endpoint, timeout=0.5)
+        try:
+            self.assertTrue(tcp_client.health()["ok"])
+            tcp_srv.close()
+            with self.assertRaisesRegex(DevToolsError, "transport error"):
+                tcp_client.health()
+        finally:
+            tcp_client.close()
+            tcp_srv.close()
 
     def test_devtools_and_multi_window_screens_verify_isolation_and_assertions(self) -> None:
         client = _StubDevToolsClient("gpui")

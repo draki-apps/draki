@@ -107,4 +107,4 @@ class MultiWindowScreen(BaseScreen):
         self.mw_app.wait_for_window_absent(closed_label, timeout=timeout)
         assert self.mw_app.is_running, "Expected multi-window process to remain running"
         health = self.mw_app.health()
-        assert health.get("ok") is True, f"Expected /api/health ok=True, got {health!r}"
+        assert health.get("ok") is True, f"Expected StateApi.health ok=True, got {health!r}"

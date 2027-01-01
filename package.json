@@ -6,6 +6,8 @@
     "typecheck": "pnpm --filter @draki/core exec tsc --noEmit -p ../../tsconfig.typecheck.json",
     "check:versions": "node scripts/sync-draki-versions.mjs --check",
     "sync:versions": "node scripts/sync-draki-versions.mjs",
+    "gen:devtools-rpc": "bash scripts/gen-devtools-rpc.sh",
+    "check:devtools-rpc": "bash scripts/gen-devtools-rpc.sh --check",
     "build:packages": "node scripts/build-packages.mjs",
     "test:ts": "node scripts/run-ts-tests.mjs",
     "eval:demo": "cargo run -p draki-cli --bin draki -- eval --entry examples/profile-demo/app/page.tsx --xml",

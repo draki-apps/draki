@@ -1,0 +1,1737 @@
+{
+  "components": {
+    "schemas": {
+      "ActionLogEntryDto": {
+        "properties": {
+          "duration_us": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "route_after": {
+            "type": "string"
+          },
+          "route_before": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timestamp_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "timestamp_ms",
+          "kind",
+          "label",
+          "duration_us",
+          "route_before",
+          "route_after"
+        ],
+        "type": "object"
+      },
+      "ExportResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "path"
+        ],
+        "type": "object"
+      },
+      "HealthInfo": {
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "engine",
+          "endpoint",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "LiveNodeBoundsDto": {
+        "properties": {
+          "height": {
+            "format": "double",
+            "type": "number"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "test_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "width": {
+            "format": "double",
+            "type": "number"
+          },
+          "window_label": {
+            "type": "string"
+          },
+          "x": {
+            "format": "double",
+            "type": "number"
+          },
+          "y": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "node_id",
+          "window_label",
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
+      "LiveNodesSnapshotDto": {
+        "properties": {
+          "frame_seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/LiveNodeBoundsDto"
+            },
+            "type": "array"
+          },
+          "viewport_height": {
+            "format": "double",
+            "type": "number"
+          },
+          "viewport_width": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "frame_seq",
+          "viewport_width",
+          "viewport_height",
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "LiveWindowInfoDto": {
+        "properties": {
+          "focused": {
+            "type": "boolean"
+          },
+          "frame_seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "page_state_debug": {
+            "type": "string"
+          },
+          "route": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "viewport_height": {
+            "format": "double",
+            "type": "number"
+          },
+          "viewport_width": {
+            "format": "double",
+            "type": "number"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label",
+          "title",
+          "route",
+          "visible",
+          "focused",
+          "viewport_width",
+          "viewport_height",
+          "frame_seq",
+          "page_state_debug"
+        ],
+        "type": "object"
+      },
+      "LiveWindowsSnapshotDto": {
+        "properties": {
+          "focused_window": {
+            "type": "string"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/LiveWindowInfoDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "windows"
+        ],
+        "type": "object"
+      },
+      "PerfSummaryDto": {
+        "properties": {
+          "avg_us": {
+            "format": "double",
+            "type": "number"
+          },
+          "max_us": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_us": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recent_us": {
+            "items": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "total_actions": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_actions",
+          "avg_us",
+          "p95_us",
+          "max_us",
+          "recent_us"
+        ],
+        "type": "object"
+      },
+      "RecorderStatusDto": {
+        "properties": {
+          "click_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "event_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ffmpeg_available": {
+            "type": "boolean"
+          },
+          "fps": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frame_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_export_error": {
+            "type": "string"
+          },
+          "last_export_path": {
+            "type": "string"
+          },
+          "overlay_enabled": {
+            "type": "boolean"
+          },
+          "recording": {
+            "type": "boolean"
+          },
+          "started_at_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recording",
+          "overlay_enabled",
+          "fps",
+          "duration_ms",
+          "frame_count",
+          "event_count",
+          "click_count",
+          "ffmpeg_available"
+        ],
+        "type": "object"
+      },
+      "RouterSnapshotDto": {
+        "properties": {
+          "active_layouts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "active_slots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "can_go_back": {
+            "type": "boolean"
+          },
+          "can_go_forward": {
+            "type": "boolean"
+          },
+          "current_url": {
+            "type": "string"
+          },
+          "cursor": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "history": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "matched_route": {
+            "type": "string"
+          },
+          "pathname": {
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "current_url",
+          "pathname",
+          "query",
+          "history",
+          "cursor",
+          "can_go_back",
+          "can_go_forward",
+          "active_layouts",
+          "active_slots"
+        ],
+        "type": "object"
+      },
+      "ScreenshotResult": {
+        "properties": {
+          "byte_len": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "height": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "png_base64": {
+            "type": "string"
+          },
+          "width": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "width",
+          "height",
+          "byte_len"
+        ],
+        "type": "object"
+      },
+      "SnapshotDto": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionLogEntryDto"
+            },
+            "type": "array"
+          },
+          "anim_debug": {},
+          "app_title": {
+            "type": "string"
+          },
+          "chart_overrides": {},
+          "engine": {
+            "type": "string"
+          },
+          "hovered_node": {
+            "type": "string"
+          },
+          "layout_explain": {
+            "type": "boolean"
+          },
+          "layouts_state_debug": {
+            "type": "string"
+          },
+          "live_charts": {},
+          "manifest": {},
+          "page_state_debug": {
+            "type": "string"
+          },
+          "perf": {
+            "$ref": "#/components/schemas/PerfSummaryDto"
+          },
+          "recorder": {
+            "$ref": "#/components/schemas/RecorderStatusDto"
+          },
+          "router": {
+            "$ref": "#/components/schemas/RouterSnapshotDto"
+          },
+          "selected_node": {
+            "type": "string"
+          },
+          "slots_state_debug": {
+            "type": "string"
+          },
+          "style_overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StyleOverrideDto"
+            },
+            "type": "object"
+          },
+          "theme": {
+            "$ref": "#/components/schemas/ThemeSnapshotDto"
+          }
+        },
+        "required": [
+          "engine",
+          "app_title",
+          "manifest",
+          "router",
+          "theme",
+          "page_state_debug",
+          "layouts_state_debug",
+          "slots_state_debug",
+          "actions",
+          "perf",
+          "style_overrides",
+          "layout_explain",
+          "anim_debug",
+          "live_charts",
+          "chart_overrides",
+          "recorder"
+        ],
+        "type": "object"
+      },
+      "StyleOverrideDto": {
+        "properties": {
+          "bg": {
+            "type": "string"
+          },
+          "border_color": {
+            "type": "string"
+          },
+          "border_width": {
+            "format": "double",
+            "type": "number"
+          },
+          "color": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "opacity": {
+            "format": "double",
+            "type": "number"
+          },
+          "padding": {
+            "format": "double",
+            "type": "number"
+          },
+          "radius": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "SyncOptions": {
+        "properties": {
+          "await_frame": {
+            "type": "boolean"
+          },
+          "timeout_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ThemeSnapshotDto": {
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "preference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "preference"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Draki DevTools",
+    "version": "v1.0.0"
+  },
+  "methods": [
+    {
+      "name": "ControlApi.anim_replay",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.anim_reset",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.anim_set_paused",
+      "params": [
+        {
+          "name": "paused",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.anim_set_scrub",
+      "params": [
+        {
+          "name": "secs",
+          "required": false,
+          "schema": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.anim_set_time_scale",
+      "params": [
+        {
+          "name": "scale",
+          "required": true,
+          "schema": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.chart_clear_override",
+      "params": [
+        {
+          "name": "chart_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.chart_set_override",
+      "params": [
+        {
+          "name": "chart_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "patch",
+          "required": true,
+          "schema": {}
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.clear_logs",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.clear_style_override",
+      "params": [
+        {
+          "name": "node_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.click_node",
+      "params": [
+        {
+          "name": "test_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "button",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.close_window",
+      "params": [
+        {
+          "name": "label",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.focus_input",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.focus_window",
+      "params": [
+        {
+          "name": "label",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.hover_element",
+      "params": [
+        {
+          "name": "node_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.inject_input",
+      "params": [
+        {
+          "name": "event",
+          "required": true,
+          "schema": {}
+        },
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "test_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.record_clear",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.record_export",
+      "params": [
+        {
+          "name": "format",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "path",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "draw_cursor",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/ExportResult"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.record_start",
+      "params": [
+        {
+          "name": "fps",
+          "required": false,
+          "schema": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "show_overlay",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.record_stop",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.record_toggle_overlay",
+      "params": [
+        {
+          "name": "enabled",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.router_back",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.router_forward",
+      "params": [
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.router_jump",
+      "params": [
+        {
+          "name": "index",
+          "required": true,
+          "schema": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.router_push",
+      "params": [
+        {
+          "name": "url",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.router_replace",
+      "params": [
+        {
+          "name": "url",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.select_element",
+      "params": [
+        {
+          "name": "node_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.set_style_override",
+      "params": [
+        {
+          "name": "node_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "patch",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/StyleOverrideDto"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.theme_set",
+      "params": [
+        {
+          "name": "mode",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.toggle_layout_explain",
+      "params": [
+        {
+          "name": "enabled",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "ControlApi.type_into",
+      "params": [
+        {
+          "name": "test_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "text",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "clear",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sync",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SyncOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.health",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/HealthInfo"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.nodes",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/LiveNodesSnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.screenshot",
+      "params": [
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "output_path",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "inline_base64",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/ScreenshotResult"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.snapshot",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.trace",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {}
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.watch_snapshots",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "snapshot": {
+              "$ref": "#/components/schemas/SnapshotDto"
+            }
+          },
+          "required": [
+            "snapshot"
+          ],
+          "type": "object"
+        }
+      },
+      "x-xidl-stream": {
+        "codec": "json",
+        "delivery": "direct",
+        "mode": "server"
+      }
+    },
+    {
+      "name": "StateApi.windows",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/LiveWindowsSnapshotDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    }
+  ],
+  "openrpc": "1.3.2"
+}

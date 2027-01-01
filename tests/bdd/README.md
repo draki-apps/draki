@@ -16,7 +16,7 @@ tests/bdd/
 │   └── steps/                        # Thin step glue delegating strictly to drivers/screens
 ├── specs/                            # 22 headless Gherkin specs executed by Rust/TS runners
 ├── src/draki_bdd/
-│   ├── devtools_client.py            # BaseDevToolsClient + DevToolsClient (HTTP)
+│   ├── devtools_client.py            # BaseDevToolsClient + DevToolsClient (JSON-RPC IPC)
 │   ├── drivers/
 │   │   ├── base.py                   # BaseAppDriver ABC (cross-backend contract & polling waits)
 │   │   ├── native.py                 # NativeAppDriver (Iced / GPUI via DevTools + OS backend)
@@ -36,14 +36,14 @@ tests/bdd/
 
 All three backends (`iced`, `gpui`) implement the same `draki-devtools` wire types:
 
-- **Health**: `health()` -> `{"ok": true, "engine": "iced"|"gpui", "port": <u16>}`
+- **Health**: `health()` -> `{"ok": true, "engine": "iced"|"gpui", "endpoint": "<uri>", "mode": "read_only"|"control"}`
 - **Snapshot**: `snapshot()` -> `DevToolsSnapshot` (`router`, `theme`, `page_state_debug`, `layouts_state_debug`, `slots_state_debug`, `style_overrides`, `selected_node`, `hovered_node`, `layout_explain`, `anim_debug`, `live_charts`, `chart_overrides`, `recorder`)
 - **Live Nodes**: `nodes()` -> `LiveNodesSnapshot` (`frame_seq`, `viewport_width`, `viewport_height`, per-window `window_label` bounds & text)
 - **Live Windows**: `windows()` -> `LiveWindowsSnapshot` (`focused_window`, `windows[]` with `label`, `title`, `route`, `visible`, `focused`, `viewport_width/height`, `frame_seq`, `page_state_debug`)
-- **On-Demand Screenshot**: `screenshot(window_label=...)` -> valid PNG bytes (`404` / `DevToolsWindowNotFoundError` for unknown window)
-- **Commands (`await_frame=True`)**: `router_*`, `theme_set`, `set_style_override`, `clear_style_override`, `select_element`, `hover_element`, `toggle_layout_explain`, `clear_logs`, `anim_*`, `chart_*`, `record_*`, `inject_input`, `focus_window`, `close_window`, `focus_input`, `click_node`, `type_into`
+- **On-Demand Screenshot**: `screenshot(window_label=...)` -> valid PNG bytes (JSON-RPC `-32001` / `DevToolsWindowNotFoundError` for unknown window)
+- **Commands (`await_frame=True`)**: `ControlApi.*` JSON-RPC methods (`router_push`, `theme_set`, `set_style_override`, `clear_style_override`, `select_element`, `hover_element`, `toggle_layout_explain`, `clear_logs`, `anim_*`, `chart_*`, `record_*`, `inject_input`, `focus_window`, `close_window`, `focus_input`, `click_node`, `type_into`)
 
-Native engines (`iced`, `gpui`) serve this protocol over loopback HTTP/WS (`DevToolsServer`).
+Native engines (`iced`, `gpui`) serve this OpenRPC-described JSON-RPC 2.0 protocol (`crates/draki-devtools/openrpc.json`) over local IPC (`DevToolsServer`, Unix domain socket / Windows named pipe).
 
 ## Commands
 

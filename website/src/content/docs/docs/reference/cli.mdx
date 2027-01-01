@@ -44,7 +44,7 @@ Run codegen and launch the compiled binary via `cargo run`.
 
 ```bash
 draki run [--config draki.json] [--engine iced|gpui] [--release] [--debug] [--devtools] \
-          [--devtools-port 9229] [--iced-debug] [--time-travel] \
+          [--devtools-endpoint <URI>] [--iced-debug] [--time-travel] \
           [--record] [--record-out <PATH>] [--record-fps <1..=60>] [--pointer-overlay]
 ```
 
@@ -53,7 +53,7 @@ draki run [--config draki.json] [--engine iced|gpui] [--release] [--debug] [--de
 Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live.
 
 ```bash
-draki dev [--config draki.json] [--engine iced|gpui] [--devtools-port 9229] [--codegen-only] \
+draki dev [--config draki.json] [--engine iced|gpui] [--devtools-endpoint <URI>] [--codegen-only] \
           [--iced-debug] [--time-travel] [--record] [--record-out <PATH>] \
           [--record-fps <1..=60>] [--pointer-overlay]
 ```

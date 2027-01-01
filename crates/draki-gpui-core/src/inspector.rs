@@ -298,7 +298,7 @@ mod detail {
                         .items_center()
                         .child(
                             Button::new("draki-sync-select-node")
-                                .label("Highlight in App & Web DevTools")
+                                .label("Highlight in App & DevTools")
                                 .xsmall()
                                 .outline()
                                 .on_click(move |_, window, _| {

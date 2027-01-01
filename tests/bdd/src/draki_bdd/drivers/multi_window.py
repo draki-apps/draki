@@ -13,9 +13,10 @@ class MultiWindowAppDriver(NativeAppDriver):
     """Drives `multi-window-iced` or `multi-window-gpui` via the unified DevTools protocol.
 
     Unlike the legacy X11-only harness with hardcoded pixel coordinates, every interaction
-    and assertion flows through `draki-devtools` (`GET /api/windows`, `GET /api/nodes`,
-    `GET /api/screenshot?window=...`, `click_node`, `focus_window`, `close_window`), so
-    scenarios run identically across macOS, Linux, and Windows on both Iced and GPUI.
+    and assertion flows through `draki-devtools` JSON-RPC 2.0 over IPC (`StateApi.windows`,
+    `StateApi.nodes`, `StateApi.screenshot`, `ControlApi.click_node`, `focus_window`,
+    `close_window`), so scenarios run identically across macOS, Linux, and Windows on both
+    Iced and GPUI.
     """
 
     def __init__(

@@ -7,7 +7,7 @@ use draki_runtime::BundleFormat;
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
 use crate::dev::{
-    CargoDebugArgs, DEFAULT_DEVTOOLS_PORT, DevOptions, RecordEnvConfig, build_cargo_debug_args,
+    CargoDebugArgs, DevOptions, RecordEnvConfig, build_cargo_debug_args,
     build_devtools_env_with_recording, print_debug_banner_with_recording, run_dev_loop,
 };
 use crate::manifest::{
@@ -120,9 +120,9 @@ pub enum Commands {
         /// Emit DevTools codegen and launch app with `DRAKI_DEVTOOLS=1`.
         #[arg(long)]
         devtools: bool,
-        /// Port for the Chrome-like Draki DevTools server (defaults to 9229 when active).
+        /// Explicit JSON-RPC IPC endpoint URI (defaults to an auto-allocated per-user IPC socket).
         #[arg(long)]
-        devtools_port: Option<u16>,
+        devtools_endpoint: Option<String>,
         /// Enable Iced built-in F12 Comet DevTools (`--features iced/debug`).
         #[arg(long)]
         iced_debug: bool,
@@ -151,9 +151,9 @@ pub enum Commands {
         /// Override or select the target engine configured in `draki.json`.
         #[arg(short, long, value_enum)]
         engine: Option<Engine>,
-        /// Port for the Chrome-like Draki DevTools server.
-        #[arg(long, default_value_t = 9229)]
-        devtools_port: u16,
+        /// Explicit JSON-RPC IPC endpoint URI (defaults to an auto-allocated per-user IPC socket).
+        #[arg(long)]
+        devtools_endpoint: Option<String>,
         /// Enable Iced built-in F12 Comet DevTools (`iced/debug`).
         #[arg(long)]
         iced_debug: bool,
@@ -342,7 +342,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             release,
             debug,
             devtools,
-            devtools_port,
+            devtools_endpoint,
             iced_debug,
             time_travel,
             record,
@@ -355,7 +355,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             release,
             debug,
             devtools,
-            devtools_port,
+            devtools_endpoint,
             iced_debug,
             time_travel,
             record: RecordEnvConfig {
@@ -368,7 +368,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Dev {
             config,
             engine,
-            devtools_port,
+            devtools_endpoint,
             iced_debug,
             time_travel,
             codegen_only,
@@ -379,7 +379,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         } => run_dev_loop(&DevOptions {
             config,
             engine,
-            devtools_port,
+            devtools_endpoint,
             iced_debug,
             time_travel,
             codegen_only,
@@ -562,7 +562,7 @@ struct RunOptions {
     release: bool,
     debug: bool,
     devtools: bool,
-    devtools_port: Option<u16>,
+    devtools_endpoint: Option<String>,
     iced_debug: bool,
     time_travel: bool,
     record: RecordEnvConfig,
@@ -671,7 +671,7 @@ struct RunLaunchPlan {
     effective_devtools: bool,
     cargo_args: Vec<String>,
     env_vars: Vec<(String, String)>,
-    banner_port: Option<u16>,
+    banner_endpoint: Option<String>,
     show_banner: bool,
 }
 
@@ -693,19 +693,27 @@ fn plan_run_launch(
         iced_debug: opts.iced_debug,
         time_travel: opts.time_travel,
     });
-    let mut env_vars =
-        build_devtools_env_with_recording(effective_devtools, opts.devtools_port, &opts.record);
+    let mut env_vars = build_devtools_env_with_recording(
+        effective_devtools,
+        opts.devtools_endpoint.as_deref(),
+        &opts.record,
+    );
     env_vars.push(build_engine_cfg_env(engine, ambient));
     let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
-    let banner_port =
-        effective_devtools.then(|| opts.devtools_port.unwrap_or(DEFAULT_DEVTOOLS_PORT));
+    let banner_endpoint = effective_devtools.then(|| {
+        opts.devtools_endpoint
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    });
 
     RunLaunchPlan {
         engine,
         effective_devtools,
         cargo_args,
         env_vars,
-        banner_port,
+        banner_endpoint,
         show_banner,
     }
 }
@@ -732,7 +740,7 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
     if plan.show_banner {
         print_debug_banner_with_recording(
             plan.engine,
-            plan.banner_port,
+            plan.banner_endpoint.as_deref(),
             opts.iced_debug,
             opts.time_travel,
             &opts.record,
@@ -830,9 +838,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_run_with_debug_and_custom_devtools_port() {
-        let cli = Cli::try_parse_from(["draki", "run", "--debug", "--devtools-port", "9333"])
-            .expect("`draki run --debug --devtools-port 9333` should parse");
+    fn parses_run_with_debug_and_custom_devtools_endpoint() {
+        let cli = Cli::try_parse_from([
+            "draki",
+            "run",
+            "--debug",
+            "--devtools-endpoint",
+            "ipc:///tmp/draki.sock",
+        ])
+        .expect("`draki run --debug --devtools-endpoint` should parse");
 
         match cli.command {
             Commands::Run {
@@ -841,7 +855,7 @@ mod tests {
                 release,
                 debug,
                 devtools,
-                devtools_port,
+                devtools_endpoint,
                 iced_debug,
                 time_travel,
                 record,
@@ -854,7 +868,7 @@ mod tests {
                 assert!(!release);
                 assert!(debug);
                 assert!(!devtools);
-                assert_eq!(devtools_port, Some(9333));
+                assert_eq!(devtools_endpoint.as_deref(), Some("ipc:///tmp/draki.sock"));
                 assert!(!iced_debug);
                 assert!(!time_travel);
                 assert!(!record);
@@ -877,28 +891,28 @@ mod tests {
                 time_travel,
                 devtools,
                 debug,
-                devtools_port,
+                devtools_endpoint,
                 ..
             } => {
                 assert!(iced_debug);
                 assert!(time_travel);
                 assert!(!devtools);
                 assert!(!debug);
-                assert_eq!(devtools_port, None);
+                assert_eq!(devtools_endpoint, None);
             }
             other => panic!("expected Run subcommand, got {other:?}"),
         }
     }
 
     #[test]
-    fn parses_dev_with_config_port_and_codegen_only() {
+    fn parses_dev_with_config_endpoint_and_codegen_only() {
         let cli = Cli::try_parse_from([
             "draki",
             "dev",
             "--config",
             "examples/demo/draki.json",
-            "--devtools-port",
-            "9444",
+            "--devtools-endpoint",
+            "ipc:///tmp/demo.sock",
             "--codegen-only",
         ])
         .expect("`draki dev` with options should parse");
@@ -907,7 +921,7 @@ mod tests {
             Commands::Dev {
                 config,
                 engine,
-                devtools_port,
+                devtools_endpoint,
                 iced_debug,
                 time_travel,
                 codegen_only,
@@ -918,7 +932,7 @@ mod tests {
             } => {
                 assert_eq!(config, PathBuf::from("examples/demo/draki.json"));
                 assert_eq!(engine, None);
-                assert_eq!(devtools_port, 9444);
+                assert_eq!(devtools_endpoint.as_deref(), Some("ipc:///tmp/demo.sock"));
                 assert!(!iced_debug);
                 assert!(!time_travel);
                 assert!(codegen_only);
@@ -940,7 +954,7 @@ mod tests {
             Commands::Dev {
                 config,
                 engine,
-                devtools_port,
+                devtools_endpoint,
                 iced_debug,
                 time_travel,
                 codegen_only,
@@ -951,7 +965,7 @@ mod tests {
             } => {
                 assert_eq!(config, PathBuf::from("draki.json"));
                 assert_eq!(engine, None);
-                assert_eq!(devtools_port, 9229);
+                assert_eq!(devtools_endpoint, None);
                 assert!(iced_debug);
                 assert!(time_travel);
                 assert!(!codegen_only);
@@ -1082,17 +1096,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_devtools_port_arguments() {
-        let non_numeric = Cli::try_parse_from(["draki", "dev", "--devtools-port", "abc"])
-            .expect_err("non-numeric port must be rejected");
-        assert_eq!(non_numeric.kind(), clap::error::ErrorKind::ValueValidation);
-
-        let overflow = Cli::try_parse_from(["draki", "run", "--devtools-port", "70000"])
-            .expect_err("port > u16::MAX must be rejected");
-        assert_eq!(overflow.kind(), clap::error::ErrorKind::ValueValidation);
-
-        let missing = Cli::try_parse_from(["draki", "dev", "--devtools-port"])
-            .expect_err("missing port value must be rejected");
+    fn rejects_missing_devtools_endpoint_value() {
+        let missing = Cli::try_parse_from(["draki", "dev", "--devtools-endpoint"])
+            .expect_err("missing endpoint value must be rejected");
         assert_eq!(missing.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
@@ -1103,7 +1109,7 @@ mod tests {
             release: false,
             debug: false,
             devtools: false,
-            devtools_port: None,
+            devtools_endpoint: None,
             iced_debug: false,
             time_travel: false,
             record: RecordEnvConfig::default(),
@@ -1292,13 +1298,9 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     gpui_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1323,13 +1325,9 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     gpui_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1342,7 +1340,7 @@ mod tests {
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string(), "--release".to_string()],
                 env_vars: vec![gpui_cfg_env.clone()],
-                banner_port: None,
+                banner_endpoint: None,
                 show_banner: false,
             }
         );
@@ -1366,13 +1364,9 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     gpui_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1385,14 +1379,14 @@ mod tests {
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string()],
                 env_vars: vec![iced_cfg_env.clone()],
-                banner_port: None,
+                banner_endpoint: None,
                 show_banner: false,
             }
         );
 
         let legacy_devtools = RunOptions {
             devtools: true,
-            devtools_port: Some(9666),
+            devtools_endpoint: Some("ipc:///tmp/draki-legacy.sock".to_string()),
             ..base_run_options()
         };
         assert_eq!(
@@ -1407,10 +1401,13 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9666".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                        "ipc:///tmp/draki-legacy.sock".to_string(),
+                    ),
                     iced_cfg_env.clone(),
                 ],
-                banner_port: Some(9666),
+                banner_endpoint: Some("ipc:///tmp/draki-legacy.sock".to_string()),
                 show_banner: true,
             }
         );
@@ -1430,7 +1427,7 @@ mod tests {
                     "iced/debug".to_string(),
                 ],
                 env_vars: vec![iced_cfg_env.clone()],
-                banner_port: None,
+                banner_endpoint: None,
                 show_banner: true,
             }
         );
@@ -1452,13 +1449,9 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     gpui_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1469,14 +1462,14 @@ mod tests {
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string()],
                 env_vars: vec![gpui_cfg_env],
-                banner_port: None,
+                banner_endpoint: None,
                 show_banner: true,
             }
         );
 
         let debug_iced = RunOptions {
             debug: true,
-            devtools_port: Some(9555),
+            devtools_endpoint: Some("ipc:///tmp/draki-dbg.sock".to_string()),
             iced_debug: true,
             ..base_run_options()
         };
@@ -1492,10 +1485,13 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                        "ipc:///tmp/draki-dbg.sock".to_string(),
+                    ),
                     iced_cfg_env,
                 ],
-                banner_port: Some(9555),
+                banner_endpoint: Some("ipc:///tmp/draki-dbg.sock".to_string()),
                 show_banner: true,
             }
         );
@@ -1508,10 +1504,10 @@ mod tests {
                 rustflags: Some("-C ignored".to_string()),
             },
         );
-        assert_eq!(encoded_run.env_vars.len(), 3);
-        assert_eq!(encoded_run.env_vars[2].0, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(encoded_run.env_vars.len(), 2);
+        assert_eq!(encoded_run.env_vars[1].0, "CARGO_ENCODED_RUSTFLAGS");
         assert_eq!(
-            encoded_run.env_vars[2].1.split('\x1f').collect::<Vec<_>>(),
+            encoded_run.env_vars[1].1.split('\x1f').collect::<Vec<_>>(),
             vec![
                 "-D",
                 "warnings",
@@ -1562,10 +1558,6 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     (
                         "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
@@ -1575,7 +1567,7 @@ mod tests {
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     iced_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1599,10 +1591,6 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     (
                         "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
@@ -1611,7 +1599,7 @@ mod tests {
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     iced_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1635,20 +1623,16 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     iced_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
 
-        let record_custom_port_and_iced_debug = RunOptions {
-            devtools_port: Some(9777),
+        let record_custom_endpoint_and_iced_debug = RunOptions {
+            devtools_endpoint: Some("ipc:///tmp/draki-rec.sock".to_string()),
             iced_debug: true,
             record: RecordEnvConfig {
                 record: true,
@@ -1657,7 +1641,7 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_custom_port_and_iced_debug, Some(&iced_cfg), &empty),
+            plan_run_launch(&record_custom_endpoint_and_iced_debug, Some(&iced_cfg), &empty),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1668,12 +1652,15 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    ("DRAKI_DEVTOOLS_PORT".to_string(), "9777".to_string()),
+                    (
+                        "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                        "ipc:///tmp/draki-rec.sock".to_string(),
+                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     iced_cfg_env.clone(),
                 ],
-                banner_port: Some(9777),
+                banner_endpoint: Some("ipc:///tmp/draki-rec.sock".to_string()),
                 show_banner: true,
             }
         );
@@ -1692,7 +1679,7 @@ mod tests {
                 effective_devtools: false,
                 cargo_args: vec!["run".to_string()],
                 env_vars: vec![iced_cfg_env],
-                banner_port: None,
+                banner_endpoint: None,
                 show_banner: false,
             }
         );
@@ -1716,15 +1703,11 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     gpui_cfg_env.clone(),
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );
@@ -1751,15 +1734,11 @@ mod tests {
                 ],
                 env_vars: vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
                     gpui_cfg_env,
                 ],
-                banner_port: Some(DEFAULT_DEVTOOLS_PORT),
+                banner_endpoint: Some(String::new()),
                 show_banner: true,
             }
         );

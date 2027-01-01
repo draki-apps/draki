@@ -17,6 +17,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  devtools-rpc-check:
+    name: DevTools IDL / OpenRPC Drift Check
+    runs-on: ubuntu-24.04
+    env:
+      XIDLC_VERSION: v0.119.2
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain (for rustfmt)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt
+      - name: Download pinned xidlc binary
+        run: |
+          TMP_XIDLC="$(mktemp -d)"
+          curl -fsSL "https://github.com/xidl/xidl/releases/download/${XIDLC_VERSION}/xidlc-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$TMP_XIDLC"
+          XIDLC_FOUND="$(find "$TMP_XIDLC" -type f -name xidlc | head -n 1)"
+          test -n "$XIDLC_FOUND"
+          sudo install -m 0755 "$XIDLC_FOUND" /usr/local/bin/xidlc
+          rm -rf "$TMP_XIDLC"
+          xidlc --version
+      - name: Verify gen.rs and openrpc.json match devtools.idl
+        run: bash scripts/gen-devtools-rpc.sh --check
+
   ts-tests:
     name: TypeScript Tests
     runs-on: ubuntu-24.04

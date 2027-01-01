@@ -184,13 +184,6 @@ fn resolve_bundle_execution_with_target_dir(
     let abs_config = resolve_abs_path(&args.config)?;
     let raw_config = DrakiConfig::load(&abs_config)?;
     let config = raw_config.resolve_for_engine(args.engine)?;
-    if !args.debug && config.devtools {
-        bail!(
-            "cannot build a release bundle with `\"devtools\": true` in {}; \
-             disable `\"devtools\"` for release builds or pass `--debug` for a debug bundle",
-            abs_config.display()
-        );
-    }
     let project_dir = abs_config
         .parent()
         .map(Path::to_path_buf)
@@ -276,8 +269,7 @@ fn resolve_bundle_execution_with_target_dir(
         );
     }
 
-    if args.debug
-        && config.devtools
+    if config.devtools
         && let Some(build_cmd) = plan.build_command.as_mut()
     {
         let devtools_feature = match config.engine {
@@ -1166,9 +1158,12 @@ fn main() {
     }
 
     #[test]
-    fn rejects_release_bundle_when_devtools_enabled_in_draki_json() {
+    fn allows_release_bundle_when_devtools_enabled_in_draki_json() {
         let tmp = TempDir::new().expect("temp dir");
-        for engine in ["iced", "gpui"] {
+        for (engine, expected_feature) in [
+            ("iced", "draki-iced-core/devtools"),
+            ("gpui", "draki-gpui-core/devtools"),
+        ] {
             let project = tmp.path().join(format!("release-devtools-{engine}"));
             fs::create_dir_all(&project).unwrap();
             fs::write(
@@ -1177,7 +1172,7 @@ fn main() {
             )
             .unwrap();
 
-            let err = resolve_bundle_execution(&BundleCliArgs {
+            let resolved = resolve_bundle_execution(&BundleCliArgs {
                 config: project.join("draki.json"),
                 engine: None,
                 target: Some("aarch64-apple-darwin".to_string()),
@@ -1191,14 +1186,19 @@ fn main() {
                 updater: false,
                 dry_run: true,
             })
-            .expect_err("release bundle with devtools: true must fail fast");
+            .expect("release desktop bundle with devtools: true should resolve cleanly");
 
-            let msg = err.to_string();
+            let cmd = resolved
+                .plan
+                .build_command
+                .expect("release build command planned");
+            assert!(cmd.args.iter().any(|a| a == "--release"));
             assert!(
-                msg.contains("release bundle")
-                    && msg.contains("\"devtools\": true")
-                    && msg.contains("--debug"),
-                "unexpected error message for {engine}: {msg}"
+                cmd.args
+                    .windows(2)
+                    .any(|w| w == ["--features", expected_feature]),
+                "expected `--features {expected_feature}` in {:?}",
+                cmd.args
             );
         }
     }
@@ -1779,9 +1779,9 @@ fn main() {
         assert!(gpui_resolved.plugin_metadata.windows_url_schemes.is_empty());
         assert!(gpui_resolved.plugin_metadata.linux_mime_types.is_empty());
 
-        // 2. `--engine iced` inherits `devtools: true`, so release fails fast while `--debug`
-        //    succeeds, forwards `draki-iced-core/devtools`, keeps iced metadata, and excludes gpui-only package.
-        let iced_release_err = resolve_bundle_execution(&BundleCliArgs {
+        // 2. `--engine iced` inherits `devtools: true`, so both release and `--debug` succeed,
+        //    forwarding `draki-iced-core/devtools`, keeping iced metadata, and excluding gpui-only package.
+        let iced_release = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
             engine: Some(Engine::Iced),
             target: Some("aarch64-apple-darwin".to_string()),
@@ -1795,8 +1795,19 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect_err("iced target inheriting devtools: true must reject release bundle");
-        assert!(iced_release_err.to_string().contains("\"devtools\": true"));
+        .expect("iced target inheriting devtools: true should allow release bundle");
+        let iced_release_cmd = iced_release
+            .plan
+            .build_command
+            .as_ref()
+            .expect("release build command planned");
+        assert!(iced_release_cmd.args.iter().any(|a| a == "--release"));
+        assert!(
+            iced_release_cmd
+                .args
+                .windows(2)
+                .any(|w| w == ["--features", "draki-iced-core/devtools"])
+        );
 
         let iced_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),

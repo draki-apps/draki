@@ -629,7 +629,6 @@ iced = { workspace = true, features = ["svg"] }
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             assert_eq!(map.get("DRAKI_DEVTOOLS"), Some(&"1"));
-            assert_eq!(map.get("DRAKI_DEVTOOLS_PORT"), Some(&"9229"));
             assert_eq!(map.get("DRAKI_DEVTOOLS_RECORD"), Some(&"1"));
             assert_eq!(map.get("DRAKI_DEVTOOLS_RECORD_OUT"), Some(&"trace.mp4"));
             assert_eq!(map.get("DRAKI_DEVTOOLS_RECORD_FPS"), Some(&"60"));
@@ -650,8 +649,8 @@ iced = { workspace = true, features = ["svg"] }
         {
             let record = world.record_cfg.as_ref().expect("record_cfg");
             let banner =
-                format_debug_banner_with_recording(Engine::Iced, Some(9229), false, true, record);
-            assert!(banner.contains("http://127.0.0.1:9229"));
+                format_debug_banner_with_recording(Engine::Iced, Some(""), false, true, record);
+            assert!(banner.contains("JSON-RPC 2.0 IPC"));
             assert!(banner.contains("60 fps -> trace.mp4"));
             assert!(banner.contains("pointer overlay on"));
         }

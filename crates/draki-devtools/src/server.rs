@@ -1,82 +1,116 @@
-//! Pure `std::net::TcpListener` HTTP/1.1 + RFC 6455 WebSocket server with RAII cleanup.
+//! Embedded `xidl-jsonrpc` IPC server hosting generated `StateApi` and `ControlApi` services
+//! with RAII lifecycle management and release capability gating.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde::Deserialize;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use draki_runtime::ChartOverride;
+use tokio::sync::oneshot;
+use xidl_jsonrpc::{Error as RpcError, ErrorCode, Server as RpcServer};
 
 use crate::hub::{DevToolsHub, ScreenshotRequestError};
-use crate::protocol::DevToolsCommand;
-use crate::security;
-use crate::ws::{self, WsFrame};
+use crate::protocol::{
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, LiveNodeBounds,
+    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
+    StyleOverride, ThemeSnapshot,
+};
+use crate::recorder::RecorderStatusSnapshot;
+use crate::rpc::{
+    ActionLogEntryDto, ControlApi, ControlApiServer, ExportResult, HealthInfo, LiveNodeBoundsDto,
+    LiveNodesSnapshotDto, LiveWindowInfoDto, LiveWindowsSnapshotDto, PerfSummaryDto,
+    RecorderStatusDto, RouterSnapshotDto, ScreenshotResult, SnapshotDto, StateApi, StateApiServer,
+    StateApiwatchSnapshotsResult, StyleOverrideDto, SyncOptions, ThemeSnapshotDto,
+};
+use crate::security::{self, CapabilityMode};
 
-const UI_HTML: &str = include_str!("ui.html");
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CONCURRENT_CONNECTIONS: usize = 64;
-const IO_POLL_TIMEOUT: Duration = Duration::from_millis(25);
-const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// JSON-RPC error code when a requested window label is not registered.
+pub const ERR_WINDOW_NOT_FOUND: i64 = -32001;
+/// JSON-RPC error code when a screenshot capture backend cannot fulfill the request.
+pub const ERR_SCREENSHOT_UNAVAILABLE: i64 = -32002;
+/// JSON-RPC error code when exporting a recording/trace fails validation or I/O.
+pub const ERR_EXPORT_FAILED: i64 = -32003;
+
 const DEFAULT_AWAIT_FRAME_TIMEOUT_MS: u64 = 2_000;
 const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
 const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const DEFAULT_DEVTOOLS_MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
-/// Local HTTP + WebSocket DevTools server. Dropping shuts down the listener and joins threads.
+/// Local JSON-RPC 2.0 DevTools server over IPC (Unix domain socket / Windows named pipe).
+///
+/// Dropping the server cancels the accept loop, closes active snapshot streams, drains in-flight
+/// sessions, removes any bound Unix socket file, and joins the dedicated runtime thread.
 pub struct DevToolsServer {
-    port: u16,
+    endpoint: String,
+    mode: CapabilityMode,
     hub: Arc<DevToolsHub>,
-    shutdown: Arc<AtomicBool>,
-    listener_thread: Option<JoinHandle<()>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    worker_thread: Option<JoinHandle<()>>,
 }
 
 impl DevToolsServer {
-    pub fn start(port: u16, hub: Arc<DevToolsHub>) -> io::Result<Self> {
-        Self::start_with_token(port, hub, None)
+    /// Starts a JSON-RPC server on `endpoint` with full [`CapabilityMode::Control`] access.
+    pub fn start(endpoint: impl Into<String>, hub: Arc<DevToolsHub>) -> io::Result<Self> {
+        Self::start_with_mode(endpoint, hub, CapabilityMode::Control)
     }
 
-    pub fn start_with_token(
-        port: u16,
+    /// Starts a JSON-RPC server on `endpoint` with the specified [`CapabilityMode`].
+    pub fn start_with_mode(
+        endpoint: impl Into<String>,
         hub: Arc<DevToolsHub>,
-        auth_token: Option<String>,
+        mode: CapabilityMode,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
-        let actual_port = listener.local_addr()?.port();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let token: Option<Arc<str>> = auth_token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .map(Arc::from);
+        let requested_endpoint = endpoint.into();
+        let (ready_tx, ready_rx) = flume::bounded::<io::Result<String>>(1);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-        let thread_shutdown = Arc::clone(&shutdown);
         let thread_hub = Arc::clone(&hub);
-        let listener_thread = thread::Builder::new()
-            .name(format!("draki-devtools-{actual_port}"))
+        let worker_thread = thread::Builder::new()
+            .name("draki-devtools-rpc".to_string())
             .spawn(move || {
-                accept_loop(listener, actual_port, thread_hub, token, thread_shutdown)
+                run_rpc_runtime(requested_endpoint, thread_hub, mode, ready_tx, shutdown_rx);
             })?;
 
-        Ok(Self {
-            port: actual_port,
-            hub,
-            shutdown,
-            listener_thread: Some(listener_thread),
-        })
+        match ready_rx.recv() {
+            Ok(Ok(bound_endpoint)) => Ok(Self {
+                endpoint: bound_endpoint,
+                mode,
+                hub,
+                shutdown_tx: Some(shutdown_tx),
+                worker_thread: Some(worker_thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = worker_thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker_thread.join();
+                Err(io::Error::other(
+                    "draki-devtools rpc runtime thread terminated before bind completed",
+                ))
+            }
+        }
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
+    /// Returns the bound transport endpoint URI (e.g. `ipc:///...` or `tcp://127.0.0.1:...`).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+    /// Returns the active [`CapabilityMode`] exposed by this server.
+    pub fn mode(&self) -> CapabilityMode {
+        self.mode
     }
 
+    /// Returns the shared [`DevToolsHub`] backing this server.
     pub fn hub(&self) -> &Arc<DevToolsHub> {
         &self.hub
     }
@@ -84,1738 +118,1122 @@ impl DevToolsServer {
 
 impl Drop for DevToolsServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
         self.hub.close_subscribers();
-        // Wake blocking `accept()` on the listener thread.
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-        if let Some(handle) = self.listener_thread.take() {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    port: u16,
+fn run_rpc_runtime(
+    requested_endpoint: String,
     hub: Arc<DevToolsHub>,
-    auth_token: Option<Arc<str>>,
-    shutdown: Arc<AtomicBool>,
+    mode: CapabilityMode,
+    ready_tx: flume::Sender<io::Result<String>>,
+    shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-
-    for incoming in listener.incoming() {
-        if shutdown.load(Ordering::Acquire) {
-            break;
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return;
         }
-        workers.retain(|handle| !handle.is_finished());
+    };
 
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                continue;
+    runtime.block_on(async move {
+        let endpoint_slot: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+        let state_service = StateService {
+            hub: Arc::clone(&hub),
+            endpoint: Arc::clone(&endpoint_slot),
+            fallback_endpoint: requested_endpoint.clone(),
+            mode,
+        };
+
+        let mut builder = RpcServer::builder()
+            .with_endpoint(&requested_endpoint)
+            .with_max_connections(MAX_CONCURRENT_CONNECTIONS)
+            .with_max_frame_len(DEFAULT_DEVTOOLS_MAX_FRAME_LEN)
+            .with_service(StateApiServer::new(state_service));
+
+        if mode == CapabilityMode::Control {
+            builder = builder.with_service(ControlApiServer::new(ControlService {
+                hub: Arc::clone(&hub),
+            }));
+        }
+
+        let server = match builder.build().await {
+            Ok(srv) => srv,
+            Err(err) => {
+                let _ = ready_tx.send(Err(rpc_error_to_io(err)));
+                return;
             }
         };
 
-        if workers.len() >= MAX_CONCURRENT_CONNECTIONS {
-            drop(stream);
-            continue;
+        let bound_endpoint = server
+            .endpoint()
+            .map(str::to_string)
+            .unwrap_or(requested_endpoint);
+        let _ = endpoint_slot.set(bound_endpoint.clone());
+        let _ = ready_tx.send(Ok(bound_endpoint));
+
+        let (drain_tx, drain_rx) = oneshot::channel::<()>();
+        let serve_fut = server.serve_with_shutdown(async move {
+            let _ = shutdown_rx.await;
+            let _ = drain_tx.send(());
+        });
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            _ = &mut serve_fut => {}
+            _ = async {
+                let _ = drain_rx.await;
+                tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await;
+            } => {}
         }
+    });
+}
 
-        let conn_hub = Arc::clone(&hub);
-        let conn_token = auth_token.clone();
-        let conn_shutdown = Arc::clone(&shutdown);
-        if let Ok(handle) = thread::Builder::new()
-            .name("draki-devtools-conn".to_string())
-            .spawn(move || handle_connection(stream, port, conn_hub, conn_token, conn_shutdown))
-        {
-            workers.push(handle);
-        }
-    }
-
-    // Close the listening socket before waiting on active worker threads so
-    // the port stops accepting connections immediately upon shutdown.
-    drop(listener);
-
-    for handle in workers {
-        let _ = handle.join();
+fn rpc_error_to_io(err: RpcError) -> io::Error {
+    match err {
+        RpcError::Io(io_err) => io_err,
+        other => io::Error::other(other.to_string()),
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: Option<String>,
-    http_version: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-    leftover: Vec<u8>,
-}
-
-struct PrefixedReader<R> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: R,
-}
-
-impl<R> PrefixedReader<R> {
-    fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
+fn domain_rpc_error(code: i64, message: impl Into<String>) -> RpcError {
+    RpcError::Rpc {
+        code: ErrorCode::from(code),
+        message: message.into(),
+        data: None,
     }
 }
 
-impl<R: Read> Read for PrefixedReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.prefix.len() {
-            let remaining = &self.prefix[self.pos..];
-            let count = remaining.len().min(out.len());
-            out[..count].copy_from_slice(&remaining[..count]);
-            self.pos += count;
-            return Ok(count);
-        }
-        self.inner.read(out)
+fn internal_rpc_error(message: impl Into<String>) -> RpcError {
+    RpcError::Rpc {
+        code: ErrorCode::InternalError,
+        message: message.into(),
+        data: None,
     }
 }
 
-struct SubscriptionGuard<'a> {
-    hub: &'a DevToolsHub,
+struct SubscriptionGuard {
+    hub: Arc<DevToolsHub>,
     sub_id: u64,
 }
 
-impl Drop for SubscriptionGuard<'_> {
+impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
         self.hub.unsubscribe(self.sub_id);
     }
 }
 
-#[derive(Deserialize)]
-struct TraceExportRequest {
-    format: String,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    draw_cursor: Option<bool>,
+struct StateService {
+    hub: Arc<DevToolsHub>,
+    endpoint: Arc<std::sync::OnceLock<String>>,
+    fallback_endpoint: String,
+    mode: CapabilityMode,
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    port: u16,
-    hub: Arc<DevToolsHub>,
-    auth_token: Option<Arc<str>>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(IO_POLL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-
-    let req = match read_http_request(&mut stream, &shutdown) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            let body = serde_json::json!({ "error": err.to_string() }).to_string();
-            let _ = write_http_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-            return;
-        }
-        Err(_) => return,
-    };
-
-    if let Err(reason) = security::validate_request_host(
-        req.headers.get("host").map(String::as_str),
-        &req.http_version,
-        port,
-    ) {
-        let body = serde_json::json!({ "error": reason }).to_string();
-        let _ = write_http_response(
-            &mut stream,
-            403,
-            "Forbidden",
-            "application/json; charset=utf-8",
-            body.as_bytes(),
-        );
-        return;
+#[async_trait::async_trait]
+impl StateApi for StateService {
+    async fn health<'a>(&'a self) -> Result<HealthInfo, RpcError> {
+        let endpoint = self
+            .endpoint
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.fallback_endpoint.clone());
+        Ok(HealthInfo {
+            ok: true,
+            engine: self.hub.engine(),
+            endpoint,
+            mode: self.mode.as_str().to_string(),
+        })
     }
 
-    if let Err(reason) =
-        security::validate_origin_header(req.headers.get("origin").map(String::as_str), port)
-    {
-        let body = serde_json::json!({ "error": reason }).to_string();
-        let _ = write_http_response(
-            &mut stream,
-            403,
-            "Forbidden",
-            "application/json; charset=utf-8",
-            body.as_bytes(),
-        );
-        return;
+    async fn snapshot<'a>(&'a self) -> Result<SnapshotDto, RpcError> {
+        Ok(snapshot_to_dto(self.hub.snapshot()))
     }
 
-    if req.method == "OPTIONS" {
-        let _ = write_http_response(&mut stream, 204, "No Content", "text/plain", b"");
-        return;
+    async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, RpcError> {
+        Ok(nodes_to_dto(self.hub.live_nodes()))
     }
 
-    let auth_header = req.headers.get("authorization").map(String::as_str);
-    if req.path == "/ws" {
-        if let Err(reason) =
-            security::authorize_ws_request(auth_token.as_deref(), auth_header, req.query.as_deref())
-        {
-            let _ = write_unauthorized_response(&mut stream, reason);
-            return;
-        }
-    } else if req.path.starts_with("/api/")
-        && req.path != "/api/health"
-        && let Err(reason) = security::authorize_http_request(auth_token.as_deref(), auth_header)
-    {
-        let _ = write_unauthorized_response(&mut stream, reason);
-        return;
+    async fn windows<'a>(&'a self) -> Result<LiveWindowsSnapshotDto, RpcError> {
+        Ok(windows_to_dto(self.hub.live_windows()))
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                UI_HTML.as_bytes(),
-            );
-        }
-        ("GET", "/api/health") => {
-            let body = serde_json::json!({
-                "ok": true,
-                "engine": hub.engine(),
-                "port": port,
+    async fn screenshot<'a>(
+        &'a self,
+        window_label: Option<String>,
+        output_path: Option<String>,
+        inline_base64: Option<bool>,
+    ) -> Result<ScreenshotResult, RpcError> {
+        let hub = Arc::clone(&self.hub);
+        let requested_window = window_label.clone();
+        let png_bytes = tokio::task::spawn_blocking(move || {
+            hub.request_screenshot(requested_window.as_deref(), DEFAULT_SCREENSHOT_TIMEOUT)
+        })
+        .await
+        .map_err(|err| internal_rpc_error(format!("screenshot capture task failed: {err}")))?
+        .map_err(|err| match err {
+            ScreenshotRequestError::WindowNotFound(msg) => {
+                domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg)
+            }
+            ScreenshotRequestError::Unavailable(msg) => {
+                domain_rpc_error(ERR_SCREENSHOT_UNAVAILABLE, msg)
+            }
+        })?;
+
+        let (width, height) = parse_png_dimensions(&png_bytes).unwrap_or((0, 0));
+        let byte_len = png_bytes.len() as u64;
+
+        let clean_output = output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let saved_path = if let Some(raw_path) = clean_output {
+            let hub_for_io = Arc::clone(&self.hub);
+            let bytes_for_io = png_bytes.clone();
+            let resolved = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                let allowed_dir = hub_for_io.allowed_export_dir();
+                let target = security::resolve_safe_export_path(
+                    &allowed_dir,
+                    Some(Path::new(&raw_path)),
+                    "png",
+                )?;
+                security::write_file_atomically_no_symlink(&target, &bytes_for_io)
+                    .map_err(|err| format!("failed to write screenshot: {err}"))?;
+                Ok(target.display().to_string())
             })
-            .to_string();
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
-        ("GET", "/api/snapshot") => {
-            let body = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
-        ("GET", "/api/nodes") => {
-            let body =
-                serde_json::to_string(&hub.live_nodes()).unwrap_or_else(|_| "{}".to_string());
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
-        ("GET", "/api/windows") => {
-            let body =
-                serde_json::to_string(&hub.live_windows()).unwrap_or_else(|_| "{}".to_string());
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
-        ("GET", "/api/screenshot") => {
-            let window_label = security::extract_query_param(req.query.as_deref(), "window");
-            match hub.request_screenshot(window_label.as_deref(), DEFAULT_SCREENSHOT_TIMEOUT) {
-                Ok(png_bytes) => {
-                    let _ = write_http_response(&mut stream, 200, "OK", "image/png", &png_bytes);
-                }
-                Err(ScreenshotRequestError::WindowNotFound(err)) => {
-                    let body = serde_json::json!({ "error": err }).to_string();
-                    let _ = write_http_response(
-                        &mut stream,
-                        404,
-                        "Not Found",
-                        "application/json; charset=utf-8",
-                        body.as_bytes(),
-                    );
-                }
-                Err(ScreenshotRequestError::Unavailable(err)) => {
-                    let body = serde_json::json!({ "error": err }).to_string();
-                    let _ = write_http_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "application/json; charset=utf-8",
-                        body.as_bytes(),
-                    );
-                }
-            }
-        }
-        ("GET", "/api/trace") => {
-            let body = serde_json::to_string(&hub.export_trace_bundle())
-                .unwrap_or_else(|_| "{}".to_string());
-            let _ = write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
-        ("POST", "/api/trace/export") => {
-            match serde_json::from_slice::<TraceExportRequest>(&req.body) {
-                Ok(export_req) => {
-                    let res = hub.export_recording(
-                        &export_req.format,
-                        export_req.path.as_deref().map(Path::new),
-                        export_req.draw_cursor.unwrap_or(true),
-                    );
-                    match res {
-                        Ok(saved) => {
-                            let body = serde_json::json!({
-                                "ok": true,
-                                "path": saved.display().to_string(),
-                            })
-                            .to_string();
-                            let _ = write_http_response(
-                                &mut stream,
-                                200,
-                                "OK",
-                                "application/json; charset=utf-8",
-                                body.as_bytes(),
-                            );
-                        }
-                        Err(err) => {
-                            let body = serde_json::json!({ "error": err }).to_string();
-                            let _ = write_http_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                "application/json; charset=utf-8",
-                                body.as_bytes(),
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    let body = serde_json::json!({ "error": err.to_string() }).to_string();
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json; charset=utf-8",
-                        body.as_bytes(),
-                    );
-                }
-            }
-        }
-        ("POST", "/api/command") => match serde_json::from_slice::<serde_json::Value>(&req.body) {
-            Ok(raw_val) => {
-                let body_await_frame = raw_val
-                    .get("await_frame")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let query_await_frame =
-                    security::extract_query_param(req.query.as_deref(), "await_frame")
-                        .is_some_and(|v| security::is_truthy_env(&v));
-                let await_frame = body_await_frame || query_await_frame;
-                let timeout_ms = raw_val
-                    .get("timeout_ms")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| {
-                        security::extract_query_param(req.query.as_deref(), "timeout_ms")
-                            .and_then(|v| v.parse::<u64>().ok())
-                    })
-                    .unwrap_or(DEFAULT_AWAIT_FRAME_TIMEOUT_MS)
-                    .clamp(MIN_AWAIT_FRAME_TIMEOUT_MS, MAX_AWAIT_FRAME_TIMEOUT_MS);
+            .await
+            .map_err(|err| internal_rpc_error(format!("screenshot write task failed: {err}")))?
+            .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
+            Some(resolved)
+        } else {
+            None
+        };
 
-                match serde_json::from_value::<DevToolsCommand>(raw_val) {
-                    Ok(cmd) => {
-                        let (mut snap, cmd_id, seq_before) = hub.apply_command_tracked(cmd);
-                        if await_frame {
-                            let _ = hub.wait_for_command_frame(
-                                cmd_id,
-                                seq_before,
-                                Duration::from_millis(timeout_ms),
-                            );
-                            snap = hub.snapshot();
-                        }
-                        let body =
-                            serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
-                        let _ = write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "application/json; charset=utf-8",
-                            body.as_bytes(),
-                        );
-                    }
-                    Err(err) => {
-                        let body = serde_json::json!({ "error": err.to_string() }).to_string();
-                        let _ = write_http_response(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            "application/json; charset=utf-8",
-                            body.as_bytes(),
-                        );
-                    }
-                }
+        let emit_base64 = inline_base64.unwrap_or(saved_path.is_none());
+        let png_base64 = emit_base64.then(|| BASE64_STANDARD.encode(&png_bytes));
+
+        Ok(ScreenshotResult {
+            path: saved_path,
+            width,
+            height,
+            byte_len,
+            png_base64,
+        })
+    }
+
+    async fn trace<'a>(&'a self) -> Result<serde_json::Value, RpcError> {
+        let hub = Arc::clone(&self.hub);
+        let bundle = tokio::task::spawn_blocking(move || hub.export_trace_bundle())
+            .await
+            .map_err(|err| internal_rpc_error(format!("trace export task failed: {err}")))?;
+        serde_json::to_value(bundle).map_err(RpcError::Json)
+    }
+
+    async fn watch_snapshots<'a>(
+        &'a self,
+    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, serde_json::Value>, RpcError> {
+        let hub = Arc::clone(&self.hub);
+        let (sub_id, notify_rx) = hub.subscribe();
+        let stream = xidl_jsonrpc::async_stream::try_stream! {
+            let _guard = SubscriptionGuard {
+                hub: Arc::clone(&hub),
+                sub_id,
+            };
+            let initial = StateApiwatchSnapshotsResult {
+                snapshot: snapshot_to_dto(hub.snapshot()),
+            };
+            yield serde_json::to_value(initial)?;
+            while notify_rx.recv_async().await.is_ok() {
+                let next = StateApiwatchSnapshotsResult {
+                    snapshot: snapshot_to_dto(hub.snapshot()),
+                };
+                yield serde_json::to_value(next)?;
             }
-            Err(err) => {
-                let body = serde_json::json!({ "error": err.to_string() }).to_string();
-                let _ = write_http_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "application/json; charset=utf-8",
-                    body.as_bytes(),
-                );
-            }
-        },
-        ("GET", "/ws") => {
-            let upgrade_ok = req
-                .headers
-                .get("upgrade")
-                .is_some_and(|v| header_contains_token(v, "websocket"));
-            let connection_ok = req
-                .headers
-                .get("connection")
-                .is_some_and(|v| header_contains_token(v, "upgrade"));
-            let version_ok = req
-                .headers
-                .get("sec-websocket-version")
-                .is_some_and(|v| v.trim() == "13");
-            let ws_key = req.headers.get("sec-websocket-key").cloned();
-            match (upgrade_ok && connection_ok && version_ok, ws_key) {
-                (true, Some(key)) => {
-                    if ws::write_handshake_response(&mut stream, &key).is_ok() {
-                        run_websocket_session(stream, req.leftover, hub, shutdown);
-                    }
-                }
-                _ => {
-                    let body = r#"{"error":"invalid websocket upgrade request"}"#;
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json; charset=utf-8",
-                        body.as_bytes(),
-                    );
-                }
-            }
-        }
-        _ => {
-            let body = r#"{"error":"not found"}"#;
-            let _ = write_http_response(
-                &mut stream,
-                404,
-                "Not Found",
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            );
-        }
+        };
+        Ok(xidl_jsonrpc::stream::boxed(stream))
     }
 }
 
-fn run_websocket_session(
-    mut stream: TcpStream,
-    leftover: Vec<u8>,
+struct ControlService {
     hub: Arc<DevToolsHub>,
-    shutdown: Arc<AtomicBool>,
-) {
-    // Push initial snapshot immediately upon WebSocket connection.
-    let initial = serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
-    if ws::write_text_frame(&mut stream, &initial).is_err() {
-        return;
-    }
+}
 
-    let (sub_id, notify_rx) = hub.subscribe();
-    let _sub_guard = SubscriptionGuard { hub: &hub, sub_id };
+impl ControlService {
+    async fn apply(
+        &self,
+        cmd: DevToolsCommand,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        let await_frame = sync.as_ref().and_then(|s| s.await_frame).unwrap_or(false);
+        let timeout_ms = sync
+            .as_ref()
+            .and_then(|s| s.timeout_ms)
+            .unwrap_or(DEFAULT_AWAIT_FRAME_TIMEOUT_MS)
+            .clamp(MIN_AWAIT_FRAME_TIMEOUT_MS, MAX_AWAIT_FRAME_TIMEOUT_MS);
 
-    let mut reader = PrefixedReader {
-        prefix: leftover,
-        pos: 0,
-        inner: stream,
-    };
-
-    let mut ws_ingress = ws::WsIngress::default();
-    while !shutdown.load(Ordering::Acquire) {
-        match notify_rx.try_recv() {
-            Ok(()) => {
-                let json =
-                    serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".to_string());
-                if ws::write_text_frame(reader.inner_mut(), &json).is_err() {
-                    break;
-                }
-            }
-            Err(flume::TryRecvError::Empty) => {}
-            Err(flume::TryRecvError::Disconnected) => break,
+        let (snap, cmd_id, seq_before) = self.hub.apply_command_tracked(cmd);
+        if !await_frame {
+            return Ok(snapshot_to_dto(snap));
         }
 
-        match ws::read_frame_stateful(
-            &mut reader,
-            &shutdown,
-            ws::FRAME_READ_DEADLINE,
-            &mut ws_ingress,
-        ) {
-            Ok(None) => continue,
-            Ok(Some(WsFrame::Text(payload))) => {
-                if let Ok(cmd) = serde_json::from_str::<DevToolsCommand>(&payload) {
-                    hub.apply_command(cmd);
-                }
-            }
-            Ok(Some(WsFrame::Ping(data))) => {
-                if ws::write_pong_frame(reader.inner_mut(), &data).is_err() {
-                    break;
-                }
-            }
-            Ok(Some(WsFrame::Close(_))) => {
-                let _ = ws::write_close_frame(reader.inner_mut(), Some(1000));
-                break;
-            }
-            Ok(Some(WsFrame::Pong(_))) | Ok(Some(WsFrame::Binary(_))) => {}
-            Err(_) => break,
-        }
+        let hub = Arc::clone(&self.hub);
+        let updated = tokio::task::spawn_blocking(move || {
+            let _ =
+                hub.wait_for_command_frame(cmd_id, seq_before, Duration::from_millis(timeout_ms));
+            hub.snapshot()
+        })
+        .await
+        .map_err(|err| internal_rpc_error(format!("await_frame task failed: {err}")))?;
+
+        Ok(snapshot_to_dto(updated))
     }
 }
 
-fn header_contains_token(value: &str, token: &str) -> bool {
-    value
-        .split(',')
-        .any(|part| part.trim().eq_ignore_ascii_case(token))
+#[async_trait::async_trait]
+impl ControlApi for ControlService {
+    async fn router_push<'a>(
+        &'a self,
+        url: String,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RouterPush { url }, sync).await
+    }
+
+    async fn router_replace<'a>(
+        &'a self,
+        url: String,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RouterReplace { url }, sync)
+            .await
+    }
+
+    async fn router_back<'a>(&'a self, sync: Option<SyncOptions>) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RouterBack, sync).await
+    }
+
+    async fn router_forward<'a>(
+        &'a self,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RouterForward, sync).await
+    }
+
+    async fn router_jump<'a>(
+        &'a self,
+        index: u64,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        let idx = usize::try_from(index)
+            .map_err(|_| RpcError::invalid_params("router index exceeds usize"))?;
+        self.apply(DevToolsCommand::RouterJump { index: idx }, sync)
+            .await
+    }
+
+    async fn theme_set<'a>(
+        &'a self,
+        mode: String,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::ThemeSet { mode }, sync).await
+    }
+
+    async fn set_style_override<'a>(
+        &'a self,
+        node_id: String,
+        patch: StyleOverrideDto,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(
+            DevToolsCommand::SetStyleOverride {
+                node_id,
+                patch: style_override_from_dto(patch),
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn clear_style_override<'a>(
+        &'a self,
+        node_id: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::ClearStyleOverride { node_id }, sync)
+            .await
+    }
+
+    async fn select_element<'a>(
+        &'a self,
+        node_id: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::SelectElement { node_id }, sync)
+            .await
+    }
+
+    async fn hover_element<'a>(
+        &'a self,
+        node_id: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::HoverElement { node_id }, sync)
+            .await
+    }
+
+    async fn toggle_layout_explain<'a>(
+        &'a self,
+        enabled: bool,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::ToggleLayoutExplain { enabled }, sync)
+            .await
+    }
+
+    async fn clear_logs<'a>(&'a self, sync: Option<SyncOptions>) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::ClearLogs, sync).await
+    }
+
+    async fn anim_set_paused<'a>(
+        &'a self,
+        paused: bool,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::AnimSetPaused { paused }, sync)
+            .await
+    }
+
+    async fn anim_set_time_scale<'a>(
+        &'a self,
+        scale: f64,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(
+            DevToolsCommand::AnimSetTimeScale {
+                scale: scale as f32,
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn anim_set_scrub<'a>(
+        &'a self,
+        secs: Option<f64>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(
+            DevToolsCommand::AnimSetScrub {
+                secs: secs.map(|v| v as f32),
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn anim_replay<'a>(&'a self, sync: Option<SyncOptions>) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::AnimReplay, sync).await
+    }
+
+    async fn anim_reset<'a>(&'a self, sync: Option<SyncOptions>) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::AnimReset, sync).await
+    }
+
+    async fn chart_set_override<'a>(
+        &'a self,
+        chart_id: String,
+        patch: serde_json::Value,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        let parsed: ChartOverride = serde_json::from_value(patch)
+            .map_err(|err| RpcError::invalid_params(format!("invalid chart override: {err}")))?;
+        self.apply(
+            DevToolsCommand::ChartSetOverride {
+                chart_id,
+                patch: parsed,
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn chart_clear_override<'a>(
+        &'a self,
+        chart_id: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::ChartClearOverride { chart_id }, sync)
+            .await
+    }
+
+    async fn record_start<'a>(
+        &'a self,
+        fps: Option<u32>,
+        show_overlay: Option<bool>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RecordStart { fps, show_overlay }, sync)
+            .await
+    }
+
+    async fn record_stop<'a>(&'a self, sync: Option<SyncOptions>) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RecordStop, sync).await
+    }
+
+    async fn record_clear<'a>(
+        &'a self,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RecordClear, sync).await
+    }
+
+    async fn record_toggle_overlay<'a>(
+        &'a self,
+        enabled: bool,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::RecordToggleOverlay { enabled }, sync)
+            .await
+    }
+
+    async fn record_export<'a>(
+        &'a self,
+        format: String,
+        path: Option<String>,
+        draw_cursor: Option<bool>,
+    ) -> Result<ExportResult, RpcError> {
+        let hub = Arc::clone(&self.hub);
+        let draw = draw_cursor.unwrap_or(true);
+        let saved = tokio::task::spawn_blocking(move || {
+            hub.export_recording(&format, path.as_deref().map(Path::new), draw)
+        })
+        .await
+        .map_err(|err| internal_rpc_error(format!("record export task failed: {err}")))?
+        .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
+
+        Ok(ExportResult {
+            ok: true,
+            path: saved.display().to_string(),
+        })
+    }
+
+    async fn inject_input<'a>(
+        &'a self,
+        event: serde_json::Value,
+        window_label: Option<String>,
+        test_id: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        let parsed: DevToolsInputEvent = serde_json::from_value(event)
+            .map_err(|err| RpcError::invalid_params(format!("invalid input event: {err}")))?;
+        self.apply(
+            DevToolsCommand::InjectInput {
+                event: parsed,
+                window_label,
+                test_id,
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn focus_window<'a>(
+        &'a self,
+        label: String,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::FocusWindow { label }, sync)
+            .await
+    }
+
+    async fn close_window<'a>(
+        &'a self,
+        label: String,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::CloseWindow { label }, sync)
+            .await
+    }
+
+    async fn focus_input<'a>(
+        &'a self,
+        id: String,
+        window_label: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(DevToolsCommand::FocusInput { id, window_label }, sync)
+            .await
+    }
+
+    async fn click_node<'a>(
+        &'a self,
+        test_id: String,
+        button: Option<String>,
+        window_label: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(
+            DevToolsCommand::ClickNode {
+                test_id,
+                button,
+                window_label,
+            },
+            sync,
+        )
+        .await
+    }
+
+    async fn type_into<'a>(
+        &'a self,
+        test_id: String,
+        text: String,
+        clear: Option<bool>,
+        window_label: Option<String>,
+        sync: Option<SyncOptions>,
+    ) -> Result<SnapshotDto, RpcError> {
+        self.apply(
+            DevToolsCommand::TypeInto {
+                test_id,
+                text,
+                clear,
+                window_label,
+            },
+            sync,
+        )
+        .await
+    }
 }
 
-fn read_http_request(
-    stream: &mut TcpStream,
-    shutdown: &AtomicBool,
-) -> io::Result<Option<HttpRequest>> {
-    let deadline = Instant::now() + HTTP_REQUEST_TIMEOUT;
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 2048];
-    let header_end = loop {
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() > MAX_HEADER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "http headers exceed limit",
-            ));
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(None),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return Ok(None);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    };
-
-    let header_str = std::str::from_utf8(&buf[..header_end])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut lines = header_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request line"))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http method"))?
-        .to_string();
-    let raw_target = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http path"))?;
-    let http_version = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing http version"))?
-        .to_string();
-    if parts.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed http request line",
-        ));
+fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 24 || &png[..8] != PNG_SIG || &png[12..16] != b"IHDR" {
+        return None;
     }
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (raw_target.to_string(), None),
-    };
-
-    let mut headers = BTreeMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let key = name.trim_matches([' ', '\t']).to_ascii_lowercase();
-            if matches!(
-                key.as_str(),
-                "host" | "origin" | "authorization" | "content-length"
-            ) && headers.contains_key(&key)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "duplicate singleton http header",
-                ));
-            }
-            headers.insert(key, value.trim_matches([' ', '\t']).to_string());
-        }
-    }
-
-    if headers.get("transfer-encoding").is_some_and(|value| {
-        value
-            .split(',')
-            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "chunked transfer encoding is not supported",
-        ));
-    }
-
-    let content_length: usize = match headers.get("content-length") {
-        Some(raw_len) => raw_len.parse::<usize>().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid content-length header")
-        })?,
-        None => 0,
-    };
-    if content_length > MAX_BODY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "http body exceeds limit",
-        ));
-    }
-
-    let body_start = header_end + 4;
-    let remaining_bytes = &buf[body_start..];
-
-    let (body, leftover) = if content_length > 0 {
-        let mut body = Vec::with_capacity(content_length);
-        let initial_take = remaining_bytes.len().min(content_length);
-        body.extend_from_slice(&remaining_bytes[..initial_take]);
-        let leftover = remaining_bytes[initial_take..].to_vec();
-
-        while body.len() < content_length {
-            let needed = content_length - body.len();
-            let to_read = needed.min(chunk.len());
-            match stream.read(&mut chunk[..to_read]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "unexpected eof in http body",
-                    ));
-                }
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        (body, leftover)
-    } else {
-        (Vec::new(), remaining_bytes.to_vec())
-    };
-
-    Ok(Some(HttpRequest {
-        method,
-        path,
-        query,
-        http_version,
-        headers,
-        body,
-        leftover,
-    }))
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    Some((width, height))
 }
 
-fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &[u8],
-) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body.len()
-    )?;
-    if !body.is_empty() {
-        stream.write_all(body)?;
+fn style_override_from_dto(dto: StyleOverrideDto) -> StyleOverride {
+    StyleOverride {
+        bg: dto.bg,
+        color: dto.color,
+        border_color: dto.border_color,
+        border_width: dto.border_width.map(|v| v as f32),
+        padding: dto.padding.map(|v| v as f32),
+        radius: dto.radius.map(|v| v as f32),
+        opacity: dto.opacity.map(|v| v as f32),
+        hidden: dto.hidden,
     }
-    stream.flush()
 }
 
-fn write_unauthorized_response(stream: &mut TcpStream, reason: &str) -> io::Result<()> {
-    let body = serde_json::json!({ "error": reason }).to_string();
-    write!(
-        stream,
-        "HTTP/1.1 401 Unauthorized\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         WWW-Authenticate: Bearer realm=\"draki-devtools\"\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body.len()
-    )?;
-    stream.write_all(body.as_bytes())?;
-    stream.flush()
+fn style_override_to_dto(ov: StyleOverride) -> StyleOverrideDto {
+    StyleOverrideDto {
+        bg: ov.bg,
+        color: ov.color,
+        border_color: ov.border_color,
+        border_width: ov.border_width.map(f64::from),
+        padding: ov.padding.map(f64::from),
+        radius: ov.radius.map(f64::from),
+        opacity: ov.opacity.map(f64::from),
+        hidden: ov.hidden,
+    }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+fn router_to_dto(r: RouterSnapshot) -> RouterSnapshotDto {
+    RouterSnapshotDto {
+        current_url: r.current_url,
+        pathname: r.pathname,
+        query: r.query,
+        hash: r.hash,
+        matched_route: r.matched_route,
+        history: r.history,
+        cursor: r.cursor as u64,
+        can_go_back: r.can_go_back,
+        can_go_forward: r.can_go_forward,
+        active_layouts: r.active_layouts,
+        active_slots: r.active_slots,
+    }
+}
+
+fn theme_to_dto(t: ThemeSnapshot) -> ThemeSnapshotDto {
+    ThemeSnapshotDto {
+        mode: t.mode,
+        preference: t.preference,
+    }
+}
+
+fn action_to_dto(a: ActionLogEntry) -> ActionLogEntryDto {
+    ActionLogEntryDto {
+        seq: a.seq,
+        timestamp_ms: a.timestamp_ms,
+        kind: a.kind,
+        label: a.label,
+        duration_us: a.duration_us,
+        route_before: a.route_before,
+        route_after: a.route_after,
+    }
+}
+
+fn perf_to_dto(p: PerfSummary) -> PerfSummaryDto {
+    PerfSummaryDto {
+        total_actions: p.total_actions,
+        avg_us: p.avg_us,
+        p95_us: p.p95_us,
+        max_us: p.max_us,
+        recent_us: p.recent_us,
+    }
+}
+
+fn recorder_to_dto(r: RecorderStatusSnapshot) -> RecorderStatusDto {
+    RecorderStatusDto {
+        recording: r.recording,
+        overlay_enabled: r.overlay_enabled,
+        fps: r.fps,
+        started_at_ms: r.started_at_ms,
+        duration_ms: r.duration_ms,
+        frame_count: r.frame_count as u64,
+        event_count: r.event_count as u64,
+        click_count: r.click_count,
+        last_export_path: r.last_export_path,
+        last_export_error: r.last_export_error,
+        ffmpeg_available: r.ffmpeg_available,
+    }
+}
+
+fn snapshot_to_dto(snap: DevToolsSnapshot) -> SnapshotDto {
+    let style_overrides: BTreeMap<String, StyleOverrideDto> = snap
+        .style_overrides
+        .into_iter()
+        .map(|(k, v)| (k, style_override_to_dto(v)))
+        .collect();
+    SnapshotDto {
+        engine: snap.engine,
+        app_title: snap.app_title,
+        manifest: snap.manifest,
+        router: router_to_dto(snap.router),
+        theme: theme_to_dto(snap.theme),
+        page_state_debug: snap.page_state_debug,
+        layouts_state_debug: snap.layouts_state_debug,
+        slots_state_debug: snap.slots_state_debug,
+        actions: snap.actions.into_iter().map(action_to_dto).collect(),
+        perf: perf_to_dto(snap.perf),
+        style_overrides,
+        selected_node: snap.selected_node,
+        hovered_node: snap.hovered_node,
+        layout_explain: snap.layout_explain,
+        anim_debug: serde_json::to_value(snap.anim_debug).unwrap_or(serde_json::Value::Null),
+        live_charts: serde_json::to_value(snap.live_charts).unwrap_or(serde_json::Value::Null),
+        chart_overrides: serde_json::to_value(snap.chart_overrides)
+            .unwrap_or(serde_json::Value::Null),
+        recorder: recorder_to_dto(snap.recorder),
+    }
+}
+
+fn node_to_dto(n: LiveNodeBounds) -> LiveNodeBoundsDto {
+    LiveNodeBoundsDto {
+        node_id: n.node_id,
+        test_id: n.test_id,
+        tag: n.tag,
+        text: n.text,
+        window_label: n.window_label,
+        x: f64::from(n.x),
+        y: f64::from(n.y),
+        width: f64::from(n.width),
+        height: f64::from(n.height),
+    }
+}
+
+fn nodes_to_dto(n: LiveNodesSnapshot) -> LiveNodesSnapshotDto {
+    LiveNodesSnapshotDto {
+        frame_seq: n.frame_seq,
+        viewport_width: f64::from(n.viewport_width),
+        viewport_height: f64::from(n.viewport_height),
+        nodes: n.nodes.into_iter().map(node_to_dto).collect(),
+    }
+}
+
+fn window_to_dto(w: LiveWindowInfo) -> LiveWindowInfoDto {
+    LiveWindowInfoDto {
+        label: w.label,
+        title: w.title,
+        route: w.route,
+        visible: w.visible,
+        focused: w.focused,
+        viewport_width: f64::from(w.viewport_width),
+        viewport_height: f64::from(w.viewport_height),
+        frame_seq: w.frame_seq,
+        page_state_debug: w.page_state_debug,
+    }
+}
+
+fn windows_to_dto(w: LiveWindowsSnapshot) -> LiveWindowsSnapshotDto {
+    LiveWindowsSnapshotDto {
+        focused_window: w.focused_window,
+        windows: w.windows.into_iter().map(window_to_dto).collect(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{DevToolsSnapshot, StyleOverride};
-    use draki_runtime::{ChartOverride, Location, Router};
+    use crate::compositor::encode_rgba_to_png;
+    use crate::rpc::{ControlApiClient, StateApiClient};
+    use crate::test_support::{RuntimeDebugGuard, TempDirGuard};
 
-    fn http_exchange_raw(port: u16, raw_request: &str) -> (u16, String, String) {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
-        stream.write_all(raw_request.as_bytes()).expect("write");
-        stream.flush().expect("flush");
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).expect("read");
-        let split = find_subslice(&raw, b"\r\n\r\n").expect("http separator");
-        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-        let status: u16 = head
-            .lines()
-            .next()
-            .expect("status line")
-            .split_whitespace()
-            .nth(1)
-            .expect("status code")
-            .parse()
-            .expect("u16 status");
-        let body = String::from_utf8(raw[split + 4..].to_vec()).expect("utf8 body");
-        (status, head, body)
+    struct TestEndpointGuard {
+        uri: String,
+        #[cfg(unix)]
+        sock_path: std::path::PathBuf,
     }
 
-    fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
-        let (status, _, body) = http_exchange_raw(port, raw_request);
-        (status, body)
-    }
-
-    fn post_command(port: u16, cmd: &DevToolsCommand) -> (u16, String) {
-        let payload = serde_json::to_string(cmd).expect("serialize cmd");
-        let req = format!(
-            "POST /api/command HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {payload}",
-            payload.len()
-        );
-        http_exchange(port, &req)
-    }
-
-    #[test]
-    fn http_endpoints_serve_ui_health_snapshot_and_commands() {
-        let _debug_guard = crate::test_support::RuntimeDebugGuard::lock();
-        let hub = DevToolsHub::new("iced", "Integration App", r#"{"routes":["/","/docs"]}"#);
-        let mut router = Router::new(Location::parse("/"));
-        router.push(Location::parse("/docs?section=intro"));
-        router.push(Location::parse("/settings"));
-        hub.update_router(&router, Some("/settings".into()), vec![], vec![]);
-
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-        let port = server.port();
-        assert_ne!(port, 0);
-
-        // GET /
-        let (status, html) = http_exchange(
-            port,
-            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        assert!(html.contains("Draki DevTools"));
-
-        // GET /api/health
-        let (status, health_body) = http_exchange(
-            port,
-            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let health: serde_json::Value = serde_json::from_str(&health_body).expect("health json");
-        assert_eq!(health["ok"], true);
-        assert_eq!(health["engine"], "iced");
-        assert_eq!(health["port"], port);
-
-        // GET /api/snapshot
-        let (status, snap_body) = http_exchange(
-            port,
-            &format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("snapshot json");
-        assert_eq!(snap.router.cursor, 2);
-        assert_eq!(snap.router.pathname, "/settings");
-
-        // POST /api/command — RouterJump
-        let (status, body) = post_command(port, &DevToolsCommand::RouterJump { index: 1 });
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("jump snap");
-        assert_eq!(snap.router.cursor, 1);
-        assert_eq!(snap.router.pathname, "/docs");
-        assert_eq!(
-            snap.router.query.get("section").map(String::as_str),
-            Some("intro")
-        );
-
-        // POST /api/command — SetStyleOverride
-        let (status, body) = post_command(
-            port,
-            &DevToolsCommand::SetStyleOverride {
-                node_id: "hero-card".into(),
-                patch: StyleOverride {
-                    bg: Some("#1e293b".into()),
-                    radius: Some(14.0),
-                    ..Default::default()
-                },
-            },
-        );
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("style snap");
-        assert_eq!(
-            snap.style_overrides
-                .get("hero-card")
-                .and_then(|s| s.bg.as_deref()),
-            Some("#1e293b")
-        );
-
-        // POST /api/command — AnimSetTimeScale
-        let (status, body) = post_command(port, &DevToolsCommand::AnimSetTimeScale { scale: 0.25 });
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("anim snap");
-        assert!((snap.anim_debug.time_scale - 0.25).abs() < 1e-5);
-        let _ = post_command(port, &DevToolsCommand::AnimReset);
-
-        // POST /api/command — ChartSetOverride
-        let (status, body) = post_command(
-            port,
-            &DevToolsCommand::ChartSetOverride {
-                chart_id: "http-test-chart".into(),
-                patch: ChartOverride {
-                    show_grid: Some(false),
-                    smooth: Some(true),
-                    ..Default::default()
-                },
-            },
-        );
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("chart snap");
-        assert_eq!(
-            snap.chart_overrides
-                .get("http-test-chart")
-                .and_then(|c| c.show_grid),
-            Some(false)
-        );
-        let _ = post_command(
-            port,
-            &DevToolsCommand::ChartClearOverride {
-                chart_id: Some("http-test-chart".into()),
-            },
-        );
-
-        // Malformed POST /api/command returns 400 with structured error JSON.
-        let bad_req = format!(
-            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 11\r\n\r\n{{not valid}}"
-        );
-        let (status, err_body) = http_exchange(port, &bad_req);
-        assert_eq!(status, 400);
-        let err_json: serde_json::Value = serde_json::from_str(&err_body).expect("400 json body");
-        assert!(
-            err_json["error"]
-                .as_str()
-                .is_some_and(|msg| !msg.is_empty()),
-            "expected non-empty error field, got: {err_json}"
-        );
-
-        drop(server);
-    }
-
-    #[test]
-    fn websocket_handshake_command_and_live_broadcast() {
-        let hub = DevToolsHub::new("gpui", "WS App", "{}");
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-        let port = server.port();
-
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
-
-        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let upgrade = format!(
-            "GET /ws HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {ws_key}\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             \r\n"
-        );
-        stream.write_all(upgrade.as_bytes()).expect("send upgrade");
-        stream.flush().expect("flush upgrade");
-
-        // Read handshake response headers up to \r\n\r\n without losing any pipelined WS frame bytes.
-        let mut resp_buf = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            stream.read_exact(&mut byte).expect("read handshake byte");
-            resp_buf.push(byte[0]);
-            if resp_buf.ends_with(b"\r\n\r\n") {
-                break;
+    impl TestEndpointGuard {
+        fn new(tag: &str) -> Self {
+            let uri = security::default_ipc_endpoint(&format!("test-{tag}"));
+            #[cfg(unix)]
+            let sock_path =
+                std::path::PathBuf::from(uri.strip_prefix("ipc://").expect("unix ipc uri"));
+            Self {
+                uri,
+                #[cfg(unix)]
+                sock_path,
             }
         }
-        let resp_str = String::from_utf8(resp_buf).expect("handshake utf8");
-        assert!(resp_str.starts_with("HTTP/1.1 101 Switching Protocols"));
-        assert!(resp_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
-        // 1. Receive initial snapshot frame immediately.
-        let shutdown = AtomicBool::new(false);
-        let initial = ws::read_frame(&mut stream, &shutdown)
-            .expect("read initial frame")
-            .expect("initial frame present");
-        let WsFrame::Text(initial_json) = initial else {
-            panic!("expected text frame, got {initial:?}");
-        };
-        let initial_snap: DevToolsSnapshot =
-            serde_json::from_str(&initial_json).expect("initial snapshot json");
-        assert_eq!(initial_snap.engine, "gpui");
-        assert!(!initial_snap.layout_explain);
+        fn as_str(&self) -> &str {
+            &self.uri
+        }
+    }
 
-        // 2. Send a masked WebSocket command frame and receive the live broadcast snapshot.
-        let cmd_json =
-            serde_json::to_string(&DevToolsCommand::ToggleLayoutExplain { enabled: true })
-                .expect("serialize ws cmd");
-        let frame = ws::encode_client_text_frame(&cmd_json, [0x11, 0x22, 0x33, 0x44]);
-        stream.write_all(&frame).expect("send ws cmd");
-        stream.flush().expect("flush ws cmd");
-
-        let updated = ws::read_frame(&mut stream, &shutdown)
-            .expect("read broadcast frame")
-            .expect("broadcast frame present");
-        let WsFrame::Text(updated_json) = updated else {
-            panic!("expected broadcast text frame, got {updated:?}");
-        };
-        let updated_snap: DevToolsSnapshot =
-            serde_json::from_str(&updated_json).expect("updated snapshot json");
-        assert!(updated_snap.layout_explain);
-        assert!(hub.layout_explain());
-
-        // 3. Ping -> Pong roundtrip.
-        let ping = ws::encode_client_frame(0x9, b"ping", [0x55, 0x66, 0x77, 0x88]);
-        stream.write_all(&ping).expect("send ping");
-        stream.flush().expect("flush ping");
-        let pong = ws::read_frame(&mut stream, &shutdown)
-            .expect("read pong")
-            .expect("pong present");
-        assert_eq!(pong, WsFrame::Pong(b"ping".to_vec()));
-
-        // Close cleanly and drop server (verifies RAII shutdown joins all threads).
-        let close = ws::encode_client_frame(0x8, &1000u16.to_be_bytes(), [1, 2, 3, 4]);
-        let _ = stream.write_all(&close);
-        drop(stream);
-        drop(server);
+    impl Drop for TestEndpointGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
     }
 
     #[test]
-    fn http_trace_get_and_export_endpoints_work_and_validate_format() {
-        use crate::recorder::{DrakiTraceBundle, PointerButton, RecorderConfig};
-        use crate::test_support::TempDirGuard;
-
-        let dir = TempDirGuard::new("server-trace-export");
-        let outside = TempDirGuard::new("server-trace-outside");
-        let hub =
-            DevToolsHub::new("iced", "Trace API App", "{}").with_allowed_export_dir(dir.path());
-        hub.start_recording(RecorderConfig {
-            fps: 10,
-            show_overlay: true,
-            ..RecorderConfig::default()
-        });
-        hub.record_pointer_move(10.0, 20.0);
-        hub.record_pointer_down(15.0, 25.0, PointerButton::Left, Some("go-btn".into()));
-        hub.record_frame_rgba(8, 8, &vec![0x44u8; 8 * 8 * 4]);
-
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-        let port = server.port();
-
-        // GET /api/trace returns the live trace bundle.
-        let (status, trace_body) = http_exchange(
-            port,
-            &format!("GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let trace: DrakiTraceBundle = serde_json::from_str(&trace_body).expect("parse trace json");
-        assert_eq!(trace.app_title, "Trace API App");
-        assert_eq!(trace.viewport, (8, 8));
-        assert_eq!(trace.frames.len(), 1);
-        assert_eq!(trace.events.len(), 2);
-
-        // POST /api/trace/export writes a .draki-trace.json to requested path.
-        let out_path = dir.path().join("exported.draki-trace.json");
-        let payload = serde_json::json!({
-            "format": "trace",
-            "path": out_path.display().to_string(),
-            "draw_cursor": true
-        })
-        .to_string();
-        let req = format!(
-            "POST /api/trace/export HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {payload}",
-            payload.len()
-        );
-        let (status, resp_body) = http_exchange(port, &req);
-        assert_eq!(status, 200);
-        let resp: serde_json::Value = serde_json::from_str(&resp_body).expect("export resp json");
-        assert_eq!(resp["ok"], true);
-        assert_eq!(resp["path"], out_path.display().to_string());
-        let loaded = DrakiTraceBundle::load_from_path(&out_path).expect("load exported trace");
-        assert_eq!(loaded.app_title, "Trace API App");
-        assert_eq!(loaded.viewport, (8, 8));
-        assert_eq!(loaded.frames.len(), 1);
-        assert_eq!(loaded.events.len(), 2);
-        assert_eq!(
-            hub.recorder_status().last_export_path.as_deref(),
-            Some(out_path.to_string_lossy().as_ref())
-        );
-
-        // Unknown format returns 400 and records last_export_error.
-        let bad_fmt = r#"{"format":"avi"}"#;
-        let bad_req = format!(
-            "POST /api/trace/export HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {bad_fmt}",
-            bad_fmt.len()
-        );
-        let (status, err_body) = http_exchange(port, &bad_req);
-        assert_eq!(status, 400);
-        let err_json: serde_json::Value = serde_json::from_str(&err_body).expect("400 json");
-        assert!(
-            err_json["error"]
-                .as_str()
-                .is_some_and(|s| s.contains("unsupported export format"))
-        );
-        assert!(
-            hub.recorder_status()
-                .last_export_error
-                .as_deref()
-                .is_some_and(|s| s.contains("unsupported export format"))
-        );
-
-        // Malformed JSON returns 400 with structured error.
-        let bad_json = "{not json";
-        let malformed_req = format!(
-            "POST /api/trace/export HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {bad_json}",
-            bad_json.len()
-        );
-        let (status, bad_body) = http_exchange(port, &malformed_req);
-        assert_eq!(status, 400);
-        let bad_err: serde_json::Value = serde_json::from_str(&bad_body).expect("malformed json");
-        assert!(bad_err["error"].as_str().is_some_and(|s| !s.is_empty()));
-
-        // GET /api/nodes exposes the latest committed live node bounds snapshot.
-        hub.begin_frame_nodes(1024.0, 768.0);
-        hub.record_node_bounds(crate::protocol::LiveNodeBounds {
-            node_id: "page:Home#5".into(),
-            test_id: Some("nav-forms".into()),
-            tag: Some("Link".into()),
-            text: Some("Forms".into()),
-            window_label: String::new(),
-            x: 16.0,
-            y: 88.0,
-            width: 180.0,
-            height: 32.0,
+    fn ipc_server_roundtrips_state_control_screenshots_and_release_read_only_mode() {
+        let _guard = RuntimeDebugGuard::lock();
+        let export_dir = TempDirGuard::new("rpc-server");
+        let hub = DevToolsHub::new("gpui", "RPC Test", r#"{"version":1}"#)
+            .with_allowed_export_dir(export_dir.path());
+        hub.begin_frame_nodes(800.0, 600.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            node_id: "page:Home#0".into(),
+            test_id: Some("hero".into()),
+            tag: Some("Column".into()),
+            text: Some("Hello".into()),
+            window_label: "main".into(),
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 40.0,
         });
         hub.commit_frame_nodes();
-        let (status, nodes_body) = http_exchange(
-            port,
-            &format!("GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let nodes: crate::protocol::LiveNodesSnapshot =
-            serde_json::from_str(&nodes_body).expect("live nodes json");
-        assert_eq!(nodes.frame_seq, 1);
-        assert_eq!(
-            (nodes.viewport_width, nodes.viewport_height),
-            (1024.0, 768.0)
-        );
-        assert_eq!(nodes.nodes.len(), 1);
-        assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("nav-forms"));
-        assert_eq!(nodes.nodes[0].text.as_deref(), Some("Forms"));
+        hub.begin_frame_nodes_for("no-shot", 100.0, 100.0);
+        hub.commit_frame_nodes_for("no-shot");
+        let sample_png = encode_rgba_to_png(16, 12, &vec![0x44u8; 16 * 12 * 4]).expect("png");
+        hub.set_window_screenshot_png("main", sample_png.clone());
 
-        // Path traversal, outside dir, and flag-prefixed export paths are rejected with 400.
-        let unsafe_cases = [
-            (
-                outside
-                    .path()
-                    .join("escaped.draki-trace.json")
-                    .display()
-                    .to_string(),
-                "outside allowed export directory",
-            ),
-            (
-                "../escaped.draki-trace.json".to_string(),
-                "parent directory traversal",
-            ),
-            (
-                "-flag.draki-trace.json".to_string(),
-                "must not start with '-'",
-            ),
-        ];
-        for (unsafe_path, expected_substr) in unsafe_cases {
-            let body = serde_json::json!({
-                "format": "trace",
-                "path": unsafe_path,
-            })
-            .to_string();
-            let req = format!(
-                "POST /api/trace/export HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 \r\n\
-                 {body}",
-                body.len()
-            );
-            let (status, resp) = http_exchange(port, &req);
-            assert_eq!(
-                status, 400,
-                "expected 400 for unsafe path {unsafe_path}, got {resp}"
-            );
-            let err_json: serde_json::Value = serde_json::from_str(&resp).expect("400 json");
-            assert!(
-                err_json["error"]
-                    .as_str()
-                    .is_some_and(|msg| msg.contains(expected_substr)),
-                "expected error containing {expected_substr:?} for {unsafe_path}, got: {err_json}"
-            );
-        }
-        assert!(!outside.path().join("escaped.draki-trace.json").exists());
-        assert!(!dir.path().join("-flag.draki-trace.json").exists());
-
-        drop(server);
-    }
-
-    #[test]
-    fn http_and_ws_reject_dns_rebinding_foreign_origins_and_never_emit_wildcard_cors() {
-        let hub = DevToolsHub::new("iced", "Security App", "{}");
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-        let port = server.port();
-        let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
-
-        // Response headers must never contain Access-Control-Allow-Origin on GET or OPTIONS.
-        for req in [
-            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-            format!(
-                "OPTIONS /api/command HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Origin: http://127.0.0.1:{port}\r\n\r\n"
-            ),
-        ] {
-            let (_, head, _) = http_exchange_raw(port, &req);
-            assert!(
-                !head
-                    .to_ascii_lowercase()
-                    .contains("access-control-allow-origin"),
-                "unexpected CORS header in response for {req:?}: {head}"
-            );
-        }
-
-        // Non-loopback Host, wrong-port Host, and missing HTTP/1.1 Host are rejected with 403.
-        let bad_host_cases = [
-            (
-                "GET /api/snapshot HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_string(),
-                "non-loopback Host header rejected",
-            ),
-            (
-                format!("GET /api/snapshot HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
-                "non-loopback Host header rejected",
-            ),
-            (
-                format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n\r\n"),
-                "Host header port mismatch",
-            ),
-            (
-                "GET /api/snapshot HTTP/1.1\r\n\r\n".to_string(),
-                "missing Host header",
-            ),
-        ];
-        for (bad_req, expected_error) in bad_host_cases {
-            let (status, body) = http_exchange(port, &bad_req);
-            assert_eq!(status, 403, "expected 403 for request: {bad_req:?}");
-            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 json");
-            assert_eq!(err_json["error"], expected_error);
-        }
-
-        // HTTP/1.0 without Host is allowed, as are localhost and [::1] loopback hosts.
-        for valid_health_req in [
-            "GET /api/health HTTP/1.0\r\n\r\n".to_string(),
-            format!("GET /api/health HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
-            format!("GET /api/health HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
-        ] {
-            let (status, body) = http_exchange(port, &valid_health_req);
-            assert_eq!(status, 200);
-            let health: serde_json::Value = serde_json::from_str(&body).expect("health json");
-            assert_eq!(health["ok"], true);
-        }
-
-        // Foreign, null, and wrong-port Origins are rejected with 403 on OPTIONS, GET, POST, /ws
-        // and must NOT mutate hub state.
-        assert!(!hub.layout_explain());
-        let wrong_port_origin = format!("http://127.0.0.1:{wrong_port}");
-        let https_origin = format!("https://127.0.0.1:{port}");
-        let bad_origins = [
-            ("https://evil.example", "non-http Origin rejected"),
-            ("null", "invalid Origin header"),
-            (wrong_port_origin.as_str(), "Origin port mismatch"),
-            (https_origin.as_str(), "non-http Origin rejected"),
-        ];
-        for (origin, expected_error) in bad_origins {
-            let opt_req = format!(
-                "OPTIONS /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
-            );
-            let (status, head, body) = http_exchange_raw(port, &opt_req);
-            assert_eq!(status, 403);
-            assert!(
-                !head
-                    .to_ascii_lowercase()
-                    .contains("access-control-allow-origin")
-            );
-            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 opt json");
-            assert_eq!(err_json["error"], expected_error);
-
-            let get_req = format!(
-                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
-            );
-            let (status, body) = http_exchange(port, &get_req);
-            assert_eq!(status, 403);
-            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 get json");
-            assert_eq!(err_json["error"], expected_error);
-
-            let post_body = r#"{"type":"toggle_layout_explain","enabled":true}"#;
-            let post_req = format!(
-                "POST /api/command HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Origin: {origin}\r\n\
-                 Content-Length: {}\r\n\r\n{post_body}",
-                post_body.len()
-            );
-            let (status, body) = http_exchange(port, &post_req);
-            assert_eq!(status, 403);
-            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 post json");
-            assert_eq!(err_json["error"], expected_error);
-            assert!(
-                !hub.layout_explain(),
-                "rejected foreign-Origin POST must not mutate hub state"
-            );
-
-            let ws_req = format!(
-                "GET /ws HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Origin: {origin}\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                 Sec-WebSocket-Version: 13\r\n\r\n"
-            );
-            let (status, body) = http_exchange(port, &ws_req);
-            assert_eq!(status, 403);
-            let err_json: serde_json::Value = serde_json::from_str(&body).expect("403 ws json");
-            assert_eq!(err_json["error"], expected_error);
-        }
-
-        // Exact same-origin loopback succeeds on OPTIONS and GET.
-        for origin in [
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-            format!("http://[::1]:{port}"),
-        ] {
-            let opt_req = format!(
-                "OPTIONS /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
-            );
-            let (status, head, _) = http_exchange_raw(port, &opt_req);
-            assert_eq!(status, 204);
-            assert!(
-                !head
-                    .to_ascii_lowercase()
-                    .contains("access-control-allow-origin")
-            );
-
-            let get_req = format!(
-                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\r\n"
-            );
-            let (status, snap_body) = http_exchange(port, &get_req);
-            assert_eq!(status, 200);
-            let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("snapshot json");
-            assert_eq!(snap.app_title, "Security App");
-        }
-
-        // Duplicate singleton headers (Host, Origin, Authorization, Content-Length) return 400.
-        for dup_req in [
-            format!(
-                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n"
-            ),
-            format!(
-                "GET /api/health HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Origin: http://127.0.0.1:{port}\r\n\
-                 Origin: https://evil.example\r\n\r\n"
-            ),
-            format!(
-                "GET /api/health HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Authorization: Bearer a\r\n\
-                 Authorization: Bearer b\r\n\r\n"
-            ),
-            format!(
-                "POST /api/command HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Content-Length: 2\r\n\
-                 Content-Length: 2\r\n\r\n{{}}"
-            ),
-        ] {
-            let (status, body) = http_exchange(port, &dup_req);
-            assert_eq!(
-                status, 400,
-                "expected 400 for duplicate header request: {dup_req:?}"
-            );
-            assert!(
-                body.contains("duplicate singleton http header"),
-                "unexpected: {body}"
-            );
-        }
-
-        drop(server);
-    }
-
-    #[test]
-    fn optional_auth_token_protects_api_and_ws_while_allowing_ui_and_health() {
-        let hub = DevToolsHub::new("gpui", "Auth App", "{}");
-        let server = DevToolsServer::start_with_token(
-            0,
+        let ep_ctrl = TestEndpointGuard::new("ctrl");
+        let server = DevToolsServer::start_with_mode(
+            ep_ctrl.as_str(),
             Arc::clone(&hub),
-            Some("super-secret-token".to_string()),
+            CapabilityMode::Control,
         )
-        .expect("start authenticated server");
-        let port = server.port();
+        .expect("start control rpc server");
+        let bound = server.endpoint().to_string();
+        assert_eq!(bound, ep_ctrl.as_str());
 
-        let assert_401 = |req: &str| {
-            let (status, head, body) = http_exchange_raw(port, req);
-            assert_eq!(status, 401, "expected 401 for {req:?}");
-            assert!(
-                head.contains("WWW-Authenticate: Bearer realm=\"draki-devtools\""),
-                "missing WWW-Authenticate header: {head}"
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let idle_clients = rt.block_on(async {
+            let state_client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .build()
+                .await
+                .expect("connect state client");
+            let health = state_client.health().await.expect("health");
+            assert!(health.ok);
+            assert_eq!(health.engine, "gpui");
+            assert_eq!(health.mode, "control");
+
+            let nodes = state_client.nodes().await.expect("nodes");
+            assert_eq!(nodes.frame_seq, 2);
+            assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("hero"));
+
+            let shot = state_client
+                .screenshot(Some("main".into()), Some("cap.png".into()), Some(false))
+                .await
+                .expect("file screenshot");
+            assert_eq!((shot.width, shot.height), (16, 12));
+            assert!(shot.png_base64.is_none());
+            let saved_path = shot.path.expect("saved screenshot path");
+            assert!(Path::new(&saved_path).starts_with(export_dir.path()));
+            assert_eq!(
+                std::fs::read(&saved_path).expect("read saved png"),
+                sample_png
             );
-            let parsed: serde_json::Value = serde_json::from_str(&body).expect("401 json");
-            assert_eq!(parsed["error"], "unauthorized");
-        };
 
-        // GET / and GET /api/health remain accessible without a token.
-        let (status, html) = http_exchange(
-            port,
-            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        assert!(html.contains("Draki DevTools"));
+            // Unknown window returns ERR_WINDOW_NOT_FOUND (-32001).
+            match state_client
+                .screenshot(Some("missing-win".into()), None, Some(true))
+                .await
+                .expect_err("unknown window must return ERR_WINDOW_NOT_FOUND")
+            {
+                RpcError::Rpc { code, .. } => assert_eq!(code.code(), ERR_WINDOW_NOT_FOUND),
+                other => panic!("expected RPC error, got {other:?}"),
+            }
 
-        let (status, health_body) = http_exchange(
-            port,
-            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let health: serde_json::Value = serde_json::from_str(&health_body).expect("health json");
-        assert_eq!(health["ok"], true);
-        assert_eq!(health["engine"], "gpui");
+            // Registered window without captured frame returns ERR_SCREENSHOT_UNAVAILABLE (-32002).
+            match state_client
+                .screenshot(Some("no-shot".into()), None, Some(true))
+                .await
+                .expect_err("window without screenshot must return ERR_SCREENSHOT_UNAVAILABLE")
+            {
+                RpcError::Rpc { code, .. } => assert_eq!(code.code(), ERR_SCREENSHOT_UNAVAILABLE),
+                other => panic!("expected RPC error, got {other:?}"),
+            }
 
-        // Protected /api/* endpoints return 401 without token or with wrong token, without mutating hub.
-        assert_401(&format!(
-            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        ));
-        assert_401(&format!(
-            "GET /api/snapshot HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Authorization: Bearer wrong-token\r\n\r\n"
-        ));
-        assert_401(&format!(
-            "GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        ));
+            // Path traversal on output_path returns ERR_EXPORT_FAILED (-32003).
+            match state_client
+                .screenshot(
+                    Some("main".into()),
+                    Some("../escape.png".into()),
+                    Some(false),
+                )
+                .await
+                .expect_err("traversal output_path must return ERR_EXPORT_FAILED")
+            {
+                RpcError::Rpc { code, .. } => assert_eq!(code.code(), ERR_EXPORT_FAILED),
+                other => panic!("expected RPC error, got {other:?}"),
+            }
 
-        let export_body = r#"{"format":"trace"}"#;
-        assert_401(&format!(
-            "POST /api/trace/export HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Length: {}\r\n\r\n{export_body}",
-            export_body.len()
-        ));
+            let control_client = ControlApiClient::builder()
+                .with_endpoint(&bound)
+                .build()
+                .await
+                .expect("connect control client");
+            let updated = control_client
+                .theme_set("light".into(), None)
+                .await
+                .expect("theme_set");
+            assert_eq!(updated.theme.mode, "light");
 
-        let cmd_body = r#"{"type":"toggle_layout_explain","enabled":true}"#;
-        assert_401(&format!(
-            "POST /api/command HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Length: {}\r\n\r\n{cmd_body}",
-            cmd_body.len()
-        ));
+            // Invalid chart override payload returns InvalidParams (-32602).
+            match control_client
+                .chart_set_override("c1".into(), serde_json::json!("bad"), None)
+                .await
+                .expect_err("invalid chart override must return InvalidParams")
+            {
+                RpcError::Rpc { code, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code())
+                }
+                other => panic!("expected InvalidParams RPC error, got {other:?}"),
+            }
+
+            // SyncOptions.await_frame waits deterministically for a post-command frame commit.
+            let (sub_id, notify_rx) = hub.subscribe();
+            let poller = hub.register_live_poller();
+            let hub_for_frame = Arc::clone(&hub);
+            let frame_driver = tokio::spawn(async move {
+                let _ = notify_rx.recv_async().await;
+                let _ = hub_for_frame.drain_commands();
+                hub_for_frame.update_state("after-sync-frame".into(), String::new(), String::new());
+                hub_for_frame.begin_frame_nodes(800.0, 600.0);
+                hub_for_frame.commit_frame_nodes();
+                drop(poller);
+                hub_for_frame.unsubscribe(sub_id);
+            });
+            let synced = control_client
+                .theme_set(
+                    "dark".into(),
+                    Some(SyncOptions {
+                        await_frame: Some(true),
+                        timeout_ms: Some(1_000),
+                    }),
+                )
+                .await
+                .expect("await_frame theme_set");
+            frame_driver.await.expect("frame driver join");
+            assert_eq!(synced.page_state_debug, "after-sync-frame");
+
+            let export = control_client
+                .record_export(
+                    "trace".into(),
+                    Some("out.draki-trace.json".into()),
+                    Some(true),
+                )
+                .await
+                .expect("record_export");
+            assert!(export.ok);
+            let export_path = Path::new(&export.path);
+            assert!(
+                export_path.starts_with(export_dir.path()),
+                "export escaped allowed_export_dir: {}",
+                export_path.display()
+            );
+            let loaded =
+                crate::DrakiTraceBundle::load_from_path(export_path).expect("valid trace json");
+            assert_eq!(loaded.engine, "gpui");
+            assert_eq!(loaded.app_title, "RPC Test");
+
+            (state_client, control_client)
+        });
+        // Hold live client handles open across `drop(server)` to genuinely exercise bounded drain.
+        drop(server);
+        drop(idle_clients);
+
+        let reconnect_err = rt
+            .block_on(xidl_jsonrpc::connect(&bound))
+            .err()
+            .expect("closed server endpoint must reject new connections");
         assert!(
-            !hub.layout_explain(),
-            "unauthorized POST /api/command must not mutate hub state"
-        );
-
-        assert_401(&format!(
-            "GET /ws HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        ));
-        assert_401(&format!(
-            "GET /ws?token=wrong HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        ));
-
-        // Valid bearer token unlocks /api/snapshot.
-        let (status, snap_body) = http_exchange(
-            port,
-            &format!(
-                "GET /api/snapshot HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Authorization: Bearer super-secret-token\r\n\r\n"
+            matches!(
+                reconnect_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ),
+            "unexpected reconnect error after server drop: {reconnect_err:?}"
         );
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&snap_body).expect("auth snapshot json");
-        assert_eq!(snap.app_title, "Auth App");
+        #[cfg(unix)]
+        assert!(
+            !Path::new(bound.strip_prefix("ipc://").expect("ipc uri")).exists(),
+            "Unix socket file must be unlinked on DevToolsServer::drop"
+        );
 
-        // Helper to connect over /ws, verify 101, and read the initial DevToolsSnapshot frame.
-        let assert_ws_receives_snapshot = |upgrade_req: &str| {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("timeout");
-            stream
-                .write_all(upgrade_req.as_bytes())
-                .expect("send ws auth");
-            stream.flush().expect("flush ws auth");
-            let mut resp = Vec::new();
-            let mut byte = [0u8; 1];
-            loop {
-                stream.read_exact(&mut byte).expect("read handshake byte");
-                resp.push(byte[0]);
-                if resp.ends_with(b"\r\n\r\n") {
-                    break;
+        // ReadOnly mode serves StateApi but rejects ControlApi with -32601 Method not found.
+        let ep_ro = TestEndpointGuard::new("ro");
+        let ro_server = DevToolsServer::start_with_mode(
+            ep_ro.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start readonly rpc server");
+        let ro_bound = ro_server.endpoint().to_string();
+        rt.block_on(async {
+            let state_client = StateApiClient::builder()
+                .with_endpoint(&ro_bound)
+                .build()
+                .await
+                .expect("connect ro state client");
+            let health = state_client.health().await.expect("ro health");
+            assert_eq!(health.mode, "read_only");
+
+            let control_client = ControlApiClient::builder()
+                .with_endpoint(&ro_bound)
+                .build()
+                .await
+                .expect("connect ro control client");
+            match control_client
+                .theme_set("dark".into(), None)
+                .await
+                .expect_err("readonly server must reject ControlApi.theme_set")
+            {
+                RpcError::Rpc { code, .. } => {
+                    assert_eq!(code.code(), ErrorCode::MethodNotFound.code())
                 }
+                other => panic!("expected MethodNotFound RPC error, got {other:?}"),
+            }
+            match control_client
+                .record_export(
+                    "trace".into(),
+                    Some("ro-blocked.draki-trace.json".into()),
+                    Some(false),
+                )
+                .await
+                .expect_err("readonly server must reject ControlApi.record_export")
+            {
+                RpcError::Rpc { code, .. } => {
+                    assert_eq!(code.code(), ErrorCode::MethodNotFound.code())
+                }
+                other => panic!("expected MethodNotFound RPC error, got {other:?}"),
             }
             assert!(
-                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101 Switching Protocols"),
-                "expected 101 upgrade with valid ws auth"
+                !export_dir
+                    .path()
+                    .join("ro-blocked.draki-trace.json")
+                    .exists()
             );
-            let shutdown = AtomicBool::new(false);
-            let frame = ws::read_frame(&mut stream, &shutdown)
-                .expect("read initial ws frame")
-                .expect("initial ws frame present");
-            let WsFrame::Text(payload) = frame else {
-                panic!("expected text snapshot frame, got {frame:?}");
-            };
-            let ws_snap: DevToolsSnapshot =
-                serde_json::from_str(&payload).expect("parse initial ws snapshot");
-            assert_eq!(ws_snap.app_title, "Auth App");
-        };
-
-        // Valid ?token=<token> unlocks /ws and streams initial snapshot.
-        assert_ws_receives_snapshot(&format!(
-            "GET /ws?token=super-secret-token HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Origin: http://127.0.0.1:{port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        ));
-
-        // Valid Authorization: Bearer header also unlocks /ws and streams initial snapshot.
-        assert_ws_receives_snapshot(&format!(
-            "GET /ws HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Authorization: Bearer super-secret-token\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        ));
-
-        drop(server);
+        });
+        drop(ro_server);
     }
 
     #[test]
-    fn chunked_transfer_and_incomplete_websocket_upgrade_are_rejected() {
-        let hub = DevToolsHub::new("iced", "Reject", "{}");
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start");
-        let port = server.port();
+    fn watch_snapshots_streams_initial_and_live_updates() {
+        use xidl_jsonrpc::futures_util::StreamExt as _;
 
-        let chunked = format!(
-            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
-        );
-        let (status, body) = http_exchange(port, &chunked);
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("chunked"), "{body}");
+        let _guard = RuntimeDebugGuard::lock();
+        let hub = DevToolsHub::new("iced", "Stream Test", r#"{"version":1}"#);
+        let ep = TestEndpointGuard::new("stream");
+        let server = DevToolsServer::start_with_mode(
+            ep.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start streaming rpc server");
+        let bound = server.endpoint().to_string();
 
-        let missing_version = format!(
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        );
-        let (status, body) = http_exchange(port, &missing_version);
-        assert_eq!(status, 400, "{body}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        rt.block_on(async {
+            let state_client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .build()
+                .await
+                .expect("connect stream state client");
+            let mut stream = state_client
+                .watch_snapshots()
+                .await
+                .expect("open watch_snapshots stream");
 
-        let bad_version = format!(
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
-        );
-        let (status, _) = http_exchange(port, &bad_version);
-        assert_eq!(status, 400);
-        drop(server);
-    }
+            let first_val = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("initial snapshot frame timeout")
+                .expect("stream yielded none")
+                .expect("initial snapshot frame ok");
+            let first: StateApiwatchSnapshotsResult =
+                serde_json::from_value(first_val).expect("decode initial watch_snapshots payload");
+            assert_eq!(first.snapshot.engine, "iced");
+            assert_eq!(first.snapshot.theme.mode, "dark");
 
-    fn http_exchange_bytes(port: u16, raw_request: &str) -> (u16, String, Vec<u8>) {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
-        stream.write_all(raw_request.as_bytes()).expect("write");
-        stream.flush().expect("flush");
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).expect("read");
-        let split = find_subslice(&raw, b"\r\n\r\n").expect("http separator");
-        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-        let status: u16 = head
-            .lines()
-            .next()
-            .expect("status line")
-            .split_whitespace()
-            .nth(1)
-            .expect("status code")
-            .parse()
-            .expect("u16 status");
-        (status, head, raw[split + 4..].to_vec())
-    }
+            hub.apply_command(DevToolsCommand::ThemeSet {
+                mode: "light".into(),
+            });
 
-    #[test]
-    fn http_windows_screenshot_and_await_frame_endpoints_work_deterministically() {
-        use crate::compositor::encode_rgba_to_png;
-        use crate::protocol::{LiveWindowInfo, LiveWindowsSnapshot};
+            let second_val = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("updated snapshot frame timeout")
+                .expect("stream yielded none on update")
+                .expect("updated snapshot frame ok");
+            let second: StateApiwatchSnapshotsResult =
+                serde_json::from_value(second_val).expect("decode updated watch_snapshots payload");
+            assert_eq!(second.snapshot.theme.mode, "light");
 
-        let hub = DevToolsHub::new("gpui", "Multi-Window API", "{}");
-        hub.upsert_window_info(LiveWindowInfo {
-            label: "main".into(),
-            title: "Main Window".into(),
-            route: "/".into(),
-            visible: true,
-            focused: false,
-            viewport_width: 1200.0,
-            viewport_height: 800.0,
-            frame_seq: 0,
-            page_state_debug: "MainState".into(),
+            // Dropping the server must close subscriber channels and terminate active streams cleanly.
+            drop(server);
+            let closed = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("stream close timeout after server drop");
+            assert!(
+                closed.is_none(),
+                "expected watch_snapshots stream to terminate on server drop, got {closed:?}"
+            );
         });
-        hub.upsert_window_info(LiveWindowInfo {
-            label: "settings".into(),
-            title: "Settings Window".into(),
-            route: "/settings".into(),
-            visible: true,
-            focused: true,
-            viewport_width: 600.0,
-            viewport_height: 450.0,
-            frame_seq: 0,
-            page_state_debug: "SettingsState".into(),
-        });
-        hub.begin_frame_nodes_for("main", 1200.0, 800.0);
-        hub.commit_frame_nodes_for("main");
-        hub.begin_frame_nodes_for("settings", 600.0, 450.0);
-        hub.commit_frame_nodes_for("settings");
-
-        let main_png = encode_rgba_to_png(4, 4, &[0x11u8; 4 * 4 * 4]).expect("main png");
-        let settings_png = encode_rgba_to_png(6, 4, &[0x77u8; 6 * 4 * 4]).expect("settings png");
-
-        let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-        let port = server.port();
-
-        // 1. GET /api/windows returns both windows with focus and viewport metadata.
-        let (status, body) = http_exchange(
-            port,
-            &format!("GET /api/windows HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        let wins: LiveWindowsSnapshot = serde_json::from_str(&body).expect("windows json");
-        assert_eq!(wins.focused_window.as_deref(), Some("settings"));
-        assert_eq!(wins.windows.len(), 2);
-        assert_eq!(wins.windows[0].label, "main");
-        assert_eq!(wins.windows[1].label, "settings");
-        assert!(wins.windows[1].focused);
-
-        // 2. GET /api/screenshot returns 503 when no frame exists, 404 for unknown window.
-        let (status, _, _) = http_exchange_bytes(
-            port,
-            &format!("GET /api/screenshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 503);
-
-        let (status, _, _) = http_exchange_bytes(
-            port,
-            &format!(
-                "GET /api/screenshot?window=missing HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-            ),
-        );
-        assert_eq!(status, 404);
-
-        // 3. Cached PNGs serve exact raw image/png bytes per window label.
-        hub.set_window_screenshot_png("main", main_png.clone());
-        hub.set_window_screenshot_png("settings", settings_png.clone());
-
-        let (status, head, bytes) = http_exchange_bytes(
-            port,
-            &format!("GET /api/screenshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        assert!(head.contains("Content-Type: image/png"));
-        assert_eq!(bytes, settings_png);
-
-        let (status, head, bytes) = http_exchange_bytes(
-            port,
-            &format!("GET /api/screenshot?window=main HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 200);
-        assert!(head.contains("Content-Type: image/png"));
-        assert_eq!(bytes, main_png);
-
-        // 4. On-demand live poller fulfills GET /api/screenshot?window=settings dynamically.
-        let live_png = encode_rgba_to_png(8, 6, &[0xAAu8; 8 * 6 * 4]).expect("live png");
-        let poller_hub = Arc::clone(&hub);
-        let poller_png = live_png.clone();
-        let poller_guard = hub.register_live_poller();
-        let poller_thread = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                let reqs = poller_hub.drain_screenshot_requests_for_window("settings");
-                if !reqs.is_empty() {
-                    for req in reqs {
-                        req.respond(Ok(poller_png.clone()));
-                    }
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let (status, head, bytes) = http_exchange_bytes(
-            port,
-            &format!(
-                "GET /api/screenshot?window=settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-            ),
-        );
-        poller_thread.join().expect("poller join");
-        assert_eq!(status, 200);
-        assert!(head.contains("Content-Type: image/png"));
-        assert_eq!(bytes, live_png);
-
-        // 5. POST /api/command with await_frame=true waits until command drains AND frame advances.
-        let await_hub = Arc::clone(&hub);
-        let await_worker = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                let cmds = await_hub.drain_commands_for_window("main");
-                if !cmds.is_empty() {
-                    await_hub.update_state(
-                        "PostFrameState { clicked: true }".into(),
-                        String::new(),
-                        String::new(),
-                    );
-                    await_hub.begin_frame_nodes_for("main", 1200.0, 800.0);
-                    await_hub.commit_frame_nodes_for("main");
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let payload =
-            r#"{"type":"click_node","test_id":"go-btn","window_label":"main","await_frame":true}"#;
-        let req = format!(
-            "POST /api/command HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {payload}",
-            payload.len()
-        );
-        let (status, resp_body) = http_exchange(port, &req);
-        await_worker.join().expect("await worker join");
-        drop(poller_guard);
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&resp_body).expect("post-frame snap");
-        assert_eq!(snap.page_state_debug, "PostFrameState { clicked: true }");
-
-        drop(server);
     }
 }

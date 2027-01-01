@@ -878,7 +878,8 @@ impl DevToolsHub {
     }
 
     /// Applies `cmd` and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as
-    /// `POST /api/command?await_frame=true`) can deterministically wait for the post-drain frame.
+    /// `ControlApi.*` methods with `sync.await_frame = true`) can deterministically wait for the
+    /// post-drain frame.
     pub fn apply_command_tracked(&self, cmd: DevToolsCommand) -> (DevToolsSnapshot, u64, u64) {
         let seq_before = self.frame_seq();
         match &cmd {

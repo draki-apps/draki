@@ -1,20 +1,22 @@
 //! Executable Gherkin BDD runner for `draki-devtools` (`@devtools-rs` scenarios in
 //! `tests/bdd/specs/core_devtools.feature`).
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use draki_bdd_harness::{Step, parse_feature_file, resolve_workspace_file, run_feature_with_tag};
+use draki_devtools::rpc::{
+    ControlApi, ControlApiClient, HealthInfo, LiveNodesSnapshotDto, SnapshotDto, StateApi,
+    StateApiClient,
+};
 use draki_devtools::{
     COMMAND_CHANNEL_CAPACITY, ClickRipple, DevToolsCommand, DevToolsHub, DevToolsServer,
-    DevToolsSnapshot, DrakiTraceBundle, LiveNodeBounds, LiveNodesSnapshot, LivePointerTrailState,
-    MAX_ACTION_LOG_ENTRIES, PointerButton, RecordedInputKind, RecorderConfig, RetainPolicy,
-    StyleOverride, TestRecordOptions, TestRecorderGuard, TrailPoint, composite_pointer_overlay,
-    decode_png_to_rgba, downsample_rgba, encode_rgba_to_png, parse_hex_rgba,
+    DrakiTraceBundle, LiveNodeBounds, LivePointerTrailState, MAX_ACTION_LOG_ENTRIES, PointerButton,
+    RecordedInputKind, RecorderConfig, RetainPolicy, StyleOverride, TestRecordOptions,
+    TestRecorderGuard, TrailPoint, composite_pointer_overlay, decode_png_to_rgba,
+    default_ipc_endpoint, downsample_rgba, encode_rgba_to_png, parse_hex_rgba,
 };
 use draki_runtime::{Location, Router, ThemeMode, ThemePreference};
 
@@ -72,36 +74,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn http_exchange(port: u16, raw_request: &str) -> (u16, String) {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .expect("connect to DevToolsServer");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .expect("write timeout");
-    stream
-        .write_all(raw_request.as_bytes())
-        .expect("write http req");
-    let _ = stream.flush();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read http resp");
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("malformed HTTP response: {text}"));
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("missing status code in: {headers}"));
-    (status, body.to_string())
-}
-
 #[derive(Default)]
 struct DevToolsWorld {
     debug_guard: Option<DebugResetGuard>,
@@ -118,12 +90,12 @@ struct DevToolsWorld {
     decoded_rgba: Vec<u8>,
     downsampled_rgba: Vec<u8>,
     composited_rgba: Vec<u8>,
-    http_port: u16,
-    http_health: Option<(u16, serde_json::Value)>,
-    http_snap: Option<(u16, DevToolsSnapshot)>,
-    http_cmd: Option<(u16, DevToolsSnapshot)>,
-    http_nodes: Option<(u16, LiveNodesSnapshot)>,
-    http_trace: Option<(u16, DrakiTraceBundle)>,
+    rpc_endpoint: String,
+    rpc_health: Option<HealthInfo>,
+    rpc_snap: Option<SnapshotDto>,
+    rpc_cmd: Option<SnapshotDto>,
+    rpc_nodes: Option<LiveNodesSnapshotDto>,
+    rpc_trace: Option<DrakiTraceBundle>,
 }
 
 impl DevToolsWorld {
@@ -599,7 +571,7 @@ impl DevToolsWorld {
                     "expected visible overlay pixels, got {changed_pixels}"
                 );
             }
-            "a DevToolsHub started on DevToolsServer ephemeral port 0" => {
+            "a DevToolsHub started on DevToolsServer over a private IPC endpoint" => {
                 self.debug_guard = Some(DebugResetGuard::lock());
                 let hub = DevToolsHub::new("iced", "Live Server BDD", r#"{"version":1}"#);
                 hub.begin_frame_nodes(800.0, 600.0);
@@ -615,112 +587,116 @@ impl DevToolsWorld {
                     height: 600.0,
                 });
                 hub.commit_frame_nodes();
-                let server = DevToolsServer::start(0, Arc::clone(&hub)).expect("start server");
-                self.http_port = server.port();
-                assert_ne!(self.http_port, 0);
+                let endpoint = default_ipc_endpoint("iced-bdd");
+                let server =
+                    DevToolsServer::start(&endpoint, Arc::clone(&hub)).expect("start rpc server");
+                assert_eq!(server.endpoint(), endpoint);
+                self.rpc_endpoint = endpoint;
+                assert!(self.rpc_endpoint.starts_with("ipc://"));
                 self.hub = Some(hub);
                 self.server = Some(server);
             }
-            "HTTP requests hit GET /api/health, GET /api/snapshot, POST /api/command, GET /api/nodes, and GET /api/trace" =>
+            "JSON-RPC requests hit StateApi.health, StateApi.snapshot, ControlApi.theme_set, StateApi.nodes, and StateApi.trace" =>
             {
-                let port = self.http_port;
-                let (st_h, body_h) = http_exchange(
-                    port,
-                    &format!(
-                        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    ),
-                );
-                self.http_health =
-                    Some((st_h, serde_json::from_str(&body_h).expect("health json")));
-
-                let (st_s, body_s) = http_exchange(
-                    port,
-                    &format!(
-                        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    ),
-                );
-                self.http_snap =
-                    Some((st_s, serde_json::from_str(&body_s).expect("snapshot json")));
-
-                let payload = r#"{"type":"theme_set","mode":"light"}"#;
-                let (st_c, body_c) = http_exchange(
-                    port,
-                    &format!(
-                        "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    ),
-                );
-                self.http_cmd = Some((st_c, serde_json::from_str(&body_c).expect("cmd json")));
-
-                let (st_n, body_n) = http_exchange(
-                    port,
-                    &format!(
-                        "GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    ),
-                );
-                self.http_nodes = Some((st_n, serde_json::from_str(&body_n).expect("nodes json")));
-
-                let (st_t, body_t) = http_exchange(
-                    port,
-                    &format!(
-                        "GET /api/trace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    ),
-                );
-                self.http_trace = Some((st_t, serde_json::from_str(&body_t).expect("trace json")));
+                let endpoint = self.rpc_endpoint.clone();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("bdd tokio runtime");
+                let (health, snap, cmd_snap, nodes, trace_val) = rt.block_on(async move {
+                    let state_client = StateApiClient::builder()
+                        .with_endpoint(&endpoint)
+                        .build()
+                        .await
+                        .expect("connect StateApiClient");
+                    let control_client = ControlApiClient::builder()
+                        .with_endpoint(&endpoint)
+                        .build()
+                        .await
+                        .expect("connect ControlApiClient");
+                    let health = state_client.health().await.expect("health rpc");
+                    let snap = state_client.snapshot().await.expect("snapshot rpc");
+                    let cmd_snap = control_client
+                        .theme_set("light".to_string(), None)
+                        .await
+                        .expect("theme_set rpc");
+                    let nodes = state_client.nodes().await.expect("nodes rpc");
+                    let trace_val = state_client.trace().await.expect("trace rpc");
+                    (health, snap, cmd_snap, nodes, trace_val)
+                });
+                self.rpc_health = Some(health);
+                self.rpc_snap = Some(snap);
+                self.rpc_cmd = Some(cmd_snap);
+                self.rpc_nodes = Some(nodes);
+                self.rpc_trace =
+                    Some(serde_json::from_value(trace_val).expect("parse trace bundle"));
             }
-            "every endpoint returns HTTP 200 with valid JSON reflecting live commands and dropping the server closes the listening port cleanly" =>
+            "every RPC method returns valid typed payloads reflecting live commands and dropping the server closes the IPC endpoint cleanly" =>
             {
-                let (st_h, health) = self.http_health.as_ref().expect("health");
-                assert_eq!(*st_h, 200);
-                assert_eq!(health["ok"], true);
-                assert_eq!(health["engine"], "iced");
-                assert_eq!(health["port"], self.http_port);
+                let health = self.rpc_health.as_ref().expect("health");
+                assert!(health.ok);
+                assert_eq!(health.engine, "iced");
+                assert_eq!(health.endpoint, self.rpc_endpoint);
+                assert_eq!(health.mode, "control");
 
-                let (st_s, snap) = self.http_snap.as_ref().expect("snap");
-                assert_eq!(*st_s, 200);
+                let snap = self.rpc_snap.as_ref().expect("snap");
+                assert_eq!(snap.engine, "iced");
                 assert_eq!(snap.app_title, "Live Server BDD");
+                assert_eq!(snap.theme.mode, "dark");
 
-                let (st_c, cmd_snap) = self.http_cmd.as_ref().expect("cmd");
-                assert_eq!(*st_c, 200);
+                let cmd_snap = self.rpc_cmd.as_ref().expect("cmd");
                 assert_eq!(cmd_snap.theme.mode, "light");
+                assert_eq!(
+                    self.hub.as_ref().expect("hub").snapshot().theme.mode,
+                    "light"
+                );
 
-                let (st_n, nodes) = self.http_nodes.as_ref().expect("nodes");
-                assert_eq!(*st_n, 200);
+                let nodes = self.rpc_nodes.as_ref().expect("nodes");
+                assert_eq!(nodes.frame_seq, 1);
+                assert_eq!(
+                    (nodes.viewport_width, nodes.viewport_height),
+                    (800.0, 600.0)
+                );
                 assert_eq!(nodes.nodes.len(), 1);
                 assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("hero"));
 
-                let (st_t, trace) = self.http_trace.as_ref().expect("trace");
-                assert_eq!(*st_t, 200);
+                let trace = self.rpc_trace.as_ref().expect("trace");
+                assert_eq!(trace.engine, "iced");
                 assert_eq!(trace.app_title, "Live Server BDD");
 
-                // Drop server -> RAII shutdown joins listener thread and releases port.
+                // Drop server -> RAII shutdown joins worker thread and closes IPC listener.
                 let server = self.server.take().expect("server");
                 drop(server);
-                let addr = SocketAddr::from(([127, 0, 0, 1], self.http_port));
-                let mut closed = false;
-                for _ in 0..10 {
-                    match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
-                        Err(_) => {
-                            closed = true;
-                            break;
-                        }
-                        Ok(stream) => {
-                            // Guard against macOS loopback TCP self-connect when the OS allocates
-                            // the just-released ephemeral port as the client socket's local port.
-                            if stream.local_addr().ok() == stream.peer_addr().ok() {
-                                drop(stream);
-                                continue;
-                            }
-                            drop(stream);
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    }
-                }
+
+                let endpoint = self.rpc_endpoint.clone();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("bdd reconnect runtime");
+                let connect_err = rt
+                    .block_on(async move { xidl_jsonrpc::connect(&endpoint).await })
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "expected IPC endpoint {} to be closed after Drop",
+                            self.rpc_endpoint
+                        )
+                    });
                 assert!(
-                    closed,
-                    "expected server socket on port {} to be closed after Drop",
-                    self.http_port
+                    matches!(
+                        connect_err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ),
+                    "expected NotFound/ConnectionRefused after server Drop, got {connect_err:?}"
                 );
+                #[cfg(unix)]
+                {
+                    let sock_path = self.rpc_endpoint.strip_prefix("ipc://").expect("ipc uri");
+                    assert!(
+                        !std::path::Path::new(sock_path).exists(),
+                        "expected Unix socket file to be removed on Drop: {sock_path}"
+                    );
+                }
             }
             other => panic!("Unhandled BDD step on line {}: {}", step.line, other),
         }

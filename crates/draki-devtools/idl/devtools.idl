@@ -1,0 +1,248 @@
+#pragma xidlc package Draki DevTools
+#pragma xidlc version v1.0.0
+
+struct HealthInfo {
+    boolean ok;
+    string engine;
+    string endpoint;
+    string mode;
+};
+
+struct SyncOptions {
+    @optional boolean await_frame;
+    @optional unsigned long long timeout_ms;
+};
+
+struct RouterSnapshotDto {
+    string current_url;
+    string pathname;
+    map<string, string> query;
+    @optional string hash;
+    @optional string matched_route;
+    sequence<string> history;
+    unsigned long long cursor;
+    boolean can_go_back;
+    boolean can_go_forward;
+    sequence<string> active_layouts;
+    sequence<string> active_slots;
+};
+
+struct ThemeSnapshotDto {
+    string mode;
+    string preference;
+};
+
+struct ActionLogEntryDto {
+    unsigned long long seq;
+    unsigned long long timestamp_ms;
+    string kind;
+    string label;
+    unsigned long long duration_us;
+    string route_before;
+    string route_after;
+};
+
+struct PerfSummaryDto {
+    unsigned long long total_actions;
+    double avg_us;
+    unsigned long long p95_us;
+    unsigned long long max_us;
+    sequence<unsigned long long> recent_us;
+};
+
+struct StyleOverrideDto {
+    @optional string bg;
+    @optional string color;
+    @optional string border_color;
+    @optional double border_width;
+    @optional double padding;
+    @optional double radius;
+    @optional double opacity;
+    @optional boolean hidden;
+};
+
+struct RecorderStatusDto {
+    boolean recording;
+    boolean overlay_enabled;
+    unsigned long fps;
+    @optional unsigned long long started_at_ms;
+    unsigned long long duration_ms;
+    unsigned long long frame_count;
+    unsigned long long event_count;
+    unsigned long click_count;
+    @optional string last_export_path;
+    @optional string last_export_error;
+    boolean ffmpeg_available;
+};
+
+struct SnapshotDto {
+    string engine;
+    string app_title;
+    any manifest;
+    RouterSnapshotDto router;
+    ThemeSnapshotDto theme;
+    string page_state_debug;
+    string layouts_state_debug;
+    string slots_state_debug;
+    sequence<ActionLogEntryDto> actions;
+    PerfSummaryDto perf;
+    map<string, StyleOverrideDto> style_overrides;
+    @optional string selected_node;
+    @optional string hovered_node;
+    boolean layout_explain;
+    any anim_debug;
+    any live_charts;
+    any chart_overrides;
+    RecorderStatusDto recorder;
+};
+
+struct LiveNodeBoundsDto {
+    string node_id;
+    @optional string test_id;
+    @optional string tag;
+    @optional string text;
+    string window_label;
+    double x;
+    double y;
+    double width;
+    double height;
+};
+
+struct LiveNodesSnapshotDto {
+    unsigned long long frame_seq;
+    double viewport_width;
+    double viewport_height;
+    sequence<LiveNodeBoundsDto> nodes;
+};
+
+struct LiveWindowInfoDto {
+    string label;
+    string title;
+    string route;
+    boolean visible;
+    boolean focused;
+    double viewport_width;
+    double viewport_height;
+    unsigned long long frame_seq;
+    string page_state_debug;
+};
+
+struct LiveWindowsSnapshotDto {
+    @optional string focused_window;
+    sequence<LiveWindowInfoDto> windows;
+};
+
+struct ScreenshotResult {
+    @optional string path;
+    unsigned long width;
+    unsigned long height;
+    unsigned long long byte_len;
+    @optional string png_base64;
+};
+
+struct ExportResult {
+    boolean ok;
+    string path;
+};
+
+interface StateApi {
+    HealthInfo health();
+    SnapshotDto snapshot();
+    LiveNodesSnapshotDto nodes();
+    LiveWindowsSnapshotDto windows();
+    ScreenshotResult screenshot(
+        @optional in string window_label,
+        @optional in string output_path,
+        @optional in boolean inline_base64
+    );
+    any trace();
+    @server_stream
+    void watch_snapshots(out SnapshotDto snapshot);
+};
+
+interface ControlApi {
+    SnapshotDto router_push(in string url, @optional in SyncOptions sync);
+    SnapshotDto router_replace(in string url, @optional in SyncOptions sync);
+    SnapshotDto router_back(@optional in SyncOptions sync);
+    SnapshotDto router_forward(@optional in SyncOptions sync);
+    SnapshotDto router_jump(in unsigned long long index, @optional in SyncOptions sync);
+    SnapshotDto theme_set(in string mode, @optional in SyncOptions sync);
+    SnapshotDto set_style_override(
+        in string node_id,
+        in StyleOverrideDto patch,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto clear_style_override(
+        @optional in string node_id,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto select_element(
+        @optional in string node_id,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto hover_element(
+        @optional in string node_id,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto toggle_layout_explain(
+        in boolean enabled,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto clear_logs(@optional in SyncOptions sync);
+    SnapshotDto anim_set_paused(in boolean paused, @optional in SyncOptions sync);
+    SnapshotDto anim_set_time_scale(in double scale, @optional in SyncOptions sync);
+    SnapshotDto anim_set_scrub(@optional in double secs, @optional in SyncOptions sync);
+    SnapshotDto anim_replay(@optional in SyncOptions sync);
+    SnapshotDto anim_reset(@optional in SyncOptions sync);
+    SnapshotDto chart_set_override(
+        in string chart_id,
+        in any patch,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto chart_clear_override(
+        @optional in string chart_id,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto record_start(
+        @optional in unsigned long fps,
+        @optional in boolean show_overlay,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto record_stop(@optional in SyncOptions sync);
+    SnapshotDto record_clear(@optional in SyncOptions sync);
+    SnapshotDto record_toggle_overlay(
+        in boolean enabled,
+        @optional in SyncOptions sync
+    );
+    ExportResult record_export(
+        in string format,
+        @optional in string path,
+        @optional in boolean draw_cursor
+    );
+    SnapshotDto inject_input(
+        in any event,
+        @optional in string window_label,
+        @optional in string test_id,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto focus_window(in string label, @optional in SyncOptions sync);
+    SnapshotDto close_window(in string label, @optional in SyncOptions sync);
+    SnapshotDto focus_input(
+        in string id,
+        @optional in string window_label,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto click_node(
+        in string test_id,
+        @optional in string button,
+        @optional in string window_label,
+        @optional in SyncOptions sync
+    );
+    SnapshotDto type_into(
+        in string test_id,
+        in string text,
+        @optional in boolean clear,
+        @optional in string window_label,
+        @optional in SyncOptions sync
+    );
+};

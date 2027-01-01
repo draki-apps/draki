@@ -1,4 +1,4 @@
-//! Wire protocol types shared between the DevTools hub, HTTP/WebSocket server, and Web UI.
+//! Wire protocol types shared between the DevTools hub, JSON-RPC IPC server, and Web bridge.
 
 use std::collections::BTreeMap;
 
@@ -306,7 +306,7 @@ pub struct LiveWindowsSnapshot {
     pub windows: Vec<LiveWindowInfo>,
 }
 
-/// Complete live DevTools state pushed to WebSocket subscribers and served via `GET /api/snapshot`.
+/// Complete live DevTools state streamed by `StateApi.watch_snapshots` and served via `StateApi.snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevToolsSnapshot {
     pub engine: String,
@@ -374,7 +374,7 @@ pub enum DevToolsInputEvent {
     },
 }
 
-/// Commands accepted over `POST /api/command` or WebSocket text frames.
+/// Commands dispatched by `ControlApi.*` JSON-RPC methods or the in-process DevTools hub.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DevToolsCommand {

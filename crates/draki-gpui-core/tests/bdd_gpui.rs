@@ -340,11 +340,25 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             let manifest = world.manifest_json.as_ref().expect("manifest_json");
             world.node_index = parse_node_debug_index(manifest);
 
-            // Use explicit ephemeral port 0 so ambient DRAKI_DEVTOOLS* env vars never bind 9229 or write files.
-            let dt = GpuiDevTools::start_on_port(0, "GPUI BDD", SAMPLE_MANIFEST)
-                .expect("start GpuiDevTools on ephemeral port");
-            assert!(dt.url().is_some());
-            assert!(active_hub().is_some());
+            // Use a dedicated IPC endpoint so ambient DRAKI_DEVTOOLS* env vars never collide.
+            let ep = draki_gpui_core::draki_devtools::default_ipc_endpoint("gpui-bdd");
+            let dt = GpuiDevTools::start_on_endpoint(
+                &ep,
+                draki_gpui_core::draki_devtools::CapabilityMode::Control,
+                "GPUI BDD",
+                SAMPLE_MANIFEST,
+            )
+            .expect("start GpuiDevTools on private IPC endpoint");
+            assert!(dt.is_server_active());
+            assert_eq!(dt.endpoint(), Some(ep.as_str()));
+            assert_eq!(
+                dt.session().map(|s| s.mode()),
+                Some(draki_gpui_core::draki_devtools::CapabilityMode::Control)
+            );
+            assert!(
+                active_hub().is_some_and(|h| std::sync::Arc::ptr_eq(&h, dt.hub())),
+                "active_hub() must reference the same Arc as dt.hub()"
+            );
             assert_eq!(
                 dt.node_meta("page:Home#1[4]").map(|m| m.tag.as_str()),
                 Some("Button")
@@ -353,6 +367,7 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 dt.node_meta("page:Home#1-2").map(|m| m.tag.as_str()),
                 Some("Button")
             );
+            assert!(dt.node_meta("page:Missing#99").is_none());
             drop(dt);
             assert!(active_hub().is_none());
             clear_active_hub();

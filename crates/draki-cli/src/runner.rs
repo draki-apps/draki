@@ -534,7 +534,10 @@ mod tests {
         ];
         let envs = vec![
             ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-            ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+            (
+                "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                "ipc:///tmp/draki.sock".to_string(),
+            ),
         ];
         let cmd = build_cargo_command(Path::new("/proj"), &args, &envs);
 
@@ -548,7 +551,10 @@ mod tests {
             .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
             .collect();
         assert_eq!(actual_envs.get("DRAKI_DEVTOOLS"), Some(&Some("1")));
-        assert_eq!(actual_envs.get("DRAKI_DEVTOOLS_PORT"), Some(&Some("9333")));
+        assert_eq!(
+            actual_envs.get("DRAKI_DEVTOOLS_ENDPOINT"),
+            Some(&Some("ipc:///tmp/draki.sock"))
+        );
         assert_eq!(actual_envs.len(), 2);
 
         let engine_env = vec![build_engine_cfg_env(

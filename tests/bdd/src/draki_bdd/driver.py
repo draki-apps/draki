@@ -8,7 +8,7 @@ from .drivers.base import BaseAppDriver, RecordingMetrics
 from .drivers.native import (
     _ACTIVE_DRIVERS,
     NativeAppDriver,
-    _allocate_free_port,
+    _allocate_ipc_endpoint,
     cleanup_registered_drivers,
 )
 
@@ -20,6 +20,6 @@ __all__ = [
     "NativeAppDriver",
     "RecordingMetrics",
     "_ACTIVE_DRIVERS",
-    "_allocate_free_port",
+    "_allocate_ipc_endpoint",
     "cleanup_registered_drivers",
 ]

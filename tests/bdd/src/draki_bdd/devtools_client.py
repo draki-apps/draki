@@ -1,25 +1,29 @@
-"""Typed cross-backend DevTools protocol clients for Iced and GPUI (HTTP)."""
+"""Typed cross-backend DevTools JSON-RPC 2.0 (IPC) clients for Iced and GPUI."""
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import socket
+import sys
+import threading
+import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import requests
-
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+ERR_WINDOW_NOT_FOUND = -32001
 
 
 class DevToolsError(RuntimeError):
-    """Base error raised when a DevTools endpoint or command fails."""
+    """Base error raised when a DevTools endpoint or RPC method fails."""
 
 
 class DevToolsWindowNotFoundError(DevToolsError):
-    """Raised when a requested window label does not exist (HTTP 404)."""
+    """Raised when a requested window label does not exist (JSON-RPC -32001)."""
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,22 @@ def parse_live_windows_response(data: dict[str, Any]) -> LiveWindowsResponse:
         focused_window=str(focused_raw) if focused_raw is not None else None,
         windows=windows,
     )
+
+
+def normalize_windows_pipe_name(raw: str) -> str:
+    """Normalize an `ipc://` target into a Windows named pipe path (`\\\\.\\pipe\\...`)."""
+    trimmed = raw.strip()
+    prefix = "\\\\.\\pipe\\"
+    if trimmed.lower().startswith(prefix):
+        suffix = trimmed[len(prefix) :].strip("\\/")
+        if not suffix:
+            raise ValueError("empty windows named pipe name")
+        return f"{prefix}{suffix}"
+    cleaned = trimmed.strip("\\/")
+    if not cleaned:
+        raise ValueError("empty windows named pipe name")
+    sanitized = "".join("-" if ch in ("\\", "/", ":") else ch for ch in cleaned)
+    return f"{prefix}{sanitized}"
 
 
 class BaseDevToolsClient(ABC):
@@ -359,37 +379,183 @@ class BaseDevToolsClient(ABC):
 
 
 class DevToolsClient(BaseDevToolsClient):
-    """HTTP client talking to one running native Draki app's DevTools server (Iced / GPUI)."""
+    """NDJSON JSON-RPC 2.0 client over local IPC (`ipc://`) or TCP (`tcp://`)."""
 
-    def __init__(self, base_url: str, *, timeout: float = 5.0, token: str | None = None) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, endpoint: str, *, timeout: float = 5.0) -> None:
+        self.endpoint = endpoint.strip()
         self.timeout = timeout
-        self._session = requests.Session()
-        if token:
-            self._session.headers["Authorization"] = f"Bearer {token}"
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._sock: socket.socket | None = None
+        self._pipe_fd: int | None = None
+        self._rx_buf = bytearray()
 
     def close(self) -> None:
-        self._session.close()
+        with self._lock:
+            self._reset_transport()
+
+    def _reset_transport(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._pipe_fd is not None:
+            try:
+                os.close(self._pipe_fd)
+            except OSError:
+                pass
+            self._pipe_fd = None
+        self._rx_buf.clear()
+
+    def _ensure_connected(self, timeout: float) -> None:
+        if self._sock is not None or self._pipe_fd is not None:
+            if self._sock is not None:
+                self._sock.settimeout(timeout)
+            return
+
+        if self.endpoint.startswith("ipc://"):
+            target = self.endpoint[len("ipc://") :]
+            if sys.platform == "win32":
+                pipe_name = normalize_windows_pipe_name(target)
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        self._pipe_fd = os.open(pipe_name, os.O_RDWR | os.O_BINARY)
+                        return
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
+            else:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                try:
+                    sock.connect(target)
+                except OSError:
+                    sock.close()
+                    raise
+                self._sock = sock
+                return
+
+        if self.endpoint.startswith("tcp://"):
+            addr = self.endpoint[len("tcp://") :]
+            host, sep, port_str = addr.rpartition(":")
+            if not sep:
+                raise DevToolsError(f"Invalid TCP DevTools endpoint: {self.endpoint!r}")
+            host = host.strip("[]") or "127.0.0.1"
+            sock = socket.create_connection((host, int(port_str)), timeout=timeout)
+            sock.settimeout(timeout)
+            self._sock = sock
+            return
+
+        raise DevToolsError(f"Unsupported DevTools endpoint scheme: {self.endpoint!r}")
+
+    def _send_all(self, data: bytes) -> None:
+        if self._sock is not None:
+            self._sock.sendall(data)
+            return
+        if self._pipe_fd is not None:
+            view = memoryview(data)
+            sent = 0
+            while sent < len(data):
+                written = os.write(self._pipe_fd, view[sent:])
+                if written <= 0:
+                    raise DevToolsError("Short write to Windows named pipe")
+                sent += written
+            return
+        raise DevToolsError("DevTools transport is not connected")
+
+    def _read_line(self) -> bytes:
+        while True:
+            nl = self._rx_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._rx_buf[:nl])
+                del self._rx_buf[: nl + 1]
+                return line
+            if self._sock is not None:
+                chunk = self._sock.recv(65536)
+            elif self._pipe_fd is not None:
+                chunk = os.read(self._pipe_fd, 65536)
+            else:
+                raise DevToolsError("DevTools transport is not connected")
+            if not chunk:
+                raise EOFError("DevTools IPC peer closed connection")
+            self._rx_buf.extend(chunk)
+
+    def rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        eff_timeout = self.timeout if timeout is None else timeout
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            frame = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": method,
+                        "params": params or {},
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    self._ensure_connected(eff_timeout)
+                    self._send_all(frame)
+                    raw_line = self._read_line()
+                    break
+                except (OSError, EOFError) as err:
+                    self._reset_transport()
+                    last_err = err
+                    if attempt == 1:
+                        raise DevToolsError(
+                            f"DevTools RPC `{method}` transport error on {self.endpoint}: {err}"
+                        ) from err
+            else:
+                raise DevToolsError(f"DevTools RPC `{method}` failed: {last_err}")
+
+        try:
+            resp = json.loads(raw_line.decode("utf-8"))
+        except Exception as err:
+            raise DevToolsError(f"Invalid JSON-RPC response for `{method}`: {err}") from err
+
+        if not isinstance(resp, dict):
+            raise DevToolsError(f"Malformed JSON-RPC response for `{method}`: {resp!r}")
+
+        if "error" in resp and resp["error"] is not None:
+            err_obj = resp["error"]
+            code = int(err_obj.get("code", -32603))
+            message = str(err_obj.get("message", "unknown rpc error"))
+            if code == ERR_WINDOW_NOT_FOUND:
+                raise DevToolsWindowNotFoundError(message)
+            raise DevToolsError(f"DevTools RPC `{method}` error ({code}): {message}")
+
+        result = resp.get("result")
+        if isinstance(result, dict) and "return" in result:
+            return result["return"]
+        return result
 
     def health(self) -> dict[str, Any]:
-        resp = self._session.get(f"{self.base_url}/api/health", timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.json()
+        return dict(self.rpc("StateApi.health"))
 
     def snapshot(self) -> dict[str, Any]:
-        resp = self._session.get(f"{self.base_url}/api/snapshot", timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.json()
+        return dict(self.rpc("StateApi.snapshot"))
 
     def nodes(self) -> LiveNodesResponse:
-        resp = self._session.get(f"{self.base_url}/api/nodes", timeout=self.timeout)
-        resp.raise_for_status()
-        return parse_live_nodes_response(resp.json())
+        return parse_live_nodes_response(self.rpc("StateApi.nodes"))
 
     def windows(self) -> LiveWindowsResponse:
-        resp = self._session.get(f"{self.base_url}/api/windows", timeout=self.timeout)
-        resp.raise_for_status()
-        return parse_live_windows_response(resp.json())
+        return parse_live_windows_response(self.rpc("StateApi.windows"))
 
     def screenshot(
         self,
@@ -397,21 +563,21 @@ class DevToolsClient(BaseDevToolsClient):
         window_label: str | None = None,
         timeout: float | None = None,
     ) -> bytes:
-        params = {"window": window_label} if window_label else None
-        resp = self._session.get(
-            f"{self.base_url}/api/screenshot",
-            params=params,
+        params: dict[str, Any] = {"inline_base64": True}
+        if window_label is not None:
+            params["window_label"] = window_label
+        res = self.rpc(
+            "StateApi.screenshot",
+            params,
             timeout=timeout or max(self.timeout, 10.0),
         )
-        if resp.status_code == 404:
-            raise DevToolsWindowNotFoundError(
-                f"DevTools screenshot returned 404 for window={window_label!r}: {resp.text}"
-            )
-        if resp.status_code >= 400:
-            raise DevToolsError(
-                f"DevTools screenshot failed ({resp.status_code}) for window={window_label!r}: {resp.text}"
-            )
-        return bytes(resp.content)
+        if not isinstance(res, dict):
+            raise DevToolsError(f"Unexpected screenshot RPC result: {res!r}")
+        if res.get("png_base64"):
+            return base64.b64decode(res["png_base64"])
+        if res.get("path"):
+            return Path(str(res["path"])).read_bytes()
+        raise DevToolsError(f"Screenshot RPC returned neither png_base64 nor path: {res!r}")
 
     def command(
         self,
@@ -420,24 +586,22 @@ class DevToolsClient(BaseDevToolsClient):
         await_frame: bool = False,
         timeout_ms: int | None = None,
     ) -> dict[str, Any]:
-        body = dict(payload)
-        if await_frame:
-            body["await_frame"] = True
-        if timeout_ms is not None:
-            body["timeout_ms"] = int(timeout_ms)
-        req_timeout = max(self.timeout, ((timeout_ms or 2000) / 1000.0) + 3.0)
-        resp = self._session.post(
-            f"{self.base_url}/api/command",
-            json=body,
-            timeout=req_timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        cmd_type = payload.get("type")
+        if not isinstance(cmd_type, str) or not cmd_type:
+            raise DevToolsError(f"Missing command type in payload: {payload!r}")
+        params = {k: v for k, v in payload.items() if k not in ("type", "await_frame", "timeout_ms")}
+        eff_await = bool(await_frame or payload.get("await_frame", False))
+        eff_timeout_ms = timeout_ms if timeout_ms is not None else payload.get("timeout_ms")
+        if eff_await or eff_timeout_ms is not None:
+            sync: dict[str, Any] = {"await_frame": eff_await}
+            if eff_timeout_ms is not None:
+                sync["timeout_ms"] = int(eff_timeout_ms)
+            params["sync"] = sync
+        req_timeout = max(self.timeout, ((int(eff_timeout_ms) if eff_timeout_ms else 2000) / 1000.0) + 3.0)
+        return dict(self.rpc(f"ControlApi.{cmd_type}", params, timeout=req_timeout))
 
     def trace(self) -> dict[str, Any]:
-        resp = self._session.get(f"{self.base_url}/api/trace", timeout=max(self.timeout, 15.0))
-        resp.raise_for_status()
-        return resp.json()
+        return dict(self.rpc("StateApi.trace", timeout=max(self.timeout, 15.0)))
 
     def export_recording(
         self,
@@ -447,15 +611,15 @@ class DevToolsClient(BaseDevToolsClient):
         draw_cursor: bool = True,
         timeout: float = 60.0,
     ) -> dict[str, Any]:
-        resp = self._session.post(
-            f"{self.base_url}/api/trace/export",
-            json={
-                "format": fmt,
-                "path": str(path),
-                "draw_cursor": draw_cursor,
-            },
-            timeout=timeout,
+        return dict(
+            self.rpc(
+                "ControlApi.record_export",
+                {
+                    "format": fmt,
+                    "path": str(path),
+                    "draw_cursor": draw_cursor,
+                },
+                timeout=timeout,
+            )
         )
-        resp.raise_for_status()
-        return resp.json()
 

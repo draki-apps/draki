@@ -1,26 +1,26 @@
 ---
 title: DevTools & Recording
-description: Inspect element trees, live state, router history, style overrides, pointer trails, and export MP4/GIF/trace recordings with Draki DevTools.
+description: Inspect element trees, live state, router history, style overrides, pointer trails, and export MP4/GIF/trace recordings over JSON-RPC 2.0 IPC with Draki DevTools.
 ---
 
-Draki ships an embedded HTTP + WebSocket DevTools server (`draki-devtools`) with a single-file browser inspection UI and native GPUI Inspector integration.
+Draki ships an embedded **JSON-RPC 2.0 over IPC** DevTools server (`draki-devtools`) powered by `xidl-jsonrpc` with a checked-in OpenRPC 1.3 specification (`crates/draki-devtools/openrpc.json`) and native GPUI Inspector integration.
 
 ## Launching DevTools
 
 Start any Draki app in dev mode or pass `--devtools` to `draki run`:
 
 ```bash
-# Watch TSX + Rust sources, regenerate on change, launch with DevTools on :9229
+# Watch TSX + Rust sources, regenerate on change, launch with DevTools over per-user IPC
 draki dev
 
-# One-shot run with DevTools + custom port
-draki run --devtools --devtools-port 9333
+# One-shot run with DevTools on a custom IPC endpoint
+draki run --devtools --devtools-endpoint ipc:///tmp/my-app.sock
 
 # Iced-specific Comet F12 debugger & time-travel
 draki run --iced-debug --time-travel
 ```
 
-When enabled, `draki-devtools` prints the local inspection URL (`http://127.0.0.1:9229`), falling back automatically across ports `9229..=9239` if occupied.
+When enabled, `draki-devtools` binds a private per-user Unix domain socket (`0600` + peer UID check on macOS/Linux) or local Windows named pipe and prints its `ipc://...` endpoint URI. Release builds are supported safely in `read_only` mode (`StateApi` only) by default and can opt into `control` mode (`ControlApi`) via `DRAKI_DEVTOOLS_CONTROL=1`.
 
 ## Capabilities
 
@@ -29,6 +29,7 @@ When enabled, `draki-devtools` prints the local inspection URL (`http://127.0.0.
 - **Router & Theme Controls**: Push/replace/jump route history and switch Light/Dark/System themes remotely.
 - **Action & Performance Timeline**: Records every dispatched `AppMessage` with microsecond latency and p95 summary.
 - **Animation & Chart Overrides**: Pause, scrub, scale time (`0.25x`–`2x`), or replay `draki-motion` and `draki-chart` timelines.
+- **OpenRPC Contract & Streaming**: Generated offline from `crates/draki-devtools/idl/devtools.idl` via `scripts/gen-devtools-rpc.sh`, exposing `StateApi` (including `StateApi.watch_snapshots` server streaming) and `ControlApi`.
 
 ## Trace & Video Recording
 

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use draki_devtools::{
-    DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
-    PointerButton, parse_hex_rgba, parse_pointer_button,
+    CapabilityMode, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
+    LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
 };
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 
@@ -107,7 +107,7 @@ impl IcedSurfaceSync {
     }
 }
 
-/// High-level Iced DevTools handle owning an optional live HTTP/WS [`DevToolsSession`],
+/// High-level Iced DevTools handle owning an optional live JSON-RPC IPC [`DevToolsSession`],
 /// an always-available shared [`DevToolsHub`], and an [`IcedSurfaceSync`] draw tracker.
 pub struct IcedDevTools {
     session: Option<DevToolsSession>,
@@ -119,15 +119,15 @@ impl std::fmt::Debug for IcedDevTools {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IcedDevTools")
             .field("server_active", &self.session.is_some())
-            .field("url", &self.url())
+            .field("endpoint", &self.endpoint())
             .finish()
     }
 }
 
 impl IcedDevTools {
-    /// Starts a live DevTools session when `DRAKI_DEVTOOLS` or `DRAKI_DEVTOOLS_PORT` is set
-    /// in the environment; otherwise keeps a lightweight in-process [`DevToolsHub`] with zero
-    /// sockets or background threads.
+    /// Starts a live DevTools JSON-RPC IPC session when `DRAKI_DEVTOOLS` or
+    /// `DRAKI_DEVTOOLS_ENDPOINT` is set in the environment; otherwise keeps a lightweight
+    /// in-process [`DevToolsHub`] with zero sockets or background threads.
     pub fn new(app_title: &str, manifest_json: &str) -> Self {
         let surface_sync = Arc::new(IcedSurfaceSync::new());
         if let Some(session) = DevToolsSession::start_from_env("iced", app_title, manifest_json) {
@@ -147,9 +147,15 @@ impl IcedDevTools {
         }
     }
 
-    /// Explicitly starts a live DevTools server on `port` (pass `0` for an ephemeral port).
-    pub fn start_on_port(port: u16, app_title: &str, manifest_json: &str) -> io::Result<Self> {
-        let session = DevToolsSession::start_on_port(port, "iced", app_title, manifest_json)?;
+    /// Explicitly starts a live DevTools JSON-RPC server on `endpoint`.
+    pub fn start_on_endpoint(
+        endpoint: &str,
+        mode: CapabilityMode,
+        app_title: &str,
+        manifest_json: &str,
+    ) -> io::Result<Self> {
+        let session =
+            DevToolsSession::start_on_endpoint(endpoint, mode, "iced", app_title, manifest_json)?;
         let hub = Arc::clone(session.hub());
         Ok(Self {
             session: Some(session),
@@ -162,12 +168,12 @@ impl IcedDevTools {
         self.session.is_some()
     }
 
-    pub fn port(&self) -> Option<u16> {
-        self.session.as_ref().map(DevToolsSession::port)
+    pub fn endpoint(&self) -> Option<&str> {
+        self.session.as_ref().map(DevToolsSession::endpoint)
     }
 
-    pub fn url(&self) -> Option<String> {
-        self.session.as_ref().map(DevToolsSession::url)
+    pub fn mode(&self) -> Option<CapabilityMode> {
+        self.session.as_ref().map(DevToolsSession::mode)
     }
 
     pub fn hub(&self) -> &Arc<DevToolsHub> {
@@ -183,8 +189,8 @@ impl IcedDevTools {
     /// active, or [`iced::Subscription::none()`] when all are inactive.
     ///
     /// Uses a bounded single-slot channel without requiring `iced/tokio` or `iced/smol`, registers
-    /// a [`draki_devtools::LivePollerGuard`] so `POST /api/command?await_frame=true` waits for
-    /// post-drain frame commits, and terminates its background ticker immediately on drop.
+    /// a [`draki_devtools::LivePollerGuard`] so `ControlApi.*` calls with `await_frame: true` wait
+    /// for post-drain frame commits, and terminates its background ticker immediately on drop.
     pub fn poll_subscription<M: Send + 'static>(&self, make: fn() -> M) -> iced::Subscription<M> {
         if !self.is_server_active()
             && !self.hub.is_recording()
@@ -1005,16 +1011,18 @@ mod tests {
     use draki_devtools::StyleOverride;
 
     #[test]
-    fn iced_devtools_starts_on_ephemeral_port_and_exposes_hub() {
-        let dt = IcedDevTools::start_on_port(0, "Iced Demo", r#"{"version":1}"#)
-            .expect("start devtools");
+    fn iced_devtools_starts_on_ipc_endpoint_and_exposes_hub() {
+        let endpoint = draki_devtools::default_ipc_endpoint("iced-unit");
+        let dt = IcedDevTools::start_on_endpoint(
+            &endpoint,
+            CapabilityMode::Control,
+            "Iced Demo",
+            r#"{"version":1}"#,
+        )
+        .expect("start devtools");
         assert!(dt.is_server_active());
-        let port = dt.port().expect("ephemeral port");
-        assert_ne!(port, 0);
-        assert_eq!(
-            dt.url().as_deref(),
-            Some(format!("http://127.0.0.1:{port}").as_str())
-        );
+        assert_eq!(dt.endpoint(), Some(endpoint.as_str()));
+        assert_eq!(dt.mode(), Some(CapabilityMode::Control));
         assert_eq!(dt.hub().engine(), "iced");
         assert_eq!(dt.hub().snapshot().app_title, "Iced Demo");
     }

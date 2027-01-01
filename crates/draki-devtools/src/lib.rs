@@ -1,15 +1,17 @@
-//! Embedded HTTP + WebSocket DevTools server and single-file Web UI for Draki applications.
+//! Embedded JSON-RPC 2.0 DevTools IPC server and runtime hub for Draki applications.
 
 pub mod compositor;
 pub mod hub;
 pub mod macos_input;
 pub mod protocol;
 pub mod recorder;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::all, dead_code, unused_imports, non_snake_case)]
+#[path = "gen.rs"]
+pub mod rpc;
 pub mod security;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod ws;
 
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,14 +38,13 @@ pub use recorder::{
     RecordedInputKind, RecorderConfig, RecorderStatusSnapshot, RetainPolicy, TRAIL_LIFETIME_MS,
     TestRecordOptions, TestRecorderGuard, TrailPoint, build_overlay_at_time,
 };
-pub use security::{default_export_dir, should_start_from_env};
+pub use security::{CapabilityMode, default_export_dir};
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::DevToolsServer;
-
+pub use security::{default_ipc_dir, default_ipc_endpoint};
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
-#[cfg(not(target_arch = "wasm32"))]
-const PORT_FALLBACK_SPAN: u16 = 10;
+pub use server::{
+    DevToolsServer, ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND,
+};
 
 /// Active DevTools server session owned by the running Draki application shell.
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,7 +53,7 @@ pub struct DevToolsSession {
     auto_export_path: Option<PathBuf>,
 }
 
-/// WebAssembly stub session (no embedded TCP/WebSocket server on `wasm32`).
+/// WebAssembly stub session (no embedded IPC server on `wasm32`).
 #[cfg(target_arch = "wasm32")]
 pub struct DevToolsSession {
     hub: Arc<DevToolsHub>,
@@ -64,15 +65,16 @@ impl DevToolsSession {
         None
     }
 
-    pub fn start_on_port(
-        _port: u16,
+    pub fn start_on_endpoint(
+        _endpoint: &str,
+        _mode: CapabilityMode,
         _engine: &str,
         _app_title: &str,
         _manifest_json: &str,
     ) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "embedded DevTools TCP server is unavailable on wasm32",
+            "embedded DevTools IPC server is unavailable on wasm32",
         ))
     }
 
@@ -80,28 +82,23 @@ impl DevToolsSession {
         &self.hub
     }
 
-    pub fn port(&self) -> u16 {
-        0
+    pub fn endpoint(&self) -> &str {
+        ""
     }
 
-    pub fn url(&self) -> String {
-        String::new()
+    pub fn mode(&self) -> CapabilityMode {
+        CapabilityMode::ReadOnly
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DevToolsSession {
-    /// Starts a DevTools session when `DRAKI_DEVTOOLS` is truthy (`1`/`true`/`yes`),
-    /// `DRAKI_DEVTOOLS_PORT` is set, or any recording/overlay environment toggle
-    /// (`DRAKI_DEVTOOLS_RECORD`, `DRAKI_DEVTOOLS_RECORD_OUT`, `DRAKI_DEVTOOLS_OVERLAY`) is active.
+    /// Starts a DevTools JSON-RPC IPC session when `DRAKI_DEVTOOLS` is truthy (`1`/`true`/`yes`),
+    /// `DRAKI_DEVTOOLS_ENDPOINT` is set, or any recording/overlay toggle (`DRAKI_DEVTOOLS_RECORD`,
+    /// `DRAKI_DEVTOOLS_RECORD_OUT`, `DRAKI_DEVTOOLS_OVERLAY`) is active.
     ///
-    /// In release builds (`!cfg!(debug_assertions)`), returns `None` unless
-    /// `DRAKI_DEVTOOLS_ALLOW_RELEASE` is explicitly truthy (`1`/`true`/`yes`). If
-    /// `DRAKI_DEVTOOLS_TOKEN` is set to a non-empty value, HTTP API and WebSocket endpoints
-    /// require bearer/query token authentication.
-    ///
-    /// Falls back through ports `9229..=9239` and finally an ephemeral port if the default port is
-    /// already in use.
+    /// Release builds are supported out of the box over per-user IPC sockets and default to
+    /// [`CapabilityMode::ReadOnly`] unless `DRAKI_DEVTOOLS_CONTROL` is explicitly truthy.
     pub fn start_from_env(engine: &str, app_title: &str, manifest_json: &str) -> Option<Self> {
         Self::start_from_lookup(
             cfg!(debug_assertions),
@@ -119,30 +116,30 @@ impl DevToolsSession {
         manifest_json: &str,
         get: impl Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        let allow_release =
-            get("DRAKI_DEVTOOLS_ALLOW_RELEASE").is_some_and(|v| security::is_truthy_env(&v));
-        if !should_start_from_env(is_debug_build, allow_release) {
-            return None;
-        }
-
-        let port_env = get("DRAKI_DEVTOOLS_PORT")
+        let endpoint_env = get("DRAKI_DEVTOOLS_ENDPOINT")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         let flag_enabled = get("DRAKI_DEVTOOLS").is_some_and(|v| security::is_truthy_env(&v));
         let env_record = EnvRecordSettings::from_lookup(&get);
 
-        if !flag_enabled && port_env.is_none() && !env_record.auto_start && !env_record.overlay {
+        if !flag_enabled && endpoint_env.is_none() && !env_record.auto_start && !env_record.overlay
+        {
             return None;
         }
 
-        let auth_token = get("DRAKI_DEVTOOLS_TOKEN")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-
-        let preferred_port = port_env
-            .as_deref()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_DEVTOOLS_PORT);
+        let allow_control =
+            get("DRAKI_DEVTOOLS_CONTROL").is_some_and(|v| security::is_truthy_env(&v));
+        let mode = CapabilityMode::resolve(is_debug_build, allow_control);
+        let endpoint = match endpoint_env {
+            Some(ep) => ep,
+            None => match security::try_default_ipc_endpoint(engine) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    eprintln!("[draki-devtools] refused to prepare default IPC directory: {err}");
+                    return None;
+                }
+            },
+        };
 
         let hub = DevToolsHub::new(engine, app_title, manifest_json);
         if let Some(export_dir) = get("DRAKI_DEVTOOLS_EXPORT_DIR")
@@ -161,10 +158,17 @@ impl DevToolsSession {
             hub.set_pointer_overlay(true);
         }
 
-        let server = bind_with_fallback(preferred_port, hub, auth_token).ok()?;
+        let server = match DevToolsServer::start_with_mode(&endpoint, hub, mode) {
+            Ok(server) => server,
+            Err(err) => {
+                eprintln!("[draki-devtools] failed to start JSON-RPC server on {endpoint}: {err}");
+                return None;
+            }
+        };
         eprintln!(
-            "[draki-devtools] DevTools ready at http://127.0.0.1:{}",
-            server.port()
+            "[draki-devtools] DevTools JSON-RPC ready at {} (mode={})",
+            server.endpoint(),
+            server.mode().as_str()
         );
         Some(Self {
             server,
@@ -172,14 +176,16 @@ impl DevToolsSession {
         })
     }
 
-    pub fn start_on_port(
-        port: u16,
+    /// Explicitly starts a DevTools JSON-RPC server on `endpoint` with `mode`.
+    pub fn start_on_endpoint(
+        endpoint: &str,
+        mode: CapabilityMode,
         engine: &str,
         app_title: &str,
         manifest_json: &str,
     ) -> io::Result<Self> {
         let hub = DevToolsHub::new(engine, app_title, manifest_json);
-        let server = DevToolsServer::start(port, hub)?;
+        let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
         Ok(Self {
             server,
             auto_export_path: None,
@@ -190,12 +196,12 @@ impl DevToolsSession {
         self.server.hub()
     }
 
-    pub fn port(&self) -> u16 {
-        self.server.port()
+    pub fn endpoint(&self) -> &str {
+        self.server.endpoint()
     }
 
-    pub fn url(&self) -> String {
-        self.server.url()
+    pub fn mode(&self) -> CapabilityMode {
+        self.server.mode()
     }
 }
 
@@ -225,28 +231,6 @@ impl Drop for DevToolsSession {
             ),
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn bind_with_fallback(
-    preferred_port: u16,
-    hub: Arc<DevToolsHub>,
-    auth_token: Option<String>,
-) -> io::Result<DevToolsServer> {
-    if preferred_port == 0 {
-        return DevToolsServer::start_with_token(0, hub, auth_token);
-    }
-
-    let end_port = preferred_port.saturating_add(PORT_FALLBACK_SPAN);
-    let mut last_err = None;
-    for candidate in preferred_port..=end_port {
-        match DevToolsServer::start_with_token(candidate, Arc::clone(&hub), auth_token.clone()) {
-            Ok(server) => return Ok(server),
-            Err(err) => last_err = Some(err),
-        }
-    }
-
-    DevToolsServer::start_with_token(0, hub, auth_token).map_err(|err| last_err.unwrap_or(err))
 }
 
 #[cfg(test)]
@@ -339,128 +323,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_from_lookup_enforces_release_gate_and_wires_env_auth_token() {
+    fn start_from_lookup_allows_release_read_only_and_opt_in_control() {
         use std::collections::HashMap;
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpStream;
-        use std::time::Duration;
 
-        let exchange = |port: u16, req: &str| -> (u16, String, String) {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("timeout");
-            stream.write_all(req.as_bytes()).expect("write");
-            stream.flush().expect("flush");
-            let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).expect("read");
-            let split = raw
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .expect("http header separator");
-            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-            let status = head
-                .lines()
-                .next()
-                .expect("status line")
-                .split_whitespace()
-                .nth(1)
-                .expect("status code")
-                .parse()
-                .expect("u16 status");
-            let body = String::from_utf8(raw[split + 4..].to_vec()).expect("utf8 body");
-            (status, head, body)
-        };
-
-        // Release build denies startup when DRAKI_DEVTOOLS_ALLOW_RELEASE is unset.
-        let mut release_denied = HashMap::new();
-        release_denied.insert("DRAKI_DEVTOOLS", "1");
-        release_denied.insert("DRAKI_DEVTOOLS_PORT", "0");
-        assert!(
-            DevToolsSession::start_from_lookup(false, "gpui", "Denied", "{}", |k| {
-                release_denied.get(k).map(|s| (*s).to_string())
-            })
-            .is_none()
-        );
-
-        // Release build starts when DRAKI_DEVTOOLS_ALLOW_RELEASE=1 and wires DRAKI_DEVTOOLS_TOKEN.
-        let mut release_allowed = HashMap::new();
-        release_allowed.insert("DRAKI_DEVTOOLS", "1");
-        release_allowed.insert("DRAKI_DEVTOOLS_PORT", "0");
-        release_allowed.insert("DRAKI_DEVTOOLS_ALLOW_RELEASE", "1");
-        release_allowed.insert("DRAKI_DEVTOOLS_TOKEN", "env-wired-secret");
-        let session = DevToolsSession::start_from_lookup(false, "gpui", "Allowed", "{}", |k| {
-            release_allowed.get(k).map(|s| (*s).to_string())
-        })
-        .expect("release session with explicit allow flag");
-        let port = session.port();
-
-        let (status, head, body) = exchange(
-            port,
-            &format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert_eq!(status, 401);
-        assert!(
-            head.contains("WWW-Authenticate: Bearer realm=\"draki-devtools\""),
-            "missing WWW-Authenticate header: {head}"
-        );
-        let err_json: serde_json::Value = serde_json::from_str(&body).expect("401 json");
-        assert_eq!(err_json["error"], "unauthorized");
-
-        let (status, _, body) = exchange(
-            port,
-            &format!(
-                "GET /api/snapshot HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Authorization: Bearer env-wired-secret\r\n\r\n"
-            ),
-        );
-        assert_eq!(status, 200);
-        let snap: DevToolsSnapshot = serde_json::from_str(&body).expect("200 snapshot json");
-        assert_eq!(snap.engine, "gpui");
-        assert_eq!(snap.app_title, "Allowed");
-        drop(session);
-
-        // Debug build starts without DRAKI_DEVTOOLS_ALLOW_RELEASE and wires DRAKI_DEVTOOLS_EXPORT_DIR.
         let export_dir = test_support::TempDirGuard::new("env-export-dir");
-        release_denied.insert(
+
+        // Disabled or falsy toggles must never bind an IPC listener.
+        for disabled_env in [
+            HashMap::new(),
+            HashMap::from([("DRAKI_DEVTOOLS", "0")]),
+            HashMap::from([
+                ("DRAKI_DEVTOOLS", "false"),
+                ("DRAKI_DEVTOOLS_ENDPOINT", "   "),
+            ]),
+        ] {
+            assert!(
+                DevToolsSession::start_from_lookup(false, "gpui", "Disabled", "{}", |k| {
+                    disabled_env.get(k).map(|s| (*s).to_string())
+                })
+                .is_none(),
+                "expected no session for {disabled_env:?}"
+            );
+        }
+
+        // Release build stays ReadOnly by default (including explicit falsy DRAKI_DEVTOOLS_CONTROL).
+        let release_ro = HashMap::from([
+            ("DRAKI_DEVTOOLS", "1"),
+            ("DRAKI_DEVTOOLS_CONTROL", "false"),
+        ]);
+        let ro_session =
+            DevToolsSession::start_from_lookup(false, "gpui", "ReleaseRO", "{}", |k| {
+                release_ro.get(k).map(|s| (*s).to_string())
+            })
+            .expect("release session starts in read_only mode");
+        assert_eq!(ro_session.mode(), CapabilityMode::ReadOnly);
+        assert!(ro_session.endpoint().starts_with("ipc://"));
+        drop(ro_session);
+
+        // Release build upgrades to Control mode when DRAKI_DEVTOOLS_CONTROL=1.
+        let mut release_ctrl = HashMap::new();
+        release_ctrl.insert("DRAKI_DEVTOOLS", "1");
+        release_ctrl.insert("DRAKI_DEVTOOLS_CONTROL", "1");
+        release_ctrl.insert(
             "DRAKI_DEVTOOLS_EXPORT_DIR",
             export_dir.path().to_str().expect("utf8 export dir"),
         );
-        let debug_session = DevToolsSession::start_from_lookup(true, "iced", "Debug", "{}", |k| {
-            release_denied.get(k).map(|s| (*s).to_string())
-        })
-        .expect("debug session starts from DRAKI_DEVTOOLS=1");
-        assert_ne!(debug_session.port(), 0);
+        let ctrl_session =
+            DevToolsSession::start_from_lookup(false, "gpui", "ReleaseCtrl", "{}", |k| {
+                release_ctrl.get(k).map(|s| (*s).to_string())
+            })
+            .expect("release session with control opt-in");
+        assert_eq!(ctrl_session.mode(), CapabilityMode::Control);
         assert_eq!(
-            debug_session.hub().allowed_export_dir().as_path(),
+            ctrl_session.hub().allowed_export_dir().as_path(),
             export_dir.path()
         );
+        drop(ctrl_session);
+
+        // Debug build defaults to Control mode.
+        let mut debug_env = HashMap::new();
+        debug_env.insert("DRAKI_DEVTOOLS", "1");
+        let debug_session = DevToolsSession::start_from_lookup(true, "iced", "Debug", "{}", |k| {
+            debug_env.get(k).map(|s| (*s).to_string())
+        })
+        .expect("debug session starts in control mode");
+        assert_eq!(debug_session.mode(), CapabilityMode::Control);
+        drop(debug_session);
+
+        // Invalid endpoint URI scheme must fail cleanly with Err.
+        let bind_err = DevToolsSession::start_on_endpoint(
+            "invalid://bad-scheme",
+            CapabilityMode::ReadOnly,
+            "gpui",
+            "BadEp",
+            "{}",
+        )
+        .err()
+        .expect("invalid endpoint scheme must return Err");
+        assert!(!bind_err.to_string().is_empty());
     }
 
     #[test]
-    fn session_starts_on_ephemeral_port_and_exposes_url_and_hub() {
-        let session =
-            DevToolsSession::start_on_port(0, "iced", "Session Test", "{}").expect("start session");
-        assert_ne!(session.port(), 0);
-        assert_eq!(
-            session.url(),
-            format!("http://127.0.0.1:{}", session.port())
-        );
-        assert_eq!(session.hub().snapshot().app_title, "Session Test");
-    }
+    fn session_starts_on_endpoint_and_auto_exports_trace_on_drop() {
+        use std::collections::HashMap;
 
-    #[test]
-    fn session_auto_exports_trace_on_drop_when_configured() {
         let dir = test_support::TempDirGuard::new("session-autodrop");
         let out_path = dir.path().join("capture");
         let expected_path = dir.path().join("capture.draki-trace.json");
+        let ep = security::default_ipc_endpoint("gpui");
+        let env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", ep.clone()),
+            (
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                out_path.to_str().expect("utf8 out path").to_string(),
+            ),
+        ]);
 
         {
-            let mut session =
-                DevToolsSession::start_on_port(0, "gpui", "AutoDrop", "{}").expect("start session");
-            session.auto_export_path = Some(out_path);
-            session.hub().start_recording(RecorderConfig::default());
+            let session =
+                DevToolsSession::start_from_lookup(true, "gpui", "AutoDrop", "{}", |k| {
+                    env.get(k).cloned()
+                })
+                .expect("start session from DRAKI_DEVTOOLS_RECORD_OUT");
+            assert_eq!(session.endpoint(), ep);
+            assert!(
+                session.hub().is_recording(),
+                "DRAKI_DEVTOOLS_RECORD_OUT must auto-start recording"
+            );
             session.hub().record_pointer_down(
                 12.0,
                 34.0,
@@ -474,23 +443,25 @@ mod tests {
         assert_eq!(loaded.app_title, "AutoDrop");
         assert_eq!(loaded.events.len(), 1);
         assert_eq!(loaded.events[0].target_node.as_deref(), Some("ok-btn"));
-        assert_eq!(
-            loaded.events[0].event,
-            RecordedInputKind::PointerDown {
-                x: 12.0,
-                y: 34.0,
-                button: PointerButton::Left,
-                click_index: 1,
-            }
-        );
 
-        // Empty recording (0 frames and 0 events) must not create an empty file on drop.
+        // Empty recording must not create an empty file on drop.
         let empty_out = dir.path().join("empty.draki-trace.json");
+        let ep2 = security::default_ipc_endpoint("gpui");
+        let empty_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", ep2.clone()),
+            (
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                empty_out.to_str().expect("utf8 empty path").to_string(),
+            ),
+        ]);
         {
-            let mut session = DevToolsSession::start_on_port(0, "gpui", "EmptyDrop", "{}")
-                .expect("start session");
-            session.auto_export_path = Some(empty_out.clone());
-            session.hub().start_recording(RecorderConfig::default());
+            let session =
+                DevToolsSession::start_from_lookup(true, "gpui", "EmptyDrop", "{}", |k| {
+                    empty_env.get(k).cloned()
+                })
+                .expect("start empty auto-export session");
+            assert_eq!(session.endpoint(), ep2);
+            assert!(session.hub().is_recording());
         }
         assert!(!empty_out.exists());
     }

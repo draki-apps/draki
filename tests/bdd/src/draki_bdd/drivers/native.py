@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +30,18 @@ def cleanup_registered_drivers() -> None:
     _ACTIVE_DRIVERS.clear()
 
 
-def _allocate_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _allocate_ipc_endpoint(engine: str) -> str:
+    token = f"draki-bdd-{engine}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    if sys.platform == "win32":
+        return f"ipc://{token}"
+    dir_name = f"draki-bdd-ipc-{os.getuid()}"
+    base_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    candidate = base_dir / dir_name
+    # Keep Unix domain socket paths well under macOS SUN_LEN (104 bytes) even after `/private` resolution.
+    if len(str(candidate)) > 56:
+        candidate = Path("/tmp") / dir_name
+    sock_dir = config.ensure_private_artifacts_dir(candidate)
+    return f"ipc://{sock_dir / f'{token}.sock'}"
 
 
 class NativeAppDriver(BaseAppDriver):
@@ -56,7 +65,7 @@ class NativeAppDriver(BaseAppDriver):
         self.platform: PlatformBackend = platform_backend or create_platform_backend()
         # Preserve legacy `.x11` attribute alias for callers/tests.
         self.x11: PlatformBackend = self.platform
-        self.port: int = 0
+        self.endpoint: str = ""
         self.client: DevToolsClient | None = None
         self.window: WindowGeometry | None = None
         self._title_hint: str | None = None
@@ -90,11 +99,12 @@ class NativeAppDriver(BaseAppDriver):
         enable_record = self.record if record is None else record
         self.platform.clear_notifications()
         self._title_hint = title_hint
-        self.port = _allocate_free_port()
+        self.endpoint = _allocate_ipc_endpoint(self.engine)
         export_dir = config.ensure_private_artifacts_dir(config.ARTIFACTS_DIR)
         env = dict(os.environ)
         env["DRAKI_DEVTOOLS"] = "1"
-        env["DRAKI_DEVTOOLS_PORT"] = str(self.port)
+        env["DRAKI_DEVTOOLS_CONTROL"] = "1"
+        env["DRAKI_DEVTOOLS_ENDPOINT"] = self.endpoint
         env["DRAKI_DEVTOOLS_EXPORT_DIR"] = str(export_dir)
         if enable_record:
             env["DRAKI_DEVTOOLS_RECORD"] = "1"
@@ -129,9 +139,9 @@ class NativeAppDriver(BaseAppDriver):
 
         self._proc = subprocess.Popen([str(self.binary_path)], **popen_kwargs)
         _ACTIVE_DRIVERS.append(self)
-        self.client = DevToolsClient(f"http://127.0.0.1:{self.port}")
+        self.client = DevToolsClient(self.endpoint)
 
-        # 1. Prove DevTools HTTP readiness via real TCP/HTTP health probe.
+        # 1. Prove DevTools JSON-RPC IPC readiness via health probe.
         self._wait_for_health(timeout=timeout)
         # 2. Prove the native window is mapped and ready on the host OS.
         self.window = self.platform.wait_for_window(
@@ -182,7 +192,7 @@ class NativeAppDriver(BaseAppDriver):
                 last_err = err
             time.sleep(0.1)
         raise AssertionError(
-            f"DevTools health endpoint did not become ready on port {self.port} "
+            f"DevTools JSON-RPC health endpoint did not become ready at {self.endpoint} "
             f"within {timeout:.1f}s: {last_err}"
         )
 
@@ -200,7 +210,7 @@ class NativeAppDriver(BaseAppDriver):
                 last_err = err
             time.sleep(config.POLL_INTERVAL)
         raise AssertionError(
-            f"App did not report any live tracked nodes via GET /api/nodes "
+            f"App did not report any live tracked nodes via StateApi.nodes "
             f"within {timeout:.1f}s (last error: {last_err})"
         )
 

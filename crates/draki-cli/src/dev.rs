@@ -17,8 +17,6 @@ use crate::runner::{
     strip_windows_verbatim_prefix,
 };
 
-/// Default port for the Draki Chrome-like DevTools server.
-pub const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
 /// Minimum supported frame capture rate for DevTools session recording.
 pub const MIN_RECORD_FPS: u32 = 1;
 /// Maximum supported frame capture rate for DevTools session recording.
@@ -71,7 +69,7 @@ impl RecordEnvConfig {
 pub struct DevOptions {
     pub config: PathBuf,
     pub engine: Option<Engine>,
-    pub devtools_port: u16,
+    pub devtools_endpoint: Option<String>,
     pub iced_debug: bool,
     pub time_travel: bool,
     pub codegen_only: bool,
@@ -166,17 +164,17 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
     args
 }
 
-/// Builds DevTools environment variables (`DRAKI_DEVTOOLS` and `DRAKI_DEVTOOLS_PORT`)
-/// when DevTools is enabled.
-pub fn build_devtools_env(devtools: bool, port: Option<u16>) -> Vec<(String, String)> {
+/// Builds DevTools environment variables (`DRAKI_DEVTOOLS` and optional
+/// `DRAKI_DEVTOOLS_ENDPOINT`) when DevTools is enabled.
+pub fn build_devtools_env(devtools: bool, endpoint: Option<&str>) -> Vec<(String, String)> {
     if !devtools {
         return Vec::new();
     }
-    let resolved_port = port.unwrap_or(DEFAULT_DEVTOOLS_PORT);
-    vec![
-        ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-        ("DRAKI_DEVTOOLS_PORT".to_string(), resolved_port.to_string()),
-    ]
+    let mut env = vec![("DRAKI_DEVTOOLS".to_string(), "1".to_string())];
+    if let Some(ep) = endpoint.map(str::trim).filter(|ep| !ep.is_empty()) {
+        env.push(("DRAKI_DEVTOOLS_ENDPOINT".to_string(), ep.to_string()));
+    }
+    env
 }
 
 /// Builds DevTools environment variables including optional session recording and
@@ -186,11 +184,11 @@ pub fn build_devtools_env(devtools: bool, port: Option<u16>) -> Vec<(String, Str
 /// implies DevTools is active.
 pub fn build_devtools_env_with_recording(
     devtools: bool,
-    port: Option<u16>,
+    endpoint: Option<&str>,
     record: &RecordEnvConfig,
 ) -> Vec<(String, String)> {
     let effective_devtools = devtools || record.implies_devtools();
-    let mut env = build_devtools_env(effective_devtools, port);
+    let mut env = build_devtools_env(effective_devtools, endpoint);
     if !effective_devtools {
         return env;
     }
@@ -218,15 +216,22 @@ pub fn build_devtools_env_with_recording(
 }
 
 /// Formats the debug & DevTools shortcut banner for display at app launch.
+///
+/// Pass `devtools_endpoint = Some("")` to indicate DevTools is active with an automatic
+/// per-user IPC socket, `Some("ipc://...")` for an explicit endpoint, or `None` when disabled.
 pub fn format_debug_banner(
     engine: Engine,
-    devtools_port: Option<u16>,
+    devtools_endpoint: Option<&str>,
     iced_debug: bool,
     time_travel: bool,
 ) -> String {
     let mut out = format!("[draki] Debug & DevTools ({engine})\n");
-    if let Some(port) = devtools_port {
-        out.push_str(&format!("  • Draki DevTools:  http://127.0.0.1:{port}\n"));
+    if let Some(endpoint) = devtools_endpoint {
+        if endpoint.trim().is_empty() {
+            out.push_str("  • Draki DevTools:  JSON-RPC 2.0 IPC (auto per-user socket)\n");
+        } else {
+            out.push_str(&format!("  • Draki DevTools:  {} (JSON-RPC 2.0)\n", endpoint.trim()));
+        }
     }
 
     match engine {
@@ -261,12 +266,12 @@ pub fn format_debug_banner(
 /// Formats the debug & DevTools shortcut banner including active recording or overlay status.
 pub fn format_debug_banner_with_recording(
     engine: Engine,
-    devtools_port: Option<u16>,
+    devtools_endpoint: Option<&str>,
     iced_debug: bool,
     time_travel: bool,
     record: &RecordEnvConfig,
 ) -> String {
-    let mut out = format_debug_banner(engine, devtools_port, iced_debug, time_travel);
+    let mut out = format_debug_banner(engine, devtools_endpoint, iced_debug, time_travel);
     if record.recording_enabled() {
         let fps = record.effective_fps();
         if let Some(out_path) = &record.record_out {
@@ -288,27 +293,33 @@ pub fn format_debug_banner_with_recording(
 /// Prints the debug & DevTools shortcut banner to stdout.
 pub fn print_debug_banner(
     engine: Engine,
-    devtools_port: Option<u16>,
+    devtools_endpoint: Option<&str>,
     iced_debug: bool,
     time_travel: bool,
 ) {
     print!(
         "{}",
-        format_debug_banner(engine, devtools_port, iced_debug, time_travel)
+        format_debug_banner(engine, devtools_endpoint, iced_debug, time_travel)
     );
 }
 
 /// Prints the debug & DevTools shortcut banner with active recording or overlay status to stdout.
 pub fn print_debug_banner_with_recording(
     engine: Engine,
-    devtools_port: Option<u16>,
+    devtools_endpoint: Option<&str>,
     iced_debug: bool,
     time_travel: bool,
     record: &RecordEnvConfig,
 ) {
     print!(
         "{}",
-        format_debug_banner_with_recording(engine, devtools_port, iced_debug, time_travel, record)
+        format_debug_banner_with_recording(
+            engine,
+            devtools_endpoint,
+            iced_debug,
+            time_travel,
+            record
+        )
     );
 }
 
@@ -316,11 +327,11 @@ pub fn print_debug_banner_with_recording(
 /// settings with engine `rustc` `--cfg` / `--check-cfg` flags.
 pub fn build_dev_cargo_env(
     engine: Engine,
-    devtools_port: u16,
+    devtools_endpoint: Option<&str>,
     record: &RecordEnvConfig,
     ambient: &AmbientRustflags,
 ) -> Vec<(String, String)> {
-    let mut env = build_devtools_env_with_recording(true, Some(devtools_port), record);
+    let mut env = build_devtools_env_with_recording(true, devtools_endpoint, record);
     env.push(build_engine_cfg_env(engine, ambient));
     env
 }
@@ -365,12 +376,16 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         time_travel: opts.time_travel,
     });
     let ambient_rustflags = AmbientRustflags::from_env();
-    let mut env_vars =
-        build_dev_cargo_env(engine, opts.devtools_port, &opts.record, &ambient_rustflags);
+    let mut env_vars = build_dev_cargo_env(
+        engine,
+        opts.devtools_endpoint.as_deref(),
+        &opts.record,
+        &ambient_rustflags,
+    );
 
     print_debug_banner_with_recording(
         engine,
-        Some(opts.devtools_port),
+        Some(opts.devtools_endpoint.as_deref().unwrap_or("")),
         opts.iced_debug,
         opts.time_travel,
         &opts.record,
@@ -472,7 +487,7 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
                         });
                         env_vars = build_dev_cargo_env(
                             engine,
-                            opts.devtools_port,
+                            opts.devtools_endpoint.as_deref(),
                             &opts.record,
                             &ambient_rustflags,
                         );
@@ -1344,22 +1359,22 @@ mod tests {
     }
 
     #[test]
-    fn build_devtools_env_sets_expected_vars_and_default_port() {
+    fn build_devtools_env_sets_expected_vars_and_optional_endpoint() {
         assert!(build_devtools_env(false, None).is_empty());
-        assert!(build_devtools_env(false, Some(9333)).is_empty());
+        assert!(build_devtools_env(false, Some("ipc:///tmp/draki.sock")).is_empty());
 
         assert_eq!(
             build_devtools_env(true, None),
-            vec![
-                ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
-            ]
+            vec![("DRAKI_DEVTOOLS".to_string(), "1".to_string())]
         );
         assert_eq!(
-            build_devtools_env(true, Some(9444)),
+            build_devtools_env(true, Some("ipc:///tmp/draki.sock")),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9444".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                    "ipc:///tmp/draki.sock".to_string(),
+                ),
             ]
         );
     }
@@ -1369,10 +1384,13 @@ mod tests {
         let none = RecordEnvConfig::default();
         assert!(build_devtools_env_with_recording(false, None, &none).is_empty());
         assert_eq!(
-            build_devtools_env_with_recording(true, Some(9333), &none),
+            build_devtools_env_with_recording(true, Some("ipc:///tmp/draki.sock"), &none),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                    "ipc:///tmp/draki.sock".to_string(),
+                ),
             ]
         );
 
@@ -1384,7 +1402,6 @@ mod tests {
             build_devtools_env_with_recording(false, None, &record_only),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
                 ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                 ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
             ]
@@ -1397,10 +1414,17 @@ mod tests {
             pointer_overlay: false,
         };
         assert_eq!(
-            build_devtools_env_with_recording(false, Some(9555), &record_out_with_fps),
+            build_devtools_env_with_recording(
+                false,
+                Some("ipc:///tmp/draki-rec.sock"),
+                &record_out_with_fps
+            ),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9555".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                    "ipc:///tmp/draki-rec.sock".to_string(),
+                ),
                 ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                 (
                     "DRAKI_DEVTOOLS_RECORD_OUT".to_string(),
@@ -1419,7 +1443,6 @@ mod tests {
             build_devtools_env_with_recording(false, None, &overlay_only),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
                 ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
             ]
         );
@@ -1433,7 +1456,6 @@ mod tests {
             build_devtools_env_with_recording(false, None, &record_and_overlay),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9229".to_string()),
                 ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                 ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
             ]
@@ -1445,10 +1467,13 @@ mod tests {
         };
         assert!(build_devtools_env_with_recording(false, None, &fps_only).is_empty());
         assert_eq!(
-            build_devtools_env_with_recording(true, Some(9333), &fps_only),
+            build_devtools_env_with_recording(true, Some("ipc:///tmp/draki.sock"), &fps_only),
             vec![
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                    "ipc:///tmp/draki.sock".to_string(),
+                ),
                 ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "30".to_string()),
             ]
         );
@@ -1469,10 +1494,6 @@ mod tests {
                 build_devtools_env_with_recording(false, None, &cfg),
                 vec![
                     ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                    (
-                        "DRAKI_DEVTOOLS_PORT".to_string(),
-                        DEFAULT_DEVTOOLS_PORT.to_string(),
-                    ),
                     ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                     (
                         "DRAKI_DEVTOOLS_RECORD_FPS".to_string(),
@@ -1486,12 +1507,12 @@ mod tests {
 
     #[test]
     fn format_debug_banner_with_recording_displays_recording_and_overlay_status() {
-        let iced_base = format_debug_banner(Engine::Iced, Some(9229), false, false);
-        let gpui_base = format_debug_banner(Engine::Gpui, Some(9229), false, false);
+        let iced_base = format_debug_banner(Engine::Iced, Some(""), false, false);
+        let gpui_base = format_debug_banner(Engine::Gpui, Some(""), false, false);
         assert_eq!(
             format_debug_banner_with_recording(
                 Engine::Iced,
-                Some(9229),
+                Some(""),
                 false,
                 false,
                 &RecordEnvConfig::default(),
@@ -1501,7 +1522,7 @@ mod tests {
 
         let recording = format_debug_banner_with_recording(
             Engine::Iced,
-            Some(9229),
+            Some(""),
             false,
             false,
             &RecordEnvConfig {
@@ -1520,7 +1541,7 @@ mod tests {
 
         let recording_low_fps_with_overlay = format_debug_banner_with_recording(
             Engine::Iced,
-            Some(9229),
+            Some(""),
             false,
             false,
             &RecordEnvConfig {
@@ -1539,7 +1560,7 @@ mod tests {
 
         let recording_out = format_debug_banner_with_recording(
             Engine::Gpui,
-            Some(9229),
+            Some(""),
             false,
             false,
             &RecordEnvConfig {
@@ -1558,7 +1579,7 @@ mod tests {
 
         let overlay_only = format_debug_banner_with_recording(
             Engine::Iced,
-            Some(9229),
+            Some(""),
             false,
             false,
             &RecordEnvConfig {
@@ -1575,29 +1596,30 @@ mod tests {
     }
 
     #[test]
-    fn format_debug_banner_includes_devtools_url_and_engine_shortcuts() {
-        let gpui_banner = format_debug_banner(Engine::Gpui, Some(9229), false, false);
+    fn format_debug_banner_includes_devtools_endpoint_and_engine_shortcuts() {
+        let gpui_banner = format_debug_banner(Engine::Gpui, Some(""), false, false);
         assert!(gpui_banner.contains("(gpui)"));
-        assert!(gpui_banner.contains("http://127.0.0.1:9229"));
+        assert!(gpui_banner.contains("JSON-RPC 2.0 IPC"));
         assert!(gpui_banner.contains("Cmd + Option + I"));
         assert!(gpui_banner.contains("Ctrl + Shift + I"));
         assert!(!gpui_banner.contains("were ignored"));
 
-        let gpui_ignored = format_debug_banner(Engine::Gpui, Some(9229), true, false);
+        let gpui_ignored = format_debug_banner(Engine::Gpui, Some(""), true, false);
         assert!(gpui_ignored.contains("only apply to Iced and were ignored"));
 
-        let iced_hint = format_debug_banner(Engine::Iced, Some(9229), false, false);
+        let iced_hint = format_debug_banner(Engine::Iced, Some(""), false, false);
         assert!(iced_hint.contains("(iced)"));
         assert!(iced_hint.contains("Pass --iced-debug or --time-travel"));
         assert!(!iced_hint.contains("iced/debug"));
 
-        let iced_debug_banner = format_debug_banner(Engine::Iced, Some(9333), true, false);
-        assert!(iced_debug_banner.contains("http://127.0.0.1:9333"));
+        let iced_debug_banner =
+            format_debug_banner(Engine::Iced, Some("ipc:///tmp/draki.sock"), true, false);
+        assert!(iced_debug_banner.contains("ipc:///tmp/draki.sock (JSON-RPC 2.0)"));
         assert!(iced_debug_banner.contains("F12"));
         assert!(iced_debug_banner.contains("iced/debug"));
 
         let iced_tt_banner = format_debug_banner(Engine::Iced, None, true, true);
-        assert!(!iced_tt_banner.contains("http://127.0.0.1"));
+        assert!(!iced_tt_banner.contains("JSON-RPC 2.0"));
         assert!(iced_tt_banner.contains("F12"));
         assert!(iced_tt_banner.contains("iced/time-travel"));
         assert!(!iced_tt_banner.contains("iced/debug"));
@@ -2433,7 +2455,7 @@ mod tests {
 
         let iced_env = build_dev_cargo_env(
             Engine::Iced,
-            9333,
+            Some("ipc:///tmp/draki-dev.sock"),
             &record,
             &AmbientRustflags {
                 encoded: None,
@@ -2445,7 +2467,10 @@ mod tests {
             &iced_env[..5],
             &[
                 ("DRAKI_DEVTOOLS".to_string(), "1".to_string()),
-                ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string()),
+                (
+                    "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                    "ipc:///tmp/draki-dev.sock".to_string(),
+                ),
                 ("DRAKI_DEVTOOLS_RECORD".to_string(), "1".to_string()),
                 ("DRAKI_DEVTOOLS_RECORD_FPS".to_string(), "30".to_string()),
                 ("DRAKI_DEVTOOLS_OVERLAY".to_string(), "1".to_string()),
@@ -2472,7 +2497,7 @@ mod tests {
 
         let gpui_env = build_dev_cargo_env(
             Engine::Gpui,
-            9333,
+            Some("ipc:///tmp/draki-dev.sock"),
             &RecordEnvConfig::default(),
             &AmbientRustflags {
                 encoded: Some(iced_env[5].1.clone()),
@@ -2483,7 +2508,10 @@ mod tests {
         assert_eq!(gpui_env[0], ("DRAKI_DEVTOOLS".to_string(), "1".to_string()));
         assert_eq!(
             gpui_env[1],
-            ("DRAKI_DEVTOOLS_PORT".to_string(), "9333".to_string())
+            (
+                "DRAKI_DEVTOOLS_ENDPOINT".to_string(),
+                "ipc:///tmp/draki-dev.sock".to_string(),
+            )
         );
         assert_eq!(gpui_env[2].0, "CARGO_ENCODED_RUSTFLAGS");
         assert_eq!(

@@ -1,5 +1,5 @@
-//! Security helpers for HTTP/WebSocket request validation, constant-time token auth,
-//! release-build gating, and confined export path resolution.
+//! Security helpers for release capability gating, private IPC socket paths,
+//! and confined export path resolution.
 
 use std::ffi::OsStr;
 use std::io::{self, Write as _};
@@ -9,8 +9,37 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(target_arch = "wasm32"))]
+static IPC_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const HTTP_OWS: [char; 2] = [' ', '\t'];
+/// Access tier exposed by a running DevTools JSON-RPC server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityMode {
+    /// Mounts only `StateApi` (read-only telemetry, nodes, windows, screenshots, streams).
+    ReadOnly,
+    /// Mounts both `StateApi` and `ControlApi` (navigation, style overrides, input, recording).
+    Control,
+}
+
+impl CapabilityMode {
+    /// Resolves the default capability tier: debug builds default to [`Self::Control`],
+    /// while release builds default to [`Self::ReadOnly`] unless control is explicitly enabled.
+    pub fn resolve(is_debug_build: bool, allow_control: bool) -> Self {
+        if is_debug_build || allow_control {
+            Self::Control
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    /// Stable wire label reported in `StateApi.health`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Control => "control",
+        }
+    }
+}
 
 /// Returns `true` when an environment toggle string is explicitly truthy (`1`, `true`, `yes`).
 pub fn is_truthy_env(value: &str) -> bool {
@@ -20,254 +49,94 @@ pub fn is_truthy_env(value: &str) -> bool {
     )
 }
 
-/// Decides whether `DevToolsSession::start_from_env` is permitted in the active build profile.
-///
-/// Debug builds (`is_debug_build == true`) permit environment activation. Release builds deny
-/// activation unless `DRAKI_DEVTOOLS_ALLOW_RELEASE` is explicitly truthy (`allow_release == true`).
-pub fn should_start_from_env(is_debug_build: bool, allow_release: bool) -> bool {
-    is_debug_build || allow_release
-}
+/// Maximum Unix socket directory length that leaves headroom for socket filenames within the
+/// 104-byte macOS/BSD `sockaddr_un.sun_path` limit (accounting for `/var` -> `/private/var`).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const MAX_IPC_DIR_LEN: usize = 60;
 
-/// Validates a `Host` header value against loopback authorities (`127.0.0.1`, `localhost`, `[::1]`)
-/// with an optional exact matching `:port` to prevent DNS rebinding attacks.
-pub fn validate_host_header(host: &str, port: u16) -> Result<(), &'static str> {
-    let trimmed = host.trim_matches(HTTP_OWS);
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("invalid Host header");
-    }
-
-    let (host_part, port_part) = parse_authority(trimmed)?;
-    if !is_loopback_host(host_part) {
-        return Err("non-loopback Host header rejected");
-    }
-
-    if let Some(port_str) = port_part
-        && !is_matching_port(port_str, port)
-    {
-        return Err("Host header port mismatch");
-    }
-
-    Ok(())
-}
-
-/// Validates the request's `Host` header, permitting an absent `Host` header only for `HTTP/1.0`.
-pub fn validate_request_host(
-    host: Option<&str>,
-    http_version: &str,
-    port: u16,
-) -> Result<(), &'static str> {
-    match host {
-        Some(value) => validate_host_header(value, port),
-        None if http_version.eq_ignore_ascii_case("HTTP/1.0") => Ok(()),
-        None => Err("missing Host header"),
-    }
-}
-
-/// Validates an optional browser `Origin` header against exact same-origin loopback authorities.
-///
-/// An absent `Origin` header is allowed so local CLI tools, `curl`, and test drivers continue to
-/// work. Any present `Origin` header must match `http://127.0.0.1:<port>`, `http://localhost:<port>`,
-/// or `http://[::1]:<port>` (omitting `:80` is permitted only when `port == 80`).
-pub fn validate_origin_header(origin: Option<&str>, port: u16) -> Result<(), &'static str> {
-    let Some(raw) = origin else {
-        return Ok(());
-    };
-    let trimmed = raw.trim_matches(HTTP_OWS);
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("null")
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("invalid Origin header");
-    }
-
-    let Some((scheme, authority)) = trimmed.split_once("://") else {
-        return Err("malformed Origin header");
-    };
-    if !scheme.eq_ignore_ascii_case("http") {
-        return Err("non-http Origin rejected");
-    }
-    if authority.is_empty()
-        || authority
-            .bytes()
-            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@'))
-    {
-        return Err("malformed Origin authority");
-    }
-
-    let (host_part, port_part) = parse_authority(authority)?;
-    if !is_loopback_host(host_part) {
-        return Err("foreign Origin rejected");
-    }
-
-    match port_part {
-        Some(port_str) if is_matching_port(port_str, port) => Ok(()),
-        None if port == 80 => Ok(()),
-        _ => Err("Origin port mismatch"),
-    }
-}
-
-/// Compares two non-empty token strings in constant time using `aws-lc-rs`.
+/// Returns the default per-user directory used for private DevTools IPC sockets on Unix.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
-    if provided.is_empty() || expected.is_empty() {
-        return false;
+pub fn default_ipc_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let dir_name = format!("draki-ipc-{}", current_uid());
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            let candidate = PathBuf::from(runtime_dir).join(&dir_name);
+            if candidate.as_os_str().len() <= MAX_IPC_DIR_LEN {
+                return candidate;
+            }
+        }
+        let temp_candidate = std::env::temp_dir().join(&dir_name);
+        if temp_candidate.as_os_str().len() <= MAX_IPC_DIR_LEN {
+            return temp_candidate;
+        }
+        // macOS `TMPDIR` (`/var/folders/.../T/`) exceeds `SUN_LEN` once canonicalized under
+        // `/private/var` and joined with a socket filename; use `/tmp` with a `0o700` per-uid dir.
+        PathBuf::from("/tmp").join(dir_name)
     }
-    aws_lc_rs::constant_time::verify_slices_are_equal(provided.as_bytes(), expected.as_bytes())
-        .is_ok()
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("draki-devtools")
+    }
 }
 
-/// Authorizes an HTTP API request using `Authorization: Bearer <token>` when a token is configured.
+/// Allocates a unique per-user IPC endpoint string (`ipc://...`) for `engine`, failing closed
+/// if the per-user Unix socket directory fails ownership or symlink verification.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn authorize_http_request(
-    expected_token: Option<&str>,
-    authorization_header: Option<&str>,
-) -> Result<(), &'static str> {
-    let Some(expected) = expected_token else {
-        return Ok(());
-    };
-    let Some(provided) = extract_bearer_token(authorization_header) else {
-        return Err("unauthorized");
-    };
-    if constant_time_token_eq(provided, expected) {
-        Ok(())
+pub fn try_default_ipc_endpoint(engine: &str) -> Result<String, String> {
+    let clean_engine: String = engine
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let engine_part = if clean_engine.is_empty() {
+        "app"
     } else {
-        Err("unauthorized")
-    }
-}
-
-/// Authorizes a WebSocket upgrade request via `Authorization: Bearer <token>` or `?token=<token>`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn authorize_ws_request(
-    expected_token: Option<&str>,
-    authorization_header: Option<&str>,
-    query: Option<&str>,
-) -> Result<(), &'static str> {
-    let Some(expected) = expected_token else {
-        return Ok(());
+        clean_engine.as_str()
     };
+    let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
 
-    if let Some(auth) = authorization_header {
-        return match extract_bearer_token(Some(auth)) {
-            Some(provided) if constant_time_token_eq(provided, expected) => Ok(()),
-            _ => Err("unauthorized"),
-        };
+    #[cfg(unix)]
+    {
+        let dir = ensure_secure_export_dir(&default_ipc_dir())?;
+        let sock_path = dir.join(format!("draki-{engine_part}-{pid}-{seq}.sock"));
+        Ok(format!("ipc://{}", sock_path.display()))
     }
-
-    match extract_query_param(query, "token") {
-        Some(provided) if constant_time_token_eq(&provided, expected) => Ok(()),
-        _ => Err("unauthorized"),
+    #[cfg(windows)]
+    {
+        Ok(format!("ipc://draki-{engine_part}-{pid}-{seq}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(format!("inproc://draki-{engine_part}-{pid}-{seq}"))
     }
 }
 
+/// Allocates a unique per-user IPC endpoint string (`ipc://...`) for `engine`.
 #[cfg(not(target_arch = "wasm32"))]
-fn extract_bearer_token(authorization_header: Option<&str>) -> Option<&str> {
-    let header = authorization_header?.trim_matches(HTTP_OWS);
-    if header.chars().any(|c| c.is_control() && c != '\t') {
-        return None;
-    }
-    let (scheme, rest) = header.split_once(HTTP_OWS)?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = rest.trim_start_matches(HTTP_OWS);
-    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    Some(token)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
-    let query = query?;
-    let mut found: Option<String> = None;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
+pub fn default_ipc_endpoint(engine: &str) -> String {
+    try_default_ipc_endpoint(engine).unwrap_or_else(|_| {
+        let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
+        #[cfg(unix)]
+        {
+            let dir = default_ipc_dir();
+            format!(
+                "ipc://{}",
+                dir.join(format!("draki-{}-{seq}.sock", std::process::id()))
+                    .display()
+            )
         }
-        let Some((raw_key, raw_val)) = pair.split_once('=') else {
-            continue;
-        };
-        if raw_key == target_key {
-            // Reject duplicate token query parameters to prevent parameter pollution.
-            if found.is_some() {
-                return None;
-            }
-            let decoded = percent_decode(raw_val)?;
-            if decoded.is_empty() {
-                return None;
-            }
-            found = Some(decoded);
+        #[cfg(not(unix))]
+        {
+            format!("ipc://draki-{}-{seq}", std::process::id())
         }
-    }
-    found
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_authority(authority: &str) -> Result<(&str, Option<&str>), &'static str> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some(end_bracket) = rest.find(']') else {
-            return Err("malformed IPv6 authority");
-        };
-        let host_part = &authority[..=end_bracket + 1];
-        let after = &rest[end_bracket + 1..];
-        let port_part = if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            Some(p)
-        } else {
-            return Err("invalid authority suffix");
-        };
-        Ok((host_part, port_part))
-    } else if let Some((h, p)) = authority.split_once(':') {
-        Ok((h, Some(p)))
-    } else {
-        Ok((authority, None))
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]"
-}
-
-fn is_matching_port(port_str: &str, expected: u16) -> bool {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if port_str.len() > 1 && port_str.starts_with('0') {
-        return false;
-    }
-    port_str.parse::<u16>().ok() == Some(expected)
+    })
 }
 
 #[cfg(unix)]
@@ -787,11 +656,22 @@ mod tests {
     use crate::test_support::TempDirGuard;
 
     #[test]
-    fn should_start_from_env_covers_all_four_build_and_override_combinations() {
-        assert!(should_start_from_env(true, false));
-        assert!(should_start_from_env(true, true));
-        assert!(!should_start_from_env(false, false));
-        assert!(should_start_from_env(false, true));
+    fn capability_mode_resolve_gates_release_to_read_only_unless_opted_in() {
+        assert_eq!(
+            CapabilityMode::resolve(true, false),
+            CapabilityMode::Control
+        );
+        assert_eq!(CapabilityMode::resolve(true, true), CapabilityMode::Control);
+        assert_eq!(
+            CapabilityMode::resolve(false, false),
+            CapabilityMode::ReadOnly
+        );
+        assert_eq!(
+            CapabilityMode::resolve(false, true),
+            CapabilityMode::Control
+        );
+        assert_eq!(CapabilityMode::ReadOnly.as_str(), "read_only");
+        assert_eq!(CapabilityMode::Control.as_str(), "control");
     }
 
     #[test]
@@ -804,207 +684,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_host_header_allows_only_loopback_and_matching_port_with_exact_errors() {
-        for valid in [
-            "127.0.0.1",
-            "127.0.0.1:9229",
-            " \t127.0.0.1:9229\t ",
-            "localhost",
-            "LOCALHOST:9229",
-            "[::1]",
-            "[::1]:9229",
-        ] {
-            assert_eq!(
-                validate_host_header(valid, 9229),
-                Ok(()),
-                "expected valid host {valid:?}"
-            );
-        }
-
-        let invalid_cases: &[(&str, &str)] = &[
-            ("", "invalid Host header"),
-            ("   ", "invalid Host header"),
-            ("127.0.0.1:9229\r", "invalid Host header"),
-            ("127.0.0.1:9229\n", "invalid Host header"),
-            ("\x0b127.0.0.1:9229", "invalid Host header"),
-            ("\x0c127.0.0.1:9229", "invalid Host header"),
-            ("\u{00a0}127.0.0.1:9229", "invalid Host header"),
-            ("127.0.0.1:9229, evil.com", "invalid Host header"),
-            ("127.0.0.1\r\nX-Injected: 1", "invalid Host header"),
-            ("[::1", "malformed IPv6 authority"),
-            ("[::1]extra", "invalid authority suffix"),
-            ("evil.example", "non-loopback Host header rejected"),
-            ("evil.example:9229", "non-loopback Host header rejected"),
-            (
-                "127.0.0.1.evil.example:9229",
-                "non-loopback Host header rejected",
-            ),
-            (
-                "localhost.evil.example:9229",
-                "non-loopback Host header rejected",
-            ),
-            ("0.0.0.0:9229", "non-loopback Host header rejected"),
-            ("127.0.0.1:9999", "Host header port mismatch"),
-            ("127.0.0.1:", "Host header port mismatch"),
-            ("127.0.0.1:09229", "Host header port mismatch"),
-            ("127.0.0.1:+9229", "Host header port mismatch"),
-            ("localhost:8080", "Host header port mismatch"),
-            ("[::1]:8080", "Host header port mismatch"),
-            ("127.0.0.1:9229/path", "Host header port mismatch"),
-        ];
-        for &(host, expected_err) in invalid_cases {
-            let err = validate_host_header(host, 9229)
-                .expect_err(&format!("expected invalid host {host:?}"));
-            assert_eq!(err, expected_err, "unexpected error for host {host:?}");
-        }
-
-        // Absent Host is permitted ONLY for HTTP/1.0.
-        assert_eq!(validate_request_host(None, "HTTP/1.0", 9229), Ok(()));
-        assert_eq!(
-            validate_request_host(None, "HTTP/1.1", 9229),
-            Err("missing Host header")
-        );
-        assert_eq!(
-            validate_request_host(Some("evil.example"), "HTTP/1.0", 9229),
-            Err("non-loopback Host header rejected")
-        );
-    }
-
-    #[test]
-    fn validate_origin_header_blocks_foreign_null_control_and_port_mismatch_origins() {
-        assert_eq!(validate_origin_header(None, 9229), Ok(()));
-
-        for valid in [
-            "http://127.0.0.1:9229",
-            " \thttp://127.0.0.1:9229\t ",
-            "http://localhost:9229",
-            "http://LOCALHOST:9229",
-            "http://[::1]:9229",
-        ] {
-            assert_eq!(
-                validate_origin_header(Some(valid), 9229),
-                Ok(()),
-                "expected valid origin {valid:?}"
-            );
-        }
-
-        // Port 80 allows omitted port per RFC 6454.
-        assert_eq!(validate_origin_header(Some("http://127.0.0.1"), 80), Ok(()));
-        assert_eq!(
-            validate_origin_header(Some("http://localhost:80"), 80),
-            Ok(())
-        );
-
-        let invalid_cases: &[(&str, &str)] = &[
-            ("", "invalid Origin header"),
-            ("null", "invalid Origin header"),
-            ("NULL", "invalid Origin header"),
-            ("http://127.0.0.1:9229\r", "invalid Origin header"),
-            ("http://127.0.0.1:9229\n", "invalid Origin header"),
-            ("\x0bhttp://127.0.0.1:9229", "invalid Origin header"),
-            ("\u{00a0}http://127.0.0.1:9229", "invalid Origin header"),
-            (
-                "http://127.0.0.1:9229 http://evil.example",
-                "invalid Origin header",
-            ),
-            ("not-a-url", "malformed Origin header"),
-            ("https://evil.example", "non-http Origin rejected"),
-            ("https://127.0.0.1:9229", "non-http Origin rejected"),
-            ("file://localhost", "non-http Origin rejected"),
-            ("http://127.0.0.1:9229/", "malformed Origin authority"),
-            ("http://127.0.0.1:9229/path", "malformed Origin authority"),
-            (
-                "http://127.0.0.1:9229@evil.example",
-                "malformed Origin authority",
-            ),
-            ("http://evil.example:9229", "foreign Origin rejected"),
-            ("http://127.0.0.1:9999", "Origin port mismatch"),
-            ("http://127.0.0.1", "Origin port mismatch"),
-            ("http://localhost", "Origin port mismatch"),
-        ];
-        for &(origin, expected_err) in invalid_cases {
-            let err = validate_origin_header(Some(origin), 9229)
-                .expect_err(&format!("expected invalid origin {origin:?}"));
-            assert_eq!(err, expected_err, "unexpected error for origin {origin:?}");
-        }
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn token_auth_validates_bearer_headers_boundary_controls_and_ws_query_tokens() {
-        // Direct checks on `constant_time_token_eq` including empty-slice guards.
-        assert!(!constant_time_token_eq("", ""));
-        assert!(!constant_time_token_eq("s3cr3t", ""));
-        assert!(!constant_time_token_eq("", "s3cr3t"));
-        assert!(!constant_time_token_eq("s3cr3t", "s3cr3x"));
-        assert!(!constant_time_token_eq("s3cr3t", "s3cr3t-extra"));
-        assert!(constant_time_token_eq("s3cr3t", "s3cr3t"));
+    fn default_ipc_endpoint_allocates_unique_sanitized_ipc_uris() {
+        let ep1 = default_ipc_endpoint("gpui");
+        let ep2 = default_ipc_endpoint("gpui");
+        let ep_empty = default_ipc_endpoint("");
+        let ep_hostile = default_ipc_endpoint("../Evil/App Name");
 
-        assert_eq!(authorize_http_request(None, None), Ok(()));
-        assert_eq!(
-            authorize_http_request(Some("s3cr3t"), Some("Bearer s3cr3t")),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_http_request(Some("s3cr3t"), Some(" \tbearer\ts3cr3t\t ")),
-            Ok(())
-        );
-
-        for (expected, header) in [
-            (Some("s3cr3t"), None),
-            (Some("s3cr3t"), Some("Bearer wrong")),
-            (Some("s3cr3t"), Some("Basic s3cr3t")),
-            (Some("s3cr3t"), Some("Bearer ")),
-            (Some("s3cr3t"), Some("Bearer s3cr3t\r")),
-            (Some("s3cr3t"), Some("Bearer s3cr3t\n")),
-            (Some("s3cr3t"), Some("\x0bBearer s3cr3t")),
-            (Some("s3cr3t"), Some("Bearer s3cr3t\u{00a0}")),
-            (Some(""), Some("Bearer ")),
-            (Some(""), Some("Bearer any-token")),
-        ] {
-            assert_eq!(
-                authorize_http_request(expected, header),
-                Err("unauthorized"),
-                "expected unauthorized for expected={expected:?} header={header:?}"
-            );
+        for ep in [&ep1, &ep2, &ep_empty, &ep_hostile] {
+            assert!(ep.starts_with("ipc://"), "unexpected endpoint: {ep}");
         }
+        assert_ne!(ep1, ep2);
 
-        assert_eq!(authorize_ws_request(None, None, None), Ok(()));
-        assert_eq!(
-            authorize_ws_request(Some("tok+1/2="), None, Some("token=tok%2B1%2F2%3D")),
-            Ok(())
+        let pid_part = format!("-{}-", std::process::id());
+        assert!(
+            ep_empty.contains(&format!("draki-app{pid_part}")),
+            "{ep_empty}"
         );
-        assert_eq!(
-            authorize_ws_request(Some("my-tok"), None, Some("foo=1&token=my-tok&bar=2")),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_ws_request(Some("my-tok"), Some("Bearer my-tok"), None),
-            Ok(())
+        assert!(
+            ep_hostile.contains(&format!("draki----evil-app-name{pid_part}")),
+            "engine name must be sanitized and lowercased: {ep_hostile}"
         );
 
-        for (expected, auth, query) in [
-            // Invalid Authorization header must not fall back to query token.
-            (Some("my-tok"), Some("Bearer bad"), Some("token=my-tok")),
-            // Duplicate token query params rejected.
-            (Some("my-tok"), None, Some("token=my-tok&token=other")),
-            // Empty / wrong / missing / malformed percent escapes rejected.
-            (Some("my-tok"), None, Some("token=")),
-            (Some("my-tok"), None, Some("token=wrong")),
-            (Some("my-tok"), None, Some("token=%ZZ")),
-            (Some("my-tok"), None, Some("token=%FF")),
-            (Some("my-tok"), None, Some("token=%2")),
-            (Some("my-tok"), None, None),
-            (Some(""), None, Some("token=")),
-            (Some(""), None, Some("token=any-token")),
-            (Some(""), Some("Bearer any-token"), None),
-        ] {
-            assert_eq!(
-                authorize_ws_request(expected, auth, query),
-                Err("unauthorized"),
-                "expected unauthorized for ws expected={expected:?} auth={auth:?} query={query:?}"
-            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let expected_dir =
+                ensure_secure_export_dir(&default_ipc_dir()).expect("canonical secure ipc dir");
+            for ep in [&ep1, &ep_empty, &ep_hostile] {
+                let raw = ep.strip_prefix("ipc://").expect("ipc prefix");
+                assert!(
+                    raw.len() < 100,
+                    "unix socket path must stay below macOS SUN_LEN (104 bytes), got {} bytes: {raw}",
+                    raw.len()
+                );
+                let sock_path = Path::new(raw);
+                assert_eq!(sock_path.parent(), Some(expected_dir.as_path()));
+                let file_name = sock_path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .expect("utf8 socket filename");
+                assert!(
+                    file_name.ends_with(".sock"),
+                    "unexpected socket name: {file_name}"
+                );
+                assert!(
+                    !file_name.contains(".."),
+                    "traversal token leaked: {file_name}"
+                );
+            }
+            let dir_mode = std::fs::symlink_metadata(&expected_dir)
+                .expect("stat ipc dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "ipc dir must be owner-only 0o700");
         }
     }
 
