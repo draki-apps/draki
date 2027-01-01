@@ -6,21 +6,29 @@ pub mod hub;
 pub mod macos_input;
 pub mod protocol;
 pub mod recorder;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub mod registry;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 #[allow(clippy::all, dead_code, unused_imports, non_snake_case)]
 #[path = "gen.rs"]
 pub mod rpc;
 pub mod security;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub mod server;
 mod sync;
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+pub use xidl_jsonrpc;
 
 use std::io;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Embedded OpenRPC schema for the DevTools JSON-RPC 2.0 protocol.
+///
+/// Only compiled when the `client` feature is enabled so Release app binaries never embed it.
+#[cfg(feature = "client")]
+pub const OPENRPC_SPEC_JSON: &str = include_str!("../openrpc.json");
 
 pub use codemap::{
     CODEMAP_SCHEMA_VERSION, CodeMap, CodeMapError, CodeMapNode, CodeMapRoute,
@@ -52,38 +60,39 @@ pub use recorder::{
     RetainPolicy, TRAIL_LIFETIME_MS, TestRecordOptions, TestRecorderGuard, TrailPoint,
     build_overlay_at_time,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub use registry::{
-    InstanceDescriptor, InstanceLease, REGISTRY_PROTOCOL_VERSION, default_registry_dir,
-    is_pid_alive, list_live_instances, list_live_instances_in, sweep_stale_instances,
-    sweep_stale_unix_sockets,
+    DEVTOOLS_PROTOCOL_VERSION, InstanceDescriptor, InstanceLease, REGISTRY_PROTOCOL_VERSION,
+    default_registry_dir, is_pid_alive, list_live_instances, list_live_instances_in,
+    sweep_stale_instances, sweep_stale_unix_sockets,
 };
 pub use security::{CapabilityMode, default_export_dir, resolve_redact_sensitive};
 #[cfg(not(target_arch = "wasm32"))]
 pub use security::{
     default_ipc_dir, default_ipc_endpoint, validate_endpoint_for_release, validate_env_endpoint,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub use server::{
-    DEFAULT_DEVTOOLS_MAX_FRAME_LEN, DevToolsServer, ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH,
-    ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND, MAX_INPUT_TEXT_BYTES,
+    DEFAULT_CLIENT_MAX_FRAME_LEN, DEFAULT_DEVTOOLS_MAX_FRAME_LEN, DevToolsServer,
+    ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH, ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE,
+    ERR_WINDOW_NOT_FOUND, MAX_INPUT_TEXT_BYTES, diagnostics_from_dto, inspect_from_dto,
     live_node_from_dto, live_nodes_from_dto,
 };
 
 /// Active DevTools server session owned by the running Draki application shell.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub struct DevToolsSession {
     server: DevToolsServer,
     auto_export_path: Option<PathBuf>,
 }
 
-/// WebAssembly stub session (no embedded IPC server on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Stub session used on `wasm32` or when the `server` feature is disabled.
+#[cfg(any(target_arch = "wasm32", not(feature = "server")))]
 pub struct DevToolsSession {
     hub: Arc<DevToolsHub>,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", not(feature = "server")))]
 impl DevToolsSession {
     pub fn start_from_env(_engine: &str, _app_title: &str, _manifest_json: &str) -> Option<Self> {
         None
@@ -106,7 +115,7 @@ impl DevToolsSession {
     ) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "embedded DevTools IPC server is unavailable on wasm32",
+            "embedded DevTools IPC server is unavailable on this target or feature configuration",
         ))
     }
 
@@ -119,7 +128,7 @@ impl DevToolsSession {
     ) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "embedded DevTools IPC server is unavailable on wasm32",
+            "embedded DevTools IPC server is unavailable on this target or feature configuration",
         ))
     }
 
@@ -136,7 +145,7 @@ impl DevToolsSession {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 impl DevToolsSession {
     /// Starts a DevTools JSON-RPC IPC session identified by a compact deterministic `build_id`
     /// (zero embedded manifest JSON) and optionally loads `DRAKI_CODEMAP` when configured.
@@ -376,7 +385,7 @@ impl DevToolsSession {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 impl Drop for DevToolsSession {
     fn drop(&mut self) {
         let Some(ref raw_path) = self.auto_export_path else {
@@ -489,7 +498,7 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "server"))]
 mod tests {
     use super::*;
 
@@ -826,15 +835,18 @@ mod tests {
             .is_none(),
             "release session must refuse 0.0.0.0 even with DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP=1"
         );
-        let loopback_env = HashMap::from([
-            ("DRAKI_DEVTOOLS_ENDPOINT", "tcp://127.0.0.1:0".to_string()),
-            ("DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP", "1".to_string()),
-        ]);
-        let loopback_session =
-            DevToolsSession::start_from_lookup(false, "gpui", "Loopback", "{}", |k| {
-                loopback_env.get(k).cloned()
-            })
-            .expect("release session accepts loopback TCP with explicit opt-in");
-        assert!(loopback_session.endpoint().starts_with("tcp://127.0.0.1:"));
+        #[cfg(feature = "tcp")]
+        {
+            let loopback_env = HashMap::from([
+                ("DRAKI_DEVTOOLS_ENDPOINT", "tcp://127.0.0.1:0".to_string()),
+                ("DRAKI_DEVTOOLS_ALLOW_LOOPBACK_TCP", "1".to_string()),
+            ]);
+            let loopback_session =
+                DevToolsSession::start_from_lookup(false, "gpui", "Loopback", "{}", |k| {
+                    loopback_env.get(k).cloned()
+                })
+                .expect("release session accepts loopback TCP with explicit opt-in");
+            assert!(loopback_session.endpoint().starts_with("tcp://127.0.0.1:"));
+        }
     }
 }

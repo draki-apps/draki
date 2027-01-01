@@ -475,7 +475,10 @@ class BaseDevToolsClient(ABC):
     def snapshot(self) -> dict[str, Any]: ...
 
     @abstractmethod
-    def nodes(self) -> LiveNodesResponse: ...
+    def nodes(self, *, window_label: str | None = None) -> LiveNodesResponse: ...
+
+    @abstractmethod
+    def diagnostics(self) -> dict[str, Any]: ...
 
     @abstractmethod
     def inspect(
@@ -875,8 +878,14 @@ class DevToolsClient(BaseDevToolsClient):
     def snapshot(self) -> dict[str, Any]:
         return dict(self.rpc("StateApi.snapshot"))
 
-    def nodes(self) -> LiveNodesResponse:
-        return parse_live_nodes_response(self.rpc("StateApi.nodes"))
+    def nodes(self, *, window_label: str | None = None) -> LiveNodesResponse:
+        params: dict[str, Any] = {}
+        if window_label is not None:
+            params["window_label"] = window_label
+        return parse_live_nodes_response(self.rpc("StateApi.nodes", params))
+
+    def diagnostics(self) -> dict[str, Any]:
+        return dict(self.rpc("StateApi.diagnostics"))
 
     def inspect(
         self,

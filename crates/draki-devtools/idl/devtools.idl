@@ -9,6 +9,28 @@ struct HealthInfo {
     unsigned long long build_id;
     string build_id_hex;
     string codemap_status;
+    unsigned long pid;
+    string app_title;
+    string protocol_version;
+    unsigned long long uptime_ms;
+    unsigned long window_count;
+    sequence<string> capabilities;
+};
+
+struct DiagnosticsDto {
+    unsigned long long uptime_ms;
+    unsigned long long frame_count;
+    double fps;
+    double avg_frame_ms;
+    double p95_frame_ms;
+    double max_frame_ms;
+    unsigned long long slow_frame_count;
+    double jank_threshold_ms;
+    unsigned long total_live_nodes;
+    unsigned long window_count;
+    unsigned long active_subscribers;
+    unsigned long pending_commands;
+    unsigned long long recorder_bytes;
 };
 
 struct SyncOptions {
@@ -212,7 +234,7 @@ struct ExportResult {
 interface StateApi {
     HealthInfo health();
     SnapshotDto snapshot();
-    LiveNodesSnapshotDto nodes();
+    LiveNodesSnapshotDto nodes(@optional in string window_label);
     InspectSnapshotDto inspect(
         @optional in string window_label,
         @optional in boolean strict
@@ -223,9 +245,16 @@ interface StateApi {
         @optional in string output_path,
         @optional in boolean inline_base64
     );
+    DiagnosticsDto diagnostics();
     any trace();
     @server_stream
     void watch_snapshots(out SnapshotDto snapshot);
+    @server_stream
+    InspectSnapshotDto watch_inspect(
+        @optional in string window_label,
+        @optional in boolean anomalies_only,
+        @optional in unsigned long min_interval_ms
+    );
 };
 
 interface ControlApi {

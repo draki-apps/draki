@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use web_time::{SystemTime, UNIX_EPOCH};
 
-/// Protocol version advertised in every [`InstanceDescriptor`].
-pub const REGISTRY_PROTOCOL_VERSION: &str = "1.0.0";
+/// Protocol version advertised in `StateApi.health` and every [`InstanceDescriptor`].
+pub const DEVTOOLS_PROTOCOL_VERSION: &str = "1.0.0";
+/// Backwards-compatible alias for [`DEVTOOLS_PROTOCOL_VERSION`].
+pub const REGISTRY_PROTOCOL_VERSION: &str = DEVTOOLS_PROTOCOL_VERSION;
 const INSTANCE_FILE_PREFIX: &str = "draki-";
 const INSTANCE_FILE_SUFFIX: &str = ".instance.json";
 /// Registry descriptors larger than this are ignored (corrupt or hostile files).
@@ -53,7 +55,7 @@ impl InstanceDescriptor {
             mode: mode.into(),
             build_id,
             build_id_hex: crate::codemap::format_build_id_hex(build_id),
-            protocol_version: REGISTRY_PROTOCOL_VERSION.to_string(),
+            protocol_version: DEVTOOLS_PROTOCOL_VERSION.to_string(),
             started_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

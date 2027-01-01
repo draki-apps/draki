@@ -289,6 +289,9 @@ class _MockDevToolsServer:
             self.calls.append((method, params))
 
         if method == "StateApi.health":
+            caps = ["inspect", "diagnostics", "screenshot", "watch_snapshots", "watch_inspect"]
+            if not self.read_only:
+                caps.extend(["control", "recorder", "export"])
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -298,13 +301,48 @@ class _MockDevToolsServer:
                         "engine": "iced",
                         "endpoint": self.endpoint,
                         "mode": "read_only" if self.read_only else "control",
+                        "build_id": 0x1122334455667788,
+                        "build_id_hex": "1122334455667788",
+                        "codemap_status": "none",
+                        "pid": os.getpid(),
+                        "app_title": "Draki Demo",
+                        "protocol_version": "1.0.0",
+                        "uptime_ms": 120,
+                        "window_count": len(self.windows_payload["windows"]),
+                        "capabilities": caps,
                     }
                 },
             }
         if method == "StateApi.snapshot":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.snapshot_payload}}
         if method == "StateApi.nodes":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.nodes_payload}}
+            target = params.get("window_label")
+            payload = dict(self.nodes_payload)
+            if target is not None:
+                payload["nodes"] = [n for n in payload["nodes"] if n.get("window_label") == target]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": payload}}
+        if method == "StateApi.diagnostics":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "return": {
+                        "uptime_ms": 120,
+                        "frame_count": 4,
+                        "fps": 60.0,
+                        "avg_frame_ms": 16.0,
+                        "p95_frame_ms": 16.5,
+                        "max_frame_ms": 17.0,
+                        "slow_frame_count": 0,
+                        "jank_threshold_ms": 16.6666666667,
+                        "total_live_nodes": len(self.nodes_payload["nodes"]),
+                        "window_count": len(self.windows_payload["windows"]),
+                        "active_subscribers": 0,
+                        "pending_commands": 0,
+                        "recorder_bytes": 0,
+                    }
+                },
+            }
         if method == "StateApi.inspect":
             target = params.get("window_label")
             if target is not None:
@@ -479,8 +517,34 @@ class _StubDevToolsClient(BaseDevToolsClient):
     def snapshot(self) -> dict[str, Any]:
         return dict(self._snapshot)
 
-    def nodes(self) -> LiveNodesResponse:
-        return self._nodes
+    def nodes(self, *, window_label: str | None = None) -> LiveNodesResponse:
+        if window_label is None:
+            return self._nodes
+        return LiveNodesResponse(
+            frame_seq=self._nodes.frame_seq,
+            viewport_width=self._nodes.viewport_width,
+            viewport_height=self._nodes.viewport_height,
+            nodes=self._nodes.for_window(window_label),
+            build_id=self._nodes.build_id,
+            build_id_hex=self._nodes.build_id_hex,
+        )
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "uptime_ms": 100,
+            "frame_count": 3,
+            "fps": 60.0,
+            "avg_frame_ms": 16.0,
+            "p95_frame_ms": 16.0,
+            "max_frame_ms": 16.0,
+            "slow_frame_count": 0,
+            "jank_threshold_ms": 16.6666666667,
+            "total_live_nodes": len(self._nodes.nodes),
+            "window_count": len(self._windows.windows),
+            "active_subscribers": 0,
+            "pending_commands": 0,
+            "recorder_bytes": 0,
+        }
 
     def inspect(
         self,
@@ -629,6 +693,13 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
             health = client.health()
             self.assertEqual(health["engine"], "iced")
             self.assertEqual(health["mode"], "control")
+            self.assertEqual(health["protocol_version"], "1.0.0")
+            self.assertIn("watch_inspect", health["capabilities"])
+            self.assertIn("control", health["capabilities"])
+
+            diag = client.diagnostics()
+            self.assertEqual(diag["window_count"], 2)
+            self.assertEqual(diag["total_live_nodes"], 2)
 
             wins = client.windows()
             self.assertEqual(wins.focused_window, "main")
@@ -639,6 +710,10 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
             self.assertEqual(len(nodes.for_window("main")), 1)
             self.assertEqual(len(nodes.for_window("inspector")), 1)
             self.assertEqual(nodes.for_window("inspector")[0].test_id, "inspector-inc-btn")
+
+            filtered_nodes = client.nodes(window_label="inspector")
+            self.assertEqual(len(filtered_nodes.nodes), 1)
+            self.assertEqual(filtered_nodes.nodes[0].window_label, "inspector")
 
             self.assertEqual(client.screenshot(), FAKE_PNG)
             self.assertEqual(client.screenshot(window_label="inspector"), FAKE_INSPECTOR_PNG)

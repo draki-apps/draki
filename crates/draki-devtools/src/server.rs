@@ -12,25 +12,27 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::ChartOverride;
 use tokio::sync::{Semaphore, oneshot};
-use xidl_jsonrpc::{Error as RpcError, ErrorCode, Server as RpcServer};
+use xidl_jsonrpc::{Error as RpcError, ErrorCode, PeerInfo, Server as RpcServer};
 
 use crate::hub::{ActiveServerGuard, DevToolsHub, InspectError, ScreenshotRequestError};
 use crate::protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, InspectNode,
-    InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
-    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride,
-    ThemeSnapshot,
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, DiagnosticsSnapshot,
+    InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
+    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride, ThemeSnapshot,
 };
 use crate::recorder::RecorderStatusSnapshot;
-use crate::registry::{InstanceDescriptor, InstanceLease};
+use crate::registry::{DEVTOOLS_PROTOCOL_VERSION, InstanceDescriptor, InstanceLease};
 use crate::rpc::{
-    ActionLogEntryDto, ControlApi, ControlApiServer, ExportResult, HealthInfo, InspectNodeDto,
-    InspectSnapshotDto, LayoutAnomalyDto, LiveNodeBoundsDto, LiveNodesSnapshotDto,
+    ActionLogEntryDto, ControlApi, ControlApiServer, DiagnosticsDto, ExportResult, HealthInfo,
+    InspectNodeDto, InspectSnapshotDto, LayoutAnomalyDto, LiveNodeBoundsDto, LiveNodesSnapshotDto,
     LiveWindowInfoDto, LiveWindowsSnapshotDto, PerfSummaryDto, RecorderStatusDto,
     RouterSnapshotDto, ScreenshotResult, SnapshotDto, SourceLocationDto, StateApi, StateApiServer,
-    StateApiwatchSnapshotsResult, StyleOverrideDto, SyncOptions, ThemeSnapshotDto,
+    StateApiWatchSnapshotsResult, StyleOverrideDto, SyncOptions, ThemeSnapshotDto,
 };
 use crate::security::{self, CapabilityMode};
+
+#[cfg(feature = "client")]
+pub use crate::OPENRPC_SPEC_JSON;
 
 /// JSON-RPC error code when a requested window label is not registered.
 pub const ERR_WINDOW_NOT_FOUND: i64 = -32001;
@@ -47,9 +49,16 @@ const DEFAULT_AWAIT_FRAME_TIMEOUT_MS: u64 = 2_000;
 const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
 const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const DEFAULT_WATCH_INSPECT_INTERVAL_MS: u32 = 250;
+const MIN_WATCH_INSPECT_INTERVAL_MS: u32 = 50;
+const MAX_WATCH_INSPECT_INTERVAL_MS: u32 = 10_000;
 /// Default maximum JSON-RPC frame length (overridable via `DRAKI_DEVTOOLS_MAX_FRAME_MB`, `1..=64`).
 pub const DEFAULT_DEVTOOLS_MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// Default maximum JSON-RPC frame length recommended for external clients (such as `draki-cli`).
+pub const DEFAULT_CLIENT_MAX_FRAME_LEN: usize = DEFAULT_DEVTOOLS_MAX_FRAME_LEN;
 const MAX_FRAME_MB_LIMIT: usize = 64;
 /// Maximum UTF-8 byte length accepted for `InsertText`/`KeyDown.text`/`TypeInto` payloads.
 pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
@@ -226,6 +235,10 @@ fn run_rpc_runtime(
             .with_endpoint(&requested_endpoint)
             .with_max_connections(MAX_CONCURRENT_CONNECTIONS)
             .with_max_frame_len(max_frame_len)
+            .with_read_timeout(SERVER_READ_TIMEOUT)
+            .with_write_timeout(SERVER_WRITE_TIMEOUT)
+            .with_shutdown_grace_period(SERVER_SHUTDOWN_GRACE_PERIOD)
+            .with_accept_filter(allow_peer)
             .with_service(StateApiServer::new(state_service));
 
         if mode == CapabilityMode::Control {
@@ -250,20 +263,112 @@ fn run_rpc_runtime(
         let _ = endpoint_slot.set(bound_endpoint.clone());
         let _ = ready_tx.send(Ok(bound_endpoint));
 
-        let (drain_tx, drain_rx) = oneshot::channel::<()>();
-        let serve_fut = server.serve_with_shutdown(async move {
-            let _ = shutdown_rx.await;
-            let _ = drain_tx.send(());
-        });
-        tokio::pin!(serve_fut);
-        tokio::select! {
-            _ = &mut serve_fut => {}
-            _ = async {
-                let _ = drain_rx.await;
-                tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await;
-            } => {}
-        }
+        let _ = server
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
+}
+
+fn allow_peer(peer: &PeerInfo) -> bool {
+    match peer {
+        #[cfg(unix)]
+        PeerInfo::Unix { uid, .. } => *uid == security::current_uid(),
+        #[cfg(not(unix))]
+        PeerInfo::Unix { .. } => false,
+        PeerInfo::WindowsPipe { .. } | PeerInfo::Inproc => true,
+        PeerInfo::Tcp(addr) => addr.ip().is_loopback(),
+        PeerInfo::Other => false,
+    }
+}
+
+fn inspect_error_to_rpc(err: InspectError) -> RpcError {
+    match err {
+        InspectError::WindowNotFound(msg) => domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg),
+        InspectError::CodeMapError(msg) => domain_rpc_error(ERR_CODEMAP_ERROR, msg),
+        InspectError::CodeMapMismatch(msg) => domain_rpc_error(ERR_CODEMAP_MISMATCH, msg),
+    }
+}
+
+fn clamp_watch_inspect_interval(min_interval_ms: Option<u32>) -> Duration {
+    let ms = min_interval_ms
+        .unwrap_or(DEFAULT_WATCH_INSPECT_INTERVAL_MS)
+        .clamp(MIN_WATCH_INSPECT_INTERVAL_MS, MAX_WATCH_INSPECT_INTERVAL_MS);
+    Duration::from_millis(u64::from(ms))
+}
+
+fn is_anomalous_dto(node: &InspectNodeDto) -> bool {
+    let a = &node.anomalies;
+    a.clipped || a.zero_size || a.overflow_x > 0.0 || a.overflow_y > 0.0
+}
+
+fn prepare_watch_inspect_dto(snap: InspectSnapshot, anomalies_only: bool) -> InspectSnapshotDto {
+    let mut dto = inspect_to_dto(snap);
+    if anomalies_only {
+        dto.nodes.retain(is_anomalous_dto);
+    }
+    dto
+}
+
+struct WatchInspectCursor {
+    anomalies_only: bool,
+    frame_seq: u64,
+    anomaly_count: u32,
+    codemap_status: String,
+    last_sent_at: tokio::time::Instant,
+}
+
+impl WatchInspectCursor {
+    fn from_initial(dto: &InspectSnapshotDto, anomalies_only: bool) -> Self {
+        Self {
+            anomalies_only,
+            frame_seq: dto.frame_seq,
+            anomaly_count: dto.anomaly_count,
+            codemap_status: dto.codemap_status.clone(),
+            last_sent_at: tokio::time::Instant::now(),
+        }
+    }
+
+    fn should_emit(&self, dto: &InspectSnapshotDto) -> bool {
+        let frame_or_anomalies_changed =
+            dto.frame_seq != self.frame_seq || dto.anomaly_count != self.anomaly_count;
+        if self.anomalies_only && dto.nodes.is_empty() && !frame_or_anomalies_changed {
+            return false;
+        }
+        frame_or_anomalies_changed || dto.codemap_status != self.codemap_status
+    }
+
+    fn record_emitted(&mut self, dto: &InspectSnapshotDto) {
+        self.frame_seq = dto.frame_seq;
+        self.anomaly_count = dto.anomaly_count;
+        self.codemap_status = dto.codemap_status.clone();
+        self.last_sent_at = tokio::time::Instant::now();
+    }
+}
+
+/// Waits until `deadline` elapses, coalescing incoming notifications and returning `false`
+/// immediately if `notify_rx` disconnects (for example on server shutdown).
+async fn wait_until_deadline_or_close(
+    deadline: tokio::time::Instant,
+    notify_rx: &flume::Receiver<()>,
+) -> bool {
+    if tokio::time::Instant::now() >= deadline {
+        return true;
+    }
+    loop {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            _ = &mut sleep => return true,
+            res = notify_rx.recv_async() => {
+                if res.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 fn rpc_error_to_io(err: RpcError) -> io::Error {
@@ -327,6 +432,23 @@ impl StateApi for StateService {
             .get()
             .cloned()
             .unwrap_or_else(|| self.fallback_endpoint.clone());
+        let mut capabilities = vec![
+            "inspect".to_string(),
+            "diagnostics".to_string(),
+            "screenshot".to_string(),
+            "watch_snapshots".to_string(),
+            "watch_inspect".to_string(),
+        ];
+        if self.mode == CapabilityMode::Control {
+            capabilities.extend([
+                "control".to_string(),
+                "recorder".to_string(),
+                "export".to_string(),
+            ]);
+        }
+        if self.hub.codemap().is_some() {
+            capabilities.push("codemap".to_string());
+        }
         Ok(HealthInfo {
             ok: true,
             engine: self.hub.engine(),
@@ -335,6 +457,12 @@ impl StateApi for StateService {
             build_id: self.hub.build_id(),
             build_id_hex: self.hub.build_id_hex(),
             codemap_status: self.hub.codemap_status().as_str().to_string(),
+            pid: std::process::id(),
+            app_title: self.hub.app_title(),
+            protocol_version: DEVTOOLS_PROTOCOL_VERSION.to_string(),
+            uptime_ms: self.hub.uptime_ms(),
+            window_count: self.hub.window_count(),
+            capabilities,
         })
     }
 
@@ -342,8 +470,13 @@ impl StateApi for StateService {
         Ok(self.snapshot_dto())
     }
 
-    async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, RpcError> {
-        Ok(nodes_to_dto(self.hub.live_nodes()))
+    async fn nodes<'a>(
+        &'a self,
+        window_label: Option<String>,
+    ) -> Result<LiveNodesSnapshotDto, RpcError> {
+        Ok(nodes_to_dto(
+            self.hub.live_nodes_for(window_label.as_deref()),
+        ))
     }
 
     async fn inspect<'a>(
@@ -354,11 +487,7 @@ impl StateApi for StateService {
         let snap = self
             .hub
             .inspect(window_label.as_deref(), strict.unwrap_or(false))
-            .map_err(|err| match err {
-                InspectError::WindowNotFound(msg) => domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg),
-                InspectError::CodeMapError(msg) => domain_rpc_error(ERR_CODEMAP_ERROR, msg),
-                InspectError::CodeMapMismatch(msg) => domain_rpc_error(ERR_CODEMAP_MISMATCH, msg),
-            })?;
+            .map_err(inspect_error_to_rpc)?;
         Ok(inspect_to_dto(snap))
     }
 
@@ -451,10 +580,17 @@ impl StateApi for StateService {
         })
     }
 
+    async fn diagnostics<'a>(&'a self) -> Result<DiagnosticsDto, RpcError> {
+        Ok(diagnostics_to_dto(self.hub.diagnostics_snapshot()))
+    }
+
     async fn trace<'a>(&'a self) -> Result<serde_json::Value, RpcError> {
         let hub = Arc::clone(&self.hub);
         let redact = self.hub.redact_sensitive();
-        let frame_budget = self.max_frame_len.saturating_sub(TRACE_FRAME_HEADROOM).max(self.max_frame_len / 2);
+        let frame_budget = self
+            .max_frame_len
+            .saturating_sub(TRACE_FRAME_HEADROOM)
+            .max(self.max_frame_len / 2);
         let bundle = tokio::task::spawn_blocking(move || {
             let mut bundle = hub.export_trace_bundle();
             bundle.truncate_frames_to_budget(frame_budget);
@@ -470,7 +606,7 @@ impl StateApi for StateService {
 
     async fn watch_snapshots<'a>(
         &'a self,
-    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, serde_json::Value>, RpcError> {
+    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, StateApiWatchSnapshotsResult>, RpcError> {
         let hub = Arc::clone(&self.hub);
         let (sub_id, notify_rx) = hub.subscribe();
         let stream = xidl_jsonrpc::async_stream::try_stream! {
@@ -485,15 +621,94 @@ impl StateApi for StateService {
                 }
                 dto
             };
-            let initial = StateApiwatchSnapshotsResult {
+            yield StateApiWatchSnapshotsResult {
                 snapshot: make_dto(),
             };
-            yield serde_json::to_value(initial)?;
             while notify_rx.recv_async().await.is_ok() {
-                let next = StateApiwatchSnapshotsResult {
+                yield StateApiWatchSnapshotsResult {
                     snapshot: make_dto(),
                 };
-                yield serde_json::to_value(next)?;
+            }
+        };
+        Ok(xidl_jsonrpc::stream::boxed(stream))
+    }
+
+    async fn watch_inspect<'a>(
+        &'a self,
+        window_label: Option<String>,
+        anomalies_only: Option<bool>,
+        min_interval_ms: Option<u32>,
+    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, InspectSnapshotDto>, RpcError> {
+        // Validate explicit window_label before allocating a subscriber slot.
+        let _ = self
+            .hub
+            .inspect(window_label.as_deref(), false)
+            .map_err(inspect_error_to_rpc)?;
+
+        let hub = Arc::clone(&self.hub);
+        let anomalies_only = anomalies_only.unwrap_or(false);
+        let min_interval = clamp_watch_inspect_interval(min_interval_ms);
+        let (sub_id, notify_rx) = hub.subscribe();
+
+        let stream = xidl_jsonrpc::async_stream::try_stream! {
+            let _guard = SubscriptionGuard {
+                hub: Arc::clone(&hub),
+                sub_id,
+            };
+            let mut last_hub_frame_seq = hub.frame_seq();
+            let initial_snap = hub
+                .inspect(window_label.as_deref(), false)
+                .map_err(inspect_error_to_rpc)?;
+            let initial_dto = prepare_watch_inspect_dto(initial_snap, anomalies_only);
+            let mut cursor = WatchInspectCursor::from_initial(&initial_dto, anomalies_only);
+            yield initial_dto;
+
+            let frame_notify = hub.frame_notify();
+            loop {
+                if notify_rx.is_disconnected() {
+                    break;
+                }
+                let notified = frame_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if hub.frame_seq() == last_hub_frame_seq {
+                    tokio::select! {
+                        biased;
+                        res = notify_rx.recv_async() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        _ = &mut notified => {
+                            if notify_rx.is_disconnected() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !wait_until_deadline_or_close(cursor.last_sent_at + min_interval, &notify_rx).await {
+                    break;
+                }
+
+                while notify_rx.try_recv().is_ok() {}
+                if notify_rx.is_disconnected() {
+                    break;
+                }
+                last_hub_frame_seq = hub.frame_seq();
+
+                let next_snap = match hub.inspect(window_label.as_deref(), false) {
+                    Ok(snap) => snap,
+                    Err(InspectError::WindowNotFound(_)) => break,
+                    Err(err) => Err(inspect_error_to_rpc(err))?,
+                };
+                let next_dto = prepare_watch_inspect_dto(next_snap, anomalies_only);
+                if !cursor.should_emit(&next_dto) {
+                    continue;
+                }
+                cursor.record_emitted(&next_dto);
+                yield next_dto;
             }
         };
         Ok(xidl_jsonrpc::stream::boxed(stream))
@@ -1194,6 +1409,106 @@ fn redact_trace_bundle(bundle: &mut crate::recorder::DrakiTraceBundle) {
     }
 }
 
+fn diagnostics_to_dto(d: DiagnosticsSnapshot) -> DiagnosticsDto {
+    DiagnosticsDto {
+        uptime_ms: d.uptime_ms,
+        frame_count: d.frame_count,
+        fps: d.fps,
+        avg_frame_ms: d.avg_frame_ms,
+        p95_frame_ms: d.p95_frame_ms,
+        max_frame_ms: d.max_frame_ms,
+        slow_frame_count: d.slow_frame_count,
+        jank_threshold_ms: d.jank_threshold_ms,
+        total_live_nodes: u32::try_from(d.total_live_nodes).unwrap_or(u32::MAX),
+        window_count: d.window_count,
+        active_subscribers: d.active_subscribers,
+        pending_commands: u32::try_from(d.pending_commands).unwrap_or(u32::MAX),
+        recorder_bytes: d.recorder_bytes,
+    }
+}
+
+/// Converts a wire [`DiagnosticsDto`] returned by `StateApi.diagnostics` back into
+/// [`DiagnosticsSnapshot`].
+pub fn diagnostics_from_dto(dto: &DiagnosticsDto) -> DiagnosticsSnapshot {
+    DiagnosticsSnapshot {
+        uptime_ms: dto.uptime_ms,
+        frame_count: dto.frame_count,
+        fps: dto.fps,
+        avg_frame_ms: dto.avg_frame_ms,
+        p95_frame_ms: dto.p95_frame_ms,
+        max_frame_ms: dto.max_frame_ms,
+        slow_frame_count: dto.slow_frame_count,
+        jank_threshold_ms: dto.jank_threshold_ms,
+        total_live_nodes: u64::from(dto.total_live_nodes),
+        window_count: dto.window_count,
+        active_subscribers: dto.active_subscribers,
+        pending_commands: u64::from(dto.pending_commands),
+        recorder_bytes: dto.recorder_bytes,
+    }
+}
+
+fn source_from_dto(dto: &SourceLocationDto) -> SourceLocation {
+    SourceLocation {
+        file: dto.file.clone(),
+        line: dto.line,
+        col: dto.col,
+    }
+}
+
+fn anomaly_from_dto(dto: &LayoutAnomalyDto) -> LayoutAnomaly {
+    LayoutAnomaly {
+        clipped: dto.clipped,
+        overflow_x: dto.overflow_x as f32,
+        overflow_y: dto.overflow_y as f32,
+        zero_size: dto.zero_size,
+    }
+}
+
+fn inspect_node_from_dto(dto: &InspectNodeDto) -> InspectNode {
+    InspectNode {
+        index: dto.index,
+        parent_idx: dto.parent_idx,
+        children: dto.children.clone(),
+        depth: dto.depth,
+        uid: dto.uid,
+        loop_key: dto.loop_key.clone(),
+        node_id: dto.node_id.clone(),
+        test_id: dto.test_id.clone(),
+        scope: dto.scope.clone(),
+        tag: dto.tag.clone(),
+        text: dto.text.clone(),
+        window_label: dto.window_label.clone(),
+        x: dto.x as f32,
+        y: dto.y as f32,
+        width: dto.width as f32,
+        height: dto.height as f32,
+        clip_children: dto.clip_children,
+        source: dto.source.as_ref().map(source_from_dto),
+        component_stack: dto.component_stack.clone(),
+        class_name: dto.class_name.clone(),
+        props: dto.props.clone(),
+        anomalies: anomaly_from_dto(&dto.anomalies),
+    }
+}
+
+/// Converts a wire [`InspectSnapshotDto`] returned by `StateApi.inspect` or
+/// `StateApi.watch_inspect` back into [`InspectSnapshot`].
+pub fn inspect_from_dto(dto: &InspectSnapshotDto) -> InspectSnapshot {
+    InspectSnapshot {
+        engine: dto.engine.clone(),
+        build_id: dto.build_id,
+        build_id_hex: dto.build_id_hex.clone(),
+        frame_seq: dto.frame_seq,
+        viewport_width: dto.viewport_width as f32,
+        viewport_height: dto.viewport_height as f32,
+        symbolized: dto.symbolized,
+        codemap_status: dto.codemap_status.clone(),
+        codemap_error: dto.codemap_error.clone(),
+        anomaly_count: dto.anomaly_count,
+        nodes: dto.nodes.iter().map(inspect_node_from_dto).collect(),
+    }
+}
+
 /// Converts a wire [`LiveNodeBoundsDto`] back into [`LiveNodeBounds`].
 pub fn live_node_from_dto(dto: &LiveNodeBoundsDto) -> LiveNodeBounds {
     LiveNodeBounds {
@@ -1325,7 +1640,7 @@ mod tests {
             assert_eq!(health.engine, "gpui");
             assert_eq!(health.mode, "control");
 
-            let nodes = state_client.nodes().await.expect("nodes");
+            let nodes = state_client.nodes(None).await.expect("nodes");
             assert_eq!(nodes.frame_seq, 2);
             assert_eq!(nodes.nodes[0].test_id.as_deref(), Some("hero"));
 
@@ -1527,8 +1842,6 @@ mod tests {
 
     #[test]
     fn watch_snapshots_streams_initial_and_live_updates() {
-        use xidl_jsonrpc::futures_util::StreamExt as _;
-
         let _guard = RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Stream Test", r#"{"version":1}"#);
         let ep = TestEndpointGuard::new("stream");
@@ -1555,13 +1868,11 @@ mod tests {
                 .await
                 .expect("open watch_snapshots stream");
 
-            let first_val = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.read())
                 .await
                 .expect("initial snapshot frame timeout")
                 .expect("stream yielded none")
                 .expect("initial snapshot frame ok");
-            let first: StateApiwatchSnapshotsResult =
-                serde_json::from_value(first_val).expect("decode initial watch_snapshots payload");
             assert_eq!(first.snapshot.engine, "iced");
             assert_eq!(first.snapshot.theme.mode, "dark");
 
@@ -1569,23 +1880,27 @@ mod tests {
                 mode: "light".into(),
             });
 
-            let second_val = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            let second = tokio::time::timeout(Duration::from_secs(2), stream.read())
                 .await
                 .expect("updated snapshot frame timeout")
                 .expect("stream yielded none on update")
                 .expect("updated snapshot frame ok");
-            let second: StateApiwatchSnapshotsResult =
-                serde_json::from_value(second_val).expect("decode updated watch_snapshots payload");
             assert_eq!(second.snapshot.theme.mode, "light");
 
-            // Dropping the server must close subscriber channels and terminate active streams cleanly.
+            // Dropping the server must close subscriber channels and drain active streams promptly.
+            let drop_started = std::time::Instant::now();
             drop(server);
-            let closed = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            let closed = tokio::time::timeout(Duration::from_secs(2), stream.read())
                 .await
                 .expect("stream close timeout after server drop");
             assert!(
                 closed.is_none(),
                 "expected watch_snapshots stream to terminate on server drop, got {closed:?}"
+            );
+            assert!(
+                drop_started.elapsed() < Duration::from_secs(2),
+                "server shutdown with active stream took too long: {:?}",
+                drop_started.elapsed()
             );
         });
     }
@@ -1705,7 +2020,7 @@ mod tests {
             assert_eq!(health.build_id_hex, "1122334455667788");
             assert_eq!(health.codemap_status, "none");
 
-            let rpc_nodes = client.nodes().await.expect("nodes");
+            let rpc_nodes = client.nodes(None).await.expect("nodes");
             assert_eq!(rpc_nodes.build_id, build_id);
             assert_eq!(rpc_nodes.build_id_hex, "1122334455667788");
             assert_eq!(rpc_nodes.nodes[1].uid, 2);
@@ -1972,7 +2287,12 @@ mod tests {
                 .await
                 .expect("ReadOnly inline_base64 screenshot must succeed");
             assert!(inline_shot.path.is_none());
-            assert!(inline_shot.png_base64.is_some());
+            assert_eq!((inline_shot.width, inline_shot.height), (8, 8));
+            assert_eq!(inline_shot.byte_len, sample_png.len() as u64);
+            let decoded_png = BASE64_STANDARD
+                .decode(inline_shot.png_base64.as_deref().expect("inline png_base64"))
+                .expect("valid base64 png");
+            assert_eq!(decoded_png, sample_png);
 
             // 3. Snapshot redacts non-empty state debug strings, query values (keeping keys), and hash.
             let snap = client.snapshot().await.expect("snapshot");
@@ -2028,7 +2348,7 @@ mod tests {
             assert!(!trace_bundle.events[2].route.contains("live_999"));
 
             // 6. Reverse DTO converter (`live_nodes_from_dto`) roundtrips cleanly into CodeMap::symbolize_live_nodes.
-            let nodes_dto = client.nodes().await.expect("nodes");
+            let nodes_dto = client.nodes(None).await.expect("nodes");
             let local_nodes = live_nodes_from_dto(&nodes_dto);
             assert_eq!(local_nodes.build_id, build_id);
             assert_eq!(local_nodes.nodes.len(), 1);
@@ -2073,17 +2393,14 @@ mod tests {
             "dropping DevToolsServer must remove its instance lease file"
         );
 
-        // 7. ControlService input text length cap + TCP server does not publish an IPC lease.
+        // 7. ControlService input text length cap over IPC.
+        let ep_ctrl = TestEndpointGuard::new("ctrl-cap");
         let ctrl_server = DevToolsServer::start_with_mode(
-            "tcp://127.0.0.1:0",
+            ep_ctrl.as_str(),
             Arc::clone(&hub),
             CapabilityMode::Control,
         )
-        .expect("start tcp control server");
-        assert!(
-            ctrl_server.instance_descriptor().is_none(),
-            "non-ipc servers must not publish an IPC discovery lease"
-        );
+        .expect("start ipc control server");
         let ctrl_bound = ctrl_server.endpoint().to_string();
         rt.block_on(async {
             let control_client = ControlApiClient::builder()
@@ -2097,8 +2414,12 @@ mod tests {
                 .await
                 .expect_err("oversized TypeInto text must fail with InvalidParams")
             {
-                RpcError::Rpc { code, .. } => {
-                    assert_eq!(code.code(), ErrorCode::InvalidParams.code())
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code());
+                    assert!(
+                        message.contains("TypeInto.text") && message.contains("maximum is"),
+                        "expected TypeInto length-cap diagnostic, got: {message}"
+                    );
                 }
                 other => panic!("expected InvalidParams, got {other:?}"),
             }
@@ -2112,19 +2433,724 @@ mod tests {
                 .await
                 .expect_err("oversized InsertText must fail with InvalidParams")
             {
-                RpcError::Rpc { code, .. } => {
-                    assert_eq!(code.code(), ErrorCode::InvalidParams.code())
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code());
+                    assert!(
+                        message.contains("InsertText.text") && message.contains("maximum is"),
+                        "expected InsertText length-cap diagnostic, got: {message}"
+                    );
+                }
+                other => panic!("expected InvalidParams, got {other:?}"),
+            }
+            match control_client
+                .inject_input(
+                    serde_json::json!({ "action": "key_down", "key": "a", "text": oversized }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("oversized KeyDown.text must fail with InvalidParams")
+            {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code.code(), ErrorCode::InvalidParams.code());
+                    assert!(
+                        message.contains("KeyDown.text") && message.contains("maximum is"),
+                        "expected KeyDown length-cap diagnostic, got: {message}"
+                    );
                 }
                 other => panic!("expected InvalidParams, got {other:?}"),
             }
             // Exact cap succeeds cleanly.
             let at_limit = "a".repeat(MAX_INPUT_TEXT_BYTES);
             control_client
-                .type_into("field".into(), at_limit, Some(true), None, None)
+                .type_into("field".into(), at_limit.clone(), Some(true), None, None)
                 .await
                 .expect("text at MAX_INPUT_TEXT_BYTES succeeds");
+            control_client
+                .inject_input(
+                    serde_json::json!({ "action": "insert_text", "text": at_limit }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("InsertText at MAX_INPUT_TEXT_BYTES succeeds");
         });
         drop(ctrl_server);
+
+        // 8. TCP server does not publish an IPC discovery lease.
+        #[cfg(feature = "tcp")]
+        {
+            let tcp_server = DevToolsServer::start_with_mode(
+                "tcp://127.0.0.1:0",
+                Arc::clone(&hub),
+                CapabilityMode::Control,
+            )
+            .expect("start tcp control server");
+            assert!(
+                tcp_server.instance_descriptor().is_none(),
+                "non-ipc servers must not publish an IPC discovery lease"
+            );
+            drop(tcp_server);
+        }
+    }
+
+    #[test]
+    fn health_nodes_window_filter_and_diagnostics_roundtrip() {
+        let _guard = RuntimeDebugGuard::lock();
+        let dir = TempDirGuard::new("rpc-health-diag");
+        let build_id: u64 = 0x0102_0304_0506_0708;
+        let hub = DevToolsHub::with_build_id("gpui", "Identity App", build_id);
+
+        hub.begin_frame_nodes_for("main", 1024.0, 768.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            uid: 1,
+            loop_key: None,
+            parent_idx: None,
+            node_id: "page:Main#0".into(),
+            test_id: Some("main-title".into()),
+            tag: Some("Text".into()),
+            text: Some("Main".into()),
+            window_label: "main".into(),
+            x: 8.0,
+            y: 8.0,
+            width: 120.0,
+            height: 24.0,
+            clip_children: false,
+        });
+        hub.commit_frame_nodes_for("main");
+
+        hub.begin_frame_nodes_for("secondary", 480.0, 320.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            uid: 2,
+            loop_key: None,
+            parent_idx: None,
+            node_id: "page:Secondary#0".into(),
+            test_id: Some("sec-btn".into()),
+            tag: Some("Button".into()),
+            text: Some("Action".into()),
+            window_label: "secondary".into(),
+            x: 12.0,
+            y: 16.0,
+            width: 96.0,
+            height: 32.0,
+            clip_children: false,
+        });
+        hub.commit_frame_nodes_for("secondary");
+        // Second commit on secondary so its frame_seq (2) differs from main (1) and global (3).
+        hub.begin_frame_nodes_for("secondary", 480.0, 320.0);
+        hub.record_node_bounds(LiveNodeBounds {
+            uid: 2,
+            loop_key: None,
+            parent_idx: None,
+            node_id: "page:Secondary#0".into(),
+            test_id: Some("sec-btn".into()),
+            tag: Some("Button".into()),
+            text: Some("Action".into()),
+            window_label: "secondary".into(),
+            x: 12.0,
+            y: 16.0,
+            width: 96.0,
+            height: 32.0,
+            clip_children: false,
+        });
+        hub.commit_frame_nodes_for("secondary");
+
+        let ep_ro = TestEndpointGuard::new("health-ro");
+        let ro_server = DevToolsServer::start_with_mode(
+            ep_ro.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start ro server");
+        let ro_bound = ro_server.endpoint().to_string();
+
+        // Record frame timings (while server keeps hub active), a recorder frame, and a queued command.
+        hub.record_frame_duration_us(8_000);
+        hub.record_frame_duration_us(25_000);
+        hub.start_recording(crate::RecorderConfig::default());
+        hub.record_frame_rgba(4, 4, &[0x22u8; 64]);
+        hub.stop_recording();
+        let _ = hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: true });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let client = StateApiClient::builder()
+                .with_endpoint(&ro_bound)
+                .build()
+                .await
+                .expect("connect ro client");
+
+            let health = client.health().await.expect("ro health");
+            assert!(health.ok);
+            assert_eq!(health.pid, std::process::id());
+            assert_eq!(health.app_title, "Identity App");
+            assert_eq!(health.protocol_version, DEVTOOLS_PROTOCOL_VERSION);
+            assert_eq!(health.window_count, 2);
+            assert_eq!(
+                health.capabilities,
+                vec![
+                    "inspect",
+                    "diagnostics",
+                    "screenshot",
+                    "watch_snapshots",
+                    "watch_inspect",
+                ]
+            );
+
+            // Loading a matching codemap advertises "codemap" in capabilities.
+            let cm_path = dir.path().join("id.draki-codemap.json");
+            std::fs::write(
+                &cm_path,
+                serde_json::json!({
+                    "version": 1,
+                    "buildId": "0102030405060708",
+                    "engine": "gpui",
+                    "nodes": []
+                })
+                .to_string(),
+            )
+            .expect("write codemap");
+            hub.load_codemap_from_path(&cm_path).expect("load codemap");
+            let health_cm = client.health().await.expect("health with codemap");
+            assert!(health_cm.capabilities.iter().any(|c| c == "codemap"));
+            assert!(!health_cm.capabilities.iter().any(|c| c == "control"));
+
+            // Window-filtered StateApi.nodes(Some("secondary")) returns only secondary's nodes & viewport.
+            let all_nodes = client.nodes(None).await.expect("all nodes");
+            assert_eq!(all_nodes.nodes.len(), 2);
+            let sec_nodes = client
+                .nodes(Some("secondary".into()))
+                .await
+                .expect("secondary nodes");
+            assert_eq!(sec_nodes.build_id, build_id);
+            assert_eq!(sec_nodes.frame_seq, 2);
+            assert_eq!((sec_nodes.viewport_width, sec_nodes.viewport_height), (480.0, 320.0));
+            assert_eq!(sec_nodes.nodes.len(), 1);
+            assert_eq!(sec_nodes.nodes[0].window_label, "secondary");
+            assert_eq!(sec_nodes.nodes[0].test_id.as_deref(), Some("sec-btn"));
+
+            let missing_nodes = client
+                .nodes(Some("does-not-exist".into()))
+                .await
+                .expect("unknown window returns empty snapshot");
+            assert_eq!(missing_nodes.build_id, build_id);
+            assert_eq!(missing_nodes.frame_seq, 0);
+            assert!(missing_nodes.nodes.is_empty());
+
+            // Open a single live subscriber so diagnostics reports exact counts.
+            let mut snap_stream = client.watch_snapshots().await.expect("watch_snapshots");
+            let _initial = tokio::time::timeout(Duration::from_secs(2), snap_stream.read())
+                .await
+                .expect("initial watch_snapshots frame timeout")
+                .expect("initial watch_snapshots frame present")
+                .expect("initial watch_snapshots frame ok");
+
+            let expected_png = encode_rgba_to_png(4, 4, &[0x22u8; 64]).expect("png");
+            let expected_recorder_bytes = BASE64_STANDARD.encode(&expected_png).len() as u64;
+
+            let diag_dto = client.diagnostics().await.expect("diagnostics");
+            let diag = diagnostics_from_dto(&diag_dto);
+            assert_eq!(diag.frame_count, 2);
+            assert!((diag.avg_frame_ms - 16.5).abs() < 1e-6);
+            assert!((diag.p95_frame_ms - 25.0).abs() < 1e-6);
+            assert!((diag.max_frame_ms - 25.0).abs() < 1e-6);
+            assert_eq!(diag.slow_frame_count, 1);
+            assert!((diag.jank_threshold_ms - crate::JANK_THRESHOLD_MS).abs() < 1e-6);
+            assert_eq!(diag.total_live_nodes, 2);
+            assert_eq!(diag.window_count, 2);
+            assert_eq!(diag.active_subscribers, 1);
+            assert_eq!(diag.pending_commands, 1);
+            assert_eq!(diag.recorder_bytes, expected_recorder_bytes);
+            drop(snap_stream);
+        });
+        drop(ro_server);
+
+        // Control mode advertises control/recorder/export alongside read-only + codemap capabilities.
+        let ep_ctrl = TestEndpointGuard::new("health-ctrl");
+        let ctrl_server = DevToolsServer::start_with_mode(
+            ep_ctrl.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::Control,
+        )
+        .expect("start ctrl server");
+        let ctrl_bound = ctrl_server.endpoint().to_string();
+        rt.block_on(async {
+            let client = StateApiClient::builder()
+                .with_endpoint(&ctrl_bound)
+                .build()
+                .await
+                .expect("connect ctrl client");
+            let health = client.health().await.expect("ctrl health");
+            assert_eq!(health.mode, "control");
+            assert_eq!(
+                health.capabilities,
+                vec![
+                    "inspect",
+                    "diagnostics",
+                    "screenshot",
+                    "watch_snapshots",
+                    "watch_inspect",
+                    "control",
+                    "recorder",
+                    "export",
+                    "codemap",
+                ]
+            );
+        });
+        drop(ctrl_server);
+    }
+
+    #[test]
+    fn watch_inspect_streams_anomalies_only_and_cleans_up_on_disconnect() {
+        let _guard = RuntimeDebugGuard::lock();
+        let hub = DevToolsHub::with_build_id("iced", "Watch Inspect", 0xfeed_face);
+
+        let record_frame = |overflow_width: f32, include_zero_size: bool| {
+            hub.begin_frame_nodes_for("main", 320.0, 200.0);
+            {
+                let _parent = hub.push_node_bounds(LiveNodeBounds {
+                    uid: 1,
+                    loop_key: None,
+                    parent_idx: None,
+                    node_id: String::new(),
+                    test_id: Some("container".into()),
+                    tag: Some("Container".into()),
+                    text: None,
+                    window_label: "main".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    clip_children: true,
+                });
+                let _child = hub.push_node_bounds(LiveNodeBounds {
+                    uid: 2,
+                    loop_key: None,
+                    parent_idx: None,
+                    node_id: String::new(),
+                    test_id: Some("child".into()),
+                    tag: Some("Button".into()),
+                    text: Some("Clip".into()),
+                    window_label: "main".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: overflow_width,
+                    height: 30.0,
+                    clip_children: false,
+                });
+                if include_zero_size {
+                    let _zero = hub.push_node_bounds(LiveNodeBounds {
+                        uid: 3,
+                        loop_key: None,
+                        parent_idx: None,
+                        node_id: String::new(),
+                        test_id: Some("empty".into()),
+                        tag: Some("Box".into()),
+                        text: None,
+                        window_label: "main".into(),
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                        clip_children: false,
+                    });
+                }
+            }
+            hub.commit_frame_nodes_for("main");
+        };
+
+        record_frame(160.0, false);
+
+        let ep = TestEndpointGuard::new("watch-inspect");
+        let server =
+            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
+                .expect("start watch_inspect server");
+        let bound = server.endpoint().to_string();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .build()
+                .await
+                .expect("connect watch_inspect client");
+
+            // Invalid window_label yields ERR_WINDOW_NOT_FOUND without allocating a subscriber slot.
+            let mut bad_stream = client
+                .watch_inspect(Some("missing-win".into()), Some(true), Some(50))
+                .await
+                .expect("open stream for invalid window");
+            let bad_item = tokio::time::timeout(Duration::from_secs(2), bad_stream.read())
+                .await
+                .expect("bad stream error timeout")
+                .expect("bad stream yielded item");
+            match bad_item.expect_err("missing window must return ERR_WINDOW_NOT_FOUND") {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code.code(), ERR_WINDOW_NOT_FOUND);
+                    assert!(message.contains("missing-win"));
+                }
+                other => panic!("expected ERR_WINDOW_NOT_FOUND, got {other:?}"),
+            }
+            assert_eq!(
+                hub.active_subscribers(),
+                0,
+                "invalid watch_inspect window_label must not leak a subscriber"
+            );
+            drop(bad_stream);
+
+            let mut stream = client
+                .watch_inspect(None, Some(true), Some(50))
+                .await
+                .expect("open watch_inspect stream");
+
+            // Initial snapshot contains only the clipped child (healthy container is filtered out).
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.read())
+                .await
+                .expect("initial watch_inspect timeout")
+                .expect("initial item")
+                .expect("initial ok");
+            assert_eq!(first.frame_seq, 1);
+            assert_eq!(first.anomaly_count, 1);
+            assert_eq!(first.nodes.len(), 1);
+            assert_eq!(first.nodes[0].test_id.as_deref(), Some("child"));
+            assert!(first.nodes[0].anomalies.clipped);
+            let roundtripped = inspect_from_dto(&first);
+            assert_eq!(roundtripped.nodes.len(), 1);
+            assert!(roundtripped.nodes[0].anomalies.clipped);
+
+            // Unrelated hub state change must NOT emit a duplicate inspect frame.
+            hub.apply_command(DevToolsCommand::ThemeSet {
+                mode: "light".into(),
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), stream.read())
+                    .await
+                    .is_err(),
+                "unrelated hub notification must not emit duplicate watch_inspect update"
+            );
+
+            // Fixing the anomaly emits an update because frame_seq and anomaly_count changed.
+            record_frame(80.0, false);
+            let cleared = tokio::time::timeout(Duration::from_secs(2), stream.read())
+                .await
+                .expect("cleared watch_inspect timeout")
+                .expect("cleared item")
+                .expect("cleared ok");
+            assert_eq!(cleared.frame_seq, 2);
+            assert_eq!(cleared.anomaly_count, 0);
+            assert!(cleared.nodes.is_empty());
+
+            // Another unrelated hub event while empty must NOT emit an empty duplicate.
+            hub.apply_command(DevToolsCommand::ThemeSet {
+                mode: "dark".into(),
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), stream.read())
+                    .await
+                    .is_err(),
+                "empty duplicate update must be skipped when frame_seq and anomaly_count are unchanged"
+            );
+
+            // Introducing a zero-size node emits only that anomalous node.
+            record_frame(80.0, true);
+            let zero_frame = tokio::time::timeout(Duration::from_secs(2), stream.read())
+                .await
+                .expect("zero-size watch_inspect timeout")
+                .expect("zero-size item")
+                .expect("zero-size ok");
+            assert_eq!(zero_frame.frame_seq, 3);
+            assert_eq!(zero_frame.anomaly_count, 1);
+            assert_eq!(zero_frame.nodes.len(), 1);
+            assert_eq!(zero_frame.nodes[0].test_id.as_deref(), Some("empty"));
+            assert!(zero_frame.nodes[0].anomalies.zero_size);
+
+            assert_eq!(hub.active_subscribers(), 1);
+            drop(stream);
+
+            // Dropping the client stream must tear down the server subscriber promptly.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while hub.active_subscribers() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                hub.active_subscribers(),
+                0,
+                "dropping watch_inspect stream must release server subscriber cleanly"
+            );
+        });
+        drop(server);
+    }
+
+    #[test]
+    fn client_builder_max_frame_len_clone_raw_client_and_close_roundtrip() {
+        let _guard = RuntimeDebugGuard::lock();
+        let hub = DevToolsHub::with_build_id("gpui", "Client Builder Test", 0xabcd_1234);
+        // Populate a 2 MiB state payload so max_frame_len enforcement is genuinely exercised.
+        let large_state = "s".repeat(2 * 1024 * 1024);
+        hub.update_state(large_state.clone(), String::new(), String::new());
+        let ep = TestEndpointGuard::new("client-builder");
+        let server =
+            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
+                .expect("start server");
+        let bound = server.endpoint().to_string();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            // A tight max_frame_len rejects oversized responses rather than ignoring the setting.
+            let tiny_client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .with_max_frame_len(1024)
+                .build()
+                .await
+                .expect("build tiny-frame client");
+            let frame_err = tiny_client
+                .snapshot()
+                .await
+                .expect_err("snapshot exceeding 1024-byte max_frame_len must fail");
+            assert!(
+                !matches!(frame_err, RpcError::Rpc { .. }),
+                "expected client-side frame limit error, got {frame_err:?}"
+            );
+            let _ = tiny_client.close().await;
+
+            // Raising max_frame_len to DEFAULT_CLIENT_MAX_FRAME_LEN receives the 2 MiB frame cleanly.
+            let client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .with_max_frame_len(DEFAULT_CLIENT_MAX_FRAME_LEN)
+                .build()
+                .await
+                .expect("build client with custom max_frame_len");
+            let cloned = client.clone();
+
+            let snap = client
+                .snapshot()
+                .await
+                .expect("2 MiB snapshot succeeds with DEFAULT_CLIENT_MAX_FRAME_LEN");
+            assert_eq!(snap.page_state_debug.len(), large_state.len());
+
+            let health_a = client.health().await.expect("health via original client");
+            let health_b = cloned.health().await.expect("health via cloned client");
+            assert_eq!(health_a.app_title, "Client Builder Test");
+            assert_eq!(health_b.build_id, 0xabcd_1234);
+
+            let raw_resp: serde_json::Value = client
+                .raw_client()
+                .call("StateApi.health", serde_json::json!({}))
+                .await
+                .expect("raw_client call");
+            assert_eq!(raw_resp["return"]["app_title"], "Client Builder Test");
+
+            assert!(!client.is_closed());
+            client.close().await.expect("close client");
+            assert!(client.is_closed());
+            assert!(cloned.is_closed());
+            let closed_err = cloned
+                .health()
+                .await
+                .expect_err("calls on closed cloned client must fail");
+            assert!(
+                !matches!(closed_err, RpcError::Rpc { .. } | RpcError::Json(_)),
+                "expected transport/closed error after close(), got {closed_err:?}"
+            );
+        });
+        drop(server);
+    }
+
+    #[test]
+    fn watch_inspect_cursor_dedup_filter_and_inspect_from_dto_roundtrip() {
+        let snap = InspectSnapshot {
+            engine: "iced".into(),
+            build_id: 0xfeed_face,
+            build_id_hex: "00000000feedface".into(),
+            frame_seq: 4,
+            viewport_width: 320.0,
+            viewport_height: 200.0,
+            symbolized: true,
+            codemap_status: "loaded".into(),
+            codemap_error: Some("warn".into()),
+            anomaly_count: 1,
+            nodes: vec![
+                InspectNode {
+                    index: 0,
+                    parent_idx: None,
+                    children: vec![1],
+                    depth: 0,
+                    uid: 1,
+                    loop_key: None,
+                    node_id: "page:Home#0".into(),
+                    test_id: Some("container".into()),
+                    scope: Some("page:Home".into()),
+                    tag: Some("Container".into()),
+                    text: None,
+                    window_label: "main".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    clip_children: true,
+                    source: Some(SourceLocation {
+                        file: "app/page.tsx".into(),
+                        line: 10,
+                        col: Some(3),
+                    }),
+                    component_stack: vec!["HomePage".into()],
+                    class_name: Some("w-24".into()),
+                    props: BTreeMap::from([("clip".into(), "true".into())]),
+                    anomalies: LayoutAnomaly::default(),
+                },
+                InspectNode {
+                    index: 1,
+                    parent_idx: Some(0),
+                    children: Vec::new(),
+                    depth: 1,
+                    uid: 2,
+                    loop_key: Some("k0".into()),
+                    node_id: "page:Home#1[k0]".into(),
+                    test_id: Some("tall".into()),
+                    scope: Some("page:Home".into()),
+                    tag: Some("Text".into()),
+                    text: Some("Overflow".into()),
+                    window_label: "main".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 140.0,
+                    clip_children: false,
+                    source: None,
+                    component_stack: vec!["HomePage".into(), "Badge".into()],
+                    class_name: None,
+                    props: BTreeMap::new(),
+                    anomalies: LayoutAnomaly {
+                        clipped: false,
+                        overflow_x: 0.0,
+                        overflow_y: 40.0,
+                        zero_size: false,
+                    },
+                },
+            ],
+        };
+
+        let full_dto = inspect_to_dto(snap.clone());
+        assert_eq!(inspect_from_dto(&full_dto), snap);
+
+        let filtered = prepare_watch_inspect_dto(snap.clone(), true);
+        assert_eq!(filtered.nodes.len(), 1);
+        assert_eq!(filtered.nodes[0].test_id.as_deref(), Some("tall"));
+        assert_eq!(prepare_watch_inspect_dto(snap, false).nodes.len(), 2);
+
+        let cursor_anomalies = WatchInspectCursor::from_initial(&filtered, true);
+        let cursor_all = WatchInspectCursor::from_initial(&full_dto, false);
+        assert!(!cursor_anomalies.should_emit(&filtered));
+        assert!(!cursor_all.should_emit(&full_dto));
+
+        // Codemap status transitions emit when nodes are present or anomalies_only is false.
+        let mut codemap_changed = filtered.clone();
+        codemap_changed.codemap_status = "none".into();
+        assert!(cursor_anomalies.should_emit(&codemap_changed));
+        let mut full_codemap_changed = full_dto.clone();
+        full_codemap_changed.codemap_status = "none".into();
+        assert!(cursor_all.should_emit(&full_codemap_changed));
+
+        // Empty anomalies_only snapshot skips codemap-only updates, but emits on frame advance.
+        let mut empty = filtered.clone();
+        empty.nodes.clear();
+        empty.anomaly_count = 0;
+        let mut empty_cursor = WatchInspectCursor::from_initial(&empty, true);
+        let mut empty_codemap = empty.clone();
+        empty_codemap.codemap_status = "none".into();
+        assert!(!empty_cursor.should_emit(&empty_codemap));
+        empty.frame_seq = 5;
+        assert!(empty_cursor.should_emit(&empty));
+        empty_cursor.record_emitted(&empty);
+        assert!(!empty_cursor.should_emit(&empty));
+    }
+
+    #[test]
+    fn accept_filter_and_watch_inspect_interval_clamping() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        #[cfg(unix)]
+        {
+            let me = security::current_uid();
+            assert!(allow_peer(&PeerInfo::Unix {
+                uid: me,
+                gid: 0,
+                pid: Some(std::process::id() as i32),
+            }));
+            assert!(!allow_peer(&PeerInfo::Unix {
+                uid: me.wrapping_add(1),
+                gid: 0,
+                pid: None,
+            }));
+        }
+        assert!(allow_peer(&PeerInfo::WindowsPipe { pid: Some(42) }));
+        assert!(allow_peer(&PeerInfo::Inproc));
+        assert!(allow_peer(&PeerInfo::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            9229,
+        ))));
+        assert!(allow_peer(&PeerInfo::Tcp(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            9229,
+        ))));
+        assert!(!allow_peer(&PeerInfo::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            9229,
+        ))));
+        assert!(!allow_peer(&PeerInfo::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            9229,
+        ))));
+        assert!(!allow_peer(&PeerInfo::Other));
+
+        assert_eq!(clamp_watch_inspect_interval(None), Duration::from_millis(250));
+        assert_eq!(
+            clamp_watch_inspect_interval(Some(0)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            clamp_watch_inspect_interval(Some(120)),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            clamp_watch_inspect_interval(Some(99_999)),
+            Duration::from_millis(10_000)
+        );
+
+        #[cfg(feature = "client")]
+        {
+            let spec: serde_json::Value =
+                serde_json::from_str(OPENRPC_SPEC_JSON).expect("valid embedded openrpc.json");
+            let methods: Vec<&str> = spec["methods"]
+                .as_array()
+                .expect("openrpc methods array")
+                .iter()
+                .filter_map(|m| m["name"].as_str())
+                .collect();
+            for expected in [
+                "StateApi.health",
+                "StateApi.nodes",
+                "StateApi.diagnostics",
+                "StateApi.watch_snapshots",
+                "StateApi.watch_inspect",
+            ] {
+                assert!(
+                    methods.contains(&expected),
+                    "openrpc.json missing method {expected}"
+                );
+            }
+        }
     }
 
     #[test]

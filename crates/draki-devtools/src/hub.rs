@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 use tokio::sync::Notify;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -269,12 +269,12 @@ impl Drop for ExportInProgressGuard {
 }
 
 /// RAII guard marking an active embedded JSON-RPC IPC server attached to a [`DevToolsHub`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub(crate) struct ActiveServerGuard {
     hub: Arc<DevToolsHub>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 impl Drop for ActiveServerGuard {
     fn drop(&mut self) {
         self.hub.server_count.fetch_sub(1, Ordering::AcqRel);
@@ -319,7 +319,7 @@ pub struct DevToolsHub {
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
     frame_sync: Condvar,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     frame_notify: Notify,
     frame_timings: Mutex<FrameTimings>,
     created_at: Instant,
@@ -424,7 +424,7 @@ impl DevToolsHub {
             recorder: Mutex::new(RecorderStore::new(initial_route)),
             live_nodes: Mutex::new(LiveNodesStore::default()),
             frame_sync: Condvar::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
             frame_notify: Notify::new(),
             frame_timings: Mutex::new(FrameTimings::default()),
             created_at: Instant::now(),
@@ -537,11 +537,16 @@ impl DevToolsHub {
     /// Wakes both synchronous (`Condvar`) and asynchronous (`Notify`) frame waiters.
     fn notify_frame_waiters(&self) {
         self.frame_sync.notify_all();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
         self.frame_notify.notify_waiters();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+    pub(crate) fn frame_notify(&self) -> &Notify {
+        &self.frame_notify
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     pub(crate) fn register_active_server(self: &Arc<Self>) -> ActiveServerGuard {
         self.server_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_active_flag();
@@ -1256,7 +1261,7 @@ impl DevToolsHub {
     /// capture handler (which may perform blocking OS capture) runs on the blocking pool.
     ///
     /// Must be awaited inside a Tokio runtime with the time driver enabled.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     pub async fn request_screenshot_async(
         &self,
         window_label: Option<&str>,
@@ -1335,6 +1340,23 @@ impl DevToolsHub {
         store.cache_rebuilds = store.cache_rebuilds.saturating_add(1);
     }
 
+    fn finalize_live_nodes(&self, snap: &mut LiveNodesSnapshot, codemap: Option<&CodeMap>) {
+        snap.build_id = self.build_id;
+        snap.build_id_hex = format_build_id_hex(self.build_id);
+        if codemap.is_some() {
+            snap.nodes = std::mem::take(&mut snap.nodes)
+                .into_iter()
+                .map(|node| enrich_live_node(node, codemap))
+                .collect();
+        } else {
+            for node in &mut snap.nodes {
+                if node.node_id.is_empty() && node.uid != 0 {
+                    node.node_id = format_fallback_node_id(node.uid, node.loop_key.as_deref());
+                }
+            }
+        }
+    }
+
     /// Returns the merged live-node snapshot across all participating windows.
     ///
     /// The merged snapshot is rebuilt lazily only when a window committed or closed since the last
@@ -1348,20 +1370,40 @@ impl DevToolsHub {
             }
             store.cached.clone()
         };
-        snap.build_id = self.build_id;
-        snap.build_id_hex = format_build_id_hex(self.build_id);
-        if codemap.is_some() {
-            snap.nodes = std::mem::take(&mut snap.nodes)
-                .into_iter()
-                .map(|node| enrich_live_node(node, codemap.as_deref()))
-                .collect();
-        } else {
-            for node in &mut snap.nodes {
-                if node.node_id.is_empty() && node.uid != 0 {
-                    node.node_id = format_fallback_node_id(node.uid, node.loop_key.as_deref());
-                }
+        self.finalize_live_nodes(&mut snap, codemap.as_deref());
+        snap
+    }
+
+    /// Returns the live-node snapshot across all participating windows (`None` or blank) or
+    /// filtered to `window_label` with that window's viewport and `frame_seq`.
+    pub fn live_nodes_for(&self, window_label: Option<&str>) -> LiveNodesSnapshot {
+        let Some(label) = nonempty_label(window_label) else {
+            return self.live_nodes();
+        };
+        let codemap = self.codemap();
+        let mut snap = {
+            let store = self.lock_live_nodes();
+            match store.windows.get(&label) {
+                Some(entry) if entry.participating => LiveNodesSnapshot {
+                    build_id: self.build_id,
+                    build_id_hex: String::new(),
+                    frame_seq: entry.frame_seq,
+                    viewport_width: entry.viewport.0,
+                    viewport_height: entry.viewport.1,
+                    nodes: entry.committed_nodes.clone(),
+                },
+                Some(entry) => LiveNodesSnapshot {
+                    build_id: self.build_id,
+                    build_id_hex: String::new(),
+                    frame_seq: entry.frame_seq,
+                    viewport_width: entry.viewport.0,
+                    viewport_height: entry.viewport.1,
+                    nodes: Vec::new(),
+                },
+                None => LiveNodesSnapshot::default(),
             }
-        }
+        };
+        self.finalize_live_nodes(&mut snap, codemap.as_deref());
         snap
     }
 
@@ -1905,7 +1947,7 @@ impl DevToolsHub {
     /// Async variant of [`Self::wait_for_command_frame`] driven by a `tokio::sync::Notify` that
     /// fires on every frame commit, window close, command drain, or poller detach. Never parks an
     /// OS thread. Must be awaited inside a Tokio runtime with the time driver enabled.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     pub async fn wait_for_command_frame_async(
         &self,
         cmd_id: u64,
@@ -2458,7 +2500,7 @@ impl DevToolsHub {
 
     /// Exports a recording to a process-local path configured via `DRAKI_DEVTOOLS_RECORD_OUT`
     /// without expanding the confinement directory for remote HTTP/WS clients.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     pub(crate) fn export_recording_to_local_path(
         &self,
         format: &str,
@@ -2667,6 +2709,7 @@ impl DevToolsHub {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn subscribe(&self) -> (u64, flume::Receiver<()>) {
         // Capacity 1 coalesces rapid bursts so subscribers always pull the latest snapshot.
         let (tx, rx) = flume::bounded(1);
@@ -2692,11 +2735,13 @@ impl DevToolsHub {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn unsubscribe(&self, id: u64) {
         self.lock_subscribers().retain(|sub| sub.id != id);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn close_subscribers(&self) {
         self.lock_subscribers().clear();
     }
@@ -4115,7 +4160,7 @@ mod tests {
         assert_eq!(hub.frame_seq(), 1);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     #[test]
     fn hub_async_frame_wait_async_screenshot_and_background_export_guard() {
         let rt = tokio::runtime::Builder::new_current_thread()

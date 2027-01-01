@@ -632,7 +632,7 @@ impl DevToolsWorld {
                         .theme_set("light".to_string(), None)
                         .await
                         .expect("theme_set rpc");
-                    let nodes = state_client.nodes().await.expect("nodes rpc");
+                    let nodes = state_client.nodes(None).await.expect("nodes rpc");
                     let trace_val = state_client.trace().await.expect("trace rpc");
                     (health, snap, cmd_snap, nodes, trace_val)
                 });
@@ -650,6 +650,12 @@ impl DevToolsWorld {
                 assert_eq!(health.engine, "iced");
                 assert_eq!(health.endpoint, self.rpc_endpoint);
                 assert_eq!(health.mode, "control");
+                assert_eq!(health.pid, std::process::id());
+                assert_eq!(health.app_title, "Live Server BDD");
+                assert_eq!(health.protocol_version, "1.0.0");
+                assert!(health.capabilities.iter().any(|c| c == "diagnostics"));
+                assert!(health.capabilities.iter().any(|c| c == "watch_inspect"));
+                assert!(health.capabilities.iter().any(|c| c == "control"));
 
                 let snap = self.rpc_snap.as_ref().expect("snap");
                 assert_eq!(snap.engine, "iced");

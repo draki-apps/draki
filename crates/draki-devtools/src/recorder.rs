@@ -1068,6 +1068,7 @@ impl RecorderStore {
 /// Any other extension (for example `.plist`, `.toml`, `.sh`) or no extension gets
 /// `.draki-trace.json` appended so the environment toggle can never overwrite arbitrary files.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn resolve_auto_export_target(path: &Path) -> (&'static str, PathBuf) {
     if path.is_dir() {
         return ("trace", path.join("recording.draki-trace.json"));

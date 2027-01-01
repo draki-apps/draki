@@ -10,6 +10,18 @@ description = "Runtime inspector, animation debugger, chart override registry, a
 keywords = ["draki", "devtools", "inspector", "debugging", "gui"]
 categories = ["development-tools", "gui"]
 
+[features]
+default = ["server", "tcp", "input-injection"]
+server = [
+    "dep:async-trait",
+    "dep:tokio",
+    "dep:xidl-jsonrpc",
+    "xidl-jsonrpc/transport-ipc",
+]
+tcp = ["server", "xidl-jsonrpc/transport-tcp"]
+client = ["server"]
+input-injection = ["dep:objc2"]
+
 [dependencies]
 draki-runtime.workspace = true
 base64 = "0.22"
@@ -21,12 +33,16 @@ thiserror = "2"
 web-time = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
+objc2 = { version = "0.6", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-async-trait = "0.1"
-tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
-xidl-jsonrpc = { git = "https://github.com/xidl/xidl", rev = "e557a8a3ef0401ce3b4630f57d76cbc47e016533", default-features = false, features = ["transport-ipc", "transport-tcp"] }
+async-trait = { version = "0.1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+xidl-jsonrpc = { git = "https://github.com/xidl/xidl", rev = "d22a442c5492a474082699d32d1eddf4fb551145", optional = true, default-features = false }
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+
+[[test]]
+name = "bdd_devtools"
+required-features = ["server"]

@@ -5,7 +5,10 @@
 pub trait StateApi {
     async fn health<'a>(&'a self) -> Result<HealthInfo, xidl_jsonrpc::Error>;
     async fn snapshot<'a>(&'a self) -> Result<SnapshotDto, xidl_jsonrpc::Error>;
-    async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error>;
+    async fn nodes<'a>(
+        &'a self,
+        window_label: Option<String>,
+    ) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error>;
     async fn inspect<'a>(
         &'a self,
         window_label: Option<String>,
@@ -18,19 +21,33 @@ pub trait StateApi {
         output_path: Option<String>,
         inline_base64: Option<bool>,
     ) -> Result<ScreenshotResult, xidl_jsonrpc::Error>;
+    async fn diagnostics<'a>(&'a self) -> Result<DiagnosticsDto, xidl_jsonrpc::Error>;
     async fn trace<'a>(&'a self) -> Result<serde_json::Value, xidl_jsonrpc::Error>;
     async fn watch_snapshots<'a>(
         &'a self,
-    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, serde_json::Value>, xidl_jsonrpc::Error>;
+    ) -> Result<
+        xidl_jsonrpc::stream::BoxStream<'a, StateApiWatchSnapshotsResult>,
+        xidl_jsonrpc::Error,
+    >;
+    async fn watch_inspect<'a>(
+        &'a self,
+        window_label: Option<String>,
+        anomalies_only: Option<bool>,
+        min_interval_ms: Option<u32>,
+    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, InspectSnapshotDto>, xidl_jsonrpc::Error>;
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApihealthParams {}
+struct StateApiHealthParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApisnapshotParams {}
+struct StateApiSnapshotParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApinodesParams {}
+struct StateApiNodesParams {
+    #[serde(rename = "window_label")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_label: Option<String>,
+}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApiinspectParams {
+struct StateApiInspectParams {
     #[serde(rename = "window_label")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_label: Option<String>,
@@ -39,9 +56,9 @@ struct StateApiinspectParams {
     strict: Option<bool>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApiwindowsParams {}
+struct StateApiWindowsParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApiscreenshotParams {
+struct StateApiScreenshotParams {
     #[serde(rename = "window_label")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_label: Option<String>,
@@ -53,46 +70,65 @@ struct StateApiscreenshotParams {
     inline_base64: Option<bool>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApitraceParams {}
+struct StateApiDiagnosticsParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct StateApiwatchSnapshotsParams {}
+struct StateApiTraceParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApihealthResult {
+struct StateApiWatchSnapshotsParams {}
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+struct StateApiWatchInspectParams {
+    #[serde(rename = "window_label")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_label: Option<String>,
+    #[serde(rename = "anomalies_only")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anomalies_only: Option<bool>,
+    #[serde(rename = "min_interval_ms")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_interval_ms: Option<u32>,
+}
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiHealthResult {
     #[serde(rename = "return")]
     pub r#return: HealthInfo,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApisnapshotResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiSnapshotResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApinodesResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiNodesResult {
     #[serde(rename = "return")]
     pub r#return: LiveNodesSnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApiinspectResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiInspectResult {
     #[serde(rename = "return")]
     pub r#return: InspectSnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApiwindowsResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiWindowsResult {
     #[serde(rename = "return")]
     pub r#return: LiveWindowsSnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApiscreenshotResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiScreenshotResult {
     #[serde(rename = "return")]
     pub r#return: ScreenshotResult,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApitraceResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiDiagnosticsResult {
+    #[serde(rename = "return")]
+    pub r#return: DiagnosticsDto,
+}
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiTraceResult {
     #[serde(rename = "return")]
     pub r#return: serde_json::Value,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct StateApiwatchSnapshotsResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiWatchSnapshotsResult {
     #[serde(rename = "snapshot")]
     pub snapshot: SnapshotDto,
 }
@@ -124,18 +160,18 @@ where
     ) -> Result<::serde_json::Value, xidl_jsonrpc::Error> {
         match method {
             "StateApi.health" => {
-                let params: StateApihealthParams = ::serde_json::from_value(if params.is_null() {
+                let params: StateApiHealthParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
                 } else {
                     params
                 })
                 .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.health().await?;
-                let wire = StateApihealthResult { r#return: result };
+                let wire = StateApiHealthResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.snapshot" => {
-                let params: StateApisnapshotParams =
+                let params: StateApiSnapshotParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -143,22 +179,22 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.snapshot().await?;
-                let wire = StateApisnapshotResult { r#return: result };
+                let wire = StateApiSnapshotResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.nodes" => {
-                let params: StateApinodesParams = ::serde_json::from_value(if params.is_null() {
+                let params: StateApiNodesParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
                 } else {
                     params
                 })
                 .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
-                let result = self.inner.nodes().await?;
-                let wire = StateApinodesResult { r#return: result };
+                let result = self.inner.nodes(params.window_label).await?;
+                let wire = StateApiNodesResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.inspect" => {
-                let params: StateApiinspectParams = ::serde_json::from_value(if params.is_null() {
+                let params: StateApiInspectParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
                 } else {
                     params
@@ -168,22 +204,22 @@ where
                     .inner
                     .inspect(params.window_label, params.strict)
                     .await?;
-                let wire = StateApiinspectResult { r#return: result };
+                let wire = StateApiInspectResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.windows" => {
-                let params: StateApiwindowsParams = ::serde_json::from_value(if params.is_null() {
+                let params: StateApiWindowsParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
                 } else {
                     params
                 })
                 .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.windows().await?;
-                let wire = StateApiwindowsResult { r#return: result };
+                let wire = StateApiWindowsResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.screenshot" => {
-                let params: StateApiscreenshotParams =
+                let params: StateApiScreenshotParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -198,18 +234,30 @@ where
                         params.inline_base64,
                     )
                     .await?;
-                let wire = StateApiscreenshotResult { r#return: result };
+                let wire = StateApiScreenshotResult { r#return: result };
+                Ok(::serde_json::to_value(wire)?)
+            }
+            "StateApi.diagnostics" => {
+                let params: StateApiDiagnosticsParams =
+                    ::serde_json::from_value(if params.is_null() {
+                        ::serde_json::json!({})
+                    } else {
+                        params
+                    })
+                    .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
+                let result = self.inner.diagnostics().await?;
+                let wire = StateApiDiagnosticsResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "StateApi.trace" => {
-                let params: StateApitraceParams = ::serde_json::from_value(if params.is_null() {
+                let params: StateApiTraceParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
                 } else {
                     params
                 })
                 .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.trace().await?;
-                let wire = StateApitraceResult { r#return: result };
+                let wire = StateApiTraceResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             _ => Err(xidl_jsonrpc::Error::method_not_found(method)),
@@ -224,6 +272,7 @@ where
                 | "StateApi.inspect"
                 | "StateApi.windows"
                 | "StateApi.screenshot"
+                | "StateApi.diagnostics"
                 | "StateApi.trace"
         ))
     }
@@ -236,7 +285,7 @@ where
         let _ = params;
         match method {
             "StateApi.watch_snapshots" => {
-                let _: StateApiwatchSnapshotsParams =
+                let _: StateApiWatchSnapshotsParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -245,11 +294,23 @@ where
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 Ok(())
             }
+            "StateApi.watch_inspect" => {
+                let _: StateApiWatchInspectParams = ::serde_json::from_value(if params.is_null() {
+                    ::serde_json::json!({})
+                } else {
+                    params.clone()
+                })
+                .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
     fn accepts_bidi(&self, _method: &str) -> bool {
-        matches!(_method, "StateApi.watch_snapshots")
+        matches!(
+            _method,
+            "StateApi.watch_snapshots" | "StateApi.watch_inspect"
+        )
     }
     #[allow(clippy::match_single_binding, unused_variables, unused_mut)]
     async fn handle_bidi(
@@ -260,44 +321,70 @@ where
     ) -> Result<(), xidl_jsonrpc::Error> {
         match method {
             "StateApi.watch_snapshots" => {
-                let params: StateApiwatchSnapshotsParams =
+                let params: StateApiWatchSnapshotsParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
                         params
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
-                let mut out = match self.inner.watch_snapshots().await {
+                let out = match self.inner.watch_snapshots().await {
                     Ok(out) => out,
                     Err(err) => {
                         stream.write_error(err).await?;
                         return Ok(());
                     }
                 };
-                while let Some(item) = xidl_jsonrpc::futures_util::StreamExt::next(&mut out).await {
-                    match item {
-                        Ok(value) => stream.write(value).await?,
-                        Err(err) => {
-                            stream.write_error(err).await?;
-                            return Ok(());
-                        }
+                stream.write_stream(out).await
+            }
+            "StateApi.watch_inspect" => {
+                let params: StateApiWatchInspectParams =
+                    ::serde_json::from_value(if params.is_null() {
+                        ::serde_json::json!({})
+                    } else {
+                        params
+                    })
+                    .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
+                let out = match self
+                    .inner
+                    .watch_inspect(
+                        params.window_label,
+                        params.anomalies_only,
+                        params.min_interval_ms,
+                    )
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        stream.write_error(err).await?;
+                        return Ok(());
                     }
-                }
-                stream.close().await?;
-                Ok(())
+                };
+                stream.write_stream(out).await
             }
             _ => Err(xidl_jsonrpc::Error::method_not_found(method)),
         }
     }
 }
 pub struct StateApiClient<S> {
-    client: std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>>,
+    client: ::std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>>,
     endpoint: Option<String>,
+    stream_options: xidl_jsonrpc::stream::StreamOptions,
+}
+impl<S> Clone for StateApiClient<S> {
+    fn clone(&self) -> Self {
+        Self {
+            client: ::std::sync::Arc::clone(&self.client),
+            endpoint: self.endpoint.clone(),
+            stream_options: self.stream_options,
+        }
+    }
 }
 type StateApiTransport = Box<dyn xidl_jsonrpc::transport::Stream + Unpin + Send + 'static>;
 pub struct StateApiClientBuilder {
     endpoint: Option<String>,
     request_timeout: Option<::std::time::Duration>,
+    stream_options: xidl_jsonrpc::stream::StreamOptions,
 }
 impl Default for StateApiClientBuilder {
     fn default() -> Self {
@@ -309,6 +396,7 @@ impl StateApiClientBuilder {
         Self {
             endpoint: None,
             request_timeout: None,
+            stream_options: xidl_jsonrpc::stream::StreamOptions::new(),
         }
     }
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -317,6 +405,18 @@ impl StateApiClientBuilder {
     }
     pub fn with_request_timeout(mut self, timeout: ::std::time::Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+    pub fn with_max_frame_len(mut self, max_frame_len: usize) -> Self {
+        self.stream_options = self.stream_options.with_max_frame_len(max_frame_len);
+        self
+    }
+    pub fn with_write_timeout(mut self, timeout: ::std::time::Duration) -> Self {
+        self.stream_options = self.stream_options.with_write_timeout(timeout);
+        self
+    }
+    pub fn with_handshake_timeout(mut self, timeout: ::std::time::Duration) -> Self {
+        self.stream_options = self.stream_options.with_handshake_timeout(timeout);
         self
     }
     pub async fn build(self) -> Result<StateApiClient<StateApiTransport>, xidl_jsonrpc::Error> {
@@ -330,6 +430,7 @@ impl StateApiClientBuilder {
             stream,
             Some(endpoint),
             self.request_timeout,
+            self.stream_options,
         ))
     }
 }
@@ -343,26 +444,48 @@ where
     S: xidl_jsonrpc::Stream + Unpin + Send + 'static,
 {
     pub fn new(stream: S) -> Self {
-        Self::from_stream(stream, None, None)
+        Self::from_stream(
+            stream,
+            None,
+            None,
+            xidl_jsonrpc::stream::StreamOptions::new(),
+        )
     }
     pub fn with_timeout(stream: S, timeout: ::std::time::Duration) -> Self {
-        Self::from_stream(stream, None, Some(timeout))
+        Self::from_stream(
+            stream,
+            None,
+            Some(timeout),
+            xidl_jsonrpc::stream::StreamOptions::new(),
+        )
     }
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+    pub async fn close(&self) -> Result<(), xidl_jsonrpc::Error> {
+        self.client.close().await
+    }
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+    pub fn raw_client(&self) -> &::std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>> {
+        &self.client
     }
     fn from_stream(
         stream: S,
         endpoint: Option<String>,
         request_timeout: Option<::std::time::Duration>,
+        stream_options: xidl_jsonrpc::stream::StreamOptions,
     ) -> Self {
-        let client = match request_timeout {
-            Some(timeout) => xidl_jsonrpc::ConcurrentClient::with_timeout(stream, timeout),
-            None => xidl_jsonrpc::ConcurrentClient::new(stream),
-        };
+        let mut builder = xidl_jsonrpc::ConcurrentClient::builder(stream)
+            .with_max_frame_len(stream_options.max_frame_len());
+        if let Some(timeout) = request_timeout {
+            builder = builder.with_timeout(timeout);
+        }
         Self {
-            client: std::sync::Arc::new(client),
+            client: ::std::sync::Arc::new(builder.build()),
             endpoint,
+            stream_options,
         }
     }
 }
@@ -373,18 +496,21 @@ where
     S: xidl_jsonrpc::Stream + Unpin + Send + 'static,
 {
     async fn health(&self) -> Result<HealthInfo, xidl_jsonrpc::Error> {
-        let params = StateApihealthParams {};
-        let result: StateApihealthResult = self.client.call("StateApi.health", params).await?;
+        let params = StateApiHealthParams {};
+        let result: StateApiHealthResult = self.client.call("StateApi.health", params).await?;
         Ok(result.r#return)
     }
     async fn snapshot(&self) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = StateApisnapshotParams {};
-        let result: StateApisnapshotResult = self.client.call("StateApi.snapshot", params).await?;
+        let params = StateApiSnapshotParams {};
+        let result: StateApiSnapshotResult = self.client.call("StateApi.snapshot", params).await?;
         Ok(result.r#return)
     }
-    async fn nodes(&self) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error> {
-        let params = StateApinodesParams {};
-        let result: StateApinodesResult = self.client.call("StateApi.nodes", params).await?;
+    async fn nodes(
+        &self,
+        window_label: Option<String>,
+    ) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error> {
+        let params = StateApiNodesParams { window_label };
+        let result: StateApiNodesResult = self.client.call("StateApi.nodes", params).await?;
         Ok(result.r#return)
     }
     async fn inspect(
@@ -392,16 +518,16 @@ where
         window_label: Option<String>,
         strict: Option<bool>,
     ) -> Result<InspectSnapshotDto, xidl_jsonrpc::Error> {
-        let params = StateApiinspectParams {
+        let params = StateApiInspectParams {
             window_label,
             strict,
         };
-        let result: StateApiinspectResult = self.client.call("StateApi.inspect", params).await?;
+        let result: StateApiInspectResult = self.client.call("StateApi.inspect", params).await?;
         Ok(result.r#return)
     }
     async fn windows(&self) -> Result<LiveWindowsSnapshotDto, xidl_jsonrpc::Error> {
-        let params = StateApiwindowsParams {};
-        let result: StateApiwindowsResult = self.client.call("StateApi.windows", params).await?;
+        let params = StateApiWindowsParams {};
+        let result: StateApiWindowsResult = self.client.call("StateApi.windows", params).await?;
         Ok(result.r#return)
     }
     async fn screenshot(
@@ -410,40 +536,104 @@ where
         output_path: Option<String>,
         inline_base64: Option<bool>,
     ) -> Result<ScreenshotResult, xidl_jsonrpc::Error> {
-        let params = StateApiscreenshotParams {
+        let params = StateApiScreenshotParams {
             window_label,
             output_path,
             inline_base64,
         };
-        let result: StateApiscreenshotResult =
+        let result: StateApiScreenshotResult =
             self.client.call("StateApi.screenshot", params).await?;
         Ok(result.r#return)
     }
+    async fn diagnostics(&self) -> Result<DiagnosticsDto, xidl_jsonrpc::Error> {
+        let params = StateApiDiagnosticsParams {};
+        let result: StateApiDiagnosticsResult =
+            self.client.call("StateApi.diagnostics", params).await?;
+        Ok(result.r#return)
+    }
     async fn trace(&self) -> Result<serde_json::Value, xidl_jsonrpc::Error> {
-        let params = StateApitraceParams {};
-        let result: StateApitraceResult = self.client.call("StateApi.trace", params).await?;
+        let params = StateApiTraceParams {};
+        let result: StateApiTraceResult = self.client.call("StateApi.trace", params).await?;
         Ok(result.r#return)
     }
     async fn watch_snapshots<'a>(
         &'a self,
-    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, serde_json::Value>, xidl_jsonrpc::Error> {
+    ) -> Result<
+        xidl_jsonrpc::stream::BoxStream<'a, StateApiWatchSnapshotsResult>,
+        xidl_jsonrpc::Error,
+    > {
+        Ok(Self::watch_snapshots(self).await?.into_inner())
+    }
+    async fn watch_inspect<'a>(
+        &'a self,
+        window_label: Option<String>,
+        anomalies_only: Option<bool>,
+        min_interval_ms: Option<u32>,
+    ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, InspectSnapshotDto>, xidl_jsonrpc::Error> {
+        Ok(
+            Self::watch_inspect(self, window_label, anomalies_only, min_interval_ms)
+                .await?
+                .into_inner(),
+        )
+    }
+}
+#[allow(non_snake_case)]
+impl<S> StateApiClient<S>
+where
+    S: xidl_jsonrpc::Stream + Unpin + Send + 'static,
+{
+    pub async fn watch_snapshots(
+        &self,
+    ) -> Result<
+        xidl_jsonrpc::stream::Reader<'static, StateApiWatchSnapshotsResult>,
+        xidl_jsonrpc::Error,
+    > {
         let endpoint = self.endpoint.clone().ok_or(xidl_jsonrpc::Error::Protocol(
             "missing endpoint for stream method",
         ))?;
-        let params = StateApiwatchSnapshotsParams {};
-        let stream = xidl_jsonrpc::connect(&endpoint)
+        let io = xidl_jsonrpc::connect(&endpoint)
             .await
             .map_err(xidl_jsonrpc::Error::Io)?;
-        let reader = xidl_jsonrpc::stream::open_server_stream_client(
-            stream,
-            "StateApi.watch_snapshots",
-            ::serde_json::to_value(params)?,
-        )
-        .await?;
-        Ok(reader.into_inner())
+        let params = StateApiWatchSnapshotsParams {};
+        let source = self
+            .stream_options
+            .open_server_stream_client(
+                io,
+                "StateApi.watch_snapshots",
+                ::serde_json::to_value(params)?,
+            )
+            .await?;
+        Ok(source.decode_json())
+    }
+    pub async fn watch_inspect(
+        &self,
+        window_label: Option<String>,
+        anomalies_only: Option<bool>,
+        min_interval_ms: Option<u32>,
+    ) -> Result<xidl_jsonrpc::stream::Reader<'static, InspectSnapshotDto>, xidl_jsonrpc::Error>
+    {
+        let endpoint = self.endpoint.clone().ok_or(xidl_jsonrpc::Error::Protocol(
+            "missing endpoint for stream method",
+        ))?;
+        let io = xidl_jsonrpc::connect(&endpoint)
+            .await
+            .map_err(xidl_jsonrpc::Error::Io)?;
+        let params = StateApiWatchInspectParams {
+            window_label,
+            anomalies_only,
+            min_interval_ms,
+        };
+        let source = self
+            .stream_options
+            .open_server_stream_client(
+                io,
+                "StateApi.watch_inspect",
+                ::serde_json::to_value(params)?,
+            )
+            .await?;
+        Ok(source.decode_json())
     }
 }
-impl<S> StateApiClient<S> where S: xidl_jsonrpc::Stream + Unpin + Send + 'static {}
 #[allow(non_snake_case)]
 #[async_trait::async_trait]
 pub trait ControlApi {
@@ -604,7 +794,7 @@ pub trait ControlApi {
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error>;
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirouterPushParams {
+struct ControlApiRouterPushParams {
     #[serde(rename = "url")]
     url: String,
     #[serde(rename = "sync")]
@@ -612,7 +802,7 @@ struct ControlApirouterPushParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirouterReplaceParams {
+struct ControlApiRouterReplaceParams {
     #[serde(rename = "url")]
     url: String,
     #[serde(rename = "sync")]
@@ -620,19 +810,19 @@ struct ControlApirouterReplaceParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirouterBackParams {
+struct ControlApiRouterBackParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirouterForwardParams {
+struct ControlApiRouterForwardParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirouterJumpParams {
+struct ControlApiRouterJumpParams {
     #[serde(rename = "index")]
     index: u64,
     #[serde(rename = "sync")]
@@ -640,7 +830,7 @@ struct ControlApirouterJumpParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApithemeSetParams {
+struct ControlApiThemeSetParams {
     #[serde(rename = "mode")]
     mode: String,
     #[serde(rename = "sync")]
@@ -648,7 +838,7 @@ struct ControlApithemeSetParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApisetStyleOverrideParams {
+struct ControlApiSetStyleOverrideParams {
     #[serde(rename = "node_id")]
     node_id: String,
     #[serde(rename = "patch")]
@@ -658,7 +848,7 @@ struct ControlApisetStyleOverrideParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApiclearStyleOverrideParams {
+struct ControlApiClearStyleOverrideParams {
     #[serde(rename = "node_id")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
@@ -667,7 +857,7 @@ struct ControlApiclearStyleOverrideParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApiselectElementParams {
+struct ControlApiSelectElementParams {
     #[serde(rename = "node_id")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
@@ -676,7 +866,7 @@ struct ControlApiselectElementParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApihoverElementParams {
+struct ControlApiHoverElementParams {
     #[serde(rename = "node_id")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
@@ -685,7 +875,7 @@ struct ControlApihoverElementParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApitoggleLayoutExplainParams {
+struct ControlApiToggleLayoutExplainParams {
     #[serde(rename = "enabled")]
     enabled: bool,
     #[serde(rename = "sync")]
@@ -693,13 +883,13 @@ struct ControlApitoggleLayoutExplainParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApiclearLogsParams {
+struct ControlApiClearLogsParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApianimSetPausedParams {
+struct ControlApiAnimSetPausedParams {
     #[serde(rename = "paused")]
     paused: bool,
     #[serde(rename = "sync")]
@@ -707,7 +897,7 @@ struct ControlApianimSetPausedParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApianimSetTimeScaleParams {
+struct ControlApiAnimSetTimeScaleParams {
     #[serde(rename = "scale")]
     scale: f64,
     #[serde(rename = "sync")]
@@ -715,7 +905,7 @@ struct ControlApianimSetTimeScaleParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApianimSetScrubParams {
+struct ControlApiAnimSetScrubParams {
     #[serde(rename = "secs")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secs: Option<f64>,
@@ -724,19 +914,19 @@ struct ControlApianimSetScrubParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApianimReplayParams {
+struct ControlApiAnimReplayParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApianimResetParams {
+struct ControlApiAnimResetParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApichartSetOverrideParams {
+struct ControlApiChartSetOverrideParams {
     #[serde(rename = "chart_id")]
     chart_id: String,
     #[serde(rename = "patch")]
@@ -746,7 +936,7 @@ struct ControlApichartSetOverrideParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApichartClearOverrideParams {
+struct ControlApiChartClearOverrideParams {
     #[serde(rename = "chart_id")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chart_id: Option<String>,
@@ -755,7 +945,7 @@ struct ControlApichartClearOverrideParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirecordStartParams {
+struct ControlApiRecordStartParams {
     #[serde(rename = "fps")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fps: Option<u32>,
@@ -767,19 +957,19 @@ struct ControlApirecordStartParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirecordStopParams {
+struct ControlApiRecordStopParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirecordClearParams {
+struct ControlApiRecordClearParams {
     #[serde(rename = "sync")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirecordToggleOverlayParams {
+struct ControlApiRecordToggleOverlayParams {
     #[serde(rename = "enabled")]
     enabled: bool,
     #[serde(rename = "sync")]
@@ -787,7 +977,7 @@ struct ControlApirecordToggleOverlayParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApirecordExportParams {
+struct ControlApiRecordExportParams {
     #[serde(rename = "format")]
     format: String,
     #[serde(rename = "path")]
@@ -798,7 +988,7 @@ struct ControlApirecordExportParams {
     draw_cursor: Option<bool>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApiinjectInputParams {
+struct ControlApiInjectInputParams {
     #[serde(rename = "event")]
     event: serde_json::Value,
     #[serde(rename = "window_label")]
@@ -812,7 +1002,7 @@ struct ControlApiinjectInputParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApifocusWindowParams {
+struct ControlApiFocusWindowParams {
     #[serde(rename = "label")]
     label: String,
     #[serde(rename = "sync")]
@@ -820,7 +1010,7 @@ struct ControlApifocusWindowParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApicloseWindowParams {
+struct ControlApiCloseWindowParams {
     #[serde(rename = "label")]
     label: String,
     #[serde(rename = "sync")]
@@ -828,7 +1018,7 @@ struct ControlApicloseWindowParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApifocusInputParams {
+struct ControlApiFocusInputParams {
     #[serde(rename = "id")]
     id: String,
     #[serde(rename = "window_label")]
@@ -839,7 +1029,7 @@ struct ControlApifocusInputParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApiclickNodeParams {
+struct ControlApiClickNodeParams {
     #[serde(rename = "test_id")]
     test_id: String,
     #[serde(rename = "button")]
@@ -853,7 +1043,7 @@ struct ControlApiclickNodeParams {
     sync: Option<SyncOptions>,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
-struct ControlApitypeIntoParams {
+struct ControlApiTypeIntoParams {
     #[serde(rename = "test_id")]
     test_id: String,
     #[serde(rename = "text")]
@@ -868,153 +1058,153 @@ struct ControlApitypeIntoParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<SyncOptions>,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirouterPushResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRouterPushResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirouterReplaceResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRouterReplaceResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirouterBackResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRouterBackResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirouterForwardResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRouterForwardResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirouterJumpResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRouterJumpResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApithemeSetResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiThemeSetResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApisetStyleOverrideResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiSetStyleOverrideResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApiclearStyleOverrideResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiClearStyleOverrideResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApiselectElementResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiSelectElementResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApihoverElementResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiHoverElementResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApitoggleLayoutExplainResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiToggleLayoutExplainResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApiclearLogsResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiClearLogsResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApianimSetPausedResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiAnimSetPausedResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApianimSetTimeScaleResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiAnimSetTimeScaleResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApianimSetScrubResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiAnimSetScrubResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApianimReplayResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiAnimReplayResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApianimResetResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiAnimResetResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApichartSetOverrideResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiChartSetOverrideResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApichartClearOverrideResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiChartClearOverrideResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirecordStartResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRecordStartResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirecordStopResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRecordStopResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirecordClearResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRecordClearResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirecordToggleOverlayResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRecordToggleOverlayResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApirecordExportResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiRecordExportResult {
     #[serde(rename = "return")]
     pub r#return: ExportResult,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApiinjectInputResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiInjectInputResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApifocusWindowResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiFocusWindowResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApicloseWindowResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiCloseWindowResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApifocusInputResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiFocusInputResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApiclickNodeResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiClickNodeResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-pub struct ControlApitypeIntoResult {
+#[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
+pub struct ControlApiTypeIntoResult {
     #[serde(rename = "return")]
     pub r#return: SnapshotDto,
 }
@@ -1046,7 +1236,7 @@ where
     ) -> Result<::serde_json::Value, xidl_jsonrpc::Error> {
         match method {
             "ControlApi.router_push" => {
-                let params: ControlApirouterPushParams =
+                let params: ControlApiRouterPushParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1054,11 +1244,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.router_push(params.url, params.sync).await?;
-                let wire = ControlApirouterPushResult { r#return: result };
+                let wire = ControlApiRouterPushResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.router_replace" => {
-                let params: ControlApirouterReplaceParams =
+                let params: ControlApiRouterReplaceParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1066,11 +1256,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.router_replace(params.url, params.sync).await?;
-                let wire = ControlApirouterReplaceResult { r#return: result };
+                let wire = ControlApiRouterReplaceResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.router_back" => {
-                let params: ControlApirouterBackParams =
+                let params: ControlApiRouterBackParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1078,11 +1268,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.router_back(params.sync).await?;
-                let wire = ControlApirouterBackResult { r#return: result };
+                let wire = ControlApiRouterBackResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.router_forward" => {
-                let params: ControlApirouterForwardParams =
+                let params: ControlApiRouterForwardParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1090,11 +1280,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.router_forward(params.sync).await?;
-                let wire = ControlApirouterForwardResult { r#return: result };
+                let wire = ControlApiRouterForwardResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.router_jump" => {
-                let params: ControlApirouterJumpParams =
+                let params: ControlApiRouterJumpParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1102,11 +1292,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.router_jump(params.index, params.sync).await?;
-                let wire = ControlApirouterJumpResult { r#return: result };
+                let wire = ControlApiRouterJumpResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.theme_set" => {
-                let params: ControlApithemeSetParams =
+                let params: ControlApiThemeSetParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1114,11 +1304,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.theme_set(params.mode, params.sync).await?;
-                let wire = ControlApithemeSetResult { r#return: result };
+                let wire = ControlApiThemeSetResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.set_style_override" => {
-                let params: ControlApisetStyleOverrideParams =
+                let params: ControlApiSetStyleOverrideParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1129,11 +1319,11 @@ where
                     .inner
                     .set_style_override(params.node_id, params.patch, params.sync)
                     .await?;
-                let wire = ControlApisetStyleOverrideResult { r#return: result };
+                let wire = ControlApiSetStyleOverrideResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.clear_style_override" => {
-                let params: ControlApiclearStyleOverrideParams =
+                let params: ControlApiClearStyleOverrideParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1144,11 +1334,11 @@ where
                     .inner
                     .clear_style_override(params.node_id, params.sync)
                     .await?;
-                let wire = ControlApiclearStyleOverrideResult { r#return: result };
+                let wire = ControlApiClearStyleOverrideResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.select_element" => {
-                let params: ControlApiselectElementParams =
+                let params: ControlApiSelectElementParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1159,11 +1349,11 @@ where
                     .inner
                     .select_element(params.node_id, params.sync)
                     .await?;
-                let wire = ControlApiselectElementResult { r#return: result };
+                let wire = ControlApiSelectElementResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.hover_element" => {
-                let params: ControlApihoverElementParams =
+                let params: ControlApiHoverElementParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1174,11 +1364,11 @@ where
                     .inner
                     .hover_element(params.node_id, params.sync)
                     .await?;
-                let wire = ControlApihoverElementResult { r#return: result };
+                let wire = ControlApiHoverElementResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.toggle_layout_explain" => {
-                let params: ControlApitoggleLayoutExplainParams =
+                let params: ControlApiToggleLayoutExplainParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1189,11 +1379,11 @@ where
                     .inner
                     .toggle_layout_explain(params.enabled, params.sync)
                     .await?;
-                let wire = ControlApitoggleLayoutExplainResult { r#return: result };
+                let wire = ControlApiToggleLayoutExplainResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.clear_logs" => {
-                let params: ControlApiclearLogsParams =
+                let params: ControlApiClearLogsParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1201,11 +1391,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.clear_logs(params.sync).await?;
-                let wire = ControlApiclearLogsResult { r#return: result };
+                let wire = ControlApiClearLogsResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.anim_set_paused" => {
-                let params: ControlApianimSetPausedParams =
+                let params: ControlApiAnimSetPausedParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1216,11 +1406,11 @@ where
                     .inner
                     .anim_set_paused(params.paused, params.sync)
                     .await?;
-                let wire = ControlApianimSetPausedResult { r#return: result };
+                let wire = ControlApiAnimSetPausedResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.anim_set_time_scale" => {
-                let params: ControlApianimSetTimeScaleParams =
+                let params: ControlApiAnimSetTimeScaleParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1231,11 +1421,11 @@ where
                     .inner
                     .anim_set_time_scale(params.scale, params.sync)
                     .await?;
-                let wire = ControlApianimSetTimeScaleResult { r#return: result };
+                let wire = ControlApiAnimSetTimeScaleResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.anim_set_scrub" => {
-                let params: ControlApianimSetScrubParams =
+                let params: ControlApiAnimSetScrubParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1243,11 +1433,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.anim_set_scrub(params.secs, params.sync).await?;
-                let wire = ControlApianimSetScrubResult { r#return: result };
+                let wire = ControlApiAnimSetScrubResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.anim_replay" => {
-                let params: ControlApianimReplayParams =
+                let params: ControlApiAnimReplayParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1255,11 +1445,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.anim_replay(params.sync).await?;
-                let wire = ControlApianimReplayResult { r#return: result };
+                let wire = ControlApiAnimReplayResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.anim_reset" => {
-                let params: ControlApianimResetParams =
+                let params: ControlApiAnimResetParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1267,11 +1457,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.anim_reset(params.sync).await?;
-                let wire = ControlApianimResetResult { r#return: result };
+                let wire = ControlApiAnimResetResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.chart_set_override" => {
-                let params: ControlApichartSetOverrideParams =
+                let params: ControlApiChartSetOverrideParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1282,11 +1472,11 @@ where
                     .inner
                     .chart_set_override(params.chart_id, params.patch, params.sync)
                     .await?;
-                let wire = ControlApichartSetOverrideResult { r#return: result };
+                let wire = ControlApiChartSetOverrideResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.chart_clear_override" => {
-                let params: ControlApichartClearOverrideParams =
+                let params: ControlApiChartClearOverrideParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1297,11 +1487,11 @@ where
                     .inner
                     .chart_clear_override(params.chart_id, params.sync)
                     .await?;
-                let wire = ControlApichartClearOverrideResult { r#return: result };
+                let wire = ControlApiChartClearOverrideResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.record_start" => {
-                let params: ControlApirecordStartParams =
+                let params: ControlApiRecordStartParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1312,11 +1502,11 @@ where
                     .inner
                     .record_start(params.fps, params.show_overlay, params.sync)
                     .await?;
-                let wire = ControlApirecordStartResult { r#return: result };
+                let wire = ControlApiRecordStartResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.record_stop" => {
-                let params: ControlApirecordStopParams =
+                let params: ControlApiRecordStopParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1324,11 +1514,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.record_stop(params.sync).await?;
-                let wire = ControlApirecordStopResult { r#return: result };
+                let wire = ControlApiRecordStopResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.record_clear" => {
-                let params: ControlApirecordClearParams =
+                let params: ControlApiRecordClearParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1336,11 +1526,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.record_clear(params.sync).await?;
-                let wire = ControlApirecordClearResult { r#return: result };
+                let wire = ControlApiRecordClearResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.record_toggle_overlay" => {
-                let params: ControlApirecordToggleOverlayParams =
+                let params: ControlApiRecordToggleOverlayParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1351,11 +1541,11 @@ where
                     .inner
                     .record_toggle_overlay(params.enabled, params.sync)
                     .await?;
-                let wire = ControlApirecordToggleOverlayResult { r#return: result };
+                let wire = ControlApiRecordToggleOverlayResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.record_export" => {
-                let params: ControlApirecordExportParams =
+                let params: ControlApiRecordExportParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1366,11 +1556,11 @@ where
                     .inner
                     .record_export(params.format, params.path, params.draw_cursor)
                     .await?;
-                let wire = ControlApirecordExportResult { r#return: result };
+                let wire = ControlApiRecordExportResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.inject_input" => {
-                let params: ControlApiinjectInputParams =
+                let params: ControlApiInjectInputParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1386,11 +1576,11 @@ where
                         params.sync,
                     )
                     .await?;
-                let wire = ControlApiinjectInputResult { r#return: result };
+                let wire = ControlApiInjectInputResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.focus_window" => {
-                let params: ControlApifocusWindowParams =
+                let params: ControlApiFocusWindowParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1398,11 +1588,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.focus_window(params.label, params.sync).await?;
-                let wire = ControlApifocusWindowResult { r#return: result };
+                let wire = ControlApiFocusWindowResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.close_window" => {
-                let params: ControlApicloseWindowParams =
+                let params: ControlApiCloseWindowParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1410,11 +1600,11 @@ where
                     })
                     .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
                 let result = self.inner.close_window(params.label, params.sync).await?;
-                let wire = ControlApicloseWindowResult { r#return: result };
+                let wire = ControlApiCloseWindowResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.focus_input" => {
-                let params: ControlApifocusInputParams =
+                let params: ControlApiFocusInputParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1425,11 +1615,11 @@ where
                     .inner
                     .focus_input(params.id, params.window_label, params.sync)
                     .await?;
-                let wire = ControlApifocusInputResult { r#return: result };
+                let wire = ControlApiFocusInputResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.click_node" => {
-                let params: ControlApiclickNodeParams =
+                let params: ControlApiClickNodeParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1445,11 +1635,11 @@ where
                         params.sync,
                     )
                     .await?;
-                let wire = ControlApiclickNodeResult { r#return: result };
+                let wire = ControlApiClickNodeResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             "ControlApi.type_into" => {
-                let params: ControlApitypeIntoParams =
+                let params: ControlApiTypeIntoParams =
                     ::serde_json::from_value(if params.is_null() {
                         ::serde_json::json!({})
                     } else {
@@ -1466,7 +1656,7 @@ where
                         params.sync,
                     )
                     .await?;
-                let wire = ControlApitypeIntoResult { r#return: result };
+                let wire = ControlApiTypeIntoResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
             _ => Err(xidl_jsonrpc::Error::method_not_found(method)),
@@ -1534,13 +1724,24 @@ where
     }
 }
 pub struct ControlApiClient<S> {
-    client: std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>>,
+    client: ::std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>>,
     endpoint: Option<String>,
+    stream_options: xidl_jsonrpc::stream::StreamOptions,
+}
+impl<S> Clone for ControlApiClient<S> {
+    fn clone(&self) -> Self {
+        Self {
+            client: ::std::sync::Arc::clone(&self.client),
+            endpoint: self.endpoint.clone(),
+            stream_options: self.stream_options,
+        }
+    }
 }
 type ControlApiTransport = Box<dyn xidl_jsonrpc::transport::Stream + Unpin + Send + 'static>;
 pub struct ControlApiClientBuilder {
     endpoint: Option<String>,
     request_timeout: Option<::std::time::Duration>,
+    stream_options: xidl_jsonrpc::stream::StreamOptions,
 }
 impl Default for ControlApiClientBuilder {
     fn default() -> Self {
@@ -1552,6 +1753,7 @@ impl ControlApiClientBuilder {
         Self {
             endpoint: None,
             request_timeout: None,
+            stream_options: xidl_jsonrpc::stream::StreamOptions::new(),
         }
     }
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -1560,6 +1762,18 @@ impl ControlApiClientBuilder {
     }
     pub fn with_request_timeout(mut self, timeout: ::std::time::Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+    pub fn with_max_frame_len(mut self, max_frame_len: usize) -> Self {
+        self.stream_options = self.stream_options.with_max_frame_len(max_frame_len);
+        self
+    }
+    pub fn with_write_timeout(mut self, timeout: ::std::time::Duration) -> Self {
+        self.stream_options = self.stream_options.with_write_timeout(timeout);
+        self
+    }
+    pub fn with_handshake_timeout(mut self, timeout: ::std::time::Duration) -> Self {
+        self.stream_options = self.stream_options.with_handshake_timeout(timeout);
         self
     }
     pub async fn build(self) -> Result<ControlApiClient<ControlApiTransport>, xidl_jsonrpc::Error> {
@@ -1573,6 +1787,7 @@ impl ControlApiClientBuilder {
             stream,
             Some(endpoint),
             self.request_timeout,
+            self.stream_options,
         ))
     }
 }
@@ -1586,26 +1801,48 @@ where
     S: xidl_jsonrpc::Stream + Unpin + Send + 'static,
 {
     pub fn new(stream: S) -> Self {
-        Self::from_stream(stream, None, None)
+        Self::from_stream(
+            stream,
+            None,
+            None,
+            xidl_jsonrpc::stream::StreamOptions::new(),
+        )
     }
     pub fn with_timeout(stream: S, timeout: ::std::time::Duration) -> Self {
-        Self::from_stream(stream, None, Some(timeout))
+        Self::from_stream(
+            stream,
+            None,
+            Some(timeout),
+            xidl_jsonrpc::stream::StreamOptions::new(),
+        )
     }
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+    pub async fn close(&self) -> Result<(), xidl_jsonrpc::Error> {
+        self.client.close().await
+    }
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+    pub fn raw_client(&self) -> &::std::sync::Arc<xidl_jsonrpc::ConcurrentClient<S>> {
+        &self.client
     }
     fn from_stream(
         stream: S,
         endpoint: Option<String>,
         request_timeout: Option<::std::time::Duration>,
+        stream_options: xidl_jsonrpc::stream::StreamOptions,
     ) -> Self {
-        let client = match request_timeout {
-            Some(timeout) => xidl_jsonrpc::ConcurrentClient::with_timeout(stream, timeout),
-            None => xidl_jsonrpc::ConcurrentClient::new(stream),
-        };
+        let mut builder = xidl_jsonrpc::ConcurrentClient::builder(stream)
+            .with_max_frame_len(stream_options.max_frame_len());
+        if let Some(timeout) = request_timeout {
+            builder = builder.with_timeout(timeout);
+        }
         Self {
-            client: std::sync::Arc::new(client),
+            client: ::std::sync::Arc::new(builder.build()),
             endpoint,
+            stream_options,
         }
     }
 }
@@ -1620,8 +1857,8 @@ where
         url: String,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirouterPushParams { url, sync };
-        let result: ControlApirouterPushResult =
+        let params = ControlApiRouterPushParams { url, sync };
+        let result: ControlApiRouterPushResult =
             self.client.call("ControlApi.router_push", params).await?;
         Ok(result.r#return)
     }
@@ -1630,8 +1867,8 @@ where
         url: String,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirouterReplaceParams { url, sync };
-        let result: ControlApirouterReplaceResult = self
+        let params = ControlApiRouterReplaceParams { url, sync };
+        let result: ControlApiRouterReplaceResult = self
             .client
             .call("ControlApi.router_replace", params)
             .await?;
@@ -1641,8 +1878,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirouterBackParams { sync };
-        let result: ControlApirouterBackResult =
+        let params = ControlApiRouterBackParams { sync };
+        let result: ControlApiRouterBackResult =
             self.client.call("ControlApi.router_back", params).await?;
         Ok(result.r#return)
     }
@@ -1650,8 +1887,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirouterForwardParams { sync };
-        let result: ControlApirouterForwardResult = self
+        let params = ControlApiRouterForwardParams { sync };
+        let result: ControlApiRouterForwardResult = self
             .client
             .call("ControlApi.router_forward", params)
             .await?;
@@ -1662,8 +1899,8 @@ where
         index: u64,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirouterJumpParams { index, sync };
-        let result: ControlApirouterJumpResult =
+        let params = ControlApiRouterJumpParams { index, sync };
+        let result: ControlApiRouterJumpResult =
             self.client.call("ControlApi.router_jump", params).await?;
         Ok(result.r#return)
     }
@@ -1672,8 +1909,8 @@ where
         mode: String,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApithemeSetParams { mode, sync };
-        let result: ControlApithemeSetResult =
+        let params = ControlApiThemeSetParams { mode, sync };
+        let result: ControlApiThemeSetResult =
             self.client.call("ControlApi.theme_set", params).await?;
         Ok(result.r#return)
     }
@@ -1683,12 +1920,12 @@ where
         patch: StyleOverrideDto,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApisetStyleOverrideParams {
+        let params = ControlApiSetStyleOverrideParams {
             node_id,
             patch,
             sync,
         };
-        let result: ControlApisetStyleOverrideResult = self
+        let result: ControlApiSetStyleOverrideResult = self
             .client
             .call("ControlApi.set_style_override", params)
             .await?;
@@ -1699,8 +1936,8 @@ where
         node_id: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApiclearStyleOverrideParams { node_id, sync };
-        let result: ControlApiclearStyleOverrideResult = self
+        let params = ControlApiClearStyleOverrideParams { node_id, sync };
+        let result: ControlApiClearStyleOverrideResult = self
             .client
             .call("ControlApi.clear_style_override", params)
             .await?;
@@ -1711,8 +1948,8 @@ where
         node_id: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApiselectElementParams { node_id, sync };
-        let result: ControlApiselectElementResult = self
+        let params = ControlApiSelectElementParams { node_id, sync };
+        let result: ControlApiSelectElementResult = self
             .client
             .call("ControlApi.select_element", params)
             .await?;
@@ -1723,8 +1960,8 @@ where
         node_id: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApihoverElementParams { node_id, sync };
-        let result: ControlApihoverElementResult =
+        let params = ControlApiHoverElementParams { node_id, sync };
+        let result: ControlApiHoverElementResult =
             self.client.call("ControlApi.hover_element", params).await?;
         Ok(result.r#return)
     }
@@ -1733,8 +1970,8 @@ where
         enabled: bool,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApitoggleLayoutExplainParams { enabled, sync };
-        let result: ControlApitoggleLayoutExplainResult = self
+        let params = ControlApiToggleLayoutExplainParams { enabled, sync };
+        let result: ControlApiToggleLayoutExplainResult = self
             .client
             .call("ControlApi.toggle_layout_explain", params)
             .await?;
@@ -1744,8 +1981,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApiclearLogsParams { sync };
-        let result: ControlApiclearLogsResult =
+        let params = ControlApiClearLogsParams { sync };
+        let result: ControlApiClearLogsResult =
             self.client.call("ControlApi.clear_logs", params).await?;
         Ok(result.r#return)
     }
@@ -1754,8 +1991,8 @@ where
         paused: bool,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApianimSetPausedParams { paused, sync };
-        let result: ControlApianimSetPausedResult = self
+        let params = ControlApiAnimSetPausedParams { paused, sync };
+        let result: ControlApiAnimSetPausedResult = self
             .client
             .call("ControlApi.anim_set_paused", params)
             .await?;
@@ -1766,8 +2003,8 @@ where
         scale: f64,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApianimSetTimeScaleParams { scale, sync };
-        let result: ControlApianimSetTimeScaleResult = self
+        let params = ControlApiAnimSetTimeScaleParams { scale, sync };
+        let result: ControlApiAnimSetTimeScaleResult = self
             .client
             .call("ControlApi.anim_set_time_scale", params)
             .await?;
@@ -1778,8 +2015,8 @@ where
         secs: Option<f64>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApianimSetScrubParams { secs, sync };
-        let result: ControlApianimSetScrubResult = self
+        let params = ControlApiAnimSetScrubParams { secs, sync };
+        let result: ControlApiAnimSetScrubResult = self
             .client
             .call("ControlApi.anim_set_scrub", params)
             .await?;
@@ -1789,8 +2026,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApianimReplayParams { sync };
-        let result: ControlApianimReplayResult =
+        let params = ControlApiAnimReplayParams { sync };
+        let result: ControlApiAnimReplayResult =
             self.client.call("ControlApi.anim_replay", params).await?;
         Ok(result.r#return)
     }
@@ -1798,8 +2035,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApianimResetParams { sync };
-        let result: ControlApianimResetResult =
+        let params = ControlApiAnimResetParams { sync };
+        let result: ControlApiAnimResetResult =
             self.client.call("ControlApi.anim_reset", params).await?;
         Ok(result.r#return)
     }
@@ -1809,12 +2046,12 @@ where
         patch: serde_json::Value,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApichartSetOverrideParams {
+        let params = ControlApiChartSetOverrideParams {
             chart_id,
             patch,
             sync,
         };
-        let result: ControlApichartSetOverrideResult = self
+        let result: ControlApiChartSetOverrideResult = self
             .client
             .call("ControlApi.chart_set_override", params)
             .await?;
@@ -1825,8 +2062,8 @@ where
         chart_id: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApichartClearOverrideParams { chart_id, sync };
-        let result: ControlApichartClearOverrideResult = self
+        let params = ControlApiChartClearOverrideParams { chart_id, sync };
+        let result: ControlApiChartClearOverrideResult = self
             .client
             .call("ControlApi.chart_clear_override", params)
             .await?;
@@ -1838,12 +2075,12 @@ where
         show_overlay: Option<bool>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirecordStartParams {
+        let params = ControlApiRecordStartParams {
             fps,
             show_overlay,
             sync,
         };
-        let result: ControlApirecordStartResult =
+        let result: ControlApiRecordStartResult =
             self.client.call("ControlApi.record_start", params).await?;
         Ok(result.r#return)
     }
@@ -1851,8 +2088,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirecordStopParams { sync };
-        let result: ControlApirecordStopResult =
+        let params = ControlApiRecordStopParams { sync };
+        let result: ControlApiRecordStopResult =
             self.client.call("ControlApi.record_stop", params).await?;
         Ok(result.r#return)
     }
@@ -1860,8 +2097,8 @@ where
         &self,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirecordClearParams { sync };
-        let result: ControlApirecordClearResult =
+        let params = ControlApiRecordClearParams { sync };
+        let result: ControlApiRecordClearResult =
             self.client.call("ControlApi.record_clear", params).await?;
         Ok(result.r#return)
     }
@@ -1870,8 +2107,8 @@ where
         enabled: bool,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApirecordToggleOverlayParams { enabled, sync };
-        let result: ControlApirecordToggleOverlayResult = self
+        let params = ControlApiRecordToggleOverlayParams { enabled, sync };
+        let result: ControlApiRecordToggleOverlayResult = self
             .client
             .call("ControlApi.record_toggle_overlay", params)
             .await?;
@@ -1883,12 +2120,12 @@ where
         path: Option<String>,
         draw_cursor: Option<bool>,
     ) -> Result<ExportResult, xidl_jsonrpc::Error> {
-        let params = ControlApirecordExportParams {
+        let params = ControlApiRecordExportParams {
             format,
             path,
             draw_cursor,
         };
-        let result: ControlApirecordExportResult =
+        let result: ControlApiRecordExportResult =
             self.client.call("ControlApi.record_export", params).await?;
         Ok(result.r#return)
     }
@@ -1899,13 +2136,13 @@ where
         test_id: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApiinjectInputParams {
+        let params = ControlApiInjectInputParams {
             event,
             window_label,
             test_id,
             sync,
         };
-        let result: ControlApiinjectInputResult =
+        let result: ControlApiInjectInputResult =
             self.client.call("ControlApi.inject_input", params).await?;
         Ok(result.r#return)
     }
@@ -1914,8 +2151,8 @@ where
         label: String,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApifocusWindowParams { label, sync };
-        let result: ControlApifocusWindowResult =
+        let params = ControlApiFocusWindowParams { label, sync };
+        let result: ControlApiFocusWindowResult =
             self.client.call("ControlApi.focus_window", params).await?;
         Ok(result.r#return)
     }
@@ -1924,8 +2161,8 @@ where
         label: String,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApicloseWindowParams { label, sync };
-        let result: ControlApicloseWindowResult =
+        let params = ControlApiCloseWindowParams { label, sync };
+        let result: ControlApiCloseWindowResult =
             self.client.call("ControlApi.close_window", params).await?;
         Ok(result.r#return)
     }
@@ -1935,12 +2172,12 @@ where
         window_label: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApifocusInputParams {
+        let params = ControlApiFocusInputParams {
             id,
             window_label,
             sync,
         };
-        let result: ControlApifocusInputResult =
+        let result: ControlApiFocusInputResult =
             self.client.call("ControlApi.focus_input", params).await?;
         Ok(result.r#return)
     }
@@ -1951,13 +2188,13 @@ where
         window_label: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApiclickNodeParams {
+        let params = ControlApiClickNodeParams {
             test_id,
             button,
             window_label,
             sync,
         };
-        let result: ControlApiclickNodeResult =
+        let result: ControlApiClickNodeResult =
             self.client.call("ControlApi.click_node", params).await?;
         Ok(result.r#return)
     }
@@ -1969,18 +2206,19 @@ where
         window_label: Option<String>,
         sync: Option<SyncOptions>,
     ) -> Result<SnapshotDto, xidl_jsonrpc::Error> {
-        let params = ControlApitypeIntoParams {
+        let params = ControlApiTypeIntoParams {
             test_id,
             text,
             clear,
             window_label,
             sync,
         };
-        let result: ControlApitypeIntoResult =
+        let result: ControlApiTypeIntoResult =
             self.client.call("ControlApi.type_into", params).await?;
         Ok(result.r#return)
     }
 }
+#[allow(non_snake_case)]
 impl<S> ControlApiClient<S> where S: xidl_jsonrpc::Stream + Unpin + Send + 'static {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
 pub struct HealthInfo {
@@ -1991,8 +2229,31 @@ pub struct HealthInfo {
     pub build_id: u64,
     pub build_id_hex: String,
     pub codemap_status: String,
+    pub pid: u32,
+    pub app_title: String,
+    pub protocol_version: String,
+    pub uptime_ms: u64,
+    pub window_count: u32,
+    pub capabilities: Vec<String>,
 }
 impl HealthInfo {}
+#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct DiagnosticsDto {
+    pub uptime_ms: u64,
+    pub frame_count: u64,
+    pub fps: f64,
+    pub avg_frame_ms: f64,
+    pub p95_frame_ms: f64,
+    pub max_frame_ms: f64,
+    pub slow_frame_count: u64,
+    pub jank_threshold_ms: f64,
+    pub total_live_nodes: u32,
+    pub window_count: u32,
+    pub active_subscribers: u32,
+    pub pending_commands: u32,
+    pub recorder_bytes: u64,
+}
+impl DiagnosticsDto {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
 pub struct SyncOptions {
     #[serde(skip_serializing_if = "Option::is_none")]

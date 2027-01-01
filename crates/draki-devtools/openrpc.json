@@ -42,6 +42,86 @@
         ],
         "type": "object"
       },
+      "DiagnosticsDto": {
+        "properties": {
+          "active_subscribers": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "avg_frame_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "fps": {
+            "format": "double",
+            "type": "number"
+          },
+          "frame_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "jank_threshold_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "max_frame_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "p95_frame_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "pending_commands": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorder_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slow_frame_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_live_nodes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uptime_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uptime_ms",
+          "frame_count",
+          "fps",
+          "avg_frame_ms",
+          "p95_frame_ms",
+          "max_frame_ms",
+          "slow_frame_count",
+          "jank_threshold_ms",
+          "total_live_nodes",
+          "window_count",
+          "active_subscribers",
+          "pending_commands",
+          "recorder_bytes"
+        ],
+        "type": "object"
+      },
       "ExportResult": {
         "properties": {
           "ok": {
@@ -59,6 +139,9 @@
       },
       "HealthInfo": {
         "properties": {
+          "app_title": {
+            "type": "string"
+          },
           "build_id": {
             "format": "int64",
             "minimum": 0,
@@ -66,6 +149,12 @@
           },
           "build_id_hex": {
             "type": "string"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "codemap_status": {
             "type": "string"
@@ -81,6 +170,24 @@
           },
           "ok": {
             "type": "boolean"
+          },
+          "pid": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol_version": {
+            "type": "string"
+          },
+          "uptime_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -90,7 +197,13 @@
           "mode",
           "build_id",
           "build_id_hex",
-          "codemap_status"
+          "codemap_status",
+          "pid",
+          "app_title",
+          "protocol_version",
+          "uptime_ms",
+          "window_count",
+          "capabilities"
         ],
         "type": "object"
       },
@@ -830,6 +943,7 @@
   "methods": [
     {
       "name": "ControlApi.anim_replay",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -856,6 +970,7 @@
     },
     {
       "name": "ControlApi.anim_reset",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -882,6 +997,7 @@
     },
     {
       "name": "ControlApi.anim_set_paused",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "paused",
@@ -915,6 +1031,7 @@
     },
     {
       "name": "ControlApi.anim_set_scrub",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "secs",
@@ -949,6 +1066,7 @@
     },
     {
       "name": "ControlApi.anim_set_time_scale",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "scale",
@@ -983,6 +1101,7 @@
     },
     {
       "name": "ControlApi.chart_clear_override",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "chart_id",
@@ -1016,6 +1135,7 @@
     },
     {
       "name": "ControlApi.chart_set_override",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "chart_id",
@@ -1054,6 +1174,7 @@
     },
     {
       "name": "ControlApi.clear_logs",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -1080,6 +1201,7 @@
     },
     {
       "name": "ControlApi.clear_style_override",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "node_id",
@@ -1113,6 +1235,7 @@
     },
     {
       "name": "ControlApi.click_node",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "test_id",
@@ -1160,6 +1283,7 @@
     },
     {
       "name": "ControlApi.close_window",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "label",
@@ -1193,6 +1317,7 @@
     },
     {
       "name": "ControlApi.focus_input",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "id",
@@ -1233,6 +1358,7 @@
     },
     {
       "name": "ControlApi.focus_window",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "label",
@@ -1266,6 +1392,7 @@
     },
     {
       "name": "ControlApi.hover_element",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "node_id",
@@ -1299,6 +1426,7 @@
     },
     {
       "name": "ControlApi.inject_input",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "event",
@@ -1344,6 +1472,7 @@
     },
     {
       "name": "ControlApi.record_clear",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -1370,6 +1499,7 @@
     },
     {
       "name": "ControlApi.record_export",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "format",
@@ -1410,6 +1540,7 @@
     },
     {
       "name": "ControlApi.record_start",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "fps",
@@ -1452,6 +1583,7 @@
     },
     {
       "name": "ControlApi.record_stop",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -1478,6 +1610,7 @@
     },
     {
       "name": "ControlApi.record_toggle_overlay",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "enabled",
@@ -1511,6 +1644,7 @@
     },
     {
       "name": "ControlApi.router_back",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -1537,6 +1671,7 @@
     },
     {
       "name": "ControlApi.router_forward",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "sync",
@@ -1563,6 +1698,7 @@
     },
     {
       "name": "ControlApi.router_jump",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "index",
@@ -1598,6 +1734,7 @@
     },
     {
       "name": "ControlApi.router_push",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "url",
@@ -1631,6 +1768,7 @@
     },
     {
       "name": "ControlApi.router_replace",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "url",
@@ -1664,6 +1802,7 @@
     },
     {
       "name": "ControlApi.select_element",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "node_id",
@@ -1697,6 +1836,7 @@
     },
     {
       "name": "ControlApi.set_style_override",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "node_id",
@@ -1737,6 +1877,7 @@
     },
     {
       "name": "ControlApi.theme_set",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "mode",
@@ -1770,6 +1911,7 @@
     },
     {
       "name": "ControlApi.toggle_layout_explain",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "enabled",
@@ -1803,6 +1945,7 @@
     },
     {
       "name": "ControlApi.type_into",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "test_id",
@@ -1856,7 +1999,27 @@
       }
     },
     {
+      "name": "StateApi.diagnostics",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/DiagnosticsDto"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
       "name": "StateApi.health",
+      "paramStructure": "by-name",
       "params": [],
       "result": {
         "name": "result",
@@ -1875,6 +2038,7 @@
     },
     {
       "name": "StateApi.inspect",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "window_label",
@@ -1908,7 +2072,16 @@
     },
     {
       "name": "StateApi.nodes",
-      "params": [],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
       "result": {
         "name": "result",
         "schema": {
@@ -1926,6 +2099,7 @@
     },
     {
       "name": "StateApi.screenshot",
+      "paramStructure": "by-name",
       "params": [
         {
           "name": "window_label",
@@ -1966,6 +2140,7 @@
     },
     {
       "name": "StateApi.snapshot",
+      "paramStructure": "by-name",
       "params": [],
       "result": {
         "name": "result",
@@ -1984,6 +2159,7 @@
     },
     {
       "name": "StateApi.trace",
+      "paramStructure": "by-name",
       "params": [],
       "result": {
         "name": "result",
@@ -1999,7 +2175,48 @@
       }
     },
     {
+      "name": "StateApi.watch_inspect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "anomalies_only",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "min_interval_ms",
+          "required": false,
+          "schema": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/InspectSnapshotDto"
+        }
+      },
+      "x-xidl-stream": {
+        "codec": "json",
+        "delivery": "direct",
+        "mode": "server"
+      }
+    },
+    {
       "name": "StateApi.watch_snapshots",
+      "paramStructure": "by-name",
       "params": [],
       "result": {
         "name": "result",
@@ -2023,6 +2240,7 @@
     },
     {
       "name": "StateApi.windows",
+      "paramStructure": "by-name",
       "params": [],
       "result": {
         "name": "result",

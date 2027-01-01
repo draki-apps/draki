@@ -226,10 +226,36 @@ pub fn expand_insert_text_specs(text: &str) -> Vec<MacKeySpec> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "input-injection"))]
 pub use appkit::{dispatch_input_to_ns_view_async, pump_occluded_frame_async};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "input-injection")))]
+pub use stub::{dispatch_input_to_ns_view_async, pump_occluded_frame_async};
+
+#[cfg(all(target_os = "macos", not(feature = "input-injection")))]
+mod stub {
+    use std::ffi::c_void;
+
+    use crate::protocol::DevToolsInputEvent;
+
+    /// No-op fallback when the `input-injection` feature is disabled.
+    ///
+    /// # Safety
+    /// Matches the `input-injection` signature; does not dereference `ns_view`.
+    pub unsafe fn pump_occluded_frame_async(_ns_view: *mut c_void) {}
+
+    /// No-op fallback when the `input-injection` feature is disabled.
+    ///
+    /// # Safety
+    /// Matches the `input-injection` signature; does not dereference `ns_view`.
+    pub unsafe fn dispatch_input_to_ns_view_async(
+        _ns_view: *mut c_void,
+        _event: DevToolsInputEvent,
+    ) {
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "input-injection"))]
 mod appkit {
     use std::ffi::{CString, c_void};
     use std::ptr;
