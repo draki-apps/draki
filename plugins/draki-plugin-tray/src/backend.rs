@@ -12,13 +12,17 @@ use std::thread::ThreadId;
 #[cfg(not(target_arch = "wasm32"))]
 use tray_icon::menu as muda;
 
-use crate::config::TrayConfig;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::config::TrayMenuItem;
+use crate::config::{TrayConfig, TrayMenuItem};
 use crate::{TrayError, TrayEvent};
 
 /// Owning handle representing an active tray instance; dropping it destroys the tray icon.
-pub trait TrayInstance: Send + 'static {}
+pub trait TrayInstance: Send + 'static {
+    /// Replaces the active system tray menu at runtime without recreating the tray icon.
+    fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
+        let _ = items;
+        Ok(())
+    }
+}
 
 /// Event stream polled by the background tray pump until `stop_rx` is signaled.
 pub trait TrayEventSource: Send + 'static {
@@ -125,6 +129,34 @@ impl NativeTrayRouter {
                     guard.menu_routes.remove(item_id);
                 }
             }
+        }
+    }
+
+    fn replace_menu_items(
+        &self,
+        handle_id: u64,
+        old_item_ids: &HashSet<String>,
+        new_item_ids: &HashSet<String>,
+        tx: &flume::Sender<TrayEvent>,
+    ) {
+        let mut guard = self
+            .routes
+            .lock()
+            .expect("native tray router mutex poisoned");
+        for item_id in old_item_ids {
+            if let Some(entries) = guard.menu_routes.get_mut(item_id) {
+                entries.retain(|(id, _)| *id != handle_id);
+                if entries.is_empty() {
+                    guard.menu_routes.remove(item_id);
+                }
+            }
+        }
+        for item_id in new_item_ids {
+            guard
+                .menu_routes
+                .entry(item_id.clone())
+                .or_default()
+                .push((handle_id, tx.clone()));
         }
     }
 
@@ -405,6 +437,7 @@ struct NativeTrayInstance {
     owner_thread: ThreadId,
     tray_id: String,
     menu_item_ids: HashSet<String>,
+    tx: flume::Sender<TrayEvent>,
     router: Arc<NativeTrayRouter>,
 }
 
@@ -433,7 +466,61 @@ impl Drop for NativeTrayInstance {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl TrayInstance for NativeTrayInstance {}
+impl TrayInstance for NativeTrayInstance {
+    fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
+        crate::config::validate_menu(items)?;
+        if std::thread::current().id() != self.owner_thread {
+            return Err(TrayError::BackendInitFailed(
+                "tray menu must be updated on the owning main thread".to_string(),
+            ));
+        }
+        let next_menu = (!items.is_empty())
+            .then(|| build_muda_menu(items))
+            .transpose()?;
+        MAIN_THREAD_TRAYS.with(|store| {
+            let map = store.try_borrow().map_err(|_| {
+                TrayError::BackendInitFailed("native tray store is already borrowed".to_string())
+            })?;
+            let tray_icon = map.trays.get(&self.handle_id).ok_or_else(|| {
+                TrayError::BackendInitFailed(format!(
+                    "native tray handle `{}` is no longer active",
+                    self.tray_id
+                ))
+            })?;
+            match next_menu {
+                Some(menu) => tray_icon.set_menu(Some(Box::new(menu))),
+                None => {
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "dragonfly",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                    ))]
+                    {
+                        tray_icon.set_menu(Some(Box::new(muda::Menu::new())));
+                    }
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "dragonfly",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                    )))]
+                    {
+                        tray_icon.set_menu(None);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let next_ids = crate::config::collect_menu_item_ids(items);
+        self.router
+            .replace_menu_items(self.handle_id, &self.menu_item_ids, &next_ids, &self.tx);
+        self.menu_item_ids = next_ids;
+        Ok(())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn map_native_tray_event(
@@ -533,7 +620,7 @@ impl TrayBackend for NativeTrayBackend {
         let owner_thread = std::thread::current().id();
         let menu_item_ids = config.collect_menu_item_ids();
         let (tx, rx) = flume::bounded(NATIVE_EVENT_CHANNEL_CAPACITY);
-        router.register(handle_id, config.id.clone(), &menu_item_ids, tx);
+        router.register(handle_id, config.id.clone(), &menu_item_ids, tx.clone());
         deferred_tray_drops().record_owner(handle_id, owner_thread);
 
         MAIN_THREAD_TRAYS.with(|store| {
@@ -545,6 +632,7 @@ impl TrayBackend for NativeTrayBackend {
             owner_thread,
             tray_id: config.id.clone(),
             menu_item_ids,
+            tx,
             router,
         });
         let event_source = Box::new(ChannelTrayEventSource::new(rx));
@@ -786,13 +874,19 @@ mod tests {
             // 1. Same-thread drop removes owner immediately without enqueueing deferred work.
             let same_id = NEXT_TRAY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
             let (tx_same, _rx_same) = flume::bounded(2);
-            router.register(same_id, "same-thread-tray".to_string(), &menu_ids, tx_same);
+            router.register(
+                same_id,
+                "same-thread-tray".to_string(),
+                &menu_ids,
+                tx_same.clone(),
+            );
             deferred_tray_drops().record_owner(same_id, owner_thread);
             let same_instance = NativeTrayInstance {
                 handle_id: same_id,
                 owner_thread,
                 tray_id: "same-thread-tray".to_string(),
                 menu_item_ids: menu_ids.clone(),
+                tx: tx_same,
                 router: Arc::clone(&router),
             };
             drop(same_instance);
@@ -810,7 +904,7 @@ mod tests {
                 cross_id,
                 "cross-thread-tray".to_string(),
                 &menu_ids,
-                tx_cross,
+                tx_cross.clone(),
             );
             deferred_tray_drops().record_owner(cross_id, owner_thread);
             let cross_instance = NativeTrayInstance {
@@ -818,6 +912,7 @@ mod tests {
                 owner_thread,
                 tray_id: "cross-thread-tray".to_string(),
                 menu_item_ids: menu_ids,
+                tx: tx_cross,
                 router: Arc::clone(&router),
             };
             std::thread::spawn(move || drop(cross_instance))
@@ -839,5 +934,61 @@ mod tests {
         })
         .join()
         .expect("owner thread test must not panic");
+    }
+
+    #[test]
+    fn native_tray_router_replace_menu_items_updates_routes_and_preserves_siblings() {
+        let router = NativeTrayRouter::default();
+        let (tx_a, rx_a) = flume::bounded(8);
+        let (tx_b, rx_b) = flume::bounded(8);
+        let old_a = HashSet::from(["open".to_string(), "quit".to_string()]);
+        let sibling_b = HashSet::from(["open".to_string(), "sync".to_string()]);
+
+        router.register(10, "tray-a".to_string(), &old_a, tx_a.clone());
+        router.register(20, "tray-b".to_string(), &sibling_b, tx_b);
+
+        let next_a = HashSet::from(["show_launcher".to_string(), "quit".to_string()]);
+        router.replace_menu_items(10, &old_a, &next_a, &tx_a);
+
+        // Removed ID `open` is unrouted from tray-a while preserved on sibling tray-b.
+        assert!(router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("open"),
+        }));
+        assert_eq!(rx_a.try_recv(), Err(flume::TryRecvError::Empty));
+        assert_eq!(
+            rx_b.try_recv(),
+            Ok(TrayEvent::MenuItemClicked {
+                id: "open".to_string()
+            })
+        );
+
+        // Newly added ID `show_launcher` and retained ID `quit` dispatch cleanly to tray-a.
+        assert!(router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("show_launcher"),
+        }));
+        assert!(router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("quit"),
+        }));
+        assert_eq!(
+            rx_a.try_recv(),
+            Ok(TrayEvent::MenuItemClicked {
+                id: "show_launcher".to_string()
+            })
+        );
+        assert_eq!(
+            rx_a.try_recv(),
+            Ok(TrayEvent::MenuItemClicked {
+                id: "quit".to_string()
+            })
+        );
+
+        // Replacing with an empty menu clears all menu routes for tray-a.
+        router.replace_menu_items(10, &next_a, &HashSet::new(), &tx_a);
+        assert!(!router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("show_launcher"),
+        }));
+        assert!(!router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("quit"),
+        }));
     }
 }

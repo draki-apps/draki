@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use draki_runtime::{
     BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES, PluginError,
-    TargetPlatform,
+    PluginEvent, SystemEvent, TargetPlatform, extract_plugin_correlation_id, json_escape_string,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +21,9 @@ pub use config::{TrayConfig, TrayIconData, TrayMenuItem};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "tray";
+
+/// Plugin command kind replacing the active tray menu at runtime.
+pub const SET_MENU_COMMAND: &str = "set-menu";
 
 /// Typed errors produced by tray configuration validation and backend lifecycle.
 #[derive(Debug, Error)]
@@ -91,7 +94,7 @@ impl TrayEventListener for DummyTrayEventListener {
 struct ActiveTray {
     // Field declaration order matters: stop the pump before destroying the native tray handle.
     pump: draki_runtime::PluginEventPump,
-    _instance: Box<dyn TrayInstance>,
+    instance: Box<dyn TrayInstance>,
 }
 
 /// Draki plugin managing a system tray icon, declarative menu, and background event pump.
@@ -133,11 +136,75 @@ impl TrayPlugin {
         &self.config
     }
 
+    /// Replaces the tray menu items at runtime (or updates the pending config before boot).
+    pub fn set_menu(&mut self, items: Vec<TrayMenuItem>) -> Result<(), TrayError> {
+        config::validate_menu(&items)?;
+        if let Some(active) = &mut self.active {
+            active.instance.set_menu(&items)?;
+        }
+        self.config.menu = items;
+        Ok(())
+    }
+
+    fn handle_plugin_event(&mut self, ctx: &BootContext, plugin_event: &PluginEvent) {
+        let outcome = match plugin_event.kind.as_str() {
+            SET_MENU_COMMAND | "set_menu" => parse_set_menu_payload(&plugin_event.payload)
+                .and_then(|items| self.set_menu(items).map_err(|err| err.to_string())),
+            _ => return,
+        };
+
+        if let Err(err) = outcome {
+            let payload =
+                plugin_protocol_error_payload(&plugin_event.kind, &err, &plugin_event.payload);
+            let _ = ctx
+                .handle()
+                .emit_plugin_event(PLUGIN_NAME, "error", payload);
+        }
+    }
+
     fn teardown(&mut self) {
         if let Some(mut active) = self.active.take() {
             active.pump.stop();
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SetMenuPayload {
+    Items(Vec<TrayMenuItem>),
+    WrappedItems { items: Vec<TrayMenuItem> },
+    WrappedMenu { menu: Vec<TrayMenuItem> },
+}
+
+fn parse_set_menu_payload(raw: &str) -> Result<Vec<TrayMenuItem>, String> {
+    let parsed: SetMenuPayload = serde_json::from_str(raw.trim()).map_err(|err| {
+        format!("invalid `set-menu` JSON payload (expected TrayMenuItem[] or {{\"items\": [...]}}): {err}")
+    })?;
+    Ok(match parsed {
+        SetMenuPayload::Items(items)
+        | SetMenuPayload::WrappedItems { items }
+        | SetMenuPayload::WrappedMenu { menu: items } => items,
+    })
+}
+
+fn quote_json(value: &str) -> String {
+    format!("\"{}\"", json_escape_string(value))
+}
+
+fn plugin_protocol_error_payload(kind: &str, error: &str, raw_payload: &str) -> String {
+    let mut json = format!(
+        "{{\"kind\":{},\"error\":{}}}",
+        quote_json(kind),
+        quote_json(error),
+    );
+    if let Some(correlation_id) = extract_plugin_correlation_id(raw_payload) {
+        json.pop();
+        json.push_str(",\"correlationId\":");
+        json.push_str(&quote_json(&correlation_id));
+        json.push('}');
+    }
+    json
 }
 
 impl Drop for TrayPlugin {
@@ -188,9 +255,17 @@ impl DrakiPlugin for TrayPlugin {
 
         self.active = Some(ActiveTray {
             pump,
-            _instance: created.instance,
+            instance: created.instance,
         });
         Ok(())
+    }
+
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        if let SystemEvent::Plugin(plugin_event) = event
+            && plugin_event.plugin == PLUGIN_NAME
+        {
+            self.handle_plugin_event(ctx, plugin_event);
+        }
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
@@ -777,6 +852,352 @@ mod tests {
                 }
             ),
             None
+        );
+    }
+
+    #[test]
+    fn runtime_set_menu_replaces_menu_in_place_dispatches_events_and_handles_set_menu_command() {
+        #[derive(Clone)]
+        struct StatefulMockTrayBackend {
+            active_menus: Arc<Mutex<Vec<Vec<TrayMenuItem>>>>,
+            fail_next_set_menu: Arc<AtomicBool>,
+            event_tx: Arc<Mutex<Option<flume::Sender<TrayEvent>>>>,
+        }
+
+        struct StatefulMockTrayInstance {
+            active_menus: Arc<Mutex<Vec<Vec<TrayMenuItem>>>>,
+            fail_next_set_menu: Arc<AtomicBool>,
+        }
+
+        impl TrayInstance for StatefulMockTrayInstance {
+            fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
+                if self.fail_next_set_menu.swap(false, Ordering::SeqCst) {
+                    return Err(TrayError::BackendInitFailed(
+                        "os menu rebuild failed".to_string(),
+                    ));
+                }
+                self.active_menus
+                    .lock()
+                    .expect("active menus mutex poisoned")
+                    .push(items.to_vec());
+                Ok(())
+            }
+        }
+
+        impl StatefulMockTrayBackend {
+            fn new() -> Self {
+                Self {
+                    active_menus: Arc::new(Mutex::new(Vec::new())),
+                    fail_next_set_menu: Arc::new(AtomicBool::new(false)),
+                    event_tx: Arc::new(Mutex::new(None)),
+                }
+            }
+
+            fn trigger_menu_click(&self, id: &str) -> bool {
+                let latest_items = self
+                    .active_menus
+                    .lock()
+                    .expect("active menus mutex poisoned")
+                    .last()
+                    .cloned()
+                    .unwrap_or_default();
+                let active_ids = config::collect_menu_item_ids(&latest_items);
+                if !active_ids.contains(id) {
+                    return false;
+                }
+                if let Some(tx) = self
+                    .event_tx
+                    .lock()
+                    .expect("event_tx mutex poisoned")
+                    .as_ref()
+                {
+                    tx.send(TrayEvent::MenuItemClicked { id: id.to_string() })
+                        .expect("send menu click");
+                    return true;
+                }
+                false
+            }
+        }
+
+        impl TrayBackend for StatefulMockTrayBackend {
+            fn create(&self, cfg: &TrayConfig) -> Result<CreatedTray, TrayError> {
+                cfg.validate()?;
+                self.active_menus
+                    .lock()
+                    .expect("active menus mutex poisoned")
+                    .push(cfg.menu.clone());
+                let (tx, rx) = flume::bounded(16);
+                *self.event_tx.lock().expect("event_tx mutex poisoned") = Some(tx);
+                Ok(CreatedTray {
+                    instance: Box::new(StatefulMockTrayInstance {
+                        active_menus: Arc::clone(&self.active_menus),
+                        fail_next_set_menu: Arc::clone(&self.fail_next_set_menu),
+                    }),
+                    event_source: Box::new(ChannelTrayEventSource::new(rx)),
+                })
+            }
+        }
+
+        let backend = StatefulMockTrayBackend::new();
+        let (seen_tx, seen_rx) = flume::bounded(16);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let en_menu = vec![
+            TrayMenuItem::Action {
+                id: "toggle_launcher".to_string(),
+                label: "Toggle Spark".to_string(),
+                enabled: true,
+            },
+            TrayMenuItem::Separator,
+            TrayMenuItem::Action {
+                id: "quit".to_string(),
+                label: "Quit".to_string(),
+                enabled: true,
+            },
+        ];
+
+        let mut plugin = TrayPlugin::with_backend(
+            TrayConfig::new("spark-tray").with_menu(vec![TrayMenuItem::Action {
+                id: "placeholder".to_string(),
+                label: "Placeholder".to_string(),
+                enabled: true,
+            }]),
+            Box::new(backend.clone()),
+        )
+        .unwrap()
+        .with_listener(Arc::new(RecordingListener {
+            events: Arc::clone(&recorded),
+            notify_tx: seen_tx,
+        }));
+
+        // 1. Pre-boot `set_menu` updates config in-place and validates before boot.
+        assert!(matches!(
+            plugin.set_menu(vec![TrayMenuItem::Action {
+                id: " ".to_string(),
+                label: "Bad".to_string(),
+                enabled: true,
+            }]),
+            Err(TrayError::EmptyMenuItemId)
+        ));
+        assert_eq!(plugin.config().menu.len(), 1);
+        plugin.set_menu(en_menu.clone()).unwrap();
+        assert_eq!(plugin.config().menu, en_menu);
+
+        // 2. Direct post-boot `plugin.set_menu(...)` updates both active backend instance and `plugin.config()`,
+        //    and rolls back `plugin.config()` when validation or backend fails.
+        {
+            let direct_backend = StatefulMockTrayBackend::new();
+            let mut direct_plugin = TrayPlugin::with_backend(
+                TrayConfig::new("direct-tray").with_menu(en_menu.clone()),
+                Box::new(direct_backend.clone()),
+            )
+            .unwrap();
+            let mut lc = AppLifecycle::with_target_and_capacity(
+                "DirectSetMenu",
+                "dev.draki.directsetmenu",
+                EngineKind::Gpui,
+                TargetPlatform::Macos,
+                8,
+            );
+            let ctx_slot = Arc::new(Mutex::new(None));
+            let slot_clone = Arc::clone(&ctx_slot);
+            lc.on_boot(move |ctx| {
+                *slot_clone.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+                Ok(())
+            });
+            lc.boot().unwrap();
+            let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+            direct_plugin.on_boot(&boot_ctx).unwrap();
+
+            let ja_menu = vec![TrayMenuItem::Action {
+                id: "toggle_launcher".to_string(),
+                label: "Spark を表示".to_string(),
+                enabled: true,
+            }];
+            direct_plugin.set_menu(ja_menu.clone()).unwrap();
+            assert_eq!(direct_plugin.config().menu, ja_menu);
+
+            direct_backend
+                .fail_next_set_menu
+                .store(true, Ordering::SeqCst);
+            let err = direct_plugin
+                .set_menu(Vec::new())
+                .expect_err("backend failure must return Err");
+            assert!(matches!(err, TrayError::BackendInitFailed(_)));
+            assert_eq!(
+                direct_plugin.config().menu,
+                ja_menu,
+                "failed backend set_menu must not overwrite stored config"
+            );
+        }
+
+        // 3. End-to-end runtime localization via `"set-menu"` (and `"set_menu"`) over `AppLifecycle` + event dispatch!
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SparkTray",
+            "dev.draki.spark.tray",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        assert!(backend.trigger_menu_click("toggle_launcher"));
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial click must reach listener");
+        match cmd_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial click must reach AppHandle")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "menu_item_clicked");
+                assert_eq!(
+                    serde_json::from_str::<TrayEvent>(&pe.payload).unwrap(),
+                    TrayEvent::MenuItemClicked {
+                        id: "toggle_launcher".to_string(),
+                    }
+                );
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Dynamically switch locale to Simplified Chinese with a direct JSON array payload ("set-menu").
+        let zh_menu = vec![
+            TrayMenuItem::Action {
+                id: "open_settings".to_string(),
+                label: "偏好设置…".to_string(),
+                enabled: true,
+            },
+            TrayMenuItem::Submenu {
+                label: "语言".to_string(),
+                items: vec![TrayMenuItem::Action {
+                    id: "lang_zh".to_string(),
+                    label: "简体中文".to_string(),
+                    enabled: true,
+                }],
+            },
+            TrayMenuItem::Separator,
+            TrayMenuItem::Action {
+                id: "quit".to_string(),
+                label: "退出 Spark".to_string(),
+                enabled: true,
+            },
+        ];
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_MENU_COMMAND,
+            serde_json::to_string(&zh_menu).unwrap(),
+        )));
+
+        // Old item `toggle_launcher` was replaced; new items `open_settings` and nested `lang_zh` dispatch cleanly!
+        assert!(!backend.trigger_menu_click("toggle_launcher"));
+        assert!(backend.trigger_menu_click("open_settings"));
+        assert!(backend.trigger_menu_click("lang_zh"));
+
+        for expected_id in ["open_settings", "lang_zh"] {
+            seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("localized click must reach listener");
+            match cmd_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("localized click must reach AppHandle")
+            {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "menu_item_clicked");
+                    assert_eq!(
+                        serde_json::from_str::<TrayEvent>(&pe.payload).unwrap(),
+                        TrayEvent::MenuItemClicked {
+                            id: expected_id.to_string(),
+                        }
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        // Also supports `{"items": [...]}` wrapper and `"set_menu"` snake_case command alias.
+        let wrapped_payload = serde_json::json!({
+            "items": [
+                { "kind": "action", "id": "quit", "label": "Quitter", "enabled": true }
+            ]
+        })
+        .to_string();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_menu",
+            wrapped_payload,
+        )));
+        assert!(!backend.trigger_menu_click("open_settings"));
+        assert!(backend.trigger_menu_click("quit"));
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Outgoing tray events echoed back through `on_event` and unrelated plugins are safely ignored.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "menu_item_clicked",
+            r#"{"kind":"menu_item_clicked","id":"quit"}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "left_click",
+            r#"{"kind":"left_click"}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "other-plugin",
+            SET_MENU_COMMAND,
+            "not-json",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // Invalid JSON or duplicate menu IDs emit structured `"error"` PluginEvents (preserving correlationId)
+        // and leave the active menu intact!
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_MENU_COMMAND,
+            r#"{"correlationId":"req-42","items":[{"kind":"action","id":"dup","label":"A","enabled":true},{"kind":"action","id":"dup","label":"B","enabled":true}]}"#,
+        )));
+        match cmd_rx
+            .try_recv()
+            .expect("duplicate menu ID must emit structured error event")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "error");
+                let err_json: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(err_json["kind"].as_str(), Some(SET_MENU_COMMAND));
+                assert_eq!(err_json["correlationId"].as_str(), Some("req-42"));
+                assert!(
+                    err_json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("duplicate tray menu item id `dup`")
+                );
+            }
+            other => panic!("expected error AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Previous French menu (`quit` = "Quitter") remains active after failed update.
+        let history = backend
+            .active_menus
+            .lock()
+            .expect("active menus mutex poisoned")
+            .clone();
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            history.last().unwrap(),
+            &vec![TrayMenuItem::Action {
+                id: "quit".to_string(),
+                label: "Quitter".to_string(),
+                enabled: true,
+            }]
         );
     }
 }

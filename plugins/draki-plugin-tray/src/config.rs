@@ -115,17 +115,25 @@ impl TrayConfig {
         if let Some(icon) = &self.icon {
             icon.validate()?;
         }
-        let mut seen_ids = HashSet::new();
-        validate_menu_items(&self.menu, &mut seen_ids)?;
+        validate_menu(&self.menu)?;
         Ok(())
     }
 
     /// Collects every action item ID in the menu tree.
     pub fn collect_menu_item_ids(&self) -> HashSet<String> {
-        let mut ids = HashSet::new();
-        collect_ids(&self.menu, &mut ids);
-        ids
+        collect_menu_item_ids(&self.menu)
     }
+}
+
+pub(crate) fn validate_menu(items: &[TrayMenuItem]) -> Result<(), TrayError> {
+    let mut seen_ids = HashSet::new();
+    validate_menu_items(items, &mut seen_ids)
+}
+
+pub(crate) fn collect_menu_item_ids(items: &[TrayMenuItem]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    collect_ids(items, &mut ids);
+    ids
 }
 
 fn validate_rgba_dimensions(rgba: &[u8], width: u32, height: u32) -> Result<(), TrayError> {
