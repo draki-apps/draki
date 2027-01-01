@@ -45,21 +45,23 @@ interface MdastNode {
 }
 
 function unescapeTomlString(raw: string): string {
+  const firstBackslash = raw.indexOf("\\");
+  if (firstBackslash === -1) return raw;
   let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (ch === "\\" && i + 1 < raw.length) {
+  let flushStart = 0;
+  for (let i = firstBackslash; i < raw.length; i++) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      if (i > flushStart) out += raw.slice(flushStart, i);
       const next = raw[i + 1]!;
       if (next === "n") out += "\n";
       else if (next === "t") out += "\t";
       else if (next === "r") out += "\r";
       else out += next;
       i++;
-      continue;
+      flushStart = i + 1;
     }
-    out += ch;
   }
-  return out;
+  return flushStart < raw.length ? out + raw.slice(flushStart) : out;
 }
 
 function splitTomlTopLevel(raw: string, separator: string): string[] {

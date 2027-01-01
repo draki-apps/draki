@@ -71,49 +71,54 @@ export function assertIdent(name: string, label = "identifier"): string {
 /** Emits a Rust string literal, including quotes. Control chars use `\u{..}` (never `\b` / `\f`). */
 export function escapeRustString(str: string): string {
   let out = '"';
+  let flushStart = 0;
   for (let i = 0; i < str.length; i++) {
-    const ch = str[i]!;
-    switch (ch) {
-      case "\\":
-        out += "\\\\";
-        continue;
-      case '"':
-        out += '\\"';
-        continue;
-      case "\n":
-        out += "\\n";
-        continue;
-      case "\r":
-        out += "\\r";
-        continue;
-      case "\t":
-        out += "\\t";
-        continue;
-      case "\0":
-        out += "\\0";
-        continue;
-    }
-
     const code = str.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      out += `\\u{${code.toString(16).padStart(2, "0")}}`;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += ch + str[i + 1]!;
-        i++;
-      } else {
-        out += "\\u{fffd}";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\\u{fffd}";
-    } else if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
-      out += `\\u{${code.toString(16).padStart(4, "0")}}`;
-    } else {
-      out += ch;
+    let esc: string | undefined;
+    switch (code) {
+      case 0x5c: // \
+        esc = "\\\\";
+        break;
+      case 0x22: // "
+        esc = '\\"';
+        break;
+      case 0x0a: // \n
+        esc = "\\n";
+        break;
+      case 0x0d: // \r
+        esc = "\\r";
+        break;
+      case 0x09: // \t
+        esc = "\\t";
+        break;
+      case 0x00: // \0
+        esc = "\\0";
+        break;
+      default:
+        if (code < 0x20 || code === 0x7f) {
+          esc = `\\u{${code.toString(16).padStart(2, "0")}}`;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i++;
+          } else {
+            esc = "\\u{fffd}";
+          }
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          esc = "\\u{fffd}";
+        } else if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+          esc = `\\u{${code.toString(16).padStart(4, "0")}}`;
+        }
+        break;
+    }
+    if (esc !== undefined) {
+      if (i > flushStart) out += str.slice(flushStart, i);
+      out += esc;
+      flushStart = i + 1;
     }
   }
-  return `${out}"`;
+  if (flushStart === 0) return `"${str}"`;
+  return flushStart < str.length ? `${out}${str.slice(flushStart)}"` : `${out}"`;
 }
 
 /** Doubles `{` / `}` so the text is literal inside `format!`. */

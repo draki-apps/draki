@@ -26,10 +26,12 @@ import {
   clearCompiledMdxSources,
   compileMdxSource,
   disposeShiki,
+  getCompiledMdxSource,
   highlightCodeSync,
   normalizeShikiLang,
   parseCodeMeta,
   prepareMdxFile,
+  prepareMdxProject,
   prepareShiki,
   prose,
   resetMdxConfig,
@@ -661,5 +663,82 @@ export const Hello = () => <Text>Hi</Text>;
       `+++\ntitle = "Guide" # inline\ntags = ["a,b", "c\\"d"]\n+++\n\n# Hello\n`,
     );
     assert.deepEqual(compiled.frontmatter, { title: "Guide", tags: ["a,b", 'c"d'] });
+  });
+
+  test("prepareMdxProject reuses incremental warm cache, invalidates modified files, evicts deleted files, and bounds concurrency", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-mdx-inc-cache-"));
+    try {
+      for (let i = 0; i < 12; i++) {
+        const lang = i % 2 === 0 ? "rust" : "typescript";
+        await writeFile(
+          join(dir, `doc-${String(i).padStart(2, "0")}.mdx`),
+          `---\ntitle: "Doc ${i}"\n---\n\n# Doc ${i}\n\n\`\`\`${lang}\nconst v${i} = ${i};\n\`\`\`\n`,
+          "utf8",
+        );
+      }
+
+      const stateSym = Symbol.for("draki.mdx.loaderState");
+      const getStats = () =>
+        (
+          globalThis as Record<
+            symbol,
+            { stats?: { lastCacheHits: number; lastCompiledCount: number; lastMaxConcurrency: number } }
+          >
+        )[stateSym]?.stats;
+
+      // 1. Cold compile: all 12 files compiled with concurrency bounded to <= 8 and sorted languages.
+      const cold = await prepareMdxProject(dir);
+      assert.equal(cold.files.length, 12);
+      assert.deepEqual(cold.languages, ["rust", "typescript"]);
+      const coldStats = getStats();
+      assert.equal(coldStats?.lastCompiledCount, 12);
+      assert.equal(coldStats?.lastCacheHits, 0);
+      assert.ok(
+        (coldStats?.lastMaxConcurrency ?? 0) >= 2 && (coldStats?.lastMaxConcurrency ?? 0) <= 8,
+        `expected bounded concurrency in [2, 8], got ${coldStats?.lastMaxConcurrency}`,
+      );
+
+      // 2. Warm rebuild: 0 files recompiled, all 12 served from cache.
+      const warm = await prepareMdxProject(dir);
+      assert.equal(warm.files.length, 12);
+      assert.deepEqual(warm.languages, ["rust", "typescript"]);
+      const warmStats = getStats();
+      assert.equal(warmStats?.lastCompiledCount, 0);
+      assert.equal(warmStats?.lastCacheHits, 12);
+
+      // 3. Edit 1 file: only that 1 file recompiles, and new content & language appear.
+      const editedPath = join(dir, "doc-00.mdx");
+      await writeFile(
+        editedPath,
+        `---\ntitle: "Updated Doc 0"\n---\n\n# Updated Doc 0\n\n\`\`\`bash\necho "updated"\n\`\`\`\n`,
+        "utf8",
+      );
+      const afterEdit = await prepareMdxProject(dir);
+      assert.deepEqual(afterEdit.languages, ["bash", "rust", "typescript"]);
+      const editStats = getStats();
+      assert.equal(editStats?.lastCompiledCount, 1);
+      assert.equal(editStats?.lastCacheHits, 11);
+      assert.ok(getCompiledMdxSource(editedPath)?.includes("Updated Doc 0"));
+
+      // 4. Delete 1 file: evicted from compiled source map, remaining 11 stay warm.
+      await rm(editedPath);
+      const afterDelete = await prepareMdxProject(dir);
+      assert.equal(afterDelete.files.length, 11);
+      assert.deepEqual(afterDelete.languages, ["rust", "typescript"]);
+      assert.equal(getCompiledMdxSource(editedPath), undefined);
+      const deleteStats = getStats();
+      assert.equal(deleteStats?.lastCompiledCount, 0);
+      assert.equal(deleteStats?.lastCacheHits, 11);
+
+      // 5. Shiki LRU cache hits return identical frozen result for repeated blocks.
+      const firstHit = highlightCodeSync("const x = 1;", "typescript");
+      const secondHit = highlightCodeSync("const x = 1;", "typescript");
+      assert.ok(firstHit && secondHit);
+      assert.equal(firstHit, secondHit, "identical code+lang+themes should hit Shiki LRU cache");
+      assert.ok(Object.isFrozen(firstHit));
+      assert.ok(Object.isFrozen(firstHit.lines));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

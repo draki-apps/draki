@@ -190,24 +190,33 @@ function extractRuleDeclarations(
   // Mark Tailwind v4's bundled secondary defaults as optional so e.g. `text-sm` works on
   // `<Button>` (which allows `size` but not `line_height`) and `truncate` works on primitives
   // that allow `truncate` without requiring standalone `clip` or `wrapping`.
-  const hasFontSize = decls.some((d) => d.property === "font-size");
-  const hasTransitionProp = decls.some((d) => d.property === "transition-property");
-  const hasTextOverflow = decls.some((d) => d.property === "text-overflow");
+  let hasFontSize = false;
+  let hasTransitionProp = false;
+  let hasTextOverflow = false;
+  for (let i = 0; i < decls.length; i++) {
+    const prop = decls[i]!.property;
+    if (prop === "font-size") hasFontSize = true;
+    else if (prop === "transition-property") hasTransitionProp = true;
+    else if (prop === "text-overflow") hasTextOverflow = true;
+  }
 
-  for (const d of decls) {
-    if (hasFontSize && d.property === "line-height" && d.value.includes("--tw-leading")) {
-      d.optional = true;
-    }
-    if (
-      hasTransitionProp &&
-      ((d.property === "transition-duration" && d.value.includes("--default-transition-duration")) ||
-        (d.property === "transition-timing-function" &&
-          d.value.includes("--default-transition-timing-function")))
-    ) {
-      d.optional = true;
-    }
-    if (hasTextOverflow && (d.property === "overflow" || d.property === "white-space")) {
-      d.optional = true;
+  if (hasFontSize || hasTransitionProp || hasTextOverflow) {
+    for (let i = 0; i < decls.length; i++) {
+      const d = decls[i]!;
+      if (hasFontSize && d.property === "line-height" && d.value.includes("--tw-leading")) {
+        d.optional = true;
+      }
+      if (
+        hasTransitionProp &&
+        ((d.property === "transition-duration" && d.value.includes("--default-transition-duration")) ||
+          (d.property === "transition-timing-function" &&
+            d.value.includes("--default-transition-timing-function")))
+      ) {
+        d.optional = true;
+      }
+      if (hasTextOverflow && (d.property === "overflow" || d.property === "white-space")) {
+        d.optional = true;
+      }
     }
   }
 

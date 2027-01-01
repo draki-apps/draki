@@ -1006,11 +1006,18 @@ fn create_source_watcher(
 ) -> Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
         Ok(event) => {
-            let ignored = ignored_out_dirs
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone();
-            if let Some(path) = extract_relevant_changed_path(&event, &ignored) {
+            if !is_mutating_event_kind(event.kind)
+                || !event.paths.iter().any(|path| is_watched_source_path(path))
+            {
+                return;
+            }
+            let relevant = {
+                let ignored = ignored_out_dirs
+                    .lock()
+                    .expect("ignored out dirs mutex poisoned");
+                extract_relevant_changed_path(&event, &ignored)
+            };
+            if let Some(path) = relevant {
                 let _ = tx.try_send(path);
             }
         }
@@ -1109,7 +1116,7 @@ fn refresh_dev_watches(
             }
         }
     }
-    *ignored.lock().unwrap_or_else(|err| err.into_inner()) = dirs;
+    *ignored.lock().expect("ignored out dirs mutex poisoned") = dirs;
     *watcher = create_source_watcher(
         tx.clone(),
         project_dir,
@@ -1186,15 +1193,22 @@ fn is_under_ignored_dir(path: &Path, ignored_out_dirs: &[PathBuf]) -> bool {
             .any(|dir| path_has_prefix(&canonical, dir))
 }
 
-fn extract_relevant_changed_path(event: &Event, ignored_out_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn extract_relevant_changed_path_with(
+    event: &Event,
+    mut is_ignored: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     if !is_mutating_event_kind(event.kind) {
         return None;
     }
     event
         .paths
         .iter()
-        .find(|path| !is_under_ignored_dir(path, ignored_out_dirs) && is_watched_source_path(path))
+        .find(|path| is_watched_source_path(path) && !is_ignored(path))
         .cloned()
+}
+
+fn extract_relevant_changed_path(event: &Event, ignored_out_dirs: &[PathBuf]) -> Option<PathBuf> {
+    extract_relevant_changed_path_with(event, |path| is_under_ignored_dir(path, ignored_out_dirs))
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -2779,5 +2793,53 @@ mod tests {
         );
         set_or_clear_codemap_env(&mut env, None);
         assert!(!env.iter().any(|(k, _)| k == "DRAKI_CODEMAP"));
+    }
+
+    #[test]
+    fn extract_relevant_changed_path_short_circuits_non_watched_extensions_before_ignored_dir_check()
+    {
+        let mut ignored_checks = 0usize;
+        let non_watched_event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(PathBuf::from("/workspace/project/app/page.tsx.swp"))
+            .add_path(PathBuf::from("/workspace/project/app/.DS_Store"))
+            .add_path(PathBuf::from("/workspace/project/target/debug/app.d"))
+            .add_path(PathBuf::from("/workspace/project/assets/logo.png"));
+
+        let res = extract_relevant_changed_path_with(&non_watched_event, |_| {
+            ignored_checks += 1;
+            false
+        });
+        assert_eq!(res, None);
+        assert_eq!(
+            ignored_checks, 0,
+            "non-watched extensions must short-circuit before ignored-dir canonicalization"
+        );
+
+        // Non-mutating events (Access / Metadata) must also short-circuit before checking paths.
+        let access_event = Event::new(EventKind::Access(AccessKind::Any))
+            .add_path(PathBuf::from("/workspace/project/app/page.tsx"));
+        let res_access = extract_relevant_changed_path_with(&access_event, |_| {
+            ignored_checks += 1;
+            false
+        });
+        assert_eq!(res_access, None);
+        assert_eq!(ignored_checks, 0);
+
+        // Watched extension still invokes the ignored-dir check and returns the path when not ignored.
+        let watched_event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(PathBuf::from("/workspace/project/app/scratch.tmp"))
+            .add_path(PathBuf::from("/workspace/project/app/page.tsx"));
+        let res_watched = extract_relevant_changed_path_with(&watched_event, |_| {
+            ignored_checks += 1;
+            false
+        });
+        assert_eq!(
+            res_watched,
+            Some(PathBuf::from("/workspace/project/app/page.tsx"))
+        );
+        assert_eq!(
+            ignored_checks, 1,
+            "only watched source paths should reach the ignored-dir predicate"
+        );
     }
 }

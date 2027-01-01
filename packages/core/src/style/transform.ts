@@ -974,17 +974,25 @@ function resolveBucket(
 ): Record<string, IrValue> {
   if (bucket.decls.length === 0 && bucket.vars.size === 0) return {};
 
-  const mergedVars = new Map<string, string>();
-  for (const parent of parentBuckets) {
-    for (const [k, v] of parent.vars) mergedVars.set(k, v);
+  let mergedVars: ReadonlyMap<string, string>;
+  if (parentBuckets.length === 0) {
+    mergedVars = bucket.vars;
+  } else {
+    const merged = new Map<string, string>();
+    for (const parent of parentBuckets) {
+      for (const [k, v] of parent.vars) merged.set(k, v);
+    }
+    for (const [k, v] of bucket.vars) merged.set(k, v);
+    mergedVars = merged;
   }
-  for (const [k, v] of bucket.vars) mergedVars.set(k, v);
 
   // If this child bucket overrode CSS custom properties (e.g. `dark:from-indigo-900` or
   // `hover:shadow-blue-500/30`), re-evaluate any inherited parent declaration that depends on them.
-  const effectiveDecls: TrackedDecl[] = [...bucket.decls];
+  let effectiveDecls: readonly TrackedDecl[] = bucket.decls;
   if (bucket.vars.size > 0 && parentBuckets.length > 0) {
-    const explicitProps = new Set(bucket.decls.map((d) => d.property));
+    const copied: TrackedDecl[] = [...bucket.decls];
+    const explicitProps = new Set<string>();
+    for (const d of bucket.decls) explicitProps.add(d.property);
     const latestParentByProp = new Map<string, TrackedDecl>();
     for (const parent of parentBuckets) {
       for (const d of parent.decls) {
@@ -995,11 +1003,18 @@ function resolveBucket(
       if (explicitProps.has(propName)) continue;
       if (!parentDecl.value.includes("var(")) continue;
       const deps = collectTransitiveReferencedVars(parentDecl.value, mergedVars, themeVars);
-      const affected = Array.from(bucket.vars.keys()).some((v) => deps.has(v));
+      let affected = false;
+      for (const v of bucket.vars.keys()) {
+        if (deps.has(v)) {
+          affected = true;
+          break;
+        }
+      }
       if (affected) {
-        effectiveDecls.push(parentDecl);
+        copied.push(parentDecl);
       }
     }
+    effectiveDecls = copied;
   }
 
   if (effectiveDecls.length === 0) return {};
@@ -1069,6 +1084,25 @@ function validateInteractiveStates(
   }
 }
 
+function pushSingleDeclToBucket(
+  bucket: BucketState,
+  d: CssDeclaration,
+  source: string,
+  propName: "class" | InlineStylePropName,
+): void {
+  if (d.property.startsWith("--")) {
+    bucket.vars.set(d.property, d.value);
+  } else {
+    bucket.decls.push({
+      property: d.property,
+      value: d.value,
+      source,
+      propName,
+      ...(d.optional ? { optional: true } : {}),
+    });
+  }
+}
+
 function pushDeclsToBucket(
   bucket: BucketState,
   decls: readonly CssDeclaration[],
@@ -1076,17 +1110,7 @@ function pushDeclsToBucket(
   propName: "class" | InlineStylePropName,
 ): void {
   for (const d of decls) {
-    if (d.property.startsWith("--")) {
-      bucket.vars.set(d.property, d.value);
-    } else {
-      bucket.decls.push({
-        property: d.property,
-        value: d.value,
-        source,
-        propName,
-        ...(d.optional ? { optional: true } : {}),
-      });
-    }
+    pushSingleDeclToBucket(bucket, d, source, propName);
   }
 }
 
@@ -1228,14 +1252,14 @@ export function transformStylesToIr(options: {
   // Inline `style={{ ... }}` always takes precedence over base `class` rules (Web standard cascade).
   if (inlineDeclarations && inlineDeclarations.length > 0) {
     for (const decl of inlineDeclarations) {
-      pushDeclsToBucket(rootGroup.base, [decl], decl.property, "style");
+      pushSingleDeclToBucket(rootGroup.base, decl, decl.property, "style");
     }
   }
 
   // Inline `darkStyle={{ ... }}` cascades after `dark:*` class rules.
   if (inlineDarkDeclarations && inlineDarkDeclarations.length > 0) {
     for (const decl of inlineDarkDeclarations) {
-      pushDeclsToBucket(rootGroup.dark, [decl], decl.property, "darkStyle");
+      pushSingleDeclToBucket(rootGroup.dark, decl, decl.property, "darkStyle");
     }
   }
 
@@ -1245,7 +1269,7 @@ export function transformStylesToIr(options: {
   if (inlineHoverDeclarations && inlineHoverDeclarations.length > 0) {
     const hoverBucket = createBucketState();
     for (const decl of inlineHoverDeclarations) {
-      pushDeclsToBucket(hoverBucket, [decl], decl.property, "hoverStyle");
+      pushSingleDeclToBucket(hoverBucket, decl, decl.property, "hoverStyle");
     }
     const hoverParents = rootGroup.states.hovered
       ? [rootGroup.base, rootGroup.states.hovered]

@@ -20,6 +20,16 @@ const DEFAULT_TAILWIND_ENTRY_CSS = [
 ].join("\n");
 
 const req = createRequire(import.meta.url);
+const TW_PKG_DIR = dirname(req.resolve("tailwindcss/package.json"));
+const TW_INDEX_DIR = dirname(req.resolve("tailwindcss/index.css"));
+const BUILTIN_TW_SHEETS = new Map<string, { path: string; base: string; content: string }>();
+
+const SIMPLE_THEME_FN_RE = /^--theme\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)$/;
+const PLAIN_CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
+const CSS_THEME_FUNC_CHECK_RE = /(?:--alpha|--spacing|--theme|\btheme)\s*\(/;
+const THEME_OPTION_REFERENCE = 2;
+
+const DRAKI_TAILWIND_DEBUG_STATS_SYMBOL = Symbol.for("draki.tailwind.debugStats");
 
 function stripCssComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, " ");
@@ -49,7 +59,6 @@ function buildEntryStylesheet(userCss?: string): string {
 }
 
 function createStylesheetLoader(projectDir: string) {
-  const twPkgDir = dirname(req.resolve("tailwindcss/package.json"));
   const fileCache = new Map<string, { path: string; base: string; content: string }>();
 
   return async (id: string, base: string) => {
@@ -60,8 +69,8 @@ function createStylesheetLoader(projectDir: string) {
     // Normalize `@import "tailwindcss"` to theme + utilities without preflight reset rules.
     if (id === "tailwindcss") {
       const virtualSheet = {
-        path: resolve(twPkgDir, "draki-virtual.css"),
-        base: twPkgDir,
+        path: resolve(TW_PKG_DIR, "draki-virtual.css"),
+        base: TW_PKG_DIR,
         content: [
           '@import "./theme.css" layer(theme);',
           '@import "./utilities.css" layer(utilities);',
@@ -71,12 +80,22 @@ function createStylesheetLoader(projectDir: string) {
       return virtualSheet;
     }
 
-    const searchPaths = [base, projectDir, twPkgDir, dirname(req.resolve("tailwindcss/index.css"))];
+    const searchPaths = [base, projectDir, TW_PKG_DIR, TW_INDEX_DIR];
     let resolvedPath: string;
     try {
       resolvedPath = req.resolve(id, { paths: searchPaths });
     } catch {
       resolvedPath = resolve(base, id);
+    }
+
+    // Tailwind's own installed package CSS files are immutable within a process;
+    // reuse their contents across createStylePlugin calls while keeping user files fresh.
+    if (resolvedPath.startsWith(TW_PKG_DIR)) {
+      const builtin = BUILTIN_TW_SHEETS.get(resolvedPath);
+      if (builtin) {
+        fileCache.set(cacheKey, builtin);
+        return builtin;
+      }
     }
 
     try {
@@ -86,6 +105,9 @@ function createStylesheetLoader(projectDir: string) {
         base: dirname(resolvedPath),
         content,
       };
+      if (resolvedPath.startsWith(TW_PKG_DIR)) {
+        BUILTIN_TW_SHEETS.set(resolvedPath, loaded);
+      }
       fileCache.set(cacheKey, loaded);
       return loaded;
     } catch (err) {
@@ -98,6 +120,34 @@ function createStylesheetLoader(projectDir: string) {
   };
 }
 
+function tryExtractDefaultThemeVars(
+  designSystem: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
+): Map<string, string> | null {
+  const vars = new Map<string, string>();
+  for (const [key, entry] of designSystem.theme.entries()) {
+    if (!key.startsWith("--")) continue;
+    if ((entry.options & THEME_OPTION_REFERENCE) !== 0) continue;
+    if (!PLAIN_CSS_VAR_NAME_RE.test(key)) return null;
+
+    const val = entry.value;
+    if (CSS_THEME_FUNC_CHECK_RE.test(val)) {
+      const m = SIMPLE_THEME_FN_RE.exec(val.trim());
+      if (!m) return null;
+      const refKey = m[1]!;
+      const fallback = m[2]?.trim();
+      const hasRef = designSystem.theme.get([refKey as `--${string}`]) !== null;
+      if (hasRef) {
+        vars.set(key, `var(${refKey})`);
+      } else if (fallback && fallback !== "initial") {
+        vars.set(key, fallback);
+      }
+      continue;
+    }
+    vars.set(key, val);
+  }
+  return vars;
+}
+
 export interface TailwindPluginOptions extends StylePluginInitOptions {
   /** Optional inline CSS source (useful for tests or programmatic `@theme` injection). */
   cssSource?: string;
@@ -108,6 +158,93 @@ type MatchedRuleEntry = {
   order: number;
   rule: CompiledStyleRule;
 };
+
+type TokenVariant = Parameters<
+  Awaited<ReturnType<typeof __unstable__loadDesignSystem>>["printVariant"]
+>[0];
+
+type TokenSortKey = {
+  variants: readonly TokenVariant[];
+  propertyOrder: readonly number[];
+  propertyCount: number;
+};
+
+function compareNatural(a: string, b: string): number {
+  const minLen = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < minLen; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca >= 48 && ca <= 57 && cb >= 48 && cb <= 57) {
+      let ea = i + 1;
+      while (ea < a.length && a.charCodeAt(ea) >= 48 && a.charCodeAt(ea) <= 57) ea++;
+      let eb = i + 1;
+      while (eb < b.length && b.charCodeAt(eb) >= 48 && b.charCodeAt(eb) <= 57) eb++;
+      const fa = a.slice(i, ea);
+      const fb = b.slice(i, eb);
+      const diff = Number(fa) - Number(fb);
+      if (diff !== 0) return diff;
+      if (fa < fb) return -1;
+      if (fa > fb) return 1;
+      continue;
+    }
+    if (ca !== cb) return ca - cb;
+  }
+  return a.length - b.length;
+}
+
+function comparePropertySort(
+  orderA: readonly number[],
+  countA: number,
+  orderB: readonly number[],
+  countB: number,
+): number {
+  let h = 0;
+  while (h < orderA.length && h < orderB.length && orderA[h] === orderB[h]) h++;
+  if (h < orderA.length || h < orderB.length) {
+    return (orderA[h] ?? Infinity) - (orderB[h] ?? Infinity);
+  }
+  return countB - countA;
+}
+
+function computeTokenSortKey(
+  designSystem: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
+  tok: string,
+): TokenSortKey | null {
+  if (designSystem.invalidCandidates.has(tok)) return null;
+  const candidates = designSystem.parseCandidate(tok);
+  let best: TokenSortKey | null = null;
+  for (const cand of candidates) {
+    const compiled = designSystem.compileAstNodes(cand, 1);
+    for (const item of compiled) {
+      const { order, count } = item.propertySort;
+      if (
+        !best ||
+        comparePropertySort(order, count, best.propertyOrder, best.propertyCount) < 0
+      ) {
+        best = {
+          variants: cand.variants,
+          propertyOrder: order,
+          propertyCount: count,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+function computeVariantBits(
+  variants: readonly TokenVariant[],
+  variantOrder: ReadonlyMap<TokenVariant, number>,
+): bigint {
+  let bits = 0n;
+  for (let i = 0; i < variants.length; i++) {
+    const ord = variantOrder.get(variants[i]!);
+    if (ord !== undefined) {
+      bits |= 1n << BigInt(ord);
+    }
+  }
+  return bits;
+}
 
 /**
  * Creates a Draki `StylePlugin` powered by official Tailwind CSS v4 + LightningCSS.
@@ -134,27 +271,55 @@ export async function createStylePlugin(
     loadStylesheet,
   });
 
-  // Compile theme variables and static user CSS once via Tailwind v4's official compiler so
-  // `@theme` CSS functions (`--alpha()`, `--theme()`, `--spacing()`), escaping, `reference`
-  // exclusion, `:root` overrides, and plain/`@apply` user rules follow Tailwind's exact semantics.
-  const themeVarCandidates: string[] = [];
-  for (const [key] of designSystem.theme.entries()) {
-    if (key.startsWith("--")) {
-      themeVarCandidates.push(key.replace(/\\/g, "\\\\"));
-    }
-  }
-  const baseCompiler = await compile(entryCss, {
-    base: baseDir,
-    loadStylesheet,
-  });
-  const parsedBase = parseCompiledTailwindCss(baseCompiler.build(themeVarCandidates));
+  // For the default Tailwind entry stylesheet (no user CSS rules or overrides), extract theme
+  // variables directly from the already-loaded DesignSystem to avoid compiling the stylesheet
+  // graph a second time and re-parsing 400+ `:root` variables through LightningCSS.
+  let themeVars: Map<string, string>;
+  let baseRulesByToken: Map<string, Array<{ order: number; rule: CompiledStyleRule }>>;
+  let baseErrorsByToken: Map<string, string>;
 
-  const themeVars = parsedBase.themeVars;
-  const baseRulesByToken = parsedBase.rulesByToken;
-  const baseErrorsByToken = parsedBase.errorsByToken;
+  const directDefaultThemeVars =
+    entryCss === DEFAULT_TAILWIND_ENTRY_CSS ? tryExtractDefaultThemeVars(designSystem) : null;
+
+  if (directDefaultThemeVars !== null) {
+    themeVars = directDefaultThemeVars;
+    baseRulesByToken = new Map();
+    baseErrorsByToken = new Map();
+  } else {
+    // Compile theme variables and static user CSS once via Tailwind v4's official compiler so
+    // `@theme` CSS functions (`--alpha()`, `--theme()`, `--spacing()`), escaping, `reference`
+    // exclusion, `:root` overrides, and plain/`@apply` user rules follow Tailwind's exact semantics.
+    const themeVarCandidates: string[] = [];
+    for (const [key] of designSystem.theme.entries()) {
+      if (key.startsWith("--")) {
+        themeVarCandidates.push(key.replace(/\\/g, "\\\\"));
+      }
+    }
+    const baseCompiler = await compile(entryCss, {
+      base: baseDir,
+      loadStylesheet,
+    });
+    const parsedBase = parseCompiledTailwindCss(baseCompiler.build(themeVarCandidates));
+
+    themeVars = parsedBase.themeVars;
+    baseRulesByToken = parsedBase.rulesByToken;
+    baseErrorsByToken = parsedBase.errorsByToken;
+  }
+
   const utilityRulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
   const utilityErrorsByToken = new Map<string, string>();
   const knownTokens = new Set<string>();
+  const tokenOrderCache = new Map<string, TokenSortKey | null>();
+  const resolveCache = new Map<
+    string,
+    { rules: CompiledStyleRule[]; unknownTokens: string[] }
+  >();
+
+  let compileBatchCalls = 0;
+  let sortKeyComputeCalls = 0;
+  let resolveCacheHits = 0;
+  let resolveCacheMisses = 0;
+  let sortCalls = 0;
 
   function ensureCompiled(tokens: readonly string[]): void {
     const pending: string[] = [];
@@ -165,6 +330,7 @@ export async function createStylePlugin(
     }
     if (pending.length === 0) return;
 
+    compileBatchCalls++;
     const compiledChunks = designSystem.candidatesToCss(pending);
     const nonEmptyChunks: string[] = [];
     for (const chunk of compiledChunks) {
@@ -193,20 +359,33 @@ export async function createStylePlugin(
 
     for (const tok of pending) {
       knownTokens.add(tok);
+      if (utilityRulesByToken.has(tok) && !tokenOrderCache.has(tok)) {
+        sortKeyComputeCalls++;
+        tokenOrderCache.set(tok, computeTokenSortKey(designSystem, tok));
+      }
     }
   }
 
-  return {
+  const plugin: StylePlugin = {
     name: "@draki/tailwind",
     supportedEngines: ALL_DRAKI_ENGINES,
     resolveTokens(tokens: readonly string[]): ResolvedClassStyles {
+      if (tokens.length === 0) {
+        return { themeVars, rules: [], unknownTokens: [] };
+      }
+
       const uniqueTokens: string[] = [];
-      const seen = new Set<string>();
-      for (const raw of tokens) {
-        const tok = raw.trim();
-        if (tok.length > 0 && !seen.has(tok)) {
-          seen.add(tok);
-          uniqueTokens.push(tok);
+      if (tokens.length === 1) {
+        const tok = tokens[0]!.trim();
+        if (tok.length > 0) uniqueTokens.push(tok);
+      } else {
+        const seen = new Set<string>();
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i]!.trim();
+          if (tok.length > 0 && !seen.has(tok)) {
+            seen.add(tok);
+            uniqueTokens.push(tok);
+          }
         }
       }
 
@@ -214,10 +393,21 @@ export async function createStylePlugin(
         return { themeVars, rules: [], unknownTokens: [] };
       }
 
+      const cacheKey = uniqueTokens.length === 1 ? uniqueTokens[0]! : uniqueTokens.join("\0");
+      const cached = resolveCache.get(cacheKey);
+      if (cached) {
+        resolveCacheHits++;
+        return {
+          themeVars,
+          rules: cached.rules.slice(),
+          unknownTokens: cached.unknownTokens.slice(),
+        };
+      }
+      resolveCacheMisses++;
+
       ensureCompiled(uniqueTokens);
 
       const matched: MatchedRuleEntry[] = [];
-      const matchedUtilityTokens: string[] = [];
       const unknownTokens: string[] = [];
 
       for (const tok of uniqueTokens) {
@@ -235,7 +425,6 @@ export async function createStylePlugin(
           continue;
         }
         if (utilEntries && utilEntries.length > 0) {
-          matchedUtilityTokens.push(tok);
           for (const entry of utilEntries) {
             matched.push({ isBase: false, order: entry.order, rule: entry.rule });
           }
@@ -248,11 +437,15 @@ export async function createStylePlugin(
       }
 
       if (matched.length > 1) {
-        const classOrder = new Map<string, bigint>();
-        if (matchedUtilityTokens.length > 1) {
-          for (const [tok, ord] of designSystem.getClassOrder(matchedUtilityTokens)) {
-            if (ord !== null) {
-              classOrder.set(tok, ord);
+        sortCalls++;
+        let variantOrder: ReadonlyMap<TokenVariant, number> | null = null;
+        for (let i = 0; i < matched.length; i++) {
+          const entry = matched[i]!;
+          if (!entry.isBase) {
+            const key = tokenOrderCache.get(entry.rule.token);
+            if (key && key.variants.length > 0) {
+              variantOrder = designSystem.getVariantOrder();
+              break;
             }
           }
         }
@@ -263,26 +456,63 @@ export async function createStylePlugin(
           if (a.isBase !== b.isBase) {
             return a.isBase ? 1 : -1;
           }
-          if (!a.isBase) {
-            const ordA = classOrder.get(a.rule.token);
-            const ordB = classOrder.get(b.rule.token);
-            if (ordA !== ordB) {
-              if (ordA === undefined) return 1;
-              if (ordB === undefined) return -1;
-              return ordA < ordB ? -1 : 1;
+          if (!a.isBase && a.rule.token !== b.rule.token) {
+            const keyA = tokenOrderCache.get(a.rule.token) ?? null;
+            const keyB = tokenOrderCache.get(b.rule.token) ?? null;
+            if (keyA !== keyB) {
+              if (keyA === null) return 1;
+              if (keyB === null) return -1;
+              if (variantOrder !== null) {
+                const bitsA =
+                  keyA.variants.length > 0 ? computeVariantBits(keyA.variants, variantOrder) : 0n;
+                const bitsB =
+                  keyB.variants.length > 0 ? computeVariantBits(keyB.variants, variantOrder) : 0n;
+                if (bitsA !== bitsB) {
+                  return bitsA < bitsB ? -1 : 1;
+                }
+              }
+              const propCmp = comparePropertySort(
+                keyA.propertyOrder,
+                keyA.propertyCount,
+                keyB.propertyOrder,
+                keyB.propertyCount,
+              );
+              if (propCmp !== 0) return propCmp;
+              const nameCmp = compareNatural(a.rule.token, b.rule.token);
+              if (nameCmp !== 0) return nameCmp;
             }
           }
           return a.order - b.order;
         });
       }
 
+      const rules = matched.map((m) => m.rule);
+      resolveCache.set(cacheKey, { rules, unknownTokens });
+
       return {
         themeVars,
-        rules: matched.map((m) => m.rule),
-        unknownTokens,
+        rules: rules.slice(),
+        unknownTokens: unknownTokens.slice(),
       };
     },
   };
+
+  Object.defineProperty(plugin, DRAKI_TAILWIND_DEBUG_STATS_SYMBOL, {
+    enumerable: false,
+    configurable: false,
+    get() {
+      return {
+        compileBatchCalls,
+        sortKeyComputeCalls,
+        resolveCacheHits,
+        resolveCacheMisses,
+        sortCalls,
+        tokenOrderCacheSize: tokenOrderCache.size,
+      };
+    },
+  });
+
+  return plugin;
 }
 
 /** Convenience helper to initialize and register `@draki/tailwind` as the active style plugin. */

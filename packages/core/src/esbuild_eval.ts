@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, rmSync, statSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -98,22 +98,58 @@ function canonicalOrResolved(filePath: string): string {
 }
 
 const CANONICAL_CORE_SRC_DIR = canonicalOrResolved(CORE_SRC_DIR);
+const CORE_SOURCE_FILE_CACHE_LIMIT = 4096;
+const coreSourceFileCache = new Map<string, boolean>();
+const ENCLOSING_PKG_ROOT_CACHE_LIMIT = 2048;
+const enclosingPackageRootCache = new Map<string, string | null>();
+const EXTERNAL_MDX_URL_CACHE_LIMIT = 512;
+const externalMdxRuntimeUrlCache = new Map<string, string | undefined>();
+interface BranchGuardStat {
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+}
+
+const BRANCH_GUARD_CACHE_LIMIT = 4096;
+const branchGuardPassCache = new Map<string, BranchGuardStat>();
+const mdxGuardPassCache = new Map<string, string>();
 
 function isCoreSourceFile(filePath: string): boolean {
   const abs = resolve(filePath);
-  if (isWithinDirectory(abs, CORE_SRC_DIR)) return true;
-  const canon = canonicalOrResolved(abs);
-  return isWithinDirectory(canon, CANONICAL_CORE_SRC_DIR);
+  const cached = coreSourceFileCache.get(abs);
+  if (cached !== undefined) return cached;
+  const result =
+    isWithinDirectory(abs, CORE_SRC_DIR) ||
+    isWithinDirectory(canonicalOrResolved(abs), CANONICAL_CORE_SRC_DIR);
+  if (coreSourceFileCache.size >= CORE_SOURCE_FILE_CACHE_LIMIT) {
+    coreSourceFileCache.clear();
+  }
+  coreSourceFileCache.set(abs, result);
+  return result;
 }
 
 export function findEnclosingPackageRoot(entryPath: string): string | null {
-  let current = dirname(resolve(entryPath));
+  const startDir = dirname(resolve(entryPath));
+  const cached = enclosingPackageRootCache.get(startDir);
+  if (cached !== undefined) return cached;
+
+  let current = startDir;
+  let found: string | null = null;
   while (true) {
-    if (existsSync(join(current, "package.json"))) return current;
+    if (existsSync(join(current, "package.json"))) {
+      found = current;
+      break;
+    }
     const parent = dirname(current);
-    if (parent === current) return null;
+    if (parent === current) break;
     current = parent;
   }
+  if (enclosingPackageRootCache.size >= ENCLOSING_PKG_ROOT_CACHE_LIMIT) {
+    enclosingPackageRootCache.clear();
+  }
+  enclosingPackageRootCache.set(startDir, found);
+  return found;
 }
 
 function isFile(filePath: string): boolean {
@@ -180,32 +216,52 @@ async function resolveWorkspacePackageEntry(pkgSubdir: string): Promise<string |
 }
 
 async function resolveExternalMdxRuntimeUrl(startDir: string): Promise<string | undefined> {
+  const absStartDir = resolve(startDir);
+  if (externalMdxRuntimeUrlCache.has(absStartDir)) {
+    return externalMdxRuntimeUrlCache.get(absStartDir);
+  }
+
+  let resolvedUrl: string | undefined;
   try {
-    const req = nodeModule.createRequire(join(startDir, "package.json"));
+    const req = nodeModule.createRequire(join(absStartDir, "package.json"));
     const resolved = req.resolve("@draki/mdx");
-    return pathToFileURL(resolved).href;
+    resolvedUrl = pathToFileURL(resolved).href;
   } catch {
     // Fall back to ancestor / monorepo walk.
   }
 
-  let current = resolve(startDir);
-  while (true) {
-    const candidates = [
-      join(current, "node_modules", "@draki", "mdx", "src", "index.ts"),
-      join(current, "node_modules", "@draki", "mdx", "dist", "index.js"),
-      join(current, "packages", "mdx", "src", "index.ts"),
-      join(current, "packages", "mdx", "dist", "index.js"),
-    ];
-    for (const candidate of candidates) {
-      if (isFile(candidate)) return pathToFileURL(candidate).href;
+  if (resolvedUrl === undefined) {
+    let current = absStartDir;
+    while (true) {
+      const candidates = [
+        join(current, "node_modules", "@draki", "mdx", "src", "index.ts"),
+        join(current, "node_modules", "@draki", "mdx", "dist", "index.js"),
+        join(current, "packages", "mdx", "src", "index.ts"),
+        join(current, "packages", "mdx", "dist", "index.js"),
+      ];
+      for (const candidate of candidates) {
+        if (isFile(candidate)) {
+          resolvedUrl = pathToFileURL(candidate).href;
+          break;
+        }
+      }
+      if (resolvedUrl !== undefined) break;
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
   }
 
-  const fallback = await resolveWorkspacePackageEntry("mdx");
-  return fallback ? pathToFileURL(fallback).href : undefined;
+  if (resolvedUrl === undefined) {
+    const fallback = await resolveWorkspacePackageEntry("mdx");
+    resolvedUrl = fallback ? pathToFileURL(fallback).href : undefined;
+  }
+
+  if (externalMdxRuntimeUrlCache.size >= EXTERNAL_MDX_URL_CACHE_LIMIT) {
+    externalMdxRuntimeUrlCache.clear();
+  }
+  externalMdxRuntimeUrlCache.set(absStartDir, resolvedUrl);
+  return resolvedUrl;
 }
 
 export interface EsbuildBundleOptions {
@@ -377,11 +433,18 @@ function createDrakiEsbuildPlugin(options: {
               `Ensure @draki/mdx prepared the project before evaluating this .mdx file.`,
           );
         }
+        const absMdx = resolve(args.path);
         if (
           guardBranching &&
-          (projectRoot === null || isWithinDirectory(resolve(args.path), projectRoot))
+          (projectRoot === null || isWithinDirectory(absMdx, projectRoot))
         ) {
-          assertNoDynamicStateBranching(compiled, args.path);
+          if (mdxGuardPassCache.get(absMdx) !== compiled) {
+            assertNoDynamicStateBranching(compiled, args.path);
+            if (mdxGuardPassCache.size >= BRANCH_GUARD_CACHE_LIMIT) {
+              mdxGuardPassCache.clear();
+            }
+            mdxGuardPassCache.set(absMdx, compiled);
+          }
         }
         return {
           contents: compiled,
@@ -400,8 +463,36 @@ function createDrakiEsbuildPlugin(options: {
           if (projectRoot !== null && !isWithinDirectory(absPath, projectRoot)) {
             return null;
           }
+          let fileStat: BranchGuardStat | undefined;
+          try {
+            const st = await stat(absPath, { bigint: true });
+            fileStat = {
+              mtimeNs: st.mtimeNs,
+              ctimeNs: st.ctimeNs,
+              size: st.size,
+              ino: st.ino,
+            };
+            const cached = branchGuardPassCache.get(absPath);
+            if (
+              cached &&
+              cached.mtimeNs === fileStat.mtimeNs &&
+              cached.ctimeNs === fileStat.ctimeNs &&
+              cached.size === fileStat.size &&
+              cached.ino === fileStat.ino
+            ) {
+              return null;
+            }
+          } catch {
+            // Fall through to readFile so any fs error surfaces identically.
+          }
           const source = await readFile(absPath, "utf8");
           assertNoDynamicStateBranching(source, absPath);
+          if (fileStat) {
+            if (branchGuardPassCache.size >= BRANCH_GUARD_CACHE_LIMIT) {
+              branchGuardPassCache.clear();
+            }
+            branchGuardPassCache.set(absPath, fileStat);
+          }
           return {
             contents: source,
             loader: inferLoader(absPath),

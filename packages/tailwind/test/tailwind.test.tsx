@@ -870,4 +870,106 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     const ir = withStylePlugin(plugin, () => validateAndLowerNode(<Container class="p-4" />));
     assert.equal(ir.props.padding?.kind, "padding");
   });
+
+  test("memoizes token order and class-list resolution across 500 nodes while preserving cascade permutation invariance", async () => {
+    const plugin = await createStylePlugin({
+      projectDir: resolve(import.meta.dirname, "../../.."),
+    });
+
+    // Cascade permutation invariance: `"px-4 p-2"` and `"p-2 px-4"` produce identical canonical order.
+    const permA = plugin.resolveTokens(["px-4", "p-2"]);
+    const permB = plugin.resolveTokens(["p-2", "px-4"]);
+    assert.deepEqual(
+      permA.rules.map((r) => r.token),
+      ["p-2", "px-4"],
+    );
+    assert.deepEqual(
+      permB.rules.map((r) => r.token),
+      ["p-2", "px-4"],
+    );
+
+    const irA = withStylePlugin(plugin, () => validateAndLowerNode(<Container class="px-4 p-2" />));
+    const irB = withStylePlugin(plugin, () => validateAndLowerNode(<Container class="p-2 px-4" />));
+    assert.deepEqual(irA.props, irB.props);
+    assert.deepEqual(irA.props.padding, {
+      kind: "padding",
+      top: 8,
+      right: 16,
+      bottom: 8,
+      left: 16,
+    });
+
+    // Mutating returned arrays must not corrupt memoized cache entries.
+    const beforeMutate = plugin.resolveTokens(["px-4", "p-2"]);
+    beforeMutate.rules.pop();
+    beforeMutate.unknownTokens.push("mutated");
+    const afterMutate = plugin.resolveTokens(["px-4", "p-2"]);
+    assert.deepEqual(
+      afterMutate.rules.map((r) => r.token),
+      ["p-2", "px-4"],
+    );
+    assert.deepEqual(afterMutate.unknownTokens, []);
+
+    // 500 elements reusing 20 class strings (including variants) must not repeatedly recompile or re-sort.
+    const freshPlugin = await createStylePlugin({
+      projectDir: resolve(import.meta.dirname, "../../.."),
+    });
+    const templates = Array.from({ length: 20 }, (_, i) => [
+      "w-full",
+      `p-[${4 + i * 2}px]`,
+      `px-${(i % 4) + 2}`,
+      "rounded-lg",
+      i % 2 === 0 ? "bg-neutral-900" : "bg-slate-900",
+      "text-white",
+      "hover:bg-neutral-800",
+      "dark:bg-neutral-950",
+    ]);
+
+    for (let i = 0; i < 500; i++) {
+      const res = freshPlugin.resolveTokens(templates[i % templates.length]!);
+      assert.equal(res.unknownTokens.length, 0);
+      assert.equal(res.rules.length, templates[i % templates.length]!.length);
+    }
+
+    const statsSym = Symbol.for("draki.tailwind.debugStats");
+    const stats = (freshPlugin as unknown as Record<symbol, {
+      compileBatchCalls: number;
+      sortKeyComputeCalls: number;
+      tokenOrderCacheSize: number;
+      resolveCacheHits: number;
+      resolveCacheMisses: number;
+      sortCalls: number;
+    }>)[statsSym];
+    assert.ok(stats, "expected internal debug stats on Tailwind StylePlugin");
+    assert.equal(stats.resolveCacheMisses, 20);
+    assert.equal(stats.resolveCacheHits, 480);
+    assert.equal(stats.sortCalls, 20, "must only sort once per unique class-list key");
+    assert.ok(
+      stats.compileBatchCalls > 0 && stats.compileBatchCalls <= 20,
+      `expected compile batches only for newly-seen tokens (got ${stats.compileBatchCalls})`,
+    );
+    assert.ok(
+      stats.sortKeyComputeCalls > 0 && stats.sortKeyComputeCalls === stats.tokenOrderCacheSize,
+      `expected one sort-key computation per unique token (got ${stats.sortKeyComputeCalls} vs cache size ${stats.tokenOrderCacheSize})`,
+    );
+
+    // Resolving already-known tokens (incl. variants) in a brand-new permutation must NOT recompile or recompute sort keys.
+    const compilesBefore = stats.compileBatchCalls;
+    const sortKeysBefore = stats.sortKeyComputeCalls;
+    const reversed = freshPlugin.resolveTokens([...templates[0]!].reverse());
+    assert.deepEqual(
+      reversed.rules.map((r) => r.token),
+      freshPlugin.resolveTokens(templates[0]!).rules.map((r) => r.token),
+    );
+    assert.equal(
+      stats.compileBatchCalls,
+      compilesBefore,
+      "already-known tokens must not re-invoke Tailwind compilation",
+    );
+    assert.equal(
+      stats.sortKeyComputeCalls,
+      sortKeysBefore,
+      "already-known tokens must read cached sort keys without recomputation",
+    );
+  });
 });

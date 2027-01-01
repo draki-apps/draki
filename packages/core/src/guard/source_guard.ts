@@ -110,6 +110,65 @@ const THEME_ACTION_PROPS = new Set(["toggle", "setLight", "setDark", "setSystem"
 
 const COMPARISON_OPS = ["===", "!==", "==", "!=", "<=", ">=", "<", ">"] as const;
 
+const DYNAMIC_TRIGGER_FAST_PATH_RE =
+  /(?:\b(?:state|model|params|useUiState|useTheme|useRoute|useSearchParams|useParams|usePathname|BoolInput|BoolExpr|StrExpr|NumExpr|ListExpr|OptionExpr|StructStateProxy|UiStateExpr|SymbolicRoute|SymbolicTheme|SymbolicParams|SymbolicSearchParams)\b|\.draki[/\\]|<For\b|\.each\b)/;
+
+const STRICT_DYNAMIC_PROP_TYPE_RE =
+  /\b(?:BoolInput|BoolExpr|StrExpr|NumExpr|ListExpr|OptionExpr|StructStateProxy|UiStateExpr|SymbolicRoute|SymbolicTheme|SymbolicParams|SymbolicSearchParams)\b/;
+
+const IDENT_STICKY_RE = /[A-Za-z_$][\w$]*/y;
+const NUM_STICKY_RE = /[+-]?(?:\d+\.?\d*|\.\d+)/y;
+
+function matchSticky(re: RegExp, s: string, pos: number): RegExpExecArray | null {
+  re.lastIndex = pos;
+  return re.exec(s);
+}
+
+function isWsAt(s: string, i: number): boolean {
+  const c = s.charCodeAt(i);
+  if (c <= 32) return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  return c >= 128 && /\s/.test(s[i]!);
+}
+
+function isIdentStartCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isIdentPartCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 ||
+    c === 36
+  );
+}
+
+function isDigitCode(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+
+function isAlnumCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+function isRegexFlagCode(c: number): boolean {
+  return (
+    c === 100 || // d
+    c === 103 || // g
+    c === 105 || // i
+    c === 109 || // m
+    c === 115 || // s
+    c === 117 || // u
+    c === 118 || // v
+    c === 121 // y
+  );
+}
+
+function isNumTailCode(c: number): boolean {
+  return isAlnumCode(c) || c === 95 || c === 46; // _ or .
+}
+
 interface LexedSource {
   cleaned: string;
   stringLiterals: Map<number, string>;
@@ -190,7 +249,7 @@ function lexSourceForGuard(source: string): LexedSource {
       if (
         ch === "'" &&
         i > 0 &&
-        /[A-Za-z0-9]/.test(source[i - 1]!) &&
+        isAlnumCode(source.charCodeAt(i - 1)) &&
         !STRING_PRECEDING_KEYWORDS.has(prevWord)
       ) {
         emit(" ");
@@ -261,9 +320,10 @@ function lexSourceForGuard(source: string): LexedSource {
       }
       if (closed) {
         let k = j + 1;
-        while (k < len && /[dgimsuvy]/.test(source[k]!)) k++;
+        while (k < len && isRegexFlagCode(source.charCodeAt(k))) k++;
         // Reject closing `/` followed by non-flag ident chars or `>` (e.g. `</Text>`, `</>`).
-        if (k >= len || !/[A-Za-z0-9_$>]/.test(source[k]!)) {
+        const nextCode = k < len ? source.charCodeAt(k) : 0;
+        if (k >= len || (!isIdentPartCode(nextCode) && nextCode !== 62 /* > */)) {
           emit(" /_/ ");
           i = k;
           canStartRegex = false;
@@ -303,9 +363,10 @@ function lexSourceForGuard(source: string): LexedSource {
       continue;
     }
 
-    if (/[A-Za-z_$]/.test(ch)) {
+    const code = source.charCodeAt(i);
+    if (isIdentStartCode(code)) {
       let j = i + 1;
-      while (j < len && /[\w$]/.test(source[j]!)) j++;
+      while (j < len && isIdentPartCode(source.charCodeAt(j))) j++;
       const word = source.slice(i, j);
       emit(word);
       canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
@@ -314,9 +375,9 @@ function lexSourceForGuard(source: string): LexedSource {
       continue;
     }
 
-    if (/[0-9]/.test(ch)) {
+    if (isDigitCode(code)) {
       let j = i + 1;
-      while (j < len && /[0-9A-Za-z_.]/.test(source[j]!)) j++;
+      while (j < len && isNumTailCode(source.charCodeAt(j))) j++;
       emit(source.slice(i, j));
       canStartRegex = false;
       prevWord = "";
@@ -324,7 +385,7 @@ function lexSourceForGuard(source: string): LexedSource {
       continue;
     }
 
-    if (/\s/.test(ch)) {
+    if (isWsAt(source, i)) {
       emit(ch);
       prevWord = "";
       i++;
@@ -577,9 +638,9 @@ function collectDynamicHookIdentifiers(
       declRe.lastIndex = close + 1;
       continue;
     }
-    const idMatch = /^([A-Za-z_$][\w$]*)/.exec(cleaned.slice(pos));
+    const idMatch = matchSticky(IDENT_STICKY_RE, cleaned, pos);
     if (!idMatch) continue;
-    const eq = findInitializerEq(cleaned, pos + idMatch[1]!.length);
+    const eq = findInitializerEq(cleaned, pos + idMatch[0].length);
     if (eq === -1) continue;
     const rhs = skipWhitespace(cleaned, eq + 1);
     if (
@@ -591,7 +652,7 @@ function collectDynamicHookIdentifiers(
         "usePathname",
       ])
     ) {
-      explicitDynamicIdents.add(idMatch[1]!);
+      explicitDynamicIdents.add(idMatch[0]);
     }
     declRe.lastIndex = eq + 1;
   }
@@ -599,13 +660,13 @@ function collectDynamicHookIdentifiers(
 
 function skipWhitespace(s: string, idx: number): number {
   let i = idx;
-  while (i < s.length && /\s/.test(s[i]!)) i++;
+  while (i < s.length && isWsAt(s, i)) i++;
   return i;
 }
 
 function prevNonWhitespaceIndex(s: string, idx: number): number {
   let i = idx - 1;
-  while (i >= 0 && /\s/.test(s[i]!)) i--;
+  while (i >= 0 && isWsAt(s, i)) i--;
   return i;
 }
 
@@ -640,7 +701,7 @@ function scanMemberCallChain(
 
     if (s[next] === "." || (s[next] === "?" && s[next + 1] === ".")) {
       const afterDot = skipWhitespace(s, s[next] === "?" ? next + 2 : next + 1);
-      const idMatch = /^[A-Za-z_$][\w$]*/.exec(s.slice(afterDot));
+      const idMatch = matchSticky(IDENT_STICKY_RE, s, afterDot);
       if (!idMatch) break;
       pos = afterDot + idMatch[0].length;
       hasMember = true;
@@ -742,9 +803,9 @@ function skipSimpleComparisonRhs(s: string, start: number): number | null {
   if ((s[pos] === '"' && s[pos + 1] === '"') || (s[pos] === "'" && s[pos + 1] === "'")) {
     return pos + 2;
   }
-  const numMatch = /^[+-]?(?:\d+\.?\d*|\.\d+)/.exec(s.slice(pos));
+  const numMatch = matchSticky(NUM_STICKY_RE, s, pos);
   if (numMatch) return pos + numMatch[0].length;
-  const idMatch = /^[A-Za-z_$][\w$]*/.exec(s.slice(pos));
+  const idMatch = matchSticky(IDENT_STICKY_RE, s, pos);
   if (idMatch) {
     return scanMemberCallChain(s, pos + idMatch[0].length).end;
   }
@@ -829,7 +890,7 @@ function parseArrowAt(
       }
     }
   } else {
-    const single = /^[A-Za-z_$][\w$]*/.exec(s.slice(pos));
+    const single = matchSticky(IDENT_STICKY_RE, s, pos);
     if (!single) return null;
     if (single[0] !== "_") params = [single[0]!];
     pos = skipWhitespace(s, pos + single[0].length);
@@ -1008,12 +1069,15 @@ function collectDynamicScopes(cleaned: string): LocalDynamicScope[] {
   }
 
   // 3. Component / helper functions with non-optional Draki dynamic prop types
+  if (!STRICT_DYNAMIC_PROP_TYPE_RE.test(cleaned)) {
+    return scopes;
+  }
   const ifaceProps = collectNamedInterfaceDynamicProps(cleaned);
   const fnRe = /(?<![.$\w])function\b/g;
   while ((m = fnRe.exec(cleaned)) !== null) {
     let pos = skipWhitespace(cleaned, m.index + m[0].length);
     if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
-    const nameMatch = /^[A-Za-z_$][\w$]*/.exec(cleaned.slice(pos));
+    const nameMatch = matchSticky(IDENT_STICKY_RE, cleaned, pos);
     if (nameMatch) pos = skipWhitespace(cleaned, pos + nameMatch[0].length);
     if (cleaned[pos] === "<") {
       const closeAngle = findMatchingAngle(cleaned, pos);
@@ -1090,7 +1154,9 @@ function isDynamicInScope(
   offset: number,
   ident: string,
   scopes: readonly LocalDynamicScope[],
+  allDynamicScopeIdents: ReadonlySet<string>,
 ): boolean {
+  if (!allDynamicScopeIdents.has(ident)) return false;
   for (const s of scopes) {
     if (offset >= s.start && offset <= s.end && s.idents.has(ident)) {
       return true;
@@ -1275,7 +1341,7 @@ function collectLocalShadowScopes(cleaned: string, shadowable: ReadonlySet<strin
     if (isPrecededByExportDefault(cleaned, m.index)) continue;
     let pos = skipWhitespace(cleaned, m.index + m[0].length);
     if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
-    const nameMatch = /^[A-Za-z_$][\w$]*/.exec(cleaned.slice(pos));
+    const nameMatch = matchSticky(IDENT_STICKY_RE, cleaned, pos);
     if (nameMatch) {
       pos = skipWhitespace(cleaned, pos + nameMatch[0].length);
     }
@@ -1372,11 +1438,21 @@ function collectLocalShadowScopes(cleaned: string, shadowable: ReadonlySet<strin
   return scopes;
 }
 
+function buildShadowedIdentIndex(scopes: readonly LocalShadowScope[]): Set<string> {
+  const index = new Set<string>();
+  for (const s of scopes) {
+    for (const id of s.shadowed) index.add(id);
+  }
+  return index;
+}
+
 function isShadowedAt(
   offset: number,
   ident: string,
   scopes: readonly LocalShadowScope[],
+  allShadowedIdents: ReadonlySet<string>,
 ): boolean {
+  if (scopes.length === 0 || !allShadowedIdents.has(ident)) return false;
   for (const s of scopes) {
     if (offset >= s.start && offset <= s.end && s.shadowed.has(ident)) {
       return true;
@@ -1391,7 +1467,9 @@ function containsDynamicTarget(
   ambientRootIdents: ReadonlySet<string>,
   baseOffset: number,
   shadowScopes: readonly LocalShadowScope[],
+  allShadowedIdents: ReadonlySet<string>,
   dynamicScopes: readonly LocalDynamicScope[],
+  allDynamicScopeIdents: ReadonlySet<string>,
 ): boolean {
   const idRe = /[A-Za-z_$][\w$]*/g;
   let m: RegExpExecArray | null;
@@ -1401,9 +1479,12 @@ function containsDynamicTarget(
     const prevIdx = prevNonWhitespaceIndex(expr, start);
     if (prevIdx >= 0 && expr[prevIdx] === ".") continue;
     if (isPrecededByTypeof(expr, start)) continue;
-    if (isShadowedAt(baseOffset + start, ident, shadowScopes)) continue;
+    if (isShadowedAt(baseOffset + start, ident, shadowScopes, allShadowedIdents)) continue;
 
-    if (explicitDynamicIdents.has(ident) || isDynamicInScope(baseOffset + start, ident, dynamicScopes)) {
+    if (
+      explicitDynamicIdents.has(ident) ||
+      isDynamicInScope(baseOffset + start, ident, dynamicScopes, allDynamicScopeIdents)
+    ) {
       return true;
     }
     if (ambientRootIdents.has(ident)) {
@@ -1426,8 +1507,11 @@ function propagateDynamicAliases(
   explicitDynamicIdents: Set<string>,
   ambientRootIdents: ReadonlySet<string>,
   shadowScopes: readonly LocalShadowScope[],
+  allShadowedIdents: ReadonlySet<string>,
   dynamicScopes: readonly LocalDynamicScope[],
-): void {
+  allDynamicScopeIdents: Set<string>,
+): boolean {
+  let addedGlobalIdent = false;
   let changed = true;
   for (let pass = 0; changed && pass < 8; pass++) {
     changed = false;
@@ -1447,7 +1531,9 @@ function propagateDynamicAliases(
           ambientRootIdents,
           rhsStart,
           shadowScopes,
+          allShadowedIdents,
           dynamicScopes,
+          allDynamicScopeIdents,
         )
       ) {
         continue;
@@ -1465,14 +1551,17 @@ function propagateDynamicAliases(
       if (enclosing) {
         if (!enclosing.idents.has(name)) {
           enclosing.idents.add(name);
+          allDynamicScopeIdents.add(name);
           changed = true;
         }
       } else if (!explicitDynamicIdents.has(name)) {
         explicitDynamicIdents.add(name);
+        addedGlobalIdent = true;
         changed = true;
       }
     }
   }
+  return addedGlobalIdent;
 }
 
 function shadowableIdents(
@@ -1485,6 +1574,10 @@ export function assertNoDynamicStateBranching(
   sourceCode: string,
   filePath: string,
 ): void {
+  if (!DYNAMIC_TRIGGER_FAST_PATH_RE.test(sourceCode)) {
+    return;
+  }
+
   const lexed = lexSourceForGuard(sourceCode);
   const { cleaned } = lexed;
   const { genModelAliases, genNamespaceAliases } = parseModuleImports(lexed);
@@ -1499,15 +1592,25 @@ export function assertNoDynamicStateBranching(
     ...genNamespaceAliases,
   ]);
   const dynamicScopes = collectDynamicScopes(cleaned);
+  const allDynamicScopeIdents = new Set<string>();
+  for (const sc of dynamicScopes) {
+    for (const id of sc.idents) allDynamicScopeIdents.add(id);
+  }
   let shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
-  propagateDynamicAliases(
+  let allShadowedIdents = buildShadowedIdentIndex(shadowScopes);
+  const addedGlobal = propagateDynamicAliases(
     cleaned,
     explicitDynamicIdents,
     ambientRootIdents,
     shadowScopes,
+    allShadowedIdents,
     dynamicScopes,
+    allDynamicScopeIdents,
   );
-  shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
+  if (addedGlobal) {
+    shadowScopes = collectLocalShadowScopes(cleaned, shadowableIdents(explicitDynamicIdents));
+    allShadowedIdents = buildShadowedIdentIndex(shadowScopes);
+  }
 
   // 1. Check `if (...)` conditions using balanced parentheses.
   const ifRe = /(?<![.$\w])if\s*\(/g;
@@ -1524,7 +1627,9 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        allShadowedIdents,
         dynamicScopes,
+        allDynamicScopeIdents,
       )
     ) {
       throw new StaticEvalError(
@@ -1547,7 +1652,9 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        allShadowedIdents,
         dynamicScopes,
+        allDynamicScopeIdents,
       )
     ) {
       throw new StaticEvalError(
@@ -1570,7 +1677,9 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        allShadowedIdents,
         dynamicScopes,
+        allDynamicScopeIdents,
       )
     ) {
       throw new StaticEvalError(
@@ -1595,7 +1704,9 @@ export function assertNoDynamicStateBranching(
         ambientRootIdents,
         openIdx + 1,
         shadowScopes,
+        allShadowedIdents,
         dynamicScopes,
+        allDynamicScopeIdents,
       )
     ) {
       throw new StaticEvalError(
@@ -1614,7 +1725,8 @@ export function assertNoDynamicStateBranching(
     const end = start + ident.length;
 
     const isExplicit =
-      explicitDynamicIdents.has(ident) || isDynamicInScope(start, ident, dynamicScopes);
+      explicitDynamicIdents.has(ident) ||
+      isDynamicInScope(start, ident, dynamicScopes, allDynamicScopeIdents);
     const isAmbient = ambientRootIdents.has(ident);
     if (!isExplicit && !isAmbient) continue;
 
@@ -1626,7 +1738,7 @@ export function assertNoDynamicStateBranching(
     if (isPrecededByTypeof(cleaned, start)) continue;
 
     // Ignore local helper function parameters explicitly shadowing `params`/`state`/`model`.
-    if (isShadowedAt(start, ident, shadowScopes)) continue;
+    if (isShadowedAt(start, ident, shadowScopes, allShadowedIdents)) continue;
 
     const { end: chainEnd, hasMember } = scanMemberCallChain(cleaned, end);
     const eligibleForStrictChecks = isExplicit || hasMember;

@@ -3,6 +3,18 @@ import { parseCssColor, splitTopLevelCommas } from "./color.ts";
 
 const ROOT_FONT_SIZE_PX = 16;
 
+const CSS_VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
+const CALC_NUM_STICKY_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy;
+const CALC_UNIT_STICKY_RE = /(px|rem|em|%)/iy;
+const LINEAR_GRADIENT_RE = /^linear-gradient\((.*)\)$/i;
+const GRADIENT_COLOR_SPACE_RE =
+  /\bin\s+[a-z0-9-]+(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?/gi;
+const GRADIENT_ANGLE_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:deg|rad|turn|grad)$/i;
+
+function isAsciiWs(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
 const CSS_FONT_WEIGHT_MAP: Record<string, FontWeight> = {
   "100": "thin",
   thin: "thin",
@@ -101,9 +113,10 @@ export function resolveCssVars(
 /** Collects all `--custom-prop` names directly referenced via `var(--...)` in `raw`. */
 export function collectReferencedCssVars(raw: string): Set<string> {
   const vars = new Set<string>();
-  const re = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
+  if (!raw.includes("var(")) return vars;
+  CSS_VAR_REF_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
+  while ((m = CSS_VAR_REF_RE.exec(raw)) !== null) {
     vars.add(m[1]!);
   }
   return vars;
@@ -119,7 +132,7 @@ function evalCalcExpr(expr: string): CalcValue | null {
   const s = expr.trim();
 
   const skipWs = () => {
-    while (pos < s.length && /\s/.test(s[pos]!)) pos++;
+    while (pos < s.length && isAsciiWs(s.charCodeAt(pos))) pos++;
   };
 
   const parseAtom = (): CalcValue | null => {
@@ -127,7 +140,11 @@ function evalCalcExpr(expr: string): CalcValue | null {
     if (pos >= s.length) return null;
     if (s[pos] === "+" || s[pos] === "-") {
       const next = s[pos + 1];
-      const unary = next === "(" || next === "+" || next === "-" || (next !== undefined && /\s/.test(next));
+      const unary =
+        next === "(" ||
+        next === "+" ||
+        next === "-" ||
+        (next !== undefined && isAsciiWs(s.charCodeAt(pos + 1)));
       if (unary) {
         const sign = s[pos] === "-" ? -1 : 1;
         pos++;
@@ -148,13 +165,15 @@ function evalCalcExpr(expr: string): CalcValue | null {
       pos += 8;
       return { value: 9999, unit: "none" };
     }
-    const numMatch = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/i.exec(s.slice(pos));
+    CALC_NUM_STICKY_RE.lastIndex = pos;
+    const numMatch = CALC_NUM_STICKY_RE.exec(s);
     if (!numMatch) return null;
     const num = Number(numMatch[0]);
     if (!Number.isFinite(num)) return null;
     pos += numMatch[0].length;
 
-    const unitMatch = /^(px|rem|em|%)/i.exec(s.slice(pos));
+    CALC_UNIT_STICKY_RE.lastIndex = pos;
+    const unitMatch = CALC_UNIT_STICKY_RE.exec(s);
     if (!unitMatch) return { value: num, unit: "none" };
     const u = unitMatch[1]!.toLowerCase();
     pos += u.length;
@@ -429,7 +448,7 @@ export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }
  */
 export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "gradient" }> | null {
   const s = raw.trim();
-  const match = /^linear-gradient\((.*)\)$/i.exec(s);
+  const match = LINEAR_GRADIENT_RE.exec(s);
   if (!match) return null;
 
   const parts = splitTopLevelCommas(match[1]!).filter((p) => p.length > 0);
@@ -440,7 +459,7 @@ export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "g
 
   const firstRaw = parts[0]!.trim();
   // Strip optional CSS Color 4 interpolation clause (`in oklab`, `in srgb`, etc.)
-  const firstNoSpace = firstRaw.replace(/\bin\s+[a-z0-9-]+(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?/gi, "").trim();
+  const firstNoSpace = firstRaw.replace(GRADIENT_COLOR_SPACE_RE, "").trim();
 
   const lowerDir = firstNoSpace.toLowerCase();
   if (lowerDir === "") {
@@ -448,7 +467,7 @@ export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "g
   } else if (lowerDir in GRADIENT_DIR_ANGLES) {
     angleDeg = GRADIENT_DIR_ANGLES[lowerDir]!;
     stopStartIdx = 1;
-  } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:deg|rad|turn|grad)$/i.test(lowerDir)) {
+  } else if (GRADIENT_ANGLE_RE.test(lowerDir)) {
     const val = Number.parseFloat(lowerDir);
     if (lowerDir.endsWith("deg")) angleDeg = val;
     else if (lowerDir.endsWith("rad")) angleDeg = (val * 180) / Math.PI;

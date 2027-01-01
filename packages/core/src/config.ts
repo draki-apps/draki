@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { evaluateModuleWithEsbuild } from "./esbuild_eval.ts";
 import { clearRegisteredFonts } from "./fonts.ts";
@@ -124,10 +124,34 @@ export async function buildProject(
 }
 
 async function writeGeneratedFile(file: GeneratedFile): Promise<void> {
-  await mkdir(dirname(file.path), { recursive: true });
   if (typeof file.content === "string") {
+    try {
+      const existing = await readFile(file.path, "utf8");
+      if (existing === file.content) {
+        return;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Proceed to mkdir/writeFile so any permission/path error surfaces consistently.
+      }
+    }
+    await mkdir(dirname(file.path), { recursive: true });
     await writeFile(file.path, file.content, "utf8");
   } else {
+    try {
+      const existing = await readFile(file.path);
+      if (
+        existing.byteLength === file.content.byteLength &&
+        Buffer.compare(existing, file.content) === 0
+      ) {
+        return;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Proceed to mkdir/writeFile so any permission/path error surfaces consistently.
+      }
+    }
+    await mkdir(dirname(file.path), { recursive: true });
     await writeFile(file.path, file.content);
   }
 }

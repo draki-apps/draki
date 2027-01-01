@@ -277,8 +277,19 @@ const hasCfgTestAttr = (attrs: readonly string[]) =>
     return match ? cfgDependsOnTest(match[1]!) : false;
   });
 
+const MARKER_ATTR_RE_CACHE = new Map<string, RegExp>();
+
+function getMarkerAttrRe(marker: string): RegExp {
+  let re = MARKER_ATTR_RE_CACHE.get(marker);
+  if (!re) {
+    re = new RegExp(`^(?:[A-Za-z_][A-Za-z0-9_]*::)*${marker}(?![A-Za-z0-9_])([\\s\\S]*)$`);
+    MARKER_ATTR_RE_CACHE.set(marker, re);
+  }
+  return re;
+}
+
 function findMarkerAttr(attrs: readonly string[], marker: string, rsPath: string): boolean {
-  const re = new RegExp(`^(?:[A-Za-z_][A-Za-z0-9_]*::)*${marker}(?![A-Za-z0-9_])([\\s\\S]*)$`);
+  const re = getMarkerAttrRe(marker);
   for (const a of attrs) {
     const m = a.match(re);
     if (!m) continue;

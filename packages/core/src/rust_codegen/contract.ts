@@ -62,6 +62,17 @@ export const GPUI_CONTRACT_EMIT: ContractEmitConfig = {
 };
 
 
+const QUALIFY_RUST_TYPE_RE_CACHE = new Map<string, RegExp>();
+
+function getQualifyRustTypeRe(name: string): RegExp {
+  let re = QUALIFY_RUST_TYPE_RE_CACHE.get(name);
+  if (!re) {
+    re = new RegExp(`(?<![A-Za-z0-9_:.])${name}(?![A-Za-z0-9_])`, "g");
+    QUALIFY_RUST_TYPE_RE_CACHE.set(name, re);
+  }
+  return re;
+}
+
 function qualifyRustType(
   rustType: string,
   moduleName: string,
@@ -70,8 +81,7 @@ function qualifyRustType(
   if (enumNames.size === 0) return rustType;
   let out = rustType;
   for (const name of enumNames) {
-    const re = new RegExp(`(?<![A-Za-z0-9_:.])${name}(?![A-Za-z0-9_])`, "g");
-    out = out.replace(re, `super::${moduleName}::${name}`);
+    out = out.replace(getQualifyRustTypeRe(name), `super::${moduleName}::${name}`);
   }
   return out;
 }

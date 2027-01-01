@@ -41,23 +41,33 @@ export const DEFAULT_SHIKI_THEMES: Required<{ light: BundledTheme; dark: Bundled
 };
 
 const SHIKI_STATE_KEY = Symbol.for("draki.mdx.shikiState");
+const HIGHLIGHT_CACHE_MAX = 512;
 
 interface ShikiRuntimeState {
   highlighter: Highlighter | null;
   loadedThemes: Set<string>;
   loadedLangs: Set<string>;
   defaultThemes: { light: BundledTheme; dark: BundledTheme };
+  highlightCache: Map<string, HighlightedCode>;
 }
 
 const globalStore = globalThis as Record<symbol, ShikiRuntimeState | undefined>;
 
 function getState(): ShikiRuntimeState {
-  return (globalStore[SHIKI_STATE_KEY] ??= {
+  const existing = globalStore[SHIKI_STATE_KEY];
+  if (existing) {
+    existing.highlightCache ??= new Map();
+    return existing;
+  }
+  const created: ShikiRuntimeState = {
     highlighter: null,
     loadedThemes: new Set(),
     loadedLangs: new Set(),
     defaultThemes: { ...DEFAULT_SHIKI_THEMES },
-  });
+    highlightCache: new Map(),
+  };
+  globalStore[SHIKI_STATE_KEY] = created;
+  return created;
 }
 
 const EXTRA_LANG_ALIASES: Record<string, string> = {
@@ -203,16 +213,29 @@ function tokensHaveSameStyle(a: HighlightedToken, b: HighlightedToken): boolean 
 function coalesceLineTokens(tokens: HighlightedToken[]): HighlightedToken[] {
   if (tokens.length <= 1) return tokens;
   const merged: HighlightedToken[] = [];
-  for (const tok of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
     if (tok.text.length === 0) continue;
     const prev = merged[merged.length - 1];
     if (prev && tokensHaveSameStyle(prev, tok)) {
       prev.text += tok.text;
     } else {
-      merged.push({ ...tok });
+      merged.push(tok);
     }
   }
   return merged;
+}
+
+function freezeHighlightedCode(entry: HighlightedCode): HighlightedCode {
+  for (let i = 0; i < entry.lines.length; i++) {
+    const line = entry.lines[i]!;
+    for (let j = 0; j < line.length; j++) {
+      Object.freeze(line[j]);
+    }
+    Object.freeze(line);
+  }
+  Object.freeze(entry.lines);
+  return Object.freeze(entry);
 }
 
 /**
@@ -237,6 +260,14 @@ export function highlightCodeSync(
     return null;
   }
 
+  const cacheKey = `${lang}\0${lightTheme}\0${darkTheme}\0${code}`;
+  const cached = state.highlightCache.get(cacheKey);
+  if (cached) {
+    state.highlightCache.delete(cacheKey);
+    state.highlightCache.set(cacheKey, cached);
+    return cached;
+  }
+
   const result = hl.codeToTokens(code, {
     lang,
     themes: {
@@ -252,14 +283,24 @@ export function highlightCodeSync(
     coalesceLineTokens(line.map(parseTokenStyle)),
   );
 
-  return {
+  const highlighted = freezeHighlightedCode({
     lines,
     lang,
     lightBg: lightMeta.bg,
     darkBg: darkMeta.bg,
     lightFg: lightMeta.fg,
     darkFg: darkMeta.fg,
-  };
+  });
+
+  state.highlightCache.set(cacheKey, highlighted);
+  if (state.highlightCache.size > HIGHLIGHT_CACHE_MAX) {
+    const oldestKey = state.highlightCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      state.highlightCache.delete(oldestKey);
+    }
+  }
+
+  return highlighted;
 }
 
 /** Disposes the singleton Shiki highlighter (useful in tests). */
@@ -269,5 +310,6 @@ export function disposeShiki(): void {
   state.highlighter = null;
   state.loadedThemes.clear();
   state.loadedLangs.clear();
+  state.highlightCache.clear();
   state.defaultThemes = { ...DEFAULT_SHIKI_THEMES };
 }

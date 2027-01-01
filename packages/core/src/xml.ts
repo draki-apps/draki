@@ -1,11 +1,23 @@
 import type { IrChild, IrExpr, IrNode, IrValue, LocalStateOp } from "./types.ts";
 
+const STATE_PREFIX_MAP: Readonly<Record<string, string>> = {
+  hovered: "hover",
+  pressed: "active",
+  disabled: "disabled",
+};
+
+const XML_ESCAPE_TEST_RE = /[&<>"]/;
+const XML_ESCAPE_REPLACE_RE = /[&<>"]/g;
+const XML_ESCAPE_MAP: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+};
+
 function escapeXml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  if (!XML_ESCAPE_TEST_RE.test(text)) return text;
+  return text.replace(XML_ESCAPE_REPLACE_RE, (ch) => XML_ESCAPE_MAP[ch]!);
 }
 
 function toSnakeCase(segment: string): string {
@@ -295,14 +307,9 @@ function renderNode(node: IrNode, indent: number): string {
   }
 
   if (node.states) {
-    const prefixMap: Record<string, string> = {
-      hovered: "hover",
-      pressed: "active",
-      disabled: "disabled",
-    };
     for (const [stateKey, stateProps] of Object.entries(node.states)) {
       if (!stateProps) continue;
-      const prefix = prefixMap[stateKey] ?? stateKey;
+      const prefix = STATE_PREFIX_MAP[stateKey] ?? stateKey;
       for (const [key, val] of Object.entries(stateProps)) {
         const formatted = formatAttrValue(val);
         if (formatted !== null) {
@@ -322,14 +329,9 @@ function renderNode(node: IrNode, indent: number): string {
   }
 
   if (node.dark?.states) {
-    const prefixMap: Record<string, string> = {
-      hovered: "hover",
-      pressed: "active",
-      disabled: "disabled",
-    };
     for (const [stateKey, stateProps] of Object.entries(node.dark.states)) {
       if (!stateProps) continue;
-      const prefix = prefixMap[stateKey] ?? stateKey;
+      const prefix = STATE_PREFIX_MAP[stateKey] ?? stateKey;
       for (const [key, val] of Object.entries(stateProps)) {
         const formatted = formatAttrValue(val);
         if (formatted !== null) {
@@ -349,14 +351,9 @@ function renderNode(node: IrNode, indent: number): string {
   }
 
   if (node.dynamic_states) {
-    const prefixMap: Record<string, string> = {
-      hovered: "hover",
-      pressed: "active",
-      disabled: "disabled",
-    };
     for (const [stateKey, stateProps] of Object.entries(node.dynamic_states)) {
       if (!stateProps) continue;
-      const prefix = prefixMap[stateKey] ?? stateKey;
+      const prefix = STATE_PREFIX_MAP[stateKey] ?? stateKey;
       for (const [key, val] of Object.entries(stateProps)) {
         const formatted = formatAttrValue(val);
         if (formatted !== null) {
