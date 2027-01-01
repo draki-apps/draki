@@ -1,6 +1,6 @@
 {
   "name": "@draki/iced-core",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Iced 0.14 Rust code generator and TSX primitives for Draki",
   "type": "module",
   "license": "MIT",
