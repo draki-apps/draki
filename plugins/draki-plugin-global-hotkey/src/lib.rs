@@ -69,6 +69,25 @@ pub struct HotkeyEvent {
     pub state: HotkeyPressState,
 }
 
+/// Policy controlling how [`GlobalHotkeyPlugin::on_boot`] handles shortcut registration conflicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictPolicy {
+    /// Roll back all previously registered shortcuts and fail boot with [`PluginError::InitFailed`].
+    #[default]
+    FailBoot,
+    /// Record the failed shortcut, emit a `"registration-failed"` plugin event, log a warning to
+    /// stderr, and continue registering remaining shortcuts.
+    WarnAndContinue,
+}
+
+/// Conflict record captured when a shortcut fails to register under [`ConflictPolicy::WarnAndContinue`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedHotkeyRegistration {
+    pub id: String,
+    pub shortcut: Shortcut,
+    pub error: String,
+}
+
 /// Observer notified whenever a registered global hotkey fires.
 pub trait HotkeyListener: Send + Sync {
     fn on_hotkey(&self, event: &HotkeyEvent);
@@ -115,9 +134,11 @@ fn dispatch_registered_hotkey(
 pub struct GlobalHotkeyPlugin {
     backend: Arc<dyn HotkeyBackend>,
     listener: Arc<dyn HotkeyListener>,
+    conflict_policy: ConflictPolicy,
     configured: Vec<(String, Shortcut)>,
     registered: Arc<Mutex<HashMap<u32, RegisteredEntry>>>,
     registration_order: Vec<(String, u32)>,
+    failed: Vec<FailedHotkeyRegistration>,
     handle: Option<AppHandle>,
     booted: bool,
     inline_guard: Option<InlineHotkeyGuard>,
@@ -142,9 +163,11 @@ impl GlobalHotkeyPlugin {
         Self {
             backend,
             listener: Arc::new(DummyHotkeyListener),
+            conflict_policy: ConflictPolicy::default(),
             configured: Vec::new(),
             registered: Arc::new(Mutex::new(HashMap::new())),
             registration_order: Vec::new(),
+            failed: Vec::new(),
             handle: None,
             booted: false,
             inline_guard: None,
@@ -157,6 +180,22 @@ impl GlobalHotkeyPlugin {
     pub fn with_listener(mut self, listener: Arc<dyn HotkeyListener>) -> Self {
         self.listener = listener;
         self
+    }
+
+    /// Configures how [`DrakiPlugin::on_boot`] handles OS shortcut registration conflicts.
+    pub fn with_conflict_policy(mut self, policy: ConflictPolicy) -> Self {
+        self.conflict_policy = policy;
+        self
+    }
+
+    /// Returns the configured [`ConflictPolicy`].
+    pub fn conflict_policy(&self) -> ConflictPolicy {
+        self.conflict_policy
+    }
+
+    /// Returns shortcuts that failed to register during boot under [`ConflictPolicy::WarnAndContinue`].
+    pub fn failed_registrations(&self) -> &[FailedHotkeyRegistration] {
+        &self.failed
     }
 
     /// Parses and stages a shortcut to be registered during [`DrakiPlugin::on_boot`].
@@ -272,6 +311,7 @@ impl GlobalHotkeyPlugin {
             }
             let _ = self.backend.unregister(native_id);
         }
+        self.failed.clear();
         self.handle = None;
         self.booted = false;
     }
@@ -307,21 +347,43 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
         if self.booted {
             return Ok(());
         }
+        self.failed.clear();
 
         let mut registered_so_far: Vec<(String, u32, Shortcut)> =
             Vec::with_capacity(self.configured.len());
         for (id, shortcut) in &self.configured {
             match self.backend.register(shortcut) {
                 Ok(native_id) => registered_so_far.push((id.clone(), native_id, *shortcut)),
-                Err(err) => {
-                    for (_, prev_id, _) in registered_so_far.into_iter().rev() {
-                        let _ = self.backend.unregister(prev_id);
+                Err(err) => match self.conflict_policy {
+                    ConflictPolicy::FailBoot => {
+                        for (_, prev_id, _) in registered_so_far.into_iter().rev() {
+                            let _ = self.backend.unregister(prev_id);
+                        }
+                        return Err(PluginError::InitFailed {
+                            plugin: PLUGIN_NAME,
+                            message: err.to_string(),
+                        });
                     }
-                    return Err(PluginError::InitFailed {
-                        plugin: PLUGIN_NAME,
-                        message: err.to_string(),
-                    });
-                }
+                    ConflictPolicy::WarnAndContinue => {
+                        let error_msg = err.to_string();
+                        eprintln!(
+                            "[{PLUGIN_NAME}] warning: failed to register shortcut `{id}` ({shortcut}): {error_msg}"
+                        );
+                        let failure = FailedHotkeyRegistration {
+                            id: id.clone(),
+                            shortcut: *shortcut,
+                            error: error_msg,
+                        };
+                        let payload =
+                            serde_json::to_string(&failure).unwrap_or_else(|_| "{}".to_string());
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "registration-failed",
+                            payload,
+                        );
+                        self.failed.push(failure);
+                    }
+                },
             }
         }
 
@@ -1299,6 +1361,230 @@ mod tests {
         assert!(
             failing.inner.registered_shortcuts().is_empty(),
             "failed start_inline_dispatch must roll back all already-registered shortcuts"
+        );
+    }
+
+    #[test]
+    fn conflict_policy_default_fail_boot_rolls_back_and_warn_and_continue_keeps_working_shortcuts() {
+        assert_eq!(ConflictPolicy::default(), ConflictPolicy::FailBoot);
+
+        // 1. Explicit FailBoot: rolls back previously registered shortcuts, emits no registration-failed
+        //    events, leaves failed_registrations() empty, and returns Err(PluginError::InitFailed).
+        let (_fail_tx, fail_rx) = flume::bounded(4);
+        let mut fail_backend_raw = MockHotkeyBackend::new(fail_rx);
+        fail_backend_raw.fail_on_key = Some(KeyCode::Space);
+        let fail_backend = Arc::new(fail_backend_raw);
+
+        let sc_first = Shortcut::parse_for_platform("Ctrl+A", TargetPlatform::Macos).unwrap();
+        let sc_conflict = Shortcut::parse_for_platform("Cmd+Space", TargetPlatform::Macos).unwrap();
+        let sc_third = Shortcut::parse_for_platform("Alt+K", TargetPlatform::Macos).unwrap();
+
+        let mut fail_plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&fail_backend) as Arc<dyn HotkeyBackend>)
+                .with_conflict_policy(ConflictPolicy::FailBoot);
+        assert_eq!(fail_plugin.conflict_policy(), ConflictPolicy::FailBoot);
+        fail_plugin.register_shortcut("first", sc_first).unwrap();
+        fail_plugin
+            .register_shortcut("launcher", sc_conflict)
+            .unwrap();
+        fail_plugin.register_shortcut("third", sc_third).unwrap();
+
+        let mut fail_host = AppLifecycle::with_target_and_capacity(
+            "FailBootPolicyApp",
+            "dev.draki.failbootpolicy",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let fail_cmd_rx = fail_host.command_receiver();
+        let fail_ctx_slot = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&fail_ctx_slot);
+            fail_host.on_boot(move |ctx| {
+                *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+                Ok(())
+            });
+        }
+        fail_host.boot().unwrap();
+        let fail_ctx = fail_ctx_slot
+            .lock()
+            .expect("ctx mutex poisoned")
+            .take()
+            .unwrap();
+
+        let boot_err = fail_plugin
+            .on_boot(&fail_ctx)
+            .expect_err("FailBoot must abort on registration conflict");
+        assert!(matches!(
+            boot_err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ref message,
+            } if message.contains("simulated OS conflict")
+        ));
+        assert!(fail_plugin.failed_registrations().is_empty());
+        assert!(!fail_plugin.has_active_pump());
+        assert_eq!(
+            fail_backend
+                .registered_log
+                .lock()
+                .expect("registered_log poisoned")
+                .len(),
+            1,
+            "third shortcut must not be attempted after FailBoot conflict"
+        );
+        assert_eq!(
+            fail_backend
+                .unregistered_log
+                .lock()
+                .expect("unregistered_log poisoned")
+                .len(),
+            1,
+            "first shortcut must be rolled back under FailBoot"
+        );
+        assert_eq!(
+            fail_cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty),
+            "FailBoot must not emit registration-failed plugin events"
+        );
+
+        // 2. WarnAndContinue: does NOT roll back `first`, records `launcher` conflict, emits
+        //    `registration-failed` JSON `{ id, shortcut, error }`, registers `third`, and starts
+        //    the event pump so `first` and `third` remain active.
+        let (event_tx, event_rx) = flume::bounded(8);
+        let (seen_tx, seen_rx) = flume::bounded(8);
+        let mut warn_backend_raw = MockHotkeyBackend::new(event_rx);
+        warn_backend_raw.fail_on_key = Some(KeyCode::Space);
+        let warn_backend = Arc::new(warn_backend_raw);
+        let registered_log = Arc::clone(&warn_backend.registered_log);
+        let unregistered_log = Arc::clone(&warn_backend.unregistered_log);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let mut warn_plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&warn_backend) as Arc<dyn HotkeyBackend>)
+                .with_conflict_policy(ConflictPolicy::WarnAndContinue)
+                .with_listener(Arc::new(RecordingHotkeyListener {
+                    events: Arc::clone(&recorded),
+                    notify_tx: seen_tx,
+                }));
+        assert_eq!(
+            warn_plugin.conflict_policy(),
+            ConflictPolicy::WarnAndContinue
+        );
+        warn_plugin.register_shortcut("first", sc_first).unwrap();
+        warn_plugin
+            .register_shortcut("launcher", sc_conflict)
+            .unwrap();
+        warn_plugin.register_shortcut("third", sc_third).unwrap();
+
+        let mut warn_host = AppLifecycle::with_target_and_capacity(
+            "WarnContinueApp",
+            "dev.draki.warncontinue",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let warn_cmd_rx = warn_host.command_receiver();
+        let warn_ctx_slot = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&warn_ctx_slot);
+            warn_host.on_boot(move |ctx| {
+                *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+                Ok(())
+            });
+        }
+        warn_host.boot().unwrap();
+        let warn_ctx = warn_ctx_slot
+            .lock()
+            .expect("ctx mutex poisoned")
+            .take()
+            .unwrap();
+
+        warn_plugin
+            .on_boot(&warn_ctx)
+            .expect("WarnAndContinue must succeed despite conflicting shortcut");
+        assert!(warn_plugin.has_active_pump());
+
+        // Verify failed_registrations() captures exact conflict details.
+        let failures = warn_plugin.failed_registrations();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].id, "launcher");
+        assert_eq!(failures[0].shortcut, sc_conflict);
+        assert!(failures[0].error.contains("simulated OS conflict"));
+
+        // Verify `registration-failed` plugin event was emitted with JSON `{ id, shortcut, error }`.
+        match warn_cmd_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected registration-failed plugin event")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "registration-failed");
+                let raw_json: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(raw_json["id"], "launcher");
+                assert!(raw_json.get("shortcut").is_some());
+                assert!(
+                    raw_json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("simulated OS conflict")
+                );
+                let decoded: FailedHotkeyRegistration = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(decoded, failures[0]);
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Verify previously registered shortcuts were NOT rolled back and remaining ones registered.
+        assert!(unregistered_log.lock().expect("unregistered_log").is_empty());
+        let reg_snapshot = registered_log
+            .lock()
+            .expect("registered_log")
+            .clone();
+        assert_eq!(reg_snapshot.len(), 2);
+        let (first_native_id, first_reg_sc) = reg_snapshot[0];
+        let (third_native_id, third_reg_sc) = reg_snapshot[1];
+        assert_eq!(first_reg_sc, sc_first);
+        assert_eq!(third_reg_sc, sc_third);
+
+        // Verify both working shortcuts actively fire through the running event pump.
+        event_tx
+            .send(RawHotkeyEvent {
+                native_id: first_native_id,
+                state: HotkeyPressState::Pressed,
+            })
+            .unwrap();
+        event_tx
+            .send(RawHotkeyEvent {
+                native_id: third_native_id,
+                state: HotkeyPressState::Released,
+            })
+            .unwrap();
+
+        for (expected_id, expected_sc, expected_state) in [
+            ("first", sc_first, HotkeyPressState::Pressed),
+            ("third", sc_third, HotkeyPressState::Released),
+        ] {
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            match warn_cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "triggered");
+                    let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(decoded.id, expected_id);
+                    assert_eq!(decoded.shortcut, expected_sc);
+                    assert_eq!(decoded.state, expected_state);
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        // Shutdown unregisters only the active shortcuts in reverse registration order.
+        warn_plugin.on_shutdown(&warn_ctx);
+        assert!(warn_plugin.failed_registrations().is_empty());
+        assert_eq!(
+            *unregistered_log.lock().expect("unregistered_log"),
+            vec![third_native_id, first_native_id]
         );
     }
 }
