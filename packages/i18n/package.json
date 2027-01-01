@@ -42,7 +42,7 @@
       "gpui"
     ],
     "crates": {
-      "draki-plugin-i18n": "0.2"
+      "draki-plugin-i18n": "0.3"
     }
   },
   "dependencies": {

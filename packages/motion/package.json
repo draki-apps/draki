@@ -42,12 +42,12 @@
       "gpui"
     ],
     "crates": {
-      "draki-motion": "0.2"
+      "draki-motion": "0.3"
     },
     "engineCrates": {
       "iced": {
         "draki-iced-core": {
-          "version": "0.2",
+          "version": "0.3",
           "features": [
             "motion"
           ]
@@ -55,7 +55,7 @@
       },
       "gpui": {
         "draki-gpui-core": {
-          "version": "0.2",
+          "version": "0.3",
           "features": [
             "motion"
           ]

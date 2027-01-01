@@ -64,10 +64,10 @@
       "gpui"
     ],
     "crates": {
-      "draki": "0.2",
-      "draki-contract": "0.2",
-      "draki-ops": "0.2",
-      "draki-runtime": "0.2"
+      "draki": "0.3",
+      "draki-contract": "0.3",
+      "draki-ops": "0.3",
+      "draki-runtime": "0.3"
     }
   },
   "dependencies": {

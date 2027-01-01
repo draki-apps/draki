@@ -43,12 +43,12 @@
     ],
     "compilerPlugin": true,
     "crates": {
-      "draki-plugin-virtual": "0.2"
+      "draki-plugin-virtual": "0.3"
     },
     "engineCrates": {
       "iced": {
         "draki-plugin-virtual": {
-          "version": "0.2",
+          "version": "0.3",
           "features": [
             "iced"
           ]
@@ -56,7 +56,7 @@
       },
       "gpui": {
         "draki-plugin-virtual": {
-          "version": "0.2",
+          "version": "0.3",
           "features": [
             "gpui"
           ]
