@@ -22,6 +22,9 @@ website/dist/
 website/.astro/
 website/public/wasm-examples/
 
+# Python
+*.egg-info/
+
 # OS / Editor / Local Scratch
 .DS_Store
 .idea/
