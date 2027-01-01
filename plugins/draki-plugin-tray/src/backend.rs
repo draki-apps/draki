@@ -22,6 +22,12 @@ pub trait TrayInstance: Send + 'static {
         let _ = items;
         Ok(())
     }
+
+    /// Replaces or clears the active system tray tooltip at runtime without recreating the icon.
+    fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
+        let _ = tooltip;
+        Ok(())
+    }
 }
 
 /// Event stream polled by the background tray pump until `stop_rx` is signaled.
@@ -519,6 +525,28 @@ impl TrayInstance for NativeTrayInstance {
             .replace_menu_items(self.handle_id, &self.menu_item_ids, &next_ids, &self.tx);
         self.menu_item_ids = next_ids;
         Ok(())
+    }
+
+    fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
+        if std::thread::current().id() != self.owner_thread {
+            return Err(TrayError::BackendInitFailed(
+                "tray tooltip must be updated on the owning main thread".to_string(),
+            ));
+        }
+        MAIN_THREAD_TRAYS.with(|store| {
+            let map = store.try_borrow().map_err(|_| {
+                TrayError::BackendInitFailed("native tray store is already borrowed".to_string())
+            })?;
+            let tray_icon = map.trays.get(&self.handle_id).ok_or_else(|| {
+                TrayError::BackendInitFailed(format!(
+                    "native tray handle `{}` is no longer active",
+                    self.tray_id
+                ))
+            })?;
+            tray_icon
+                .set_tooltip(tooltip)
+                .map_err(|err| TrayError::BackendInitFailed(err.to_string()))
+        })
     }
 }
 

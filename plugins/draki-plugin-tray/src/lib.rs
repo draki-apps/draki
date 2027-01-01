@@ -25,6 +25,9 @@ pub const PLUGIN_NAME: &str = "tray";
 /// Plugin command kind replacing the active tray menu at runtime.
 pub const SET_MENU_COMMAND: &str = "set-menu";
 
+/// Plugin command kind updating or clearing the active tray tooltip at runtime.
+pub const SET_TOOLTIP_COMMAND: &str = "set-tooltip";
+
 /// Typed errors produced by tray configuration validation and backend lifecycle.
 #[derive(Debug, Error)]
 pub enum TrayError {
@@ -146,10 +149,33 @@ impl TrayPlugin {
         Ok(())
     }
 
+    /// Replaces or clears the tray tooltip at runtime (or updates the pending config before boot).
+    pub fn set_tooltip(&mut self, tooltip: Option<String>) -> Result<(), TrayError> {
+        if let Some(active) = &mut self.active {
+            active.instance.set_tooltip(tooltip.as_deref())?;
+        }
+        self.config.tooltip = tooltip;
+        Ok(())
+    }
+
+    /// Builds a validated JSON payload for the `"set-menu"` plugin command.
+    pub fn set_menu_event_payload(items: &[TrayMenuItem]) -> Result<String, TrayError> {
+        config::validate_menu(items)?;
+        serde_json::to_string(items).map_err(|err| TrayError::BackendInitFailed(err.to_string()))
+    }
+
+    /// Builds a JSON payload for the `"set-tooltip"` plugin command (`Some(text)` sets the
+    /// tooltip, `None` clears it).
+    pub fn set_tooltip_event_payload(tooltip: Option<&str>) -> String {
+        serde_json::json!({ "tooltip": tooltip }).to_string()
+    }
+
     fn handle_plugin_event(&mut self, ctx: &BootContext, plugin_event: &PluginEvent) {
         let outcome = match plugin_event.kind.as_str() {
             SET_MENU_COMMAND | "set_menu" => parse_set_menu_payload(&plugin_event.payload)
                 .and_then(|items| self.set_menu(items).map_err(|err| err.to_string())),
+            SET_TOOLTIP_COMMAND | "set_tooltip" => parse_set_tooltip_payload(&plugin_event.payload)
+                .and_then(|tooltip| self.set_tooltip(tooltip).map_err(|err| err.to_string())),
             _ => return,
         };
 
@@ -186,6 +212,30 @@ fn parse_set_menu_payload(raw: &str) -> Result<Vec<TrayMenuItem>, String> {
         | SetMenuPayload::WrappedItems { items }
         | SetMenuPayload::WrappedMenu { menu: items } => items,
     })
+}
+
+fn parse_set_tooltip_payload(raw: &str) -> Result<Option<String>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|err| {
+        format!(
+            "invalid `set-tooltip` JSON payload (expected {{\"tooltip\": string | null}}, string, or null): {err}"
+        )
+    })?;
+    match parsed {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(Some(text)),
+        serde_json::Value::Object(map) => match map.get("tooltip") {
+            Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+            Some(serde_json::Value::Null) => Ok(None),
+            _ => Err(
+                "invalid `set-tooltip` JSON payload (expected `tooltip` to be a string or null)"
+                    .to_string(),
+            ),
+        },
+        _ => Err(
+            "invalid `set-tooltip` JSON payload (expected {\"tooltip\": string | null}, string, or null)"
+                .to_string(),
+        ),
+    }
 }
 
 fn quote_json(value: &str) -> String {
@@ -1199,5 +1249,286 @@ mod tests {
                 enabled: true,
             }]
         );
+    }
+
+    #[test]
+    fn runtime_set_tooltip_and_event_payload_helpers_validate_and_dispatch_cleanly() {
+        #[derive(Clone)]
+        struct TooltipMockBackend {
+            tooltips: Arc<Mutex<Vec<Option<String>>>>,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        struct TooltipMockInstance {
+            tooltips: Arc<Mutex<Vec<Option<String>>>>,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        impl TrayInstance for TooltipMockInstance {
+            fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(TrayError::BackendInitFailed(
+                        "os tooltip update failed".to_string(),
+                    ));
+                }
+                self.tooltips
+                    .lock()
+                    .expect("tooltips mutex poisoned")
+                    .push(tooltip.map(ToOwned::to_owned));
+                Ok(())
+            }
+        }
+
+        impl TrayBackend for TooltipMockBackend {
+            fn create(&self, cfg: &TrayConfig) -> Result<CreatedTray, TrayError> {
+                cfg.validate()?;
+                self.tooltips
+                    .lock()
+                    .expect("tooltips mutex poisoned")
+                    .push(cfg.tooltip.clone());
+                let (_tx, rx) = flume::bounded(4);
+                Ok(CreatedTray {
+                    instance: Box::new(TooltipMockInstance {
+                        tooltips: Arc::clone(&self.tooltips),
+                        fail_next: Arc::clone(&self.fail_next),
+                    }),
+                    event_source: Box::new(ChannelTrayEventSource::new(rx)),
+                })
+            }
+        }
+
+        // Typed payload helpers validate menus and serialize canonical JSON.
+        let valid_items = vec![TrayMenuItem::Action {
+            id: "open".to_string(),
+            label: "Open Spark".to_string(),
+            enabled: true,
+        }];
+        let menu_payload = TrayPlugin::set_menu_event_payload(&valid_items)
+            .expect("valid menu payload serializes");
+        assert_eq!(parse_set_menu_payload(&menu_payload).unwrap(), valid_items);
+
+        let dup_items = vec![
+            TrayMenuItem::Action {
+                id: "dup".to_string(),
+                label: "One".to_string(),
+                enabled: true,
+            },
+            TrayMenuItem::Action {
+                id: "dup".to_string(),
+                label: "Two".to_string(),
+                enabled: true,
+            },
+        ];
+        assert!(matches!(
+            TrayPlugin::set_menu_event_payload(&dup_items),
+            Err(TrayError::DuplicateMenuItemId { ref id }) if id == "dup"
+        ));
+
+        let tooltip_set_payload = TrayPlugin::set_tooltip_event_payload(Some("Spark — Ready"));
+        assert_eq!(tooltip_set_payload, r#"{"tooltip":"Spark — Ready"}"#);
+        assert_eq!(
+            parse_set_tooltip_payload(&tooltip_set_payload).unwrap(),
+            Some("Spark — Ready".to_string())
+        );
+
+        let tooltip_clear_payload = TrayPlugin::set_tooltip_event_payload(None);
+        assert_eq!(tooltip_clear_payload, r#"{"tooltip":null}"#);
+        assert_eq!(
+            parse_set_tooltip_payload(&tooltip_clear_payload).unwrap(),
+            None
+        );
+
+        // Pre-boot direct `set_tooltip` updates config.
+        let backend = TooltipMockBackend {
+            tooltips: Arc::new(Mutex::new(Vec::new())),
+            fail_next: Arc::new(AtomicBool::new(false)),
+        };
+        let mut plugin =
+            TrayPlugin::with_backend(TrayConfig::new("spark-tip"), Box::new(backend.clone()))
+                .unwrap();
+        plugin
+            .set_tooltip(Some("Initial Tooltip".to_string()))
+            .unwrap();
+        assert_eq!(plugin.config().tooltip.as_deref(), Some("Initial Tooltip"));
+
+        // Post-boot `"set-tooltip"` and `"set_tooltip"` events update active backend, clear on null,
+        // and emit structured errors (with correlationId) on malformed payloads or backend errors.
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "SparkTip",
+            "dev.draki.spark.tip",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_TOOLTIP_COMMAND,
+            tooltip_set_payload,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_tooltip",
+            r#""Direct String""#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_TOOLTIP_COMMAND,
+            tooltip_clear_payload,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_tooltip",
+            "null",
+        )));
+
+        assert_eq!(
+            *backend.tooltips.lock().expect("tooltips mutex poisoned"),
+            vec![
+                Some("Initial Tooltip".to_string()),
+                Some("Spark — Ready".to_string()),
+                Some("Direct String".to_string()),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // Direct parser rejection coverage for all invalid payload shapes.
+        for (raw, expected_substr) in [
+            ("{not-json", "invalid `set-tooltip` JSON payload"),
+            (
+                "42",
+                "expected {\"tooltip\": string | null}, string, or null",
+            ),
+            (
+                "[]",
+                "expected {\"tooltip\": string | null}, string, or null",
+            ),
+            (
+                r#"{"tooltip":123}"#,
+                "expected `tooltip` to be a string or null",
+            ),
+        ] {
+            let err =
+                parse_set_tooltip_payload(raw).expect_err("malformed tooltip payload must fail");
+            assert!(
+                err.contains(expected_substr),
+                "expected `{expected_substr}` for `{raw}`, got `{err}`"
+            );
+        }
+
+        // Missing `tooltip` field in JSON object is rejected and preserves correlationId.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_TOOLTIP_COMMAND,
+            r#"{"correlationId":"tip-99"}"#,
+        )));
+        match cmd_rx
+            .try_recv()
+            .expect("missing tooltip field must emit structured error")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "error");
+                let err_json: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(err_json["kind"].as_str(), Some(SET_TOOLTIP_COMMAND));
+                assert_eq!(err_json["correlationId"].as_str(), Some("tip-99"));
+                assert!(
+                    err_json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("expected `tooltip` to be a string or null")
+                );
+            }
+            other => panic!("expected error AppCommand::Plugin, got {other:?}"),
+        }
+
+        // Backend failure emits error, preserves kind and correlationId, and leaves history unchanged.
+        let before_len = backend
+            .tooltips
+            .lock()
+            .expect("tooltips mutex poisoned")
+            .len();
+        backend.fail_next.store(true, Ordering::SeqCst);
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SET_TOOLTIP_COMMAND,
+            r#"{"correlationId":"tip-100","tooltip":"Will Fail"}"#,
+        )));
+        match cmd_rx
+            .try_recv()
+            .expect("backend failure must emit structured error")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "error");
+                let err_json: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(err_json["kind"].as_str(), Some(SET_TOOLTIP_COMMAND));
+                assert_eq!(err_json["correlationId"].as_str(), Some("tip-100"));
+                assert!(
+                    err_json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("os tooltip update failed")
+                );
+            }
+            other => panic!("expected error AppCommand::Plugin, got {other:?}"),
+        }
+        assert_eq!(
+            backend
+                .tooltips
+                .lock()
+                .expect("tooltips mutex poisoned")
+                .len(),
+            before_len,
+            "failed tooltip update must not append to backend history"
+        );
+
+        // Direct post-boot `set_tooltip` preserves `config.tooltip` when the backend rejects the update.
+        {
+            let direct_backend = TooltipMockBackend {
+                tooltips: Arc::new(Mutex::new(Vec::new())),
+                fail_next: Arc::new(AtomicBool::new(false)),
+            };
+            let mut direct_plugin = TrayPlugin::with_backend(
+                TrayConfig::new("direct-tip").with_tooltip("Stable"),
+                Box::new(direct_backend.clone()),
+            )
+            .unwrap();
+            let mut lc = AppLifecycle::with_target_and_capacity(
+                "DirectTip",
+                "dev.draki.directtip",
+                EngineKind::Gpui,
+                TargetPlatform::Macos,
+                4,
+            );
+            let ctx_slot = Arc::new(Mutex::new(None));
+            let slot_clone = Arc::clone(&ctx_slot);
+            lc.on_boot(move |ctx| {
+                *slot_clone.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+                Ok(())
+            });
+            lc.boot().unwrap();
+            let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+            direct_plugin.on_boot(&boot_ctx).unwrap();
+
+            direct_backend.fail_next.store(true, Ordering::SeqCst);
+            let err = direct_plugin
+                .set_tooltip(Some("Broken".to_string()))
+                .expect_err("backend failure must propagate");
+            assert!(matches!(err, TrayError::BackendInitFailed(_)));
+            assert_eq!(
+                direct_plugin.config().tooltip.as_deref(),
+                Some("Stable"),
+                "failed backend set_tooltip must not overwrite stored config"
+            );
+        }
     }
 }
