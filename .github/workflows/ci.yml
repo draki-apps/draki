@@ -21,7 +21,7 @@ jobs:
     name: DevTools IDL / OpenRPC Drift Check
     runs-on: ubuntu-24.04
     env:
-      XIDLC_VERSION: v0.119.2
+      XIDLC_VERSION: v0.119.3
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust toolchain (for rustfmt)

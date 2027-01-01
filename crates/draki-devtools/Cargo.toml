@@ -38,7 +38,7 @@ objc2 = { version = "0.6", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-trait = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "net", "io-util", "macros"] }
-xidl-jsonrpc = { git = "https://github.com/xidl/xidl", rev = "d22a442c5492a474082699d32d1eddf4fb551145", optional = true, default-features = false }
+xidl-jsonrpc = { version = "0.119.3", optional = true, default-features = false }
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
