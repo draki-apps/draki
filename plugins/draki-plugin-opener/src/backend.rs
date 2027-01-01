@@ -657,9 +657,16 @@ impl MockIoOpenerBackend {
         &self.hub
     }
 
+    fn matches_virtual_table(check: impl Fn(&str) -> bool, raw: &str) -> bool {
+        if check(raw) {
+            return true;
+        }
+        raw.contains('\\') && check(&raw.replace('\\', "/"))
+    }
+
     fn require_existing(&self, path: &Path) -> Result<String, OpenerError> {
         let text = path.to_string_lossy().into_owned();
-        if self.hub.opener_path_exists(&text) {
+        if Self::matches_virtual_table(|candidate| self.hub.opener_path_exists(candidate), &text) {
             Ok(text)
         } else {
             Err(OpenerError::PathNotFound {
@@ -705,7 +712,8 @@ impl OpenerBackend for MockIoOpenerBackend {
     }
 
     fn path_exists(&self, path: &Path) -> bool {
-        self.hub.opener_path_exists(&path.to_string_lossy())
+        let raw = path.to_string_lossy();
+        Self::matches_virtual_table(|candidate| self.hub.opener_path_exists(candidate), &raw)
     }
 
     fn canonicalize_path(&self, path: &Path) -> std::io::Result<PathBuf> {
@@ -713,7 +721,8 @@ impl OpenerBackend for MockIoOpenerBackend {
     }
 
     fn is_executable_path(&self, path: &Path) -> bool {
-        self.hub.opener_is_executable(&path.to_string_lossy())
+        let raw = path.to_string_lossy();
+        Self::matches_virtual_table(|candidate| self.hub.opener_is_executable(candidate), &raw)
     }
 
     fn is_symlink_path(&self, _path: &Path) -> bool {

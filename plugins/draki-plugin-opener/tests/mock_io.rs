@@ -98,17 +98,34 @@ fn virtual_paths_still_enforce_executable_and_root_policy() {
 fn mock_backend_checks_hub_tables_directly() {
     let hub = Arc::new(MockIoHub::new());
     hub.opener_add_existing_path("/v/a");
+    hub.opener_add_executable_path("/v/bin/run.txt");
     let backend = MockIoOpenerBackend::new(Arc::clone(&hub));
     assert!(backend.path_exists(Path::new("/v/a")));
+    assert!(backend.path_exists(Path::new(r"\v\a")));
     assert!(!backend.path_exists(Path::new("/v/b")));
+    assert!(backend.is_executable_path(Path::new("/v/bin/run.txt")));
+    assert!(backend.is_executable_path(Path::new(r"\v\bin\run.txt")));
+    assert!(!backend.is_executable_path(Path::new(r"\v\a")));
     assert_eq!(
         backend
             .canonicalize_path(Path::new("/v/x/../a/./b"))
             .expect("lexical"),
         PathBuf::from("/v/a/b")
     );
+    backend
+        .open_path(Path::new(r"\v\a"))
+        .expect("backslash open_path resolves against forward-slash seeded hub entry");
+    backend
+        .reveal_in_file_manager(Path::new(r"\v\a"))
+        .expect("backslash reveal resolves against forward-slash seeded hub entry");
+    assert_eq!(hub.opener_snapshot().opened_paths, [r"\v\a"]);
+    assert_eq!(hub.opener_snapshot().revealed_paths, [r"\v\a"]);
     assert!(matches!(
         backend.open_path(Path::new("/v/b")),
+        Err(OpenerError::PathNotFound { .. })
+    ));
+    assert!(matches!(
+        backend.reveal_in_file_manager(Path::new(r"\v\b")),
         Err(OpenerError::PathNotFound { .. })
     ));
 }

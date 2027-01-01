@@ -1132,6 +1132,39 @@ pub(crate) fn expand_synthetic_iced_events(
     out
 }
 
+fn wake_synthetic_window_task<M: Send + 'static>(
+    target_window: Option<iced::window::Id>,
+    wake_x: f32,
+    wake_y: f32,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    #[cfg(target_os = "windows")]
+    if let Some(win_id) = target_window {
+        let wake = iced::window::run(win_id, move |win| {
+            if let Ok(handle) = win.window_handle()
+                && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+                let scale = win32_window_scale(hwnd);
+                let px = (wake_x * scale).round().clamp(0.0, 32000.0) as u16 as usize;
+                let py = (wake_y * scale).round().clamp(0.0, 32000.0) as u16 as usize;
+                let lparam = (py << 16) | px;
+                // SAFETY: `hwnd` is our own live Win32 window on the GUI thread; posting
+                // `WM_MOUSEMOVE` queues a FIFO `WindowEvent::CursorMoved` for `win_id` so
+                // `iced_winit` runs `FrameBoundsScope::update` on `win_id` even when `WM_PAINT`
+                // is starved on unfocused windows under multi-window software WARP rendering.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam);
+                }
+            }
+        })
+        .discard();
+        return iced::Task::batch([wake, iced::Task::done(map_noop())]);
+    }
+    let _ = (target_window, wake_x, wake_y);
+    iced::Task::done(map_noop())
+}
+
 /// Dispatches a single synthetic [`DevToolsInputEvent`] to `window_label`: uses native `NSView`
 /// dispatch on macOS (preserving window-level shortcut subscriptions) and deterministic in-process
 /// `FrameBoundsScope` widget dispatch on Linux and Windows.
@@ -1149,9 +1182,8 @@ pub fn inject_window_input_task<M: Send + 'static>(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = target_window;
         enqueue_synthetic_window_events(hub, window_label, vec![event]);
-        iced::Task::done(map_noop())
+        wake_synthetic_window_task(target_window, 1.0, 1.0, map_noop)
     }
 }
 
@@ -1164,12 +1196,11 @@ pub fn inject_click_node_task<M: Send + 'static>(
     button: PointerButton,
     map_noop: fn() -> M,
 ) -> iced::Task<M> {
-    let _ = target_window;
     let Some((resolved_window, x, y)) = hub.resolve_click_node(test_id, window_label) else {
         return iced::Task::none();
     };
     enqueue_synthetic_window_events(hub, &resolved_window, build_click_events(x, y, button));
-    iced::Task::done(map_noop())
+    wake_synthetic_window_task(target_window, x, y, map_noop)
 }
 
 /// Parameters for [`inject_type_into_task`].
@@ -1196,6 +1227,7 @@ pub fn inject_type_into_task<M: Send + 'static>(
         .or(req.window_label)
         .unwrap_or(draki_runtime::PRIMARY_WINDOW_LABEL);
     let click_pos = resolved.as_ref().map(|(_, x, y)| (*x, *y));
+    let (wake_x, wake_y) = click_pos.unwrap_or((1.0, 1.0));
     let focus_win_task = match target_window {
         Some(id) => iced::window::gain_focus(id),
         None => iced::Task::none(),
@@ -1228,7 +1260,7 @@ pub fn inject_type_into_task<M: Send + 'static>(
     iced::Task::batch([
         focus_win_task,
         focus_widget_task,
-        iced::Task::done(map_noop()),
+        wake_synthetic_window_task(target_window, wake_x, wake_y, map_noop),
     ])
 }
 

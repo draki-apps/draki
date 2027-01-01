@@ -1,5 +1,6 @@
 //! macOS `.app` bundle builder, inside-out Mach-O code signer, and clean `.app.tar.gz` archiver.
 
+#[cfg(any(target_os = "macos", test))]
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};

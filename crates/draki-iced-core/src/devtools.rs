@@ -1007,6 +1007,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
         cursor: iced::mouse::Cursor,
         viewport: &iced::Rectangle,
     ) {
+        let _scroll_reset = DrawScrollResetGuard::enter();
         let draw_start = self.hub.is_active().then(std::time::Instant::now);
         let bounds = layout.bounds();
         self.hub
@@ -1051,6 +1052,103 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             translation,
         )
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollScopeFrame {
+    outer_viewport: iced::Rectangle,
+    visible_bounds: iced::Rectangle,
+    base_tx: f32,
+    base_ty: f32,
+    resolved_delta: Option<(f32, f32)>,
+}
+
+std::thread_local! {
+    static DRAW_SCROLL_STACK: std::cell::RefCell<Vec<ScrollScopeFrame>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct DrawScrollResetGuard;
+
+impl DrawScrollResetGuard {
+    fn enter() -> Self {
+        DRAW_SCROLL_STACK.with(|stack| stack.borrow_mut().clear());
+        Self
+    }
+}
+
+impl Drop for DrawScrollResetGuard {
+    fn drop(&mut self) {
+        DRAW_SCROLL_STACK.with(|stack| stack.borrow_mut().clear());
+    }
+}
+
+struct ScrollScopeGuard {
+    pushed: bool,
+}
+
+impl ScrollScopeGuard {
+    fn enter(
+        tag: Option<&str>,
+        bounds: iced::Rectangle,
+        outer_viewport: &iced::Rectangle,
+        base_tx: f32,
+        base_ty: f32,
+    ) -> Self {
+        let is_scrollable = matches!(
+            tag,
+            Some("ScrollArea" | "VirtualList" | "VirtualGrid" | "VirtualTable")
+        );
+        if is_scrollable && let Some(visible_bounds) = bounds.intersection(outer_viewport) {
+            DRAW_SCROLL_STACK.with(|stack| {
+                stack.borrow_mut().push(ScrollScopeFrame {
+                    outer_viewport: *outer_viewport,
+                    visible_bounds,
+                    base_tx,
+                    base_ty,
+                    resolved_delta: None,
+                });
+            });
+            return Self { pushed: true };
+        }
+        Self { pushed: false }
+    }
+}
+
+impl Drop for ScrollScopeGuard {
+    fn drop(&mut self) {
+        if self.pushed {
+            DRAW_SCROLL_STACK.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn current_draw_scroll_translation(viewport: &iced::Rectangle) -> (f32, f32) {
+    DRAW_SCROLL_STACK.with(|stack| {
+        let mut guard = stack.borrow_mut();
+        let Some(top) = guard.last_mut() else {
+            return (0.0, 0.0);
+        };
+        let (dx, dy) = match top.resolved_delta {
+            Some(delta) => delta,
+            None => {
+                // `iced_widget::Scrollable::draw` passes `&Rectangle { x: vis.x + tx, y: vis.y + ty, ..vis }`
+                // when its scrollbars are active, or forwards `outer_viewport` unchanged when inactive.
+                let delta = if *viewport == top.outer_viewport {
+                    (0.0, 0.0)
+                } else {
+                    (
+                        viewport.x - top.visible_bounds.x,
+                        viewport.y - top.visible_bounds.y,
+                    )
+                };
+                top.resolved_delta = Some(delta);
+                delta
+            }
+        };
+        (top.base_tx + dx, top.base_ty + dy)
+    })
 }
 
 struct BoundsTracker<'a, M> {
@@ -1156,6 +1254,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
         viewport: &iced::Rectangle,
     ) {
         let bounds = layout.bounds();
+        let (tx, ty) = current_draw_scroll_translation(viewport);
         let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
             uid: self.uid,
             loop_key: self.loop_key.clone(),
@@ -1165,12 +1264,13 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
             tag: self.tag.map(str::to_string),
             text: self.text.clone(),
             window_label: String::new(),
-            x: bounds.x,
-            y: bounds.y,
+            x: bounds.x - tx,
+            y: bounds.y - ty,
             width: bounds.width,
             height: bounds.height,
             clip_children: self.clip_children,
         });
+        let _scroll_guard = ScrollScopeGuard::enter(self.tag, bounds, viewport, tx, ty);
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -2495,5 +2595,159 @@ mod tests {
             crate::recorder::drain_synthetic_window_events(hub, "other-window").len(),
             3
         );
+    }
+
+    #[test]
+    fn bounds_tracker_translates_scrolled_children_to_window_space_and_clicks_hit() {
+        use iced::advanced::clipboard::Null as NullClipboard;
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell};
+
+        let dt = IcedDevTools::dormant_with_build_id("Scroll Bounds Test", 0);
+        let hub = dt.hub();
+        hub.set_inspection_active(true);
+
+        #[derive(Debug, Clone)]
+        enum Msg {
+            BottomClicked,
+            Noop,
+        }
+
+        let build_ui = || -> iced::Element<'_, Msg> {
+            let spacer = iced::widget::Space::new().width(180).height(110);
+            let bottom_btn = wrap_tracked_element(
+                iced::widget::button(iced::widget::text("Bottom Action"))
+                    .width(160)
+                    .height(36)
+                    .on_press(Msg::BottomClicked)
+                    .into(),
+                "page:Home#1",
+                Some("bottom-btn"),
+                "Button",
+                Some("Bottom Action".to_string()),
+                hub,
+            );
+            let inner_col = iced::widget::column![spacer, bottom_btn].spacing(0);
+            let scroll = wrap_tracked_element(
+                iced::widget::scrollable(inner_col)
+                    .width(200)
+                    .height(100)
+                    .into(),
+                "page:Home#0",
+                Some("main-scroll"),
+                "ScrollArea",
+                None,
+                hub,
+            );
+            let header = iced::widget::Space::new().width(200).height(24);
+            let sidebar = iced::widget::Space::new().width(30).height(124);
+            let shell_layout = iced::widget::row![
+                sidebar,
+                iced::widget::column![header, scroll].spacing(0)
+            ]
+            .spacing(0);
+            wrap_frame_bounds_scope(shell_layout.into(), hub)
+        };
+
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let mut clipboard = NullClipboard;
+        let limits = iced::advanced::layout::Limits::new(
+            iced::Size::ZERO,
+            iced::Size::new(260.0, 150.0),
+        );
+        let viewport = iced::Rectangle::with_size(iced::Size::new(260.0, 150.0));
+        let mut tree = {
+            let root = build_ui();
+            Tree::new(&root)
+        };
+        let mut clicks = 0usize;
+
+        let pump = |tree: &mut Tree,
+                    renderer: &mut iced::Renderer,
+                    clipboard: &mut NullClipboard,
+                    clicks: &mut usize| {
+            let mut root = build_ui();
+            root.as_widget_mut().diff(tree);
+            let node = root.as_widget_mut().layout(tree, renderer, &limits);
+            let mut msgs = Vec::new();
+            let mut shell = Shell::new(&mut msgs);
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ));
+            root.as_widget_mut().update(
+                tree,
+                &redraw,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut shell,
+                &viewport,
+            );
+            for m in msgs {
+                if matches!(m, Msg::BottomClicked) {
+                    *clicks += 1;
+                }
+            }
+            root.as_widget().draw(
+                tree,
+                renderer,
+                &iced::Theme::Light,
+                &iced::advanced::renderer::Style::default(),
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &viewport,
+            );
+        };
+
+        // Initial draw: `bottom-btn` is at y=134 (below the 24..124 ScrollArea fold, culled by Column::draw).
+        pump(&mut tree, &mut renderer, &mut clipboard, &mut clicks);
+        assert!(hub.find_node_bounds("bottom-btn", Some("main")).is_none());
+
+        // Scroll downward inside `main-scroll` (anchored at x=30, y=24).
+        crate::recorder::enqueue_synthetic_window_events(
+            hub,
+            "main",
+            vec![DevToolsInputEvent::Scroll {
+                x: 110.0,
+                y: 74.0,
+                delta_x: 0.0,
+                delta_y: -4.0,
+            }],
+        );
+        pump(&mut tree, &mut renderer, &mut clipboard, &mut clicks);
+
+        // `main-scroll` stays anchored at (30, 24) while `bottom-btn` translates into window space.
+        let scroll_bounds = hub
+            .find_node_bounds("main-scroll", Some("main"))
+            .expect("main-scroll tracked");
+        assert_eq!((scroll_bounds.x, scroll_bounds.y), (30.0, 24.0));
+        let scrolled_bounds = hub
+            .find_node_bounds("bottom-btn", Some("main"))
+            .expect("bottom-btn visible after scroll");
+        assert_eq!(scrolled_bounds.x, 30.0);
+        assert!(
+            (24.0..104.0).contains(&scrolled_bounds.y),
+            "expected translated window-space y in 24.0..104.0 after scroll, got {}",
+            scrolled_bounds.y
+        );
+
+        // Clicking `bottom-btn` via resolved window-space bounds hits `Scrollable::update` cleanly.
+        let _ = crate::recorder::inject_click_node_task(
+            None,
+            hub,
+            Some("main"),
+            "bottom-btn",
+            PointerButton::Left,
+            || Msg::Noop,
+        );
+        pump(&mut tree, &mut renderer, &mut clipboard, &mut clicks);
+        assert_eq!(clicks, 1);
     }
 }
