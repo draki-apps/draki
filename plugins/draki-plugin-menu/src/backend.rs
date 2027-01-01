@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef};
 
 use crate::accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
@@ -396,6 +397,103 @@ impl MenuHandle for InMemoryMenuHandle {
             state: Arc::clone(&self.state),
         };
         backend.trigger_item(id)
+    }
+}
+
+/// Deterministic [`MenuBackend`] wrapping [`InMemoryMenuBackend`] and journaling menu
+/// registrations and context-menu popups into [`draki_runtime::mock_io::MockIoHub`].
+#[derive(Clone)]
+pub struct MockIoMenuBackend {
+    inner: InMemoryMenuBackend,
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoMenuBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self {
+            inner: InMemoryMenuBackend::new(),
+            hub,
+        }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    pub fn inner(&self) -> &InMemoryMenuBackend {
+        &self.inner
+    }
+}
+
+struct MockIoMenuHandle {
+    inner: Box<dyn MenuHandle>,
+    hub: Arc<MockIoHub>,
+}
+
+impl MenuHandle for MockIoMenuHandle {
+    fn attach_window(&mut self, window: &WindowHandleRef<'_>) -> Result<(), MenuError> {
+        self.inner.attach_window(window)
+    }
+
+    fn detach_window(&mut self, window_id: &str) {
+        self.inner.detach_window(window_id);
+    }
+
+    fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
+        self.inner.set_enabled(id, enabled)
+    }
+
+    fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError> {
+        self.inner.set_checked(id, checked)
+    }
+
+    fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
+        self.inner.set_label(id, label)
+    }
+
+    fn popup_context_menu(
+        &mut self,
+        menu_id: &str,
+        position: Option<(f32, f32)>,
+    ) -> Result<(), MenuError> {
+        self.inner.popup_context_menu(menu_id, position)?;
+        let spec = match position {
+            Some((x, y)) => serde_json::json!({ "id": menu_id, "x": x, "y": y }).to_string(),
+            None => serde_json::json!({ "id": menu_id }).to_string(),
+        };
+        self.hub.menu_popup(&spec);
+        Ok(())
+    }
+
+    fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError> {
+        self.inner.trigger_item(id)
+    }
+
+    fn set_inline_dispatcher(&mut self, dispatcher: Option<InlineMenuDispatcher>) -> bool {
+        self.inner.set_inline_dispatcher(dispatcher)
+    }
+}
+
+impl MenuBackend for MockIoMenuBackend {
+    fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError> {
+        let created = self.inner.create(config)?;
+        let spec = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());
+        self.hub.menu_register(&spec);
+        Ok(CreatedMenu {
+            handle: Box::new(MockIoMenuHandle {
+                inner: created.handle,
+                hub: Arc::clone(&self.hub),
+            }),
+            event_source: created.event_source,
+        })
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 }
 

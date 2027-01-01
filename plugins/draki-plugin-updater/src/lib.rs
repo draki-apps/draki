@@ -2,10 +2,12 @@
 
 mod differential;
 mod manifest;
+mod mock;
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
     AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind, PluginError,
     SystemEvent, TargetPlatform,
@@ -19,6 +21,9 @@ pub use manifest::{
     AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdatePlatformEntry,
     UpdateProgress, canonical_manifest_signing_payload, compute_sha256_hex,
     verify_ed25519_signature, verify_manifest_signature, verify_sha256_hex,
+};
+pub use mock::{
+    MockIoUpdateInstaller, MockIoUpdateTransport, MockUpdateTransport, RecordingUpdateInstaller,
 };
 pub use updater_plus::{
     BlockMap, BlockMapArtifact, BlockMapFile, ByteRange, ChunkerConfig, DownloadPlan,
@@ -785,6 +790,20 @@ impl UpdaterPlugin {
         Self { engine }
     }
 
+    /// Creates an [`UpdaterPlugin`] wired to [`MockIoUpdateTransport`] and [`MockIoUpdateInstaller`]
+    /// backed by `hub`.
+    pub fn mock_from_hub(config: UpdaterConfig, hub: Arc<MockIoHub>) -> Self {
+        let transport = Arc::new(MockIoUpdateTransport::new(Arc::clone(&hub)));
+        let installer = Arc::new(MockIoUpdateInstaller::new(hub));
+        let engine = Arc::new(UpdaterEngine::new(
+            config,
+            transport,
+            installer,
+            Arc::new(DummyUpdateListener),
+        ));
+        Self::new(engine)
+    }
+
     pub fn engine(&self) -> Arc<UpdaterEngine> {
         Arc::clone(&self.engine)
     }
@@ -812,8 +831,33 @@ impl DrakiPlugin for UpdaterPlugin {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
         };
-        if plugin_event.plugin == PLUGIN_NAME && plugin_event.kind == "check" {
-            let _ = self.engine.check_for_update();
+        if plugin_event.plugin != PLUGIN_NAME {
+            return;
+        }
+        match plugin_event.kind.as_str() {
+            "check" => {
+                let _ = self.engine.check_for_update();
+            }
+            "check_and_install" => {
+                let _ = self.engine.check_and_install();
+            }
+            "download_and_install" => {
+                if plugin_event.payload.trim().is_empty() {
+                    let _ = self.engine.check_and_install();
+                } else {
+                    match serde_json::from_str::<AvailableUpdate>(&plugin_event.payload) {
+                        Ok(update) => {
+                            let _ = self.engine.download_and_install(&update);
+                        }
+                        Err(err) => {
+                            let _ = self.engine.report_error(UpdaterError::InvalidManifest(
+                                format!("invalid download_and_install payload: {err}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2629,5 +2673,131 @@ mod tests {
                 "tampered {label} must be rejected by manifest signature verification"
             );
         }
+    }
+
+    #[test]
+    fn mock_from_hub_and_public_mocks_handle_check_and_install_events() {
+        use draki_runtime::mock_io::{MockIoSeed, UpdaterMockState, install_scoped};
+        use std::collections::HashMap;
+
+        let artifact = b"abc".to_vec();
+        let artifact_url = "https://releases.draki.dev/app-v2.tar.gz";
+        let manifest_json = build_manifest_json_with_sha(
+            "2.0.0",
+            "aarch64-apple-darwin",
+            artifact_url,
+            NIST_SHA256_ABC,
+            artifact.len() as u64,
+        );
+
+        let mut artifacts = HashMap::new();
+        artifacts.insert(artifact_url.to_string(), "abc".to_string());
+        let hub = Arc::new(MockIoHub::from_seed(MockIoSeed {
+            updater: UpdaterMockState {
+                manifest_json: Some(manifest_json.clone()),
+                artifacts,
+                installed_versions: Vec::new(),
+            },
+            ..Default::default()
+        }));
+        let _guard = install_scoped(Arc::clone(&hub));
+
+        let config = UpdaterConfig::new("1.5.0", "https://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key("aarch64-apple-darwin");
+        let plugin = UpdaterPlugin::mock_from_hub(config.clone(), Arc::clone(&hub));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockUpdater",
+            "dev.draki.mockupdater",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "check_and_install",
+            "",
+        )));
+        let events = drain_plugin_events(cmd_rx.try_iter());
+        assert!(events.iter().any(|(k, _)| k == "checking"));
+        assert!(events.iter().any(|(k, _)| k == "available"));
+        assert!(events.iter().any(|(k, _)| k == "verified"));
+        assert!(events.iter().any(|(k, _)| k == "installed"));
+
+        let update = AvailableUpdate {
+            current_version: Version::new(1, 5, 0),
+            target_version: Version::new(2, 0, 0),
+            notes: "Performance improvements".to_string(),
+            pub_date: Some("2026-12-26T00:00:00Z".to_string()),
+            platform_key: "aarch64-apple-darwin".to_string(),
+            release: PlatformRelease {
+                url: artifact_url.to_string(),
+                sha256: NIST_SHA256_ABC.to_string(),
+                size: artifact.len() as u64,
+                blockmap_url: None,
+                blockmap_sha256: None,
+                signature: None,
+                manifest_signature: None,
+            },
+        };
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "download_and_install",
+            serde_json::to_string(&update).unwrap(),
+        )));
+        let dl_events = drain_plugin_events(cmd_rx.try_iter());
+        assert!(dl_events.iter().any(|(k, _)| k == "installed"));
+
+        // Invalid download_and_install payload emits an error event instead of panicking.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "download_and_install",
+            "{not-valid-json",
+        )));
+        let err_events = drain_plugin_events(cmd_rx.try_iter());
+        assert_eq!(err_events.len(), 1);
+        assert_eq!(err_events[0].0, "error");
+
+        assert_eq!(
+            hub.updater_snapshot().installed_versions,
+            vec!["2.0.0", "2.0.0"]
+        );
+        let journal = hub.journal();
+        assert!(journal.iter().any(|e| e.plugin == "updater" && e.op == "fetch_manifest"));
+        assert!(journal.iter().any(|e| e.plugin == "updater" && e.op == "fetch_artifact"));
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|e| e.plugin == "updater" && e.op == "install")
+                .count(),
+            2
+        );
+        for pair in journal.windows(2) {
+            assert!(pair[0].seq < pair[1].seq);
+        }
+
+        // Verify promoted public MockUpdateTransport and RecordingUpdateInstaller types.
+        let transport = Arc::new(MockUpdateTransport::ok(
+            manifest_json,
+            artifact.clone(),
+            vec![],
+        ));
+        let installer = Arc::new(RecordingUpdateInstaller::new());
+        let engine = UpdaterEngine::new(
+            config,
+            Arc::clone(&transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(engine.check_and_install().is_ok());
+        assert_eq!(transport.fetch_count(), 1);
+        assert_eq!(transport.download_count(), 1);
+        assert_eq!(installer.call_count(), 1);
+        assert_eq!(installer.payloads(), vec![(Version::new(2, 0, 0), artifact)]);
     }
 }

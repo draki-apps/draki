@@ -6,9 +6,10 @@ mod web;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
-    TargetPlatform, validate_app_id as validate_shared_app_id,
+    SystemEvent, TargetPlatform, WindowCommand, validate_app_id as validate_shared_app_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,6 +24,55 @@ pub const PLUGIN_NAME: &str = "single-instance";
 
 /// [`draki_runtime::PluginEvent::kind`] emitted when a secondary instance forwards its launch info.
 pub const EVENT_SECOND_INSTANCE: &str = "second-instance";
+
+const SIMULATE_SECOND_INSTANCE_KIND: &str = "simulate_second_instance";
+
+/// Pluggable backend for acquiring and releasing an exclusive single-instance lock.
+pub trait SingleInstanceBackend: Send + Sync {
+    /// Attempts to acquire the lock for `app_id`.
+    /// Returns `true` if this caller became the primary instance, `false` if already held.
+    fn acquire(&self, app_id: &str) -> bool;
+
+    /// Releases the lock for `app_id`, returning `true` if it was held and released.
+    fn release(&self, app_id: &str) -> bool;
+}
+
+/// Deterministic [`SingleInstanceBackend`] delegating lock state to [`MockIoHub`].
+#[derive(Debug, Clone)]
+pub struct MockIoSingleInstanceBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoSingleInstanceBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl SingleInstanceBackend for MockIoSingleInstanceBackend {
+    fn acquire(&self, app_id: &str) -> bool {
+        self.hub.single_instance_acquire(app_id)
+    }
+
+    fn release(&self, app_id: &str) -> bool {
+        self.hub.single_instance_release(app_id)
+    }
+}
+
+struct MockBackendGuard {
+    backend: Arc<dyn SingleInstanceBackend>,
+    app_id: String,
+}
+
+impl Drop for MockBackendGuard {
+    fn drop(&mut self) {
+        self.backend.release(&self.app_id);
+    }
+}
 
 /// Errors produced while validating identifiers, acquiring locks, or forwarding payloads.
 #[derive(Debug, Error)]
@@ -246,6 +296,8 @@ pub struct SingleInstancePlugin {
     focus_on_second_instance: bool,
     listener: Arc<dyn SecondInstanceListener>,
     web_coordinator: Option<WebSingleInstanceCoordinator>,
+    backend: Option<Arc<dyn SingleInstanceBackend>>,
+    mock_guard: Option<MockBackendGuard>,
     guard: Option<SingleInstanceGuard>,
     web_guard: Option<WebSingleInstanceGuard>,
 }
@@ -265,9 +317,16 @@ impl SingleInstancePlugin {
             focus_on_second_instance: true,
             listener: Arc::new(DummySecondInstanceListener),
             web_coordinator: None,
+            backend: None,
+            mock_guard: None,
             guard: None,
             web_guard: None,
         }
+    }
+
+    pub fn with_backend(mut self, backend: Arc<dyn SingleInstanceBackend>) -> Self {
+        self.backend = Some(backend);
+        self
     }
 
     pub fn with_app_id(mut self, app_id: impl Into<String>) -> Self {
@@ -316,7 +375,7 @@ impl DrakiPlugin for SingleInstancePlugin {
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-        if self.guard.is_some() || self.web_guard.is_some() {
+        if self.mock_guard.is_some() || self.guard.is_some() || self.web_guard.is_some() {
             return Ok(());
         }
         let app_id = self
@@ -335,6 +394,25 @@ impl DrakiPlugin for SingleInstancePlugin {
             config = config.with_payload(payload.clone());
         }
         config = config.with_focus_on_second_instance(self.focus_on_second_instance);
+
+        let backend = self.backend.clone().or_else(|| {
+            draki_runtime::mock_io::global_hub()
+                .map(|hub| Arc::new(MockIoSingleInstanceBackend::new(hub)) as Arc<dyn SingleInstanceBackend>)
+        });
+        if let Some(backend) = backend {
+            let acquired = backend.acquire(config.app_id());
+            if acquired {
+                self.mock_guard = Some(MockBackendGuard {
+                    backend,
+                    app_id: config.app_id().to_string(),
+                });
+                return Ok(());
+            }
+            return Err(PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: SingleInstanceError::AlreadyRunning { forwarded: false }.to_string(),
+            });
+        }
 
         let use_web = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
         if use_web {
@@ -382,10 +460,85 @@ impl DrakiPlugin for SingleInstancePlugin {
         }
     }
 
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME || plugin_event.kind != SIMULATE_SECOND_INSTANCE_KIND
+        {
+            return;
+        }
+        let Some(hub) = draki_runtime::mock_io::global_hub() else {
+            return;
+        };
+        let payload = parse_simulated_second_instance(&plugin_event.payload);
+        let Ok(canonical_json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        hub.record_journal(
+            "single_instance",
+            SIMULATE_SECOND_INSTANCE_KIND,
+            serde_json::json!({ "args": payload.args, "cwd": payload.cwd }),
+            serde_json::json!({ "ok": true, "focus": self.focus_on_second_instance }),
+        );
+        let _ = ctx
+            .handle()
+            .emit_plugin_event(PLUGIN_NAME, EVENT_SECOND_INSTANCE, canonical_json);
+        if self.focus_on_second_instance {
+            let _ = ctx.handle().window(WindowCommand::Focus);
+        }
+        self.listener.on_second_instance(&payload);
+    }
+
     fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.mock_guard = None;
         self.guard = None;
         self.web_guard = None;
     }
+}
+
+fn parse_simulated_second_instance(raw: &str) -> SecondInstancePayload {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SecondInstancePayload::new(Vec::new(), "/mock");
+    }
+    if let Ok(payload) = serde_json::from_str::<SecondInstancePayload>(trimmed) {
+        return payload;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(arr) = value.as_array() {
+            let args = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            return SecondInstancePayload::new(args, "/mock");
+        }
+        if let Some(obj) = value.as_object() {
+            let args = obj
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cwd = obj
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("/mock");
+            return SecondInstancePayload::new(args, cwd);
+        }
+    }
+    let args = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    SecondInstancePayload::new(args, "/mock")
 }
 
 #[cfg(test)]
@@ -1454,5 +1607,85 @@ mod tests {
         drop(guard);
         assert!(!endpoint.exists(), "lock file must be removed on drop");
         assert!(!addr_path.exists(), "addr file must be removed on drop");
+    }
+
+    #[test]
+    fn mock_io_acquires_releases_without_sockets_and_gates_simulate_second_instance() {
+        use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+        let hub = Arc::new(MockIoHub::new());
+        let _guard = install_scoped(Arc::clone(&hub));
+
+        let (tx, rx) = flume::bounded(4);
+        let mut primary = test_lifecycle("dev.draki.mock-si");
+        let cmd_rx = primary.command_receiver();
+        primary
+            .register_plugin(
+                SingleInstancePlugin::new().with_listener(Arc::new(ChannelListener { tx })),
+            )
+            .unwrap();
+        primary.boot().expect("primary acquires lock in MockIoHub");
+        assert!(hub.single_instance_snapshot().active_ids.contains("dev.draki.mock-si"));
+
+        let mut duplicate = test_lifecycle("dev.draki.mock-si");
+        duplicate
+            .register_plugin(SingleInstancePlugin::new())
+            .unwrap();
+        let err = duplicate
+            .boot()
+            .expect_err("duplicate must fail against MockIoHub active_ids");
+        assert!(matches!(err, PluginError::InitFailed { plugin: PLUGIN_NAME, .. }));
+
+        // simulate_second_instance emits PluginEvent + WindowCommand::Focus + listener callback.
+        primary.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SIMULATE_SECOND_INSTANCE_KIND,
+            r#"{"args":["draki://notes/55"],"cwd":"/mock/dir"}"#,
+        )));
+        let forwarded = rx.try_recv().expect("listener notified");
+        assert_eq!(forwarded.args, vec!["draki://notes/55"]);
+        assert_eq!(forwarded.cwd, "/mock/dir");
+        match cmd_rx.try_recv().expect("second-instance event") {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, EVENT_SECOND_INSTANCE);
+                let decoded: SecondInstancePayload = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(decoded, forwarded);
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("focus command"),
+            AppCommand::Window(WindowCommand::Focus)
+        );
+
+        primary.shutdown();
+        assert!(!hub.single_instance_snapshot().active_ids.contains("dev.draki.mock-si"));
+
+        let journal = hub.journal();
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|e| e.plugin == "single_instance" && e.op == "acquire")
+                .count(),
+            2
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "single_instance" && e.op == "release")
+        );
+        for pair in journal.windows(2) {
+            assert!(pair[0].seq < pair[1].seq);
+        }
+
+        // Outside Mock IO scope, simulate_second_instance is a no-op.
+        drop(_guard);
+        primary.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SIMULATE_SECOND_INSTANCE_KIND,
+            r#"{"args":["draki://ignored"]}"#,
+        )));
+        assert_eq!(cmd_rx.try_recv(), Err(draki_runtime::CommandTryRecvError::Empty));
     }
 }

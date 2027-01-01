@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use crate::OpenerError;
+use crate::{OpenerBackend, OpenerError};
 
 /// Default URL schemes permitted when opening external links.
 pub const DEFAULT_ALLOWED_SCHEMES: &[&str] = &["http", "https", "mailto"];
@@ -147,6 +147,20 @@ impl PathPolicy {
     }
 
     pub fn validate(&self, path: &Path) -> Result<(), OpenerError> {
+        self.validate_with(path, &StdFsProbe)
+    }
+
+    /// Runs the same checks as [`Self::validate`] but resolves paths through `backend`, so
+    /// virtual backends (e.g. `MockIoOpenerBackend`) never touch the host filesystem.
+    pub(crate) fn validate_with_backend<B: OpenerBackend + ?Sized>(
+        &self,
+        path: &Path,
+        backend: &B,
+    ) -> Result<(), OpenerError> {
+        self.validate_with(path, &BackendProbe(backend))
+    }
+
+    fn validate_with(&self, path: &Path, fs: &dyn FsProbe) -> Result<(), OpenerError> {
         if !self.allow_executables && path_has_blocked_executable_extension(path) {
             return Err(OpenerError::BlockedExecutable {
                 path: path.to_path_buf(),
@@ -155,7 +169,7 @@ impl PathPolicy {
 
         // Canonicalize whenever possible so symlinks (e.g. `safe.txt -> evil.sh`)
         // cannot bypass the executable extension or Unix mode-bit checks.
-        let canonical = match std::fs::canonicalize(path) {
+        let canonical = match fs.canonicalize(path) {
             Ok(resolved) => Some(resolved),
             Err(source) => {
                 if !self.allowed_roots.is_empty() {
@@ -176,8 +190,7 @@ impl PathPolicy {
 
         if let Some(ref candidate) = canonical {
             if !self.allow_executables
-                && (path_has_blocked_executable_extension(candidate)
-                    || is_unix_executable_file(candidate))
+                && (path_has_blocked_executable_extension(candidate) || fs.is_executable(candidate))
             {
                 return Err(OpenerError::BlockedExecutable {
                     path: path.to_path_buf(),
@@ -186,13 +199,10 @@ impl PathPolicy {
 
             if !self.allowed_roots.is_empty() {
                 let inside = self.allowed_roots.iter().any(|root| {
-                    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
-                        return false;
-                    };
-                    if root_meta.file_type().is_symlink() {
+                    if fs.is_symlink(root) {
                         return false;
                     }
-                    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                    let Ok(canonical_root) = fs.canonicalize(root) else {
                         return false;
                     };
                     candidate.starts_with(&canonical_root)
@@ -208,8 +218,56 @@ impl PathPolicy {
     }
 }
 
+/// Filesystem queries needed by [`PathPolicy`], abstracted so backends can virtualize them.
+trait FsProbe {
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
+    fn is_executable(&self, path: &Path) -> bool;
+    fn is_symlink(&self, path: &Path) -> bool;
+}
+
+struct StdFsProbe;
+
+impl FsProbe for StdFsProbe {
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        std_canonicalize(path)
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        std_is_executable(path)
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        std_is_symlink(path)
+    }
+}
+
+struct BackendProbe<'a, B: OpenerBackend + ?Sized>(&'a B);
+
+impl<B: OpenerBackend + ?Sized> FsProbe for BackendProbe<'_, B> {
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.0.canonicalize_path(path)
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        self.0.is_executable_path(path)
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        self.0.is_symlink_path(path)
+    }
+}
+
+pub(crate) fn std_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+/// Returns `true` when `path` itself is a symlink (missing paths are not symlinks).
+pub(crate) fn std_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 #[cfg(unix)]
-fn is_unix_executable_file(path: &Path) -> bool {
+pub(crate) fn std_is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -218,7 +276,7 @@ fn is_unix_executable_file(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_unix_executable_file(_path: &Path) -> bool {
+pub(crate) fn std_is_executable(_path: &Path) -> bool {
     false
 }
 

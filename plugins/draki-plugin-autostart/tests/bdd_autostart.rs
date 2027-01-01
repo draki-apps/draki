@@ -48,6 +48,7 @@ struct AutostartWorld {
     app_a: Option<AutostartPlugin<Arc<InMemoryAutostartBackend>>>,
     app_b: Option<AutostartPlugin<Arc<InMemoryAutostartBackend>>>,
     reconcile_name: String,
+    last_command: String,
     host: Option<AppLifecycle>,
     cmd_rx: Option<CommandReceiver>,
 }
@@ -351,6 +352,7 @@ impl AutostartWorld {
         if let Some(rest) = text.strip_prefix("I dispatch autostart plugin command \"")
             && let Some(cmd) = rest.strip_suffix('"')
         {
+            self.last_command = cmd.to_string();
             self.host
                 .as_mut()
                 .expect("host")
@@ -386,6 +388,20 @@ impl AutostartWorld {
                     );
                 }
                 other => panic!("expected AppCommand::Plugin status, got {other:?}"),
+            }
+            let expected_result_kind = format!("{}_result", self.last_command);
+            match rx.try_recv().expect("expected command result event") {
+                AppCommand::Plugin(PluginEvent {
+                    plugin,
+                    kind,
+                    payload,
+                }) => {
+                    assert_eq!(plugin, PLUGIN_NAME);
+                    assert_eq!(kind, expected_result_kind);
+                    assert!(draki_runtime::is_plugin_result_kind(&kind));
+                    assert_eq!(payload, expected_enabled.to_string());
+                }
+                other => panic!("expected AppCommand::Plugin result, got {other:?}"),
             }
             return;
         }

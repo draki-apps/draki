@@ -3,12 +3,15 @@ use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::ThreadId;
 
+use draki_runtime::mock_io::MockIoHub;
+use draki_runtime::{ALL_TARGETS, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform};
 #[cfg(not(target_arch = "wasm32"))]
 use tray_icon::menu as muda;
 
@@ -45,6 +48,16 @@ pub struct CreatedTray {
 /// Platform backend abstraction creating a tray icon and its event stream.
 pub trait TrayBackend: Send + Sync {
     fn create(&self, config: &TrayConfig) -> Result<CreatedTray, TrayError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
+
+    /// Declares the rendering engines supported by this backend.
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
+    }
 }
 
 /// Bounded-channel event source suitable for tests and custom tray backends.
@@ -67,6 +80,215 @@ impl TrayEventSource for ChannelTrayEventSource {
             .recv(stop_rx, |_| None)
             .recv(&self.rx, |res| res.ok())
             .wait()
+    }
+}
+
+const IN_MEMORY_TRAY_CHANNEL_CAPACITY: usize = 128;
+
+#[derive(Default)]
+struct InMemoryTrayState {
+    active: bool,
+    create_count: usize,
+    tooltip: Option<String>,
+    menu: Vec<TrayMenuItem>,
+    event_tx: Option<flume::Sender<TrayEvent>>,
+}
+
+/// Headless in-memory [`TrayBackend`] usable in automated verification and non-GUI environments.
+#[derive(Clone, Default)]
+pub struct InMemoryTrayBackend {
+    state: Arc<Mutex<InMemoryTrayState>>,
+}
+
+impl InMemoryTrayBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.active
+    }
+
+    pub fn create_count(&self) -> usize {
+        let guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.create_count
+    }
+
+    pub fn tooltip(&self) -> Option<String> {
+        let guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.tooltip.clone()
+    }
+
+    pub fn menu(&self) -> Vec<TrayMenuItem> {
+        let guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.menu.clone()
+    }
+
+    /// Sends a synthetic [`TrayEvent`] through the active tray event channel.
+    pub fn send_event(&self, event: TrayEvent) -> bool {
+        let tx = {
+            let guard = self
+                .state
+                .lock()
+                .expect("in-memory tray backend mutex poisoned");
+            if !guard.active {
+                return false;
+            }
+            guard.event_tx.clone()
+        };
+        tx.is_some_and(|sender| sender.try_send(event).is_ok())
+    }
+}
+
+struct InMemoryTrayInstance {
+    state: Arc<Mutex<InMemoryTrayState>>,
+}
+
+impl Drop for InMemoryTrayInstance {
+    fn drop(&mut self) {
+        if let Some(mut guard) = lock_for_drop(&self.state, "in-memory tray backend") {
+            guard.active = false;
+            guard.event_tx = None;
+        }
+    }
+}
+
+impl TrayInstance for InMemoryTrayInstance {
+    fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
+        crate::config::validate_menu(items)?;
+        let mut guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.menu = items.to_vec();
+        Ok(())
+    }
+
+    fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("in-memory tray backend mutex poisoned");
+        guard.tooltip = tooltip.map(ToOwned::to_owned);
+        Ok(())
+    }
+}
+
+impl TrayBackend for InMemoryTrayBackend {
+    fn create(&self, config: &TrayConfig) -> Result<CreatedTray, TrayError> {
+        config.validate()?;
+        let (tx, rx) = flume::bounded(IN_MEMORY_TRAY_CHANNEL_CAPACITY);
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("in-memory tray backend mutex poisoned");
+            guard.active = true;
+            guard.create_count += 1;
+            guard.tooltip = config.tooltip.clone();
+            guard.menu = config.menu.clone();
+            guard.event_tx = Some(tx);
+        }
+        Ok(CreatedTray {
+            instance: Box::new(InMemoryTrayInstance {
+                state: Arc::clone(&self.state),
+            }),
+            event_source: Box::new(ChannelTrayEventSource::new(rx)),
+        })
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
+    }
+}
+
+/// Deterministic [`TrayBackend`] wrapping [`InMemoryTrayBackend`] and journaling tooltip and
+/// menu updates into [`draki_runtime::mock_io::MockIoHub`] without touching OS status bars.
+#[derive(Clone)]
+pub struct MockIoTrayBackend {
+    inner: InMemoryTrayBackend,
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoTrayBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self {
+            inner: InMemoryTrayBackend::new(),
+            hub,
+        }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    pub fn inner(&self) -> &InMemoryTrayBackend {
+        &self.inner
+    }
+}
+
+struct MockIoTrayInstance {
+    inner: Box<dyn TrayInstance>,
+    hub: Arc<MockIoHub>,
+}
+
+impl TrayInstance for MockIoTrayInstance {
+    fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
+        self.inner.set_menu(items)?;
+        let spec = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
+        self.hub.tray_update_menu(&spec);
+        Ok(())
+    }
+
+    fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
+        self.inner.set_tooltip(tooltip)?;
+        self.hub.tray_set_tooltip(tooltip);
+        Ok(())
+    }
+}
+
+impl TrayBackend for MockIoTrayBackend {
+    fn create(&self, config: &TrayConfig) -> Result<CreatedTray, TrayError> {
+        let created = self.inner.create(config)?;
+        if let Some(tooltip) = config.tooltip.as_deref() {
+            self.hub.tray_set_tooltip(Some(tooltip));
+        }
+        if !config.menu.is_empty() {
+            let spec = serde_json::to_string(&config.menu).unwrap_or_else(|_| "[]".to_string());
+            self.hub.tray_update_menu(&spec);
+        }
+        Ok(CreatedTray {
+            instance: Box::new(MockIoTrayInstance {
+                inner: created.instance,
+                hub: Arc::clone(&self.hub),
+            }),
+            event_source: created.event_source,
+        })
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        NATIVE_GUI_ENGINES
     }
 }
 

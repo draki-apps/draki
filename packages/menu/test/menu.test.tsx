@@ -602,20 +602,10 @@ describe("@draki/menu declarative effects and cross-engine TSX components", () =
 
     const nodes = defaultRow.children.map((c) => childNode(c));
 
-    // Submenu item
+    // Submenu item does not emit broken menu.popup(submenuId) (ContextMenuNotFound) by default.
     assert.equal(nodes[0]!.tag, "Button");
     assert.deepEqual(nodes[0]!.props.disabled, { kind: "boolean", value: false });
-    assert.deepEqual(nodes[0]!.props.on_press, {
-      kind: "local_action",
-      ops: [
-        {
-          op: "plugin_effect",
-          plugin: "menu",
-          command: "popup",
-          args: [{ kind: "string", value: "file" }],
-        },
-      ],
-    });
+    assert.equal(nodes[0]!.props.on_press, undefined);
 
     // Disabled action item with accelerator renders a Row of [label, accelerator] and trigger default.
     assert.equal(nodes[1]!.tag, "Button");
@@ -678,24 +668,14 @@ describe("@draki/menu declarative effects and cross-engine TSX components", () =
     assert.deepEqual(nodes[4]!.props.width, { kind: "length", mode: "fixed", value: 1 });
     assert.deepEqual(nodes[4]!.props.height, { kind: "length", mode: "fixed", value: 16 });
 
-    // Predefined item lowers to an enabled Button with display label and predefined default effect.
+    // Predefined item does not emit broken pluginEffect("menu", "predefined", ...) (ItemNotFound) by default.
     assert.equal(nodes[5]!.tag, "Button");
     assert.deepEqual(nodes[5]!.props.disabled, { kind: "boolean", value: false });
     assert.deepEqual(childNode(nodes[5]!.children[0]).children[0], {
       kind: "text",
       value: "About",
     });
-    assert.deepEqual(nodes[5]!.props.on_press, {
-      kind: "local_action",
-      ops: [
-        {
-          op: "plugin_effect",
-          plugin: "menu",
-          command: "predefined",
-          args: [{ kind: "string", value: "about" }],
-        },
-      ],
-    });
+    assert.equal(nodes[5]!.props.on_press, undefined);
 
     // Contract action callback wires each interactive item's exact ID and renders valid IR XML.
     const withContract = validateAndLowerNode(
@@ -844,5 +824,53 @@ describe("@draki/menu declarative effects and cross-engine TSX components", () =
     assert.ok(gpuiRust.includes(`"menu"`));
     assert.ok(gpuiRust.includes(`"popup"`));
     assert.ok(gpuiRust.includes(`"trigger"`));
+  });
+
+  test("MenuBar omits broken default popup/predefined plugin effects while preserving onItemClick", () => {
+    const barConfig = defineMenuBar([
+      submenu({
+        id: "edit",
+        label: "Edit",
+        items: [menuItem({ id: "edit.find", label: "Find" })],
+      }),
+      menuItem({ id: "edit.replace", label: "Replace" }),
+      predefinedItem("quit"),
+    ]);
+
+    const defaultBar = validateAndLowerNode(<MenuBar config={barConfig} />);
+    const defaultRow = childNode(defaultBar.children[0]);
+    const subBtn = childNode(defaultRow.children[0]);
+    const actBtn = childNode(defaultRow.children[1]);
+    const preBtn = childNode(defaultRow.children[2]);
+
+    assert.equal(subBtn.props.on_press, undefined);
+    assert.deepEqual(actBtn.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "plugin_effect",
+          plugin: "menu",
+          command: "trigger",
+          args: [{ kind: "string", value: "edit.replace" }],
+        },
+      ],
+    });
+    assert.equal(preBtn.props.on_press, undefined);
+
+    const onMenuAction = createContractAction<[itemId: string]>("OnMenuAction");
+    const customBar = validateAndLowerNode(
+      <MenuBar config={barConfig} onItemClick={(id) => onMenuAction(id)} />,
+    );
+    const customRow = childNode(customBar.children[0]);
+    assert.deepEqual(childNode(customRow.children[0]).props.on_press, {
+      kind: "contract_action",
+      variant: "OnMenuAction",
+      args: [{ kind: "literal_string", value: "edit" }],
+    });
+    assert.deepEqual(childNode(customRow.children[2]).props.on_press, {
+      kind: "contract_action",
+      variant: "OnMenuAction",
+      args: [{ kind: "literal_string", value: "quit" }],
+    });
   });
 });

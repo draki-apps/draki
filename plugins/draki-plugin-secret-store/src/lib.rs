@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin,
     EngineKind, PluginBundleMetadata, SystemEvent, TargetPlatform,
@@ -117,6 +118,15 @@ pub trait SecretBackend: Send + Sync {
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError>;
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError>;
 
+    /// Returns whether `key` exists under `service`. Defaults to calling [`Self::get`].
+    fn has(&self, service: &str, key: &str) -> Result<bool, SecretStoreError> {
+        match self.get(service, key) {
+            Ok(_) => Ok(true),
+            Err(SecretStoreError::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Replaces `key` and returns the previous value. Backends should hold one lock across the
     /// read and write. The default implementation is get-then-set.
     fn rotate(
@@ -156,6 +166,10 @@ impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
         (**self).delete(service, key)
+    }
+
+    fn has(&self, service: &str, key: &str) -> Result<bool, SecretStoreError> {
+        (**self).has(service, key)
     }
 
     fn rotate(
@@ -681,15 +695,160 @@ fn validate_key(key: &str) -> Result<(), SecretStoreError> {
     })
 }
 
+/// Deterministic [`SecretBackend`] backed by [`draki_runtime::mock_io::MockIoHub`].
+#[derive(Clone)]
+pub struct MockIoSecretBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoSecretBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl fmt::Debug for MockIoSecretBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.hub.secret_snapshot().entries.len();
+        f.debug_struct("MockIoSecretBackend")
+            .field("entry_count", &count)
+            .finish()
+    }
+}
+
+impl SecretBackend for MockIoSecretBackend {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        self.hub
+            .secret_get(service, key)
+            .map(SecretValue::new)
+            .ok_or_else(|| SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        self.hub.secret_set(service, key, value.expose());
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        if self.hub.secret_delete(service, key) {
+            Ok(())
+        } else {
+            Err(SecretStoreError::NotFound {
+                service: service.to_string(),
+                key: key.to_string(),
+            })
+        }
+    }
+
+    fn has(&self, service: &str, key: &str) -> Result<bool, SecretStoreError> {
+        Ok(self.hub.secret_has(service, key))
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
+}
+
+/// Default [`SecretBackend`] that automatically selects [`MockIoSecretBackend`] when
+/// [`draki_runtime::mock_io::global_hub()`] is active and falls back to [`OsKeyringBackend`]
+/// otherwise.
+#[derive(Debug, Clone)]
+pub enum SystemOrMockSecretBackend {
+    System(OsKeyringBackend),
+    Mock(MockIoSecretBackend),
+}
+
+impl Default for SystemOrMockSecretBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemOrMockSecretBackend {
+    pub fn new() -> Self {
+        match draki_runtime::mock_io::global_hub() {
+            Some(hub) => Self::Mock(MockIoSecretBackend::new(hub)),
+            None => Self::System(OsKeyringBackend),
+        }
+    }
+}
+
+impl SecretBackend for SystemOrMockSecretBackend {
+    fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        match self {
+            Self::System(backend) => backend.get(service, key),
+            Self::Mock(backend) => backend.get(service, key),
+        }
+    }
+
+    fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        match self {
+            Self::System(backend) => backend.set(service, key, value),
+            Self::Mock(backend) => backend.set(service, key, value),
+        }
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        match self {
+            Self::System(backend) => backend.delete(service, key),
+            Self::Mock(backend) => backend.delete(service, key),
+        }
+    }
+
+    fn has(&self, service: &str, key: &str) -> Result<bool, SecretStoreError> {
+        match self {
+            Self::System(backend) => backend.has(service, key),
+            Self::Mock(backend) => backend.has(service, key),
+        }
+    }
+
+    fn rotate(
+        &self,
+        service: &str,
+        key: &str,
+        value: &SecretValue,
+    ) -> Result<Option<SecretValue>, SecretStoreError> {
+        match self {
+            Self::System(backend) => backend.rotate(service, key, value),
+            Self::Mock(backend) => backend.rotate(service, key, value),
+        }
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        match self {
+            Self::System(backend) => backend.supported_targets(),
+            Self::Mock(backend) => backend.supported_targets(),
+        }
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        match self {
+            Self::System(backend) => backend.supported_engines(),
+            Self::Mock(backend) => backend.supported_engines(),
+        }
+    }
+}
+
 /// Service-namespaced secret store facade enforcing identifier validation and secret redaction.
-pub struct SecretStore<B: SecretBackend = OsKeyringBackend> {
+pub struct SecretStore<B: SecretBackend = SystemOrMockSecretBackend> {
     service: String,
     backend: B,
 }
 
-impl SecretStore<OsKeyringBackend> {
+impl SecretStore<SystemOrMockSecretBackend> {
     pub fn new(service: impl Into<String>) -> Result<Self, SecretStoreError> {
-        Self::with_backend(service, OsKeyringBackend)
+        Self::with_backend(service, SystemOrMockSecretBackend::new())
     }
 }
 
@@ -728,11 +887,8 @@ impl<B: SecretBackend> SecretStore<B> {
     }
 
     pub fn exists(&self, key: &str) -> Result<bool, SecretStoreError> {
-        match self.get(key) {
-            Ok(_) => Ok(true),
-            Err(SecretStoreError::NotFound { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
+        validate_key(key)?;
+        self.backend.has(&self.service, key)
     }
 
     /// Replaces the stored secret for `key` with `new_value`, returning the previous secret if one
@@ -749,14 +905,14 @@ impl<B: SecretBackend> SecretStore<B> {
 }
 
 /// Desktop plugin integrating [`SecretStore`] and optional macOS Keychain access group metadata.
-pub struct SecretStorePlugin<B: SecretBackend = OsKeyringBackend> {
+pub struct SecretStorePlugin<B: SecretBackend = SystemOrMockSecretBackend> {
     store: SecretStore<B>,
     keychain_access_group: Option<String>,
     allow_event_get: bool,
     allow_event_write: bool,
 }
 
-impl SecretStorePlugin<OsKeyringBackend> {
+impl SecretStorePlugin<SystemOrMockSecretBackend> {
     pub fn new(service: impl Into<String>) -> Result<Self, SecretStoreError> {
         Ok(Self::from_store(SecretStore::new(service)?))
     }
@@ -856,6 +1012,29 @@ fn encode_json_string(raw: &str) -> Zeroizing<String> {
     out
 }
 
+const CORRELATION_KEYS: &[&str] = &["correlationId", "requestId", "correlation_id", "request_id"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CorrelationId {
+    Number(String),
+    String(String),
+}
+
+impl CorrelationId {
+    fn append_json_field(&self, out: &mut String) {
+        out.push_str(",\"correlationId\":");
+        match self {
+            Self::Number(raw) => out.push_str(raw),
+            Self::String(raw) => {
+                let escaped = json_escape_inner(raw);
+                out.push('"');
+                out.push_str(&escaped);
+                out.push('"');
+            }
+        }
+    }
+}
+
 struct JsonCursor<'a> {
     src: &'a str,
     pos: usize,
@@ -951,6 +1130,44 @@ impl<'a> JsonCursor<'a> {
         None
     }
 
+    fn parse_number(&mut self) -> Option<Zeroizing<String>> {
+        self.skip_ws();
+        let start = self.pos;
+        let _ = self.consume_char('-');
+        match self.peek()? {
+            '0' => {
+                self.pos += 1;
+            }
+            '1'..='9' => {
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.consume_char('.') {
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.pos += 1;
+            }
+        }
+        Some(Zeroizing::new(self.src[start..self.pos].to_string()))
+    }
+
     fn parse_string_object(&mut self) -> Option<BTreeMap<String, Zeroizing<String>>> {
         self.skip_ws();
         if !self.consume_char('{') {
@@ -968,7 +1185,16 @@ impl<'a> JsonCursor<'a> {
             if !self.consume_char(':') {
                 return None;
             }
-            let value = self.parse_string()?;
+            self.skip_ws();
+            let value = if CORRELATION_KEYS.contains(&key.as_str()) {
+                if self.peek() == Some('"') {
+                    self.parse_string()?
+                } else {
+                    self.parse_number()?
+                }
+            } else {
+                self.parse_string()?
+            };
             if fields.insert((*key).clone(), value).is_some() {
                 return None;
             }
@@ -981,6 +1207,146 @@ impl<'a> JsonCursor<'a> {
                 return self.rest().is_empty().then_some(fields);
             }
             return None;
+        }
+    }
+
+    fn skip_json_value(&mut self) -> bool {
+        self.skip_ws();
+        match self.peek() {
+            Some('"') => self.parse_string().is_some(),
+            Some('-' | '0'..='9') => self.parse_number().is_some(),
+            Some('{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.consume_char('}') {
+                    return true;
+                }
+                loop {
+                    if self.parse_string().is_none() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if !self.consume_char(':') || !self.skip_json_value() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.consume_char(',') {
+                        continue;
+                    }
+                    return self.consume_char('}');
+                }
+            }
+            Some('[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.consume_char(']') {
+                    return true;
+                }
+                loop {
+                    if !self.skip_json_value() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.consume_char(',') {
+                        continue;
+                    }
+                    return self.consume_char(']');
+                }
+            }
+            _ => {
+                for literal in ["true", "false", "null"] {
+                    if self.rest().starts_with(literal) {
+                        self.pos += literal.len();
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn extract_correlation_id(payload: &str) -> Option<CorrelationId> {
+    let mut cursor = JsonCursor::new(payload.trim());
+    if !cursor.consume_char('{') {
+        return None;
+    }
+    cursor.skip_ws();
+    if cursor.consume_char('}') {
+        return None;
+    }
+    let mut found: Option<CorrelationId> = None;
+    loop {
+        let key = cursor.parse_string()?;
+        cursor.skip_ws();
+        if !cursor.consume_char(':') {
+            return None;
+        }
+        cursor.skip_ws();
+        if found.is_none() && CORRELATION_KEYS.contains(&key.as_str()) {
+            if cursor.peek() == Some('"') {
+                let s = cursor.parse_string()?;
+                found = Some(CorrelationId::String((*s).clone()));
+            } else if matches!(cursor.peek(), Some('-' | '0'..='9')) {
+                let n = cursor.parse_number()?;
+                found = Some(CorrelationId::Number((*n).clone()));
+            } else if !cursor.skip_json_value() {
+                return None;
+            }
+        } else if !cursor.skip_json_value() {
+            return None;
+        }
+        cursor.skip_ws();
+        if cursor.consume_char(',') {
+            continue;
+        }
+        if cursor.consume_char('}') {
+            cursor.skip_ws();
+            return cursor.rest().is_empty().then_some(found).flatten();
+        }
+        return None;
+    }
+}
+
+fn format_bool_reply(field: &str, value: bool, correlation_id: Option<&CorrelationId>) -> String {
+    match correlation_id {
+        None => if value { "true" } else { "false" }.to_string(),
+        Some(cid) => {
+            let mut out = format!("{{\"{field}\":{}", if value { "true" } else { "false" });
+            cid.append_json_field(&mut out);
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn format_secret_reply(
+    secret: &SecretValue,
+    correlation_id: Option<&CorrelationId>,
+) -> Zeroizing<String> {
+    let encoded_value = encode_json_string(secret.expose());
+    match correlation_id {
+        None => encoded_value,
+        Some(cid) => {
+            let mut out = Zeroizing::new(String::with_capacity(encoded_value.len() + 32));
+            out.push_str("{\"value\":");
+            out.push_str(&encoded_value);
+            cid.append_json_field(&mut out);
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn format_error_reply(message: &str, correlation_id: Option<&CorrelationId>) -> String {
+    match correlation_id {
+        None => message.to_string(),
+        Some(cid) => {
+            let escaped = json_escape_inner(message);
+            let mut out = format!("{{\"error\":\"{}\"", *escaped);
+            cid.append_json_field(&mut out);
+            out.push('}');
+            out
         }
     }
 }
@@ -1077,26 +1443,32 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
             return;
         }
 
+        let correlation_id = extract_correlation_id(&plugin_event.payload);
+
         match plugin_event.kind.as_str() {
             "has" => match parse_key_payload(&plugin_event.payload) {
                 Ok(key) => match self.store.exists(&key) {
                     Ok(exists) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "has_result",
-                            if exists { "true" } else { "false" },
-                        );
+                        let reply = format_bool_reply("exists", exists, correlation_id.as_ref());
+                        let _ = ctx
+                            .handle()
+                            .emit_plugin_event(PLUGIN_NAME, "has_result", reply);
                     }
                     Err(err) => {
+                        let sanitized = sanitize_error_message(&err.to_string(), None);
                         let _ = ctx.handle().emit_plugin_event(
                             PLUGIN_NAME,
                             "error",
-                            sanitize_error_message(&err.to_string(), None),
+                            format_error_reply(&sanitized, correlation_id.as_ref()),
                         );
                     }
                 },
                 Err(reason) => {
-                    let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        format_error_reply(reason, correlation_id.as_ref()),
+                    );
                 }
             },
             "get" => {
@@ -1104,14 +1476,17 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                     let _ = ctx.handle().emit_plugin_event(
                         PLUGIN_NAME,
                         "error",
-                        "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)",
+                        format_error_reply(
+                            "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)",
+                            correlation_id.as_ref(),
+                        ),
                     );
                     return;
                 }
                 match parse_key_payload(&plugin_event.payload) {
                     Ok(key) => match self.store.get(&key) {
                         Ok(secret) => {
-                            let encoded = encode_json_string(secret.expose());
+                            let encoded = format_secret_reply(&secret, correlation_id.as_ref());
                             let _ = ctx.handle().emit_plugin_event(
                                 PLUGIN_NAME,
                                 "get_result",
@@ -1119,15 +1494,20 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                             );
                         }
                         Err(err) => {
+                            let sanitized = sanitize_error_message(&err.to_string(), None);
                             let _ = ctx.handle().emit_plugin_event(
                                 PLUGIN_NAME,
                                 "error",
-                                sanitize_error_message(&err.to_string(), None),
+                                format_error_reply(&sanitized, correlation_id.as_ref()),
                             );
                         }
                     },
                     Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            format_error_reply(reason, correlation_id.as_ref()),
+                        );
                     }
                 }
             }
@@ -1136,26 +1516,36 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                     let _ = ctx.handle().emit_plugin_event(
                         PLUGIN_NAME,
                         "error",
-                        "secret-store `set` over broadcast plugin events is disabled; use SecretStore::set() directly or enable via with_allow_event_write(true)",
+                        format_error_reply(
+                            "secret-store `set` over broadcast plugin events is disabled; use SecretStore::set() directly or enable via with_allow_event_write(true)",
+                            correlation_id.as_ref(),
+                        ),
                     );
                     return;
                 }
                 match parse_set_payload(&plugin_event.payload) {
                     Ok((key, secret)) => match self.store.set(&key, secret.clone()) {
                         Ok(()) => {
-                            let _ =
-                                ctx.handle()
-                                    .emit_plugin_event(PLUGIN_NAME, "set_result", "true");
+                            let reply = format_bool_reply("ok", true, correlation_id.as_ref());
+                            let _ = ctx
+                                .handle()
+                                .emit_plugin_event(PLUGIN_NAME, "set_result", reply);
                         }
                         Err(err) => {
                             let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
-                            let _ = ctx
-                                .handle()
-                                .emit_plugin_event(PLUGIN_NAME, "error", sanitized);
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "error",
+                                format_error_reply(&sanitized, correlation_id.as_ref()),
+                            );
                         }
                     },
                     Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            format_error_reply(reason, correlation_id.as_ref()),
+                        );
                     }
                 }
             }
@@ -1164,29 +1554,38 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                     let _ = ctx.handle().emit_plugin_event(
                         PLUGIN_NAME,
                         "error",
-                        "secret-store `delete` over broadcast plugin events is disabled; use SecretStore::delete() directly or enable via with_allow_event_write(true)",
+                        format_error_reply(
+                            "secret-store `delete` over broadcast plugin events is disabled; use SecretStore::delete() directly or enable via with_allow_event_write(true)",
+                            correlation_id.as_ref(),
+                        ),
                     );
                     return;
                 }
                 match parse_key_payload(&plugin_event.payload) {
                     Ok(key) => match self.store.delete(&key) {
                         Ok(()) => {
+                            let reply = format_bool_reply("ok", true, correlation_id.as_ref());
                             let _ = ctx.handle().emit_plugin_event(
                                 PLUGIN_NAME,
                                 "delete_result",
-                                "true",
+                                reply,
                             );
                         }
                         Err(err) => {
+                            let sanitized = sanitize_error_message(&err.to_string(), None);
                             let _ = ctx.handle().emit_plugin_event(
                                 PLUGIN_NAME,
                                 "error",
-                                sanitize_error_message(&err.to_string(), None),
+                                format_error_reply(&sanitized, correlation_id.as_ref()),
                             );
                         }
                     },
                     Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", reason);
+                        let _ = ctx.handle().emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            format_error_reply(reason, correlation_id.as_ref()),
+                        );
                     }
                 }
             }
@@ -1964,5 +2363,121 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
+    }
+
+    #[test]
+    fn mock_io_routes_default_constructor_echoes_correlation_ids_and_journals_monotonically() {
+        let hub = Arc::new(MockIoHub::new());
+        let _guard = draki_runtime::mock_io::install_scoped(Arc::clone(&hub));
+
+        let plugin = SecretStorePlugin::new("dev.draki.mock")
+            .expect("create mock secret-store plugin")
+            .with_allow_event_get(true)
+            .with_allow_event_write(true);
+        assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+        assert_eq!(plugin.supported_engines(), ALL_ENGINES);
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockSecret",
+            "dev.draki.mocksecret",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(plugin)
+            .expect("mock secret-store must register on ALL_TARGETS");
+        host.boot().expect("boot mock secret-store");
+
+        // Numeric correlationId / requestId are accepted and echoed in replies.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "has",
+            r#"{"key":"api_key","correlationId":1}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "has_result",
+                r#"{"exists":false,"correlationId":1}"#
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            r#"{"key":"api_key","value":"s3cr3t","requestId":2}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_result",
+                r#"{"ok":true,"correlationId":2}"#
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            r#"{"key":"api_key","correlationId":3}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "get_result",
+                r#"{"value":"s3cr3t","correlationId":3}"#
+            ))
+        );
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "delete",
+            r#"{"key":"api_key","correlation_id":"req-4"}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "delete_result",
+                r#"{"ok":true,"correlationId":"req-4"}"#
+            ))
+        );
+
+        // Error reply also echoes numeric correlationId.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            r#"{"key":"api_key","correlationId":5}"#,
+        )));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                r#"{"error":"secret `api_key` was not found in service `dev.draki.mock`","correlationId":5}"#
+            ))
+        );
+
+        // Non-correlation numeric fields remain rejected.
+        assert!(parse_key_payload(r#"{"key":123}"#).is_err());
+        assert!(parse_set_payload(r#"{"key":"k","value":123}"#).is_err());
+
+        // Debug representation of MockIoSecretBackend never leaks secrets.
+        let mock_backend = MockIoSecretBackend::new(Arc::clone(&hub));
+        mock_backend
+            .set("dev.draki.mock", "dbg", &SecretValue::new("never-print-me"))
+            .unwrap();
+        let dbg_str = format!("{mock_backend:?}");
+        assert!(!dbg_str.contains("never-print-me"));
+        assert!(dbg_str.contains("entry_count: 1"));
+
+        let journal = hub.journal();
+        let ops: Vec<&str> = journal.iter().map(|e| e.op.as_str()).collect();
+        assert_eq!(ops, vec!["has", "set", "get", "delete", "get", "set"]);
+        let seqs: Vec<u64> = journal.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
     }
 }

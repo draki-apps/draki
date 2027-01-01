@@ -1603,3 +1603,88 @@ fn json_resolve_supports_typed_pair_arrays_and_blocks_newline_parameter_smugglin
         );
     }
 }
+
+#[test]
+fn mock_io_routes_system_locale_and_catalog_files_and_separates_load_file_error() {
+    use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+    let hub = Arc::new(MockIoHub::new());
+    hub.i18n_set_system_locale(Some("fr-FR".to_string()));
+    hub.i18n_set_file(
+        "/virtual/locales/ja.json",
+        r#"{"nav":{"home":"ホーム"},"hello":"こんにちは"}"#,
+    );
+    let _guard = install_scoped(Arc::clone(&hub));
+
+    let engine = I18nEngine::with_system_locale("en").expect("with_system_locale via mock hub");
+    assert_eq!(engine.current_locale().as_str(), "fr-FR");
+    assert_eq!(engine.default_locale().as_str(), "en");
+
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "MockI18n",
+        "dev.draki.mocki18n",
+        EngineKind::Iced,
+        TargetPlatform::Macos,
+        16,
+    );
+    let cmd_rx = host.command_receiver();
+    host.register_plugin(I18nPlugin::with_engine(engine.clone()))
+        .unwrap();
+    host.boot().unwrap();
+
+    // Virtual path succeeds without setting allowed_roots or touching std::fs.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "load_file",
+        "ja\n/virtual/locales/ja.json",
+    )));
+    engine.set_locale("ja").unwrap();
+    assert_eq!(engine.t("nav.home"), "ホーム");
+
+    // Failed load_file emits `load_file_error`, not `error`, so pending resolve callbacks aren't popped.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "load_file",
+        "de\n/virtual/locales/missing.json",
+    )));
+    // Failed resolve continues emitting `error`.
+    host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+        PLUGIN_NAME,
+        "resolve",
+        "",
+    )));
+
+    let events = drain_plugin_events(&cmd_rx);
+    assert!(
+        events
+            .iter()
+            .any(|(kind, body)| kind == "load_file_error" && body["command"] == "load_file")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(kind, body)| kind == "error" && body["command"] == "resolve")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(kind, body)| kind == "error" && body["command"] == "load_file")
+    );
+
+    let journal = hub.journal();
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.plugin == "i18n" && e.op == "system_locale")
+    );
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|e| e.plugin == "i18n" && e.op == "read_file")
+            .count(),
+        2
+    );
+    for pair in journal.windows(2) {
+        assert!(pair[0].seq < pair[1].seq);
+    }
+}

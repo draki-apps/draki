@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
-    AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind, PluginError,
-    SystemEvent, TargetPlatform, validate_app_id,
+    ALL_TARGETS, AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin,
+    EngineKind, PluginError, SystemEvent, TargetPlatform, validate_app_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,6 +23,14 @@ pub const CMD_QUERY: &str = "query";
 
 /// Outgoing [`draki_runtime::PluginEvent::kind`] emitted after status changes or queries.
 pub const EVENT_STATUS: &str = "status";
+/// Outgoing [`draki_runtime::PluginEvent::kind`] emitted after [`CMD_ENABLE`] succeeds.
+pub const EVENT_ENABLE_RESULT: &str = "enable_result";
+/// Outgoing [`draki_runtime::PluginEvent::kind`] emitted after [`CMD_DISABLE`] succeeds.
+pub const EVENT_DISABLE_RESULT: &str = "disable_result";
+/// Outgoing [`draki_runtime::PluginEvent::kind`] emitted after [`CMD_TOGGLE`] succeeds.
+pub const EVENT_TOGGLE_RESULT: &str = "toggle_result";
+/// Outgoing [`draki_runtime::PluginEvent::kind`] emitted after [`CMD_QUERY`] succeeds.
+pub const EVENT_QUERY_RESULT: &str = "query_result";
 /// Outgoing [`draki_runtime::PluginEvent::kind`] emitted when an event-driven backend call fails.
 pub const EVENT_ERROR: &str = "error";
 
@@ -193,6 +202,11 @@ pub trait AutostartBackend: Send + Sync {
     fn enable(&self, config: &AutostartConfig) -> Result<(), AutostartError>;
     fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError>;
     fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError>;
+
+    /// Declares the target platforms supported by this backend.
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        DESKTOP_TARGETS
+    }
 }
 
 impl<B: AutostartBackend + ?Sized> AutostartBackend for Arc<B> {
@@ -206,6 +220,10 @@ impl<B: AutostartBackend + ?Sized> AutostartBackend for Arc<B> {
 
     fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
         (**self).is_enabled(config)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        (**self).supported_targets()
     }
 }
 
@@ -368,6 +386,99 @@ impl AutostartBackend for InMemoryAutostartBackend {
     }
 }
 
+/// Deterministic [`AutostartBackend`] backed by [`draki_runtime::mock_io::MockIoHub`].
+#[derive(Debug, Clone)]
+pub struct MockIoAutostartBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoAutostartBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl AutostartBackend for MockIoAutostartBackend {
+    fn enable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        config.validate()?;
+        self.hub.autostart_enable();
+        Ok(())
+    }
+
+    fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        config.validate()?;
+        self.hub.autostart_disable();
+        Ok(())
+    }
+
+    fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
+        config.validate()?;
+        Ok(self.hub.autostart_is_enabled())
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+}
+
+/// Default [`AutostartBackend`] that automatically selects [`MockIoAutostartBackend`] when
+/// [`draki_runtime::mock_io::global_hub()`] is active and falls back to
+/// [`SystemAutostartBackend`] otherwise.
+#[derive(Debug, Clone)]
+pub enum SystemOrMockAutostartBackend {
+    System(SystemAutostartBackend),
+    Mock(MockIoAutostartBackend),
+}
+
+impl Default for SystemOrMockAutostartBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemOrMockAutostartBackend {
+    pub fn new() -> Self {
+        match draki_runtime::mock_io::global_hub() {
+            Some(hub) => Self::Mock(MockIoAutostartBackend::new(hub)),
+            None => Self::System(SystemAutostartBackend),
+        }
+    }
+}
+
+impl AutostartBackend for SystemOrMockAutostartBackend {
+    fn enable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        match self {
+            Self::System(backend) => backend.enable(config),
+            Self::Mock(backend) => backend.enable(config),
+        }
+    }
+
+    fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        match self {
+            Self::System(backend) => backend.disable(config),
+            Self::Mock(backend) => backend.disable(config),
+        }
+    }
+
+    fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
+        match self {
+            Self::System(backend) => backend.is_enabled(config),
+            Self::Mock(backend) => backend.is_enabled(config),
+        }
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        match self {
+            Self::System(backend) => backend.supported_targets(),
+            Self::Mock(backend) => backend.supported_targets(),
+        }
+    }
+}
+
 /// Structured status event payload emitted by [`AutostartPlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartStatus {
@@ -376,15 +487,15 @@ pub struct AutostartStatus {
 }
 
 /// Desktop plugin managing OS launch-at-login state and reacting to runtime autostart events.
-pub struct AutostartPlugin<B: AutostartBackend = SystemAutostartBackend> {
+pub struct AutostartPlugin<B: AutostartBackend = SystemOrMockAutostartBackend> {
     config: AutostartConfig,
     backend: B,
     desired_on_boot: Option<bool>,
 }
 
-impl AutostartPlugin<SystemAutostartBackend> {
+impl AutostartPlugin<SystemOrMockAutostartBackend> {
     pub fn new(config: AutostartConfig) -> Self {
-        Self::with_backend(config, SystemAutostartBackend)
+        Self::with_backend(config, SystemOrMockAutostartBackend::new())
     }
 }
 
@@ -443,6 +554,14 @@ impl<B: AutostartBackend> AutostartPlugin<B> {
         }
     }
 
+    fn emit_command_result(&self, handle: &AppHandle, result_kind: &str, enabled: bool) {
+        let _ = handle.emit_plugin_event(
+            PLUGIN_NAME,
+            result_kind,
+            if enabled { "true" } else { "false" },
+        );
+    }
+
     fn emit_error(&self, handle: &AppHandle, err: &AutostartError) {
         let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_ERROR, err.to_string());
     }
@@ -454,7 +573,7 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
@@ -491,15 +610,18 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
         if plugin_event.plugin != PLUGIN_NAME {
             return;
         }
-        let outcome = match plugin_event.kind.as_str() {
-            CMD_ENABLE => self.enable().map(|()| true),
-            CMD_DISABLE => self.disable().map(|()| false),
-            CMD_TOGGLE => self.toggle(),
-            CMD_QUERY => self.is_enabled(),
+        let (result_kind, outcome) = match plugin_event.kind.as_str() {
+            CMD_ENABLE => (EVENT_ENABLE_RESULT, self.enable().map(|()| true)),
+            CMD_DISABLE => (EVENT_DISABLE_RESULT, self.disable().map(|()| false)),
+            CMD_TOGGLE => (EVENT_TOGGLE_RESULT, self.toggle()),
+            CMD_QUERY => (EVENT_QUERY_RESULT, self.is_enabled()),
             _ => return,
         };
         match outcome {
-            Ok(enabled) => self.emit_status(ctx.handle(), enabled),
+            Ok(enabled) => {
+                self.emit_status(ctx.handle(), enabled);
+                self.emit_command_result(ctx.handle(), result_kind, enabled);
+            }
             Err(err) => self.emit_error(ctx.handle(), &err),
         }
     }
@@ -789,6 +911,11 @@ mod tests {
             "Draki",
             false,
         );
+        assert_result_event(
+            cmd_rx.try_recv().expect("toggle result event"),
+            EVENT_TOGGLE_RESULT,
+            false,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -799,6 +926,11 @@ mod tests {
         assert_status_event(
             cmd_rx.try_recv().expect("enable status event"),
             "Draki",
+            true,
+        );
+        assert_result_event(
+            cmd_rx.try_recv().expect("enable result event"),
+            EVENT_ENABLE_RESULT,
             true,
         );
 
@@ -813,6 +945,11 @@ mod tests {
             "Draki",
             false,
         );
+        assert_result_event(
+            cmd_rx.try_recv().expect("disable result event"),
+            EVENT_DISABLE_RESULT,
+            false,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -824,12 +961,22 @@ mod tests {
             "Draki",
             false,
         );
+        assert_result_event(
+            cmd_rx.try_recv().expect("query result event"),
+            EVENT_QUERY_RESULT,
+            false,
+        );
 
-        // Emitted status event and unrelated plugin events are ignored without looping.
+        // Emitted status/result events and unrelated plugin events are ignored without looping.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             EVENT_STATUS,
             r#"{"app_name":"Draki","enabled":false}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            EVENT_QUERY_RESULT,
+            "false",
         )));
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             "unrelated",
@@ -1221,5 +1368,79 @@ mod tests {
             }
             other => panic!("expected PluginEvent, got {other:?}"),
         }
+    }
+
+    fn assert_result_event(cmd: AppCommand, expected_kind: &str, expected_enabled: bool) {
+        match cmd {
+            AppCommand::Plugin(PluginEvent {
+                plugin,
+                kind,
+                payload,
+            }) => {
+                assert_eq!(plugin, PLUGIN_NAME);
+                assert_eq!(kind, expected_kind);
+                assert!(draki_runtime::is_plugin_result_kind(&kind));
+                assert_eq!(payload, if expected_enabled { "true" } else { "false" });
+            }
+            other => panic!("expected PluginEvent result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mock_io_routes_default_constructor_with_all_targets_and_monotonic_journal() {
+        let hub = Arc::new(MockIoHub::new());
+        let _guard = draki_runtime::mock_io::install_scoped(Arc::clone(&hub));
+
+        let cfg = AutostartConfig::new("MockDraki", sample_abs_path()).unwrap();
+        let plugin = AutostartPlugin::new(cfg);
+        assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+        assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockAuto",
+            "dev.draki.mockauto",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            16,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(plugin)
+            .expect("mock autostart must register on ALL_TARGETS");
+        host.boot().expect("boot mock autostart");
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            CMD_QUERY,
+            "",
+        )));
+        assert_status_event(rx.try_recv().unwrap(), "MockDraki", false);
+        assert_result_event(rx.try_recv().unwrap(), EVENT_QUERY_RESULT, false);
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            CMD_ENABLE,
+            "",
+        )));
+        assert_status_event(rx.try_recv().unwrap(), "MockDraki", true);
+        assert_result_event(rx.try_recv().unwrap(), EVENT_ENABLE_RESULT, true);
+        assert!(hub.autostart_snapshot().enabled);
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            CMD_DISABLE,
+            "",
+        )));
+        assert_status_event(rx.try_recv().unwrap(), "MockDraki", false);
+        assert_result_event(rx.try_recv().unwrap(), EVENT_DISABLE_RESULT, false);
+        assert!(!hub.autostart_snapshot().enabled);
+
+        let journal = hub.journal();
+        assert_eq!(journal.len(), 3);
+        let seqs: Vec<u64> = journal.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(journal[0].plugin, "autostart");
+        assert_eq!(journal[0].op, "is_enabled");
+        assert_eq!(journal[1].op, "enable");
+        assert_eq!(journal[2].op, "disable");
     }
 }

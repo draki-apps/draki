@@ -1,6 +1,7 @@
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
@@ -445,5 +446,85 @@ impl CaptureBackend for XcapBackend {
 
     fn supported_engines(&self) -> &'static [EngineKind] {
         NATIVE_GUI_ENGINES
+    }
+}
+
+/// Virtual display id reported by [`MockIoCaptureBackend`].
+pub const MOCK_MONITOR_ID: u32 = 0;
+/// Virtual window id reported by [`MockIoCaptureBackend`].
+pub const MOCK_WINDOW_ID: u32 = 1;
+
+/// [`CaptureBackend`] producing deterministic synthetic frames from a shared [`MockIoHub`].
+///
+/// Exposes one primary monitor (`id 0`) and one window (`id 1`) sized from the hub's screenshot
+/// configuration. Every capture goes through [`MockIoHub::screenshot_capture`] (monotonic
+/// sequence + journal) and never touches `xcap` or macOS screen-recording (TCC) permission.
+#[derive(Debug, Clone)]
+pub struct MockIoCaptureBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoCaptureBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    /// Returns a backend bound to [`mock_io::global_hub`] when Mock IO is active.
+    pub fn from_global() -> Option<Self> {
+        mock_io::global_hub().map(Self::new)
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    fn capture(&self, label: &str) -> Result<CapturedImage, ScreenshotError> {
+        let capture = self.hub.screenshot_capture(label);
+        CapturedImage::new(capture.width, capture.height, capture.rgba)
+    }
+}
+
+impl CaptureBackend for MockIoCaptureBackend {
+    fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
+        let state = self.hub.screenshot_snapshot();
+        Ok(vec![MonitorInfo {
+            id: MOCK_MONITOR_ID,
+            name: "Mock Display".to_string(),
+            x: 0,
+            y: 0,
+            width: state.width.max(1),
+            height: state.height.max(1),
+            scale_factor: 1.0,
+            is_primary: true,
+        }])
+    }
+
+    fn capture_monitor(&self, monitor_id: u32) -> Result<CapturedImage, ScreenshotError> {
+        if monitor_id != MOCK_MONITOR_ID {
+            return Err(ScreenshotError::MonitorNotFound { id: monitor_id });
+        }
+        self.capture("primary")
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
+        let state = self.hub.screenshot_snapshot();
+        Ok(vec![WindowCaptureInfo {
+            id: MOCK_WINDOW_ID,
+            title: "Mock Window".to_string(),
+            app_name: "Mock App".to_string(),
+            width: state.width.max(1),
+            height: state.height.max(1),
+        }])
+    }
+
+    fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError> {
+        if window_id != MOCK_WINDOW_ID {
+            return Err(ScreenshotError::WindowNotFound { id: window_id });
+        }
+        self.capture("window-1")
+    }
+
+    fn has_screen_permission(&self) -> bool {
+        true
     }
 }

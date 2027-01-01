@@ -7,10 +7,14 @@ mod watcher;
 use std::sync::Arc;
 use std::time::Duration;
 
-use draki_runtime::{BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform};
+use draki_runtime::{
+    BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent, TargetPlatform,
+    extract_plugin_correlation_id, json_escape_string,
+};
 
 pub use backend::{
-    ClipboardBackend, ClipboardImage, InMemoryClipboard, SystemClipboard, WebClipboard,
+    ClipboardBackend, ClipboardImage, InMemoryClipboard, MockIoClipboardBackend, SystemClipboard,
+    WebClipboard,
 };
 pub use error::ClipboardError;
 pub use watcher::{ClipboardListener, ClipboardWatcher, DummyClipboardListener};
@@ -31,6 +35,10 @@ where
 }
 
 impl ClipboardPlugin<SystemClipboard, DummyClipboardListener> {
+    /// Creates a clipboard plugin backed by [`SystemClipboard`].
+    ///
+    /// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), the
+    /// backend is a [`MockIoClipboardBackend`] and the OS pasteboard is never touched.
     pub fn system() -> Result<Self, ClipboardError> {
         Ok(Self::new(Arc::new(SystemClipboard::new()?)))
     }
@@ -160,8 +168,72 @@ where
         Ok(())
     }
 
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != self.name() {
+            return;
+        }
+        let kind = plugin_event.kind.as_str();
+        let raw = plugin_event.payload.as_str();
+
+        let outcome: Result<String, ClipboardError> = match kind {
+            "read_text" => match self.read_text() {
+                Ok(text) => Ok(format!("\"text\":\"{}\"", json_escape_string(&text))),
+                Err(ClipboardError::Empty) => Ok("\"text\":null".to_string()),
+                Err(err) => Err(err),
+            },
+            "write_text" => parse_write_text_payload(raw)
+                .and_then(|text| self.write_text(&text))
+                .map(|()| "\"ok\":true".to_string()),
+            "clear" => self.clear().map(|()| "\"ok\":true".to_string()),
+            _ => return,
+        };
+
+        let (result_kind, body) = match outcome {
+            Ok(body) => (format!("{kind}_result"), body),
+            Err(err) => (
+                "error".to_string(),
+                format!(
+                    "\"kind\":\"{kind}\",\"error\":\"{}\"",
+                    json_escape_string(&err.to_string())
+                ),
+            ),
+        };
+        let mut payload = format!("{{{body}");
+        if let Some(correlation_id) = extract_plugin_correlation_id(raw) {
+            payload.push_str(",\"correlationId\":\"");
+            payload.push_str(&json_escape_string(&correlation_id));
+            payload.push('"');
+        }
+        payload.push('}');
+        let _ = ctx
+            .handle()
+            .emit_plugin_event(self.name(), result_kind, payload);
+    }
+
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         self.watcher.take();
+    }
+}
+
+/// Extracts the text from a `write_text` payload: a JSON string, or an object with a string
+/// `text` field (alongside an optional `correlationId`).
+fn parse_write_text_payload(raw: &str) -> Result<String, ClipboardError> {
+    let invalid = || {
+        ClipboardError::Backend(
+            "invalid `write_text` payload (expected a JSON string or {\"text\": string})"
+                .to_string(),
+        )
+    };
+    match serde_json::from_str::<serde_json::Value>(raw).map_err(|_| invalid())? {
+        serde_json::Value::String(text) => Ok(text),
+        serde_json::Value::Object(map) => match map.get("text") {
+            Some(serde_json::Value::String(text)) => Ok(text.clone()),
+            _ => Err(invalid()),
+        },
+        _ => Err(invalid()),
     }
 }
 
@@ -648,7 +720,10 @@ mod tests {
 
         // Verify backend errors propagate cleanly without swallowing causes.
         let occupied = ClipboardPlugin::new(Arc::new(FailingClipboard::new(0)));
-        assert!(matches!(occupied.read_text(), Err(ClipboardError::Occupied)));
+        assert!(matches!(
+            occupied.read_text(),
+            Err(ClipboardError::Occupied)
+        ));
         let unsupported = ClipboardPlugin::new(Arc::new(FailingClipboard::new(1)));
         assert!(matches!(
             unsupported.write_text("x"),
@@ -733,7 +808,11 @@ mod tests {
         let desktop_only = ClipboardPlugin::new(Arc::new(DesktopOnlyClipboard));
         assert_eq!(desktop_only.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(desktop_only.supported_engines(), DESKTOP_ENGINES);
-        assert!(!desktop_only.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(
+            !desktop_only
+                .metadata()
+                .supports_target(TargetPlatform::Wasm)
+        );
         assert!(desktop_only.metadata().supports_engine(EngineKind::Iced));
         assert!(desktop_only.metadata().supports_engine(EngineKind::Gpui));
 
@@ -751,8 +830,6 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
-
-
 
         // Verify SystemClipboard's declared capabilities deterministically without touching live OS I/O.
         assert_eq!(SystemClipboard::SUPPORTED_TARGETS, DESKTOP_TARGETS);

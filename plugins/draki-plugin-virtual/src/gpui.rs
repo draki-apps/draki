@@ -27,6 +27,53 @@ use crate::window::{
 };
 
 const GPUI_ITEM_SIZE_CACHE_CAP: usize = 256;
+const GPUI_SCROLL_SYNC_EPSILON: f32 = 0.01;
+
+#[derive(Default)]
+struct GpuiScrollSyncStore {
+    map: HashMap<ElementId, (f32, f32)>,
+    order: VecDeque<ElementId>,
+}
+
+impl GpuiScrollSyncStore {
+    fn touch(&mut self, id: &ElementId) {
+        if self.order.back() == Some(id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self.order.remove(pos).expect("indexed scroll sync id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.clone());
+        }
+        while self.order.len() > GPUI_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if &evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get(&mut self, id: &ElementId) -> Option<(f32, f32)> {
+        let val = self.map.get(id).copied()?;
+        self.touch(id);
+        Some(val)
+    }
+
+    fn set(&mut self, id: &ElementId, last_cfg: f32, last_handle: f32) {
+        self.map.insert(id.clone(), (last_cfg, last_handle));
+        self.touch(id);
+    }
+
+    fn remove(&mut self, id: &ElementId) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+}
 
 #[derive(Default)]
 struct GpuiSizeCacheStore {
@@ -92,6 +139,8 @@ impl GpuiSizeCacheStore {
 thread_local! {
     static GPUI_ITEM_SIZE_CACHES: RefCell<GpuiSizeCacheStore> =
         RefCell::new(GpuiSizeCacheStore::default());
+    static GPUI_SCROLL_SYNC_STATE: RefCell<GpuiScrollSyncStore> =
+        RefCell::new(GpuiScrollSyncStore::default());
 }
 
 #[derive(Clone)]
@@ -212,10 +261,15 @@ pub fn gpui_cached_item_sizes(id: impl Into<ElementId>) -> BTreeMap<usize, f32> 
     })
 }
 
-/// Clears the thread-local GPUI [`VirtualItemSizeCache`] for `id`.
+/// Clears the thread-local GPUI [`VirtualItemSizeCache`] and scroll sync state for `id`.
 pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
     let key = id.into();
     GPUI_ITEM_SIZE_CACHES.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(&key);
+        }
+    });
+    GPUI_SCROLL_SYNC_STATE.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
             store.remove(&key);
         }
@@ -264,6 +318,7 @@ pub fn set_scroll_handle_offset(scroll_handle: &ScrollHandle, offset: f32, horiz
 }
 
 fn resolve_gpui_config(
+    id: &ElementId,
     scroll_handle: &ScrollHandle,
     mut cfg: VirtualWindowConfig,
     item_count: usize,
@@ -272,12 +327,66 @@ fn resolve_gpui_config(
     let bounds = scroll_handle.bounds().size;
     let has_live_bounds = f32::from(bounds.width) > 0.0 || f32::from(bounds.height) > 0.0;
     let handle_offset = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+    let sanitized_cfg = sanitize_non_negative(cfg.scroll_offset);
 
-    // Once GPUI has measured the scroll container (`has_live_bounds`) or the handle has a non-zero
-    // scroll displacement, the handle is authoritative even when scrolled back to `0.0`.
-    if handle_offset > 0.0 || has_live_bounds {
-        cfg.scroll_offset = handle_offset;
-    }
+    let prev = GPUI_SCROLL_SYNC_STATE.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut store| store.get(id))
+    });
+
+    let effective_offset = match prev {
+        Some((last_cfg, last_handle)) => {
+            let cfg_changed = (sanitized_cfg - last_cfg).abs() >= GPUI_SCROLL_SYNC_EPSILON;
+            let handle_changed = (handle_offset - last_handle).abs() >= GPUI_SCROLL_SYNC_EPSILON;
+            if cfg_changed && !handle_changed {
+                // Caller updated scrollOffset programmatically without user scrolling:
+                // push the new offset into ScrollHandle so the rendered viewport stays in sync.
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(id, sanitized_cfg, sanitized_cfg);
+                    }
+                });
+                sanitized_cfg
+            } else if !has_live_bounds && handle_offset == 0.0 && sanitized_cfg > 0.0 {
+                // Unmeasured fresh ScrollHandle before first layout honors initial cfg.scroll_offset.
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(id, sanitized_cfg, handle_offset);
+                    }
+                });
+                sanitized_cfg
+            } else {
+                // Live ScrollHandle movement takes precedence (including scrolling back to 0.0).
+                let resolved = if handle_offset > 0.0 || has_live_bounds {
+                    handle_offset
+                } else {
+                    sanitized_cfg
+                };
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(id, sanitized_cfg, handle_offset);
+                    }
+                });
+                resolved
+            }
+        }
+        None => {
+            let resolved = if handle_offset > 0.0 || has_live_bounds {
+                handle_offset
+            } else {
+                sanitized_cfg
+            };
+            GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                if let Ok(mut store) = slot.try_borrow_mut() {
+                    store.set(id, sanitized_cfg, handle_offset);
+                }
+            });
+            resolved
+        }
+    };
+    cfg.scroll_offset = effective_offset;
 
     // Whenever live bounds are available, always update viewport_size from the real laid-out
     // scroll container instead of freezing on the initial estimate.
@@ -414,6 +523,7 @@ fn wrap_with_sticky<T, F>(
     items: &[T],
     horizontal: bool,
     gap: f32,
+    sink: &GpuiMeasureSink,
     scroll_el: AnyElement,
     render_item: &mut F,
 ) -> AnyElement
@@ -432,11 +542,20 @@ where
     if gap > 0.0 {
         sticky_box = sticky_box.gap(px(gap));
     }
+    let mut rendered_indices = if sink.is_enabled() {
+        Vec::with_capacity(sticky_items.len())
+    } else {
+        Vec::new()
+    };
     for vi in sticky_items {
         if let Some(item) = items.get(vi.index) {
+            if sink.is_enabled() {
+                rendered_indices.push(vi.index);
+            }
             sticky_box = sticky_box.child(render_item(item, vi.index));
         }
     }
+    sticky_box = attach_prepaint_measurement(sticky_box, rendered_indices, horizontal, sink);
 
     if horizontal {
         div()
@@ -469,7 +588,7 @@ where
     F: FnMut(&T, usize) -> AnyElement,
 {
     cfg.lanes = 1;
-    let resolved = resolve_gpui_config(scroll_handle, cfg, items.len());
+    let resolved = resolve_gpui_config(&id, scroll_handle, cfg, items.len());
     let horizontal = resolved.horizontal;
     let gap = sanitize_non_negative(resolved.gap);
     let slice = sink.compute_window(&resolved, items.len());
@@ -532,6 +651,7 @@ where
         items,
         horizontal,
         gap,
+        &sink,
         scroll_el,
         &mut render_item,
     )
@@ -615,7 +735,7 @@ where
 {
     cfg.lanes = cfg.lanes.max(1);
     cfg.horizontal = false;
-    let resolved = resolve_gpui_config(scroll_handle, cfg, items.len());
+    let resolved = resolve_gpui_config(&id, scroll_handle, cfg, items.len());
     let gap = sanitize_non_negative(resolved.gap);
     let slice = sink.compute_window(&resolved, items.len());
 
@@ -649,6 +769,7 @@ where
         items,
         false,
         gap,
+        &sink,
         scroll_el,
         &mut render_item,
     )

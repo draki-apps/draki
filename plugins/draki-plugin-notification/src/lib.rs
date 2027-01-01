@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use backend::{
-    DEFAULT_WEB_DELIVERED_CAPACITY, NativeNotificationBackend, NotificationBackend,
-    WebNotificationBackend,
+    DEFAULT_WEB_DELIVERED_CAPACITY, MockIoNotificationBackend, NativeNotificationBackend,
+    NotificationBackend, WebNotificationBackend,
 };
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -169,6 +169,9 @@ pub struct NotificationPlugin<B: NotificationBackend = NativeNotificationBackend
 
 impl NotificationPlugin<NativeNotificationBackend> {
     /// Creates a notification plugin using the native OS backend.
+    ///
+    /// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), the
+    /// native backend routes through [`MockIoNotificationBackend`] instead of the OS.
     pub fn new() -> Self {
         Self::with_backend(NativeNotificationBackend::new())
     }
@@ -433,10 +436,7 @@ mod tests {
             r#"{"title": "Ignored"}"#,
         )));
 
-        let sent = delivered
-            .lock()
-            .expect("delivered mutex poisoned")
-            .clone();
+        let sent = delivered.lock().expect("delivered mutex poisoned").clone();
         assert_eq!(sent, vec![direct_req, event_req]);
 
         match cmd_rx.try_recv().expect("expected delivered event") {
@@ -454,7 +454,9 @@ mod tests {
                 assert_eq!(pe.plugin, PLUGIN_NAME);
                 assert_eq!(pe.kind, "failed");
                 let body: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
-                let msg = body["error"].as_str().expect("error string must be present");
+                let msg = body["error"]
+                    .as_str()
+                    .expect("error string must be present");
                 assert!(msg.contains("invalid notification event payload"));
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
@@ -486,9 +488,7 @@ mod tests {
         let plugin = NotificationPlugin::with_backend(backend);
         let req = NotificationRequest::builder("Alert").build().unwrap();
 
-        let err = plugin
-            .send(&req)
-            .expect_err("backend error must propagate");
+        let err = plugin.send(&req).expect_err("backend error must propagate");
         assert!(matches!(
             err,
             NotificationError::DeliveryFailed(ref msg) if msg == "dbus unavailable"
@@ -591,7 +591,11 @@ mod tests {
         let native_plugin = NotificationPlugin::new();
         assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(native_plugin.supported_engines(), DESKTOP_ENGINES);
-        assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
+        assert!(
+            !native_plugin
+                .metadata()
+                .supports_target(TargetPlatform::Wasm)
+        );
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebNativeNotifyReject",

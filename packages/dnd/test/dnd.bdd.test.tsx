@@ -623,3 +623,64 @@ test("escapeRustString emits valid Rust escapes for control chars, lone surrogat
   assert.ok(rustDataExpr.includes('.with_attr("k\\u{fffd}", "v\\u{fffd}\\u{2066}🚀")'));
   assertValidRustSyntax(`fn check() { let _d = ${rustDataExpr}; }`);
 });
+
+test("wrapDndStyle preserves color, shrink, min_*, and flex* parity across Iced and GPUI", async () => {
+  const { wrapDndStyle } = await import("../src/emit_style.ts");
+  const styledNode = {
+    tag: "Draggable",
+    props: {
+      width: { kind: "length" as const, mode: "shrink" as const },
+      height: { kind: "length" as const, mode: "shrink" as const },
+      min_width: { kind: "number" as const, value: 120 },
+      min_height: { kind: "number" as const, value: 48 },
+      flex: { kind: "number" as const, value: 2 },
+      flex_shrink: { kind: "number" as const, value: 0 },
+      color: { kind: "color" as const, r: 255, g: 128, b: 0 },
+    },
+    children: [],
+  };
+  const mockHelpers = {
+    engine: "gpui" as const,
+    isRoutedPage: true,
+    devtools: false,
+    emitChild: () => "CHILD",
+    emitSingleChild: () => "CHILD",
+    emitStringRefExpr: () => '""',
+    emitOwnedStringExpr: () => '"".to_string()',
+    emitBoolExpr: () => "false",
+    emitStringListExpr: () => "Vec::new()",
+    emitExpr: () => "EXPR",
+    emitLength: () => undefined,
+    isUnitAction: () => false,
+    getLocalSetterDecl: () => undefined,
+    emitUnitAction: () => "MSG",
+    emitEventCallback: () => "CB",
+    allocElementId: () => '"id"',
+  };
+
+  const gpuiCode = wrapDndStyle("inner", styledNode, "gpui", mockHelpers);
+  assert.ok(gpuiCode.includes(".w_auto()"), gpuiCode);
+  assert.ok(gpuiCode.includes(".h_auto()"), gpuiCode);
+  assert.ok(gpuiCode.includes(".min_w(gpui::px(120.0_f32))"), gpuiCode);
+  assert.ok(gpuiCode.includes(".min_h(gpui::px(48.0_f32))"), gpuiCode);
+  assert.ok(gpuiCode.includes("flex_grow = Some(2.0_f32)"), gpuiCode);
+  assert.ok(gpuiCode.includes(".flex_shrink_0()"), gpuiCode);
+  assert.ok(gpuiCode.includes(".text_color(draki_gpui_core::rgb_u8(255, 128, 0))"), gpuiCode);
+  assertValidRustSyntax(`fn check() { let _el = ${gpuiCode}; }`);
+
+  const icedNode = {
+    ...styledNode,
+    props: {
+      min_width: { kind: "number" as const, value: 120 },
+      min_height: { kind: "number" as const, value: 48 },
+      flex: { kind: "number" as const, value: 2 },
+      color: { kind: "color" as const, r: 255, g: 128, b: 0 },
+    },
+  };
+  const icedCode = wrapDndStyle("inner", icedNode, "iced", { ...mockHelpers, engine: "iced" });
+  assert.ok(icedCode.includes("draki_plugin_dnd::iced::min_size("), icedCode);
+  assert.ok(icedCode.includes("120.0_f32, 48.0_f32)"), icedCode);
+  assert.ok(icedCode.includes(".width(iced::Length::FillPortion(2))"), icedCode);
+  assert.ok(icedCode.includes("text_color: Some(iced::Color::from_rgb8(255, 128, 0))"), icedCode);
+  assertValidRustSyntax(`fn check() { let _el = ${icedCode}; }`);
+});

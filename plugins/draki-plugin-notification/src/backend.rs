@@ -1,16 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::{self, MockIoHub, MockNotificationEntry};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
 };
 
-use crate::{NotificationError, NotificationRequest};
-#[cfg(any(
-    all(unix, not(target_os = "macos"), not(target_arch = "wasm32")),
-    target_os = "windows"
-))]
-use crate::NotificationUrgency;
+use crate::{NotificationError, NotificationRequest, NotificationUrgency};
 
 /// Default maximum number of delivered notification records retained in [`WebNotificationBackend`].
 pub const DEFAULT_WEB_DELIVERED_CAPACITY: usize = 256;
@@ -45,6 +41,9 @@ impl<B: NotificationBackend + ?Sized> NotificationBackend for Arc<B> {
 }
 
 /// Native platform notification backend (`notify-rust` on desktop, web stub on WASM).
+///
+/// When `draki_runtime::mock_io::global_hub()` is active, desktop delivery is transparently
+/// routed through [`MockIoNotificationBackend`] so no OS notification service is contacted.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeNotificationBackend;
 
@@ -57,6 +56,11 @@ impl NativeNotificationBackend {
 impl NotificationBackend for NativeNotificationBackend {
     #[cfg(not(target_arch = "wasm32"))]
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+        // Under `DRAKI_MOCK_IO=1` (or an installed scoped/process hub) never touch D-Bus,
+        // Windows toast, or macOS UNUserNotificationCenter.
+        if let Some(mock) = MockIoNotificationBackend::from_global() {
+            return mock.send(request);
+        }
         let mut notif = notify_rust::Notification::new();
         notif.summary(request.title());
 
@@ -193,6 +197,59 @@ impl NotificationBackend for WebNotificationBackend {
         }
         guard.push_back(request.clone());
         Ok(())
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
+}
+
+/// [`NotificationBackend`] recording every notification in a shared [`MockIoHub`].
+///
+/// [`MockIoHub::notification_send`] stores the entry, journals the operation, and tees
+/// `DRAKI_NOTIFICATION_LOG` when configured. An armed `fail_next` error surfaces as
+/// [`NotificationError::DeliveryFailed`].
+#[derive(Debug, Clone)]
+pub struct MockIoNotificationBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoNotificationBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    /// Returns a backend bound to [`mock_io::global_hub`] when Mock IO is active.
+    pub fn from_global() -> Option<Self> {
+        mock_io::global_hub().map(Self::new)
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl NotificationBackend for MockIoNotificationBackend {
+    fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+        let urgency = match request.urgency() {
+            NotificationUrgency::Low => "low",
+            NotificationUrgency::Normal => "normal",
+            NotificationUrgency::Critical => "critical",
+        };
+        self.hub
+            .notification_send(MockNotificationEntry {
+                title: request.title().to_string(),
+                body: request.body().map(str::to_string),
+                subtitle: request.subtitle().map(str::to_string),
+                sound: request.sound().map(str::to_string),
+                timeout_ms: request.timeout_ms(),
+                urgency: Some(urgency.to_string()),
+            })
+            .map_err(NotificationError::DeliveryFailed)
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {

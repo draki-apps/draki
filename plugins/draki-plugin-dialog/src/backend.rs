@@ -2,15 +2,16 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::MessageLevel;
 use crate::{
     DialogError, FileDialogOptions, MessageButtons, MessageDialogOptions, MessageDialogResult,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::MessageLevel;
 
 /// Default maximum number of message dialog requests retained in [`WebDialogBackend`]'s ring
 /// buffer.
@@ -79,6 +80,9 @@ impl NativeDialogBackend {
         &self,
         options: &FileDialogOptions,
     ) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_file(options);
+        }
         let dialog = build_async_file_dialog(options)?;
         Ok(dialog
             .pick_file()
@@ -91,11 +95,16 @@ impl NativeDialogBackend {
         &self,
         options: &FileDialogOptions,
     ) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_files(options);
+        }
         let dialog = build_async_file_dialog(options)?;
-        Ok(dialog
-            .pick_files()
-            .await
-            .map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect()))
+        Ok(dialog.pick_files().await.map(|handles| {
+            handles
+                .into_iter()
+                .map(|h| h.path().to_path_buf())
+                .collect()
+        }))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +112,9 @@ impl NativeDialogBackend {
         &self,
         options: &FileDialogOptions,
     ) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_folder(options);
+        }
         let dialog = build_async_file_dialog(options)?;
         Ok(dialog
             .pick_folder()
@@ -115,6 +127,9 @@ impl NativeDialogBackend {
         &self,
         options: &FileDialogOptions,
     ) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.save_file(options);
+        }
         let dialog = build_async_file_dialog(options)?;
         Ok(dialog
             .save_file()
@@ -127,6 +142,9 @@ impl NativeDialogBackend {
         &self,
         options: &MessageDialogOptions,
     ) -> Result<MessageDialogResult, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.message(options);
+        }
         let dialog = build_async_message_dialog(options);
         Ok(map_rfd_message_result(dialog.show().await))
     }
@@ -284,22 +302,37 @@ fn map_rfd_message_result(result: rfd::MessageDialogResult) -> MessageDialogResu
 #[cfg(not(target_arch = "wasm32"))]
 impl DialogBackend for NativeDialogBackend {
     fn pick_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_file(options);
+        }
         Ok(build_sync_file_dialog(options)?.pick_file())
     }
 
     fn pick_files(&self, options: &FileDialogOptions) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_files(options);
+        }
         Ok(build_sync_file_dialog(options)?.pick_files())
     }
 
     fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.pick_folder(options);
+        }
         Ok(build_sync_file_dialog(options)?.pick_folder())
     }
 
     fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.save_file(options);
+        }
         Ok(build_sync_file_dialog(options)?.save_file())
     }
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        if let Some(mock) = MockIoDialogBackend::from_global() {
+            return mock.message(options);
+        }
         Ok(map_rfd_message_result(
             build_sync_message_dialog(options).show(),
         ))
@@ -574,6 +607,200 @@ impl DialogBackend for WebDialogBackend {
 
         self.record_history(options);
         Ok(result)
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        ALL_ENGINES
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScriptedState {
+    next_file: Option<PathBuf>,
+    next_files: Option<Vec<PathBuf>>,
+    next_folder: Option<PathBuf>,
+    next_save: Option<PathBuf>,
+    next_message: Option<MessageDialogResult>,
+    next_error: Option<String>,
+    invocations: usize,
+    seen_file_options: Vec<FileDialogOptions>,
+    seen_message_options: Vec<MessageDialogOptions>,
+}
+
+/// Deterministic scripted [`DialogBackend`] for unit tests and headless hosts.
+///
+/// Every picker returns the value configured through the `set_next_*` setters (`None`
+/// simulates a user cancel), message dialogs default to [`MessageDialogResult::Cancel`], and
+/// [`Self::set_next_error`] makes every subsequent call fail with [`DialogError::Backend`].
+/// All invocations and the options they received are recorded.
+#[derive(Debug, Default)]
+pub struct ScriptedDialogBackend {
+    state: Mutex<ScriptedState>,
+}
+
+impl ScriptedDialogBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ScriptedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_next_file(&self, path: Option<PathBuf>) {
+        self.lock().next_file = path;
+    }
+
+    pub fn set_next_files(&self, paths: Option<Vec<PathBuf>>) {
+        self.lock().next_files = paths;
+    }
+
+    pub fn set_next_folder(&self, path: Option<PathBuf>) {
+        self.lock().next_folder = path;
+    }
+
+    pub fn set_next_save(&self, path: Option<PathBuf>) {
+        self.lock().next_save = path;
+    }
+
+    pub fn set_next_message(&self, result: MessageDialogResult) {
+        self.lock().next_message = Some(result);
+    }
+
+    /// Arms (or clears with `None`) a persistent backend error returned by every call.
+    pub fn set_next_error(&self, error: Option<&str>) {
+        self.lock().next_error = error.map(str::to_string);
+    }
+
+    /// Total number of backend calls received.
+    pub fn invocations(&self) -> usize {
+        self.lock().invocations
+    }
+
+    pub fn recorded_file_options(&self) -> Vec<FileDialogOptions> {
+        self.lock().seen_file_options.clone()
+    }
+
+    pub fn recorded_message_options(&self) -> Vec<MessageDialogOptions> {
+        self.lock().seen_message_options.clone()
+    }
+
+    fn file_call<T>(
+        &self,
+        options: &FileDialogOptions,
+        pick: impl FnOnce(&ScriptedState) -> T,
+    ) -> Result<T, DialogError> {
+        let mut guard = self.lock();
+        guard.invocations += 1;
+        guard.seen_file_options.push(options.clone());
+        if let Some(msg) = guard.next_error.clone() {
+            return Err(DialogError::Backend(msg));
+        }
+        Ok(pick(&guard))
+    }
+}
+
+impl DialogBackend for ScriptedDialogBackend {
+    fn pick_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        self.file_call(options, |state| state.next_file.clone())
+    }
+
+    fn pick_files(&self, options: &FileDialogOptions) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        self.file_call(options, |state| state.next_files.clone())
+    }
+
+    fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        self.file_call(options, |state| state.next_folder.clone())
+    }
+
+    fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        self.file_call(options, |state| state.next_save.clone())
+    }
+
+    fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        let mut guard = self.lock();
+        guard.invocations += 1;
+        guard.seen_message_options.push(options.clone());
+        if let Some(msg) = guard.next_error.clone() {
+            return Err(DialogError::Backend(msg));
+        }
+        Ok(guard
+            .next_message
+            .clone()
+            .unwrap_or(MessageDialogResult::Cancel))
+    }
+}
+
+/// [`DialogBackend`] routing every dialog through a shared [`MockIoHub`] so no OS modal panel
+/// is ever spawned.
+///
+/// Responses come from the hub's FIFO queues (a queued `None` simulates user cancel) and fall
+/// back to the hub's deterministic defaults when empty. Every call is journaled by the hub.
+#[derive(Debug, Clone)]
+pub struct MockIoDialogBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoDialogBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    /// Returns a backend bound to [`mock_io::global_hub`] when Mock IO is active.
+    pub fn from_global() -> Option<Self> {
+        mock_io::global_hub().map(Self::new)
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+fn map_mock_message_choice(choice: &str) -> MessageDialogResult {
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "ok" => MessageDialogResult::Ok,
+        "yes" => MessageDialogResult::Yes,
+        "no" => MessageDialogResult::No,
+        "cancel" => MessageDialogResult::Cancel,
+        _ => MessageDialogResult::Custom(choice.to_string()),
+    }
+}
+
+impl DialogBackend for MockIoDialogBackend {
+    fn pick_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Ok(self.hub.dialog_pick_file().map(PathBuf::from))
+    }
+
+    fn pick_files(&self, options: &FileDialogOptions) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        options.validated()?;
+        Ok(self
+            .hub
+            .dialog_pick_files()
+            .map(|paths| paths.into_iter().map(PathBuf::from).collect()))
+    }
+
+    fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Ok(self.hub.dialog_pick_folder().map(PathBuf::from))
+    }
+
+    fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
+        options.validated()?;
+        Ok(self.hub.dialog_save_file().map(PathBuf::from))
+    }
+
+    fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        let choice = self
+            .hub
+            .dialog_message(&options.title, &options.description);
+        Ok(map_mock_message_choice(&choice))
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {

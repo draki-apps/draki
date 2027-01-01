@@ -9,7 +9,6 @@ import {
   Text,
   batch,
   getActiveStylePlugin,
-  pluginEffect,
   type BatchableAction,
   type ButtonProps,
   type ContainerProps,
@@ -129,15 +128,19 @@ const DEFAULT_SEPARATOR_STYLE: NonNullable<ContainerProps["style"]> = {
 
 function defaultActionForItem(
   item: Exclude<MenuItemSpec, { kind: "separator" }>,
-): EventHandler {
+): EventHandler | undefined {
   switch (item.kind) {
     case "submenu":
-      return menu.popup(item.id);
+      // `draki-plugin-menu`'s `popup` command only resolves registered context menus,
+      // so dispatching submenu IDs here always fails with ContextMenuNotFound.
+      return undefined;
     case "check":
     case "action":
       return menu.trigger(item.id);
     case "predefined":
-      return pluginEffect("menu", "predefined", [item.predefined]);
+      // `draki-plugin-menu` does not register predefined roles in its triggerable item map,
+      // so dispatching them as `predefined` always fails with ItemNotFound.
+      return undefined;
   }
 }
 
@@ -160,6 +163,7 @@ function renderTopLevelItem(
   const styleProps = {
     ...(ctx.itemClass ? { class: ctx.itemClass } : {}),
     ...(ctx.resolvedItemStyle ? { style: ctx.resolvedItemStyle } : {}),
+    ...(handler ? { onClick: handler } : {}),
   };
 
   if (item.kind === "action" && item.accelerator) {
@@ -169,7 +173,6 @@ function renderTopLevelItem(
         data-menu-item={item.id}
         data-menu-kind="action"
         disabled={disabled}
-        onClick={handler}
       >
         <Row style={{ gap: 8, alignItems: "center" }}>
           <Text style={{ fontSize: 13 }}>{item.label}</Text>
@@ -188,7 +191,6 @@ function renderTopLevelItem(
         data-menu-kind="check"
         data-menu-checked={item.checked}
         disabled={disabled}
-        onClick={handler}
       >
         {item.accelerator ? (
           <Row style={{ gap: 8, alignItems: "center" }}>
@@ -211,7 +213,6 @@ function renderTopLevelItem(
       data-menu-item={itemId}
       data-menu-kind={item.kind}
       disabled={disabled}
-      onClick={handler}
     >
       <Text style={{ fontSize: 13 }}>{labelText}</Text>
     </Button>

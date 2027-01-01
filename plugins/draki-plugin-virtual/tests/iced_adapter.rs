@@ -820,3 +820,65 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
         ]
     );
 }
+
+#[test]
+fn iced_keyed_size_cache_isolates_lists_and_min_size_enforces_floor() {
+    use draki_plugin_virtual::VirtualItemMeasurement;
+    use draki_plugin_virtual::iced::{
+        clear_iced_item_size_cache, iced_apply_cached_sizes, iced_cached_item_sizes,
+        iced_record_item_measurement, min_size,
+    };
+
+    clear_iced_item_size_cache("list-a");
+    clear_iced_item_size_cache("list-b");
+
+    assert!(iced_record_item_measurement(
+        "list-a",
+        VirtualItemMeasurement { index: 0, size: 96.0 },
+    ));
+    assert!(!iced_record_item_measurement(
+        "list-a",
+        VirtualItemMeasurement { index: 0, size: 96.2 },
+    ));
+    assert!(iced_record_item_measurement(
+        "list-b",
+        VirtualItemMeasurement { index: 0, size: 48.0 },
+    ));
+
+    let cfg_a = iced_apply_cached_sizes("list-a", 10, VirtualWindowConfig::new(10, 40.0));
+    let cfg_b = iced_apply_cached_sizes("list-b", 10, VirtualWindowConfig::new(10, 40.0));
+    assert_eq!(cfg_a.measured_sizes.get(&0), Some(&96.0));
+    assert_eq!(cfg_b.measured_sizes.get(&0), Some(&48.0));
+
+    // Shrink eviction drops out-of-bounds indices without affecting the other list.
+    assert!(iced_record_item_measurement(
+        "list-a",
+        VirtualItemMeasurement { index: 5, size: 140.0 },
+    ));
+    let shrunk = iced_apply_cached_sizes("list-a", 2, VirtualWindowConfig::new(2, 40.0));
+    assert_eq!(shrunk.measured_sizes.keys().copied().collect::<Vec<_>>(), vec![0]);
+    assert_eq!(iced_cached_item_sizes("list-b").get(&0), Some(&48.0));
+
+    clear_iced_item_size_cache("list-a");
+    clear_iced_item_size_cache("list-b");
+
+    // `min_size` enforces minimum dimensions clamped to parent max limits.
+    let renderer = headless_renderer();
+    let mut el: Element<'_, Msg> = min_size(
+        Space::new()
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(20.0)),
+        180.0,
+        120.0,
+    );
+    let mut tree = Tree::new(&el);
+    let limits = Limits::new(Size::ZERO, Size::new(300.0, 200.0));
+    let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    assert_eq!(node.bounds().size(), Size::new(180.0, 120.0));
+
+    let tight_limits = Limits::new(Size::ZERO, Size::new(100.0, 80.0));
+    let tight_node = el
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &tight_limits);
+    assert_eq!(tight_node.bounds().size(), Size::new(100.0, 80.0));
+}

@@ -48,17 +48,67 @@ export function wrapDndStyle(
 
 function wrapGpui(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
   let styled = "gpui::div().flex().flex_col()";
-  const width = helpers.emitLength(node.props.width);
-  if (width) styled += `.w(${width})`;
-  else if (node.props.width?.kind === "length" && node.props.width.mode === "fill") styled += ".w_full()";
-  const height = helpers.emitLength(node.props.height);
-  if (height) styled += `.h(${height})`;
-  else if (node.props.height?.kind === "length" && node.props.height.mode === "fill") styled += ".h_full()";
+  const wProp = node.props.width;
+  if (wProp?.kind === "length" && wProp.mode === "shrink") {
+    styled += ".w_auto()";
+  } else {
+    const width = helpers.emitLength(wProp);
+    if (width) styled += `.w(${width})`;
+    else if (wProp?.kind === "length" && wProp.mode === "fill") styled += ".w_full()";
+  }
+  const hProp = node.props.height;
+  if (hProp?.kind === "length" && hProp.mode === "shrink") {
+    styled += ".h_auto()";
+  } else {
+    const height = helpers.emitLength(hProp);
+    if (height) styled += `.h(${height})`;
+    else if (hProp?.kind === "length" && hProp.mode === "fill") styled += ".h_full()";
+  }
+  if (node.props.min_width?.kind === "number") {
+    styled +=
+      node.props.min_width.value === 0
+        ? ".min_w_0()"
+        : `.min_w(gpui::px(${formatRustFloat(node.props.min_width.value)}))`;
+  }
+  if (node.props.min_height?.kind === "number") {
+    styled +=
+      node.props.min_height.value === 0
+        ? ".min_h_0()"
+        : `.min_h(gpui::px(${formatRustFloat(node.props.min_height.value)}))`;
+  }
   if (node.props.max_width?.kind === "number") {
     styled += `.max_w(gpui::px(${formatRustFloat(node.props.max_width.value)}))`;
   }
   if (node.props.max_height?.kind === "number") {
     styled += `.max_h(gpui::px(${formatRustFloat(node.props.max_height.value)}))`;
+  }
+  let handledShrink = false;
+  if (node.props.flex?.kind === "number") {
+    const flexVal = node.props.flex.value;
+    if (flexVal === 1) {
+      styled += ".flex_1()";
+    } else if (
+      flexVal === 0 &&
+      node.props.flex_shrink?.kind === "number" &&
+      node.props.flex_shrink.value === 0
+    ) {
+      styled += ".flex_none()";
+      handledShrink = true;
+    } else if (flexVal === 0) {
+      styled += ".map(|mut __s| { __s.style().flex_grow = Some(0.0_f32); __s })";
+    } else {
+      styled += `.map(|mut __s| { __s.style().flex_grow = Some(${formatRustFloat(flexVal)}); __s }).flex_basis(gpui::px(0.0_f32))`;
+    }
+  }
+  if (!handledShrink && node.props.flex_shrink?.kind === "number") {
+    const shrinkVal = node.props.flex_shrink.value;
+    if (shrinkVal === 0) {
+      styled += ".flex_shrink_0()";
+    } else if (shrinkVal === 1) {
+      styled += ".flex_shrink()";
+    } else {
+      styled += `.map(|mut __s| { __s.style().flex_shrink = Some(${formatRustFloat(shrinkVal)}); __s })`;
+    }
   }
   if (node.props.padding?.kind === "padding") {
     const p = node.props.padding;
@@ -67,6 +117,7 @@ function wrapGpui(expr: string, node: IrNode, helpers: EngineEmitHelpers): strin
     if (p.bottom > 0) styled += `.pb(gpui::px(${formatRustFloat(p.bottom)}))`;
     if (p.left > 0) styled += `.pl(gpui::px(${formatRustFloat(p.left)}))`;
   }
+  if (node.props.color?.kind === "color") styled += `.text_color(${gpuiColor(node.props.color)})`;
   if (node.props.bg?.kind === "color") styled += `.bg(${gpuiColor(node.props.bg)})`;
   if (node.props.border_width?.kind === "number" && node.props.border_width.value > 0) {
     styled += `.border(gpui::px(${formatRustFloat(node.props.border_width.value)}))`;
@@ -85,7 +136,21 @@ function wrapGpui(expr: string, node: IrNode, helpers: EngineEmitHelpers): strin
 
 function wrapIced(expr: string, node: IrNode, _helpers: EngineEmitHelpers): string {
   let wrapped = `iced::widget::container(${expr})`;
-  const width = icedLength(node.props.width);
+  let width = icedLength(node.props.width);
+  if (!width && node.props.flex?.kind === "number") {
+    if (node.props.flex.value > 0) {
+      const portion = Math.max(1, Math.min(65535, Math.round(node.props.flex.value)));
+      width = portion === 1 ? "iced::Length::Fill" : `iced::Length::FillPortion(${portion})`;
+    } else if (node.props.flex.value === 0) {
+      width = "iced::Length::Shrink";
+    }
+  } else if (
+    !width &&
+    node.props.flex_shrink?.kind === "number" &&
+    node.props.flex_shrink.value === 0
+  ) {
+    width = "iced::Length::Shrink";
+  }
   if (width) wrapped += `.width(${width})`;
   const height = icedLength(node.props.height);
   if (height) wrapped += `.height(${height})`;
@@ -130,6 +195,11 @@ function wrapIced(expr: string, node: IrNode, _helpers: EngineEmitHelpers): stri
   }
   if (fields.length > 0) {
     wrapped += `.style(|_theme| iced::widget::container::Style { ${fields.join(", ")}, ..Default::default() })`;
+  }
+  const minW = node.props.min_width?.kind === "number" ? Math.max(0, node.props.min_width.value) : 0;
+  const minH = node.props.min_height?.kind === "number" ? Math.max(0, node.props.min_height.value) : 0;
+  if (minW > 0 || minH > 0) {
+    wrapped = `draki_plugin_dnd::iced::min_size(${wrapped}, ${formatRustFloat(minW)}, ${formatRustFloat(minH)})`;
   }
   return wrapped;
 }

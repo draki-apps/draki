@@ -6,18 +6,22 @@ mod state;
 mod vibrancy;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use draki_runtime::{
-    BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform, WindowHandleRef,
+    BootContext, DrakiPlugin, EngineKind, PRIMARY_WINDOW_LABEL, PluginError, TargetPlatform,
+    WindowHandleRef,
 };
 
 pub use controller::WindowController;
 pub use error::WindowError;
 pub use state::{
-    FileWindowStateStore, InMemoryWindowStateStore, VibrancyEffect, WEB_STORAGE_KEY_PREFIX,
-    WebWindowStateStore, WindowState, WindowStateStore, WindowStateTracker,
+    FileWindowStateStore, InMemoryWindowStateStore, MockIoWindowStateStore, VibrancyEffect,
+    WEB_STORAGE_KEY_PREFIX, WebWindowStateStore, WindowState, WindowStateStore, WindowStateTracker,
 };
-pub use vibrancy::apply_vibrancy_effect;
+pub use vibrancy::{
+    MockIoVibrancyBackend, NativeVibrancyBackend, VibrancyBackend, apply_vibrancy_effect,
+};
 
 /// Updates the browser tab title via `document.title` on `wasm32` (no-op on native targets).
 pub fn apply_web_window_title(title: &str) -> Result<(), WindowError> {
@@ -45,6 +49,8 @@ pub fn apply_web_window_title(title: &str) -> Result<(), WindowError> {
 /// and persists window state on shutdown (with RAII `Drop` fallback).
 pub struct WindowPlugin<S: WindowStateStore = FileWindowStateStore> {
     store: S,
+    store_override: Option<Arc<dyn WindowStateStore>>,
+    vibrancy_backend: Arc<dyn VibrancyBackend>,
     tracker: WindowStateTracker,
     strict_vibrancy: bool,
     booted: bool,
@@ -53,10 +59,29 @@ pub struct WindowPlugin<S: WindowStateStore = FileWindowStateStore> {
 
 impl WindowPlugin<FileWindowStateStore> {
     pub fn with_file(path: impl Into<PathBuf>) -> Self {
-        Self::new(FileWindowStateStore::new(path))
+        let mut plugin = Self::new(FileWindowStateStore::new(path));
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            plugin.store_override = Some(Arc::new(MockIoWindowStateStore::new(Arc::clone(&hub))));
+            plugin.vibrancy_backend = Arc::new(MockIoVibrancyBackend::new(hub));
+        }
+        plugin
     }
 
     pub fn for_app(app_id: &str) -> Result<Self, WindowError> {
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            let trimmed = app_id.trim();
+            if draki_runtime::validate_app_id(app_id).is_err() || app_id != trimmed {
+                return Err(WindowError::InvalidAppId {
+                    app_id: app_id.to_string(),
+                });
+            }
+            let mut plugin = Self::new(FileWindowStateStore::new(format!(
+                "/mock/{trimmed}/window-state.json"
+            )));
+            plugin.store_override = Some(Arc::new(MockIoWindowStateStore::new(Arc::clone(&hub))));
+            plugin.vibrancy_backend = Arc::new(MockIoVibrancyBackend::new(hub));
+            return Ok(plugin);
+        }
         Ok(Self::new(FileWindowStateStore::for_app(app_id)?))
     }
 }
@@ -70,13 +95,30 @@ impl WindowPlugin<WebWindowStateStore> {
 
 impl<S: WindowStateStore> WindowPlugin<S> {
     pub fn new(store: S) -> Self {
+        let vibrancy_backend: Arc<dyn VibrancyBackend> = match draki_runtime::mock_io::global_hub()
+        {
+            Some(hub) => Arc::new(MockIoVibrancyBackend::new(hub)),
+            None => Arc::new(NativeVibrancyBackend),
+        };
         Self {
             store,
+            store_override: None,
+            vibrancy_backend,
             tracker: WindowStateTracker::new(WindowState::default()),
             strict_vibrancy: false,
             booted: false,
             persisted: false,
         }
+    }
+
+    /// Overrides the [`VibrancyBackend`] used in `on_window_ready`.
+    pub fn with_vibrancy_backend<V: VibrancyBackend + 'static>(mut self, backend: V) -> Self {
+        self.vibrancy_backend = Arc::new(backend);
+        self
+    }
+
+    fn active_store(&self) -> &dyn WindowStateStore {
+        self.store_override.as_deref().unwrap_or(&self.store)
     }
 
     pub fn with_default_state(self, default_state: WindowState) -> Result<Self, WindowError> {
@@ -101,7 +143,7 @@ impl<S: WindowStateStore> WindowPlugin<S> {
         }
         let snapshot = self.tracker.snapshot();
         self.persisted = true;
-        self.store.save(&snapshot)
+        self.active_store().save(&snapshot)
     }
 }
 
@@ -117,18 +159,21 @@ impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        self.store.supported_targets()
+        self.active_store().supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        self.store.supported_engines()
+        self.active_store().supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-        let loaded = self.store.load().map_err(|err| PluginError::InitFailed {
-            plugin: self.name(),
-            message: err.to_string(),
-        })?;
+        let loaded = self
+            .active_store()
+            .load()
+            .map_err(|err| PluginError::InitFailed {
+                plugin: self.name(),
+                message: err.to_string(),
+            })?;
 
         let state = match loaded {
             Some(persisted) => {
@@ -182,12 +227,15 @@ impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
         ctx: &BootContext,
         window: &WindowHandleRef<'_>,
     ) -> Result<(), PluginError> {
+        if window.window_id() != PRIMARY_WINDOW_LABEL {
+            return Ok(());
+        }
         let effect = self.tracker.snapshot().vibrancy;
         if effect == VibrancyEffect::None {
             return Ok(());
         }
 
-        match apply_vibrancy_effect(window, effect) {
+        match self.vibrancy_backend.apply_vibrancy(window, effect) {
             Ok(()) => Ok(()),
             Err(err)
                 if !self.strict_vibrancy
@@ -834,5 +882,95 @@ mod tests {
         let mem_plugin = WindowPlugin::new(InMemoryWindowStateStore::new(None).unwrap());
         assert_eq!(mem_plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(mem_plugin.supported_engines(), GUI_ENGINES);
+    }
+
+    #[test]
+    fn mock_io_routes_for_app_and_with_file_and_scopes_window_ready_to_main() {
+        use draki_runtime::mock_io::{MockIoHub, MockIoSeed, WindowMockState, install_scoped};
+
+        let seeded = WindowState::default()
+            .with_size(1440.0, 900.0)
+            .with_vibrancy(VibrancyEffect::HudWindow);
+        let hub = Arc::new(MockIoHub::from_seed(MockIoSeed {
+            window: WindowMockState {
+                initial_state_json: Some(serde_json::to_string(&seeded).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let _guard = install_scoped(Arc::clone(&hub));
+
+        let nonexistent_path = PathBuf::from("/nonexistent-mock-dir/window-state.json");
+        let plugin = WindowPlugin::with_file(&nonexistent_path);
+        let tracker = plugin.tracker();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockWindow",
+            "dev.draki.mockwindow",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        host.register_plugin(plugin).unwrap();
+        host.boot().expect("boot loads seeded state from MockIoHub");
+        assert_eq!(tracker.snapshot().width, 1440.0);
+
+        // Secondary window ready must be ignored so primary state/vibrancy are not overwritten.
+        host.notify_window_ready(&WindowHandleRef::headless("settings"))
+            .unwrap();
+        assert!(hub.window_snapshot().vibrancy_effects.is_empty());
+
+        // Primary window ("main") routes vibrancy through MockIoVibrancyBackend with zero FFI.
+        host.notify_window_ready(&WindowHandleRef::headless(PRIMARY_WINDOW_LABEL))
+            .unwrap();
+        assert_eq!(
+            hub.window_snapshot().vibrancy_effects,
+            vec![("main".to_string(), "hud-window".to_string())]
+        );
+
+        tracker
+            .update(|s| {
+                s.width = 1680.0;
+                s.height = 1050.0;
+            })
+            .unwrap();
+        host.shutdown();
+        assert!(!nonexistent_path.exists());
+
+        let saved_json = hub
+            .window_snapshot()
+            .saved_state_json
+            .expect("shutdown saved state to MockIoHub");
+        let saved: WindowState = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!((saved.width, saved.height), (1680.0, 1050.0));
+
+        // for_app also routes exclusively through MockIoHub and validates app_id.
+        assert!(matches!(
+            WindowPlugin::for_app("../bad"),
+            Err(WindowError::InvalidAppId { .. })
+        ));
+        let for_app_plugin = WindowPlugin::for_app("dev.draki.mockapp").unwrap();
+        let for_app_tracker = for_app_plugin.tracker();
+        let mut host2 = AppLifecycle::with_target_and_capacity(
+            "MockWindow2",
+            "dev.draki.mockapp",
+            EngineKind::Gpui,
+            TargetPlatform::Linux,
+            16,
+        );
+        host2.register_plugin(for_app_plugin).unwrap();
+        host2.boot().unwrap();
+        assert_eq!(
+            (for_app_tracker.snapshot().width, for_app_tracker.snapshot().height),
+            (1680.0, 1050.0)
+        );
+        host2.shutdown();
+
+        let journal = hub.journal();
+        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "load_state"));
+        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "set_vibrancy"));
+        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "save_state"));
+        for pair in journal.windows(2) {
+            assert!(pair[0].seq < pair[1].seq);
+        }
     }
 }

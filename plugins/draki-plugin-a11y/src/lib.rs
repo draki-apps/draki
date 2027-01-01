@@ -483,6 +483,17 @@ impl<B: A11yBackend> A11yPlugin<B> {
         rollback.commit();
 
         turn.release();
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            for event in &events {
+                if let A11yEvent::FocusChanged {
+                    current: Some(node_id),
+                    ..
+                } = event
+                {
+                    hub.a11y_focus(node_id.as_str());
+                }
+            }
+        }
         for event in &events {
             self.broadcast(handle.as_ref(), event);
         }
@@ -490,7 +501,14 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn focus_node(&self, id: &A11yNodeId) -> Result<A11yNodeId, A11yError> {
-        self.apply_focus_transition(false, |tree, focus| focus.focus_node(tree, id))
+        let already_focused = self.focused_node().as_ref() == Some(id);
+        let focused = self.apply_focus_transition(false, |tree, focus| focus.focus_node(tree, id))?;
+        if already_focused
+            && let Some(hub) = draki_runtime::mock_io::global_hub()
+        {
+            hub.a11y_focus(focused.as_str());
+        }
+        Ok(focused)
     }
 
     pub fn focus_next(&self) -> Result<Option<A11yNodeId>, A11yError> {
@@ -550,6 +568,9 @@ impl<B: A11yBackend> A11yPlugin<B> {
         rollback.commit();
 
         turn.release();
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            hub.a11y_announce(&record.message, politeness_label(record.politeness));
+        }
         self.broadcast(
             handle.as_ref(),
             &A11yEvent::Announcement {
@@ -702,6 +723,16 @@ impl<B: A11yBackend> A11yPlugin<B> {
 
         turn.release();
         if let Some(ev) = &focus_event {
+            if let (
+                Some(hub),
+                A11yEvent::FocusChanged {
+                    current: Some(focused_id),
+                    ..
+                },
+            ) = (draki_runtime::mock_io::global_hub(), ev)
+            {
+                hub.a11y_focus(focused_id.as_str());
+            }
             self.broadcast(handle.as_ref(), ev);
         }
         self.broadcast(
@@ -914,5 +945,80 @@ fn parse_bool_payload(raw: &str) -> Result<bool, A11yError> {
         _ => Err(A11yError::InvalidPayload(format!(
             "expected boolean payload, got `{trimmed}`"
         ))),
+    }
+}
+
+const fn politeness_label(politeness: A11yLivePoliteness) -> &'static str {
+    match politeness {
+        A11yLivePoliteness::Off => "off",
+        A11yLivePoliteness::Polite => "polite",
+        A11yLivePoliteness::Assertive => "assertive",
+    }
+}
+
+#[cfg(test)]
+mod mock_io_tests {
+    use super::*;
+    use draki_runtime::mock_io::{MockIoHub, install_scoped};
+    use draki_runtime::{AppLifecycle, PluginEvent};
+
+    #[test]
+    fn mock_io_mirrors_announce_and_focus_into_hub_journal() {
+        let hub = Arc::new(MockIoHub::new());
+        let _guard = install_scoped(Arc::clone(&hub));
+
+        let root_id = A11yNodeId::new("root").unwrap();
+        let save_id = A11yNodeId::new("save-btn").unwrap();
+        let mut tree = A11yTree::new(A11yNode::new(root_id.clone(), A11yRole::Window).with_label("App"));
+        tree.insert_child(
+            &root_id,
+            A11yNode::new(save_id.clone(), A11yRole::Button).with_label("Save"),
+        )
+        .unwrap();
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockA11y",
+            "dev.draki.mocka11y",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let plugin = A11yPlugin::new().with_tree(tree);
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "focus",
+            r#"{"node_id":"save-btn"}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "focus",
+            r#"{"node_id":"save-btn"}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "announce",
+            r#"{"message":"Saved document","politeness":"assertive"}"#,
+        )));
+
+        let snap = hub.a11y_snapshot();
+        assert_eq!(snap.focused_nodes, vec!["save-btn", "save-btn"]);
+        assert_eq!(
+            snap.announcements,
+            vec![("Saved document".to_string(), "assertive".to_string())]
+        );
+
+        let journal = hub.journal();
+        assert_eq!(journal.len(), 3);
+        assert_eq!(journal[0].plugin, "a11y");
+        assert_eq!(journal[0].op, "focus");
+        assert_eq!(journal[1].plugin, "a11y");
+        assert_eq!(journal[1].op, "focus");
+        assert_eq!(journal[2].plugin, "a11y");
+        assert_eq!(journal[2].op, "announce");
+        assert_eq!(journal[2].request["politeness"], "assertive");
+        assert!(journal[0].seq < journal[1].seq && journal[1].seq < journal[2].seq);
     }
 }

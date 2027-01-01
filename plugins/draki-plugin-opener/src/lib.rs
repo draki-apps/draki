@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use draki_runtime::{BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform};
 
-pub use backend::{DEFAULT_WEB_OPENED_URLS_CAPACITY, OpenerBackend, SystemOpener, WebOpener};
+pub use backend::{
+    DEFAULT_WEB_OPENED_URLS_CAPACITY, MockIoOpenerBackend, OpenerBackend, RecordedOpenerAction,
+    RecordingOpenerBackend, SystemOpener, WebOpener,
+};
 pub use error::OpenerError;
 pub use policy::{
     AllowedSchemes, BLOCKED_EXECUTABLE_EXTENSIONS, DEFAULT_ALLOWED_SCHEMES, PathPolicy,
@@ -22,6 +25,11 @@ pub struct OpenerPlugin<B: OpenerBackend = SystemOpener> {
 }
 
 impl OpenerPlugin<SystemOpener> {
+    /// Creates an opener plugin backed by [`SystemOpener`].
+    ///
+    /// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), the
+    /// system backend routes launches and path metadata queries through
+    /// [`MockIoOpenerBackend`], so nothing is launched and the host filesystem is not touched.
     pub fn system() -> Self {
         Self::new(SystemOpener::new())
     }
@@ -115,12 +123,12 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
         if !self.backend.supports_local_paths() {
             return Ok(());
         }
-        if !path.exists() {
+        if !self.backend.path_exists(path) {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
             });
         }
-        self.path_policy.validate(path)
+        self.path_policy.validate_with_backend(path, &self.backend)
     }
 }
 

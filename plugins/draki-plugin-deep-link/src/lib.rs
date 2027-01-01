@@ -16,6 +16,7 @@ pub const EVENT_OPENED: &str = "opened";
 
 const SINGLE_INSTANCE_PLUGIN: &str = "single-instance";
 const SINGLE_INSTANCE_SECOND_INSTANCE_KIND: &str = "second-instance";
+const SIMULATE_OPEN_KIND: &str = "simulate_open";
 
 /// Errors produced while registering schemes or parsing incoming deep-link URLs.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -430,10 +431,27 @@ impl DeepLinkPlugin {
     }
 
     fn dispatch_parsed(&self, parsed: &DeepLinkUrl, handle: &AppHandle) {
+        let route = self.route_mapper.map_route(parsed);
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            hub.record_journal(
+                PLUGIN_NAME,
+                EVENT_OPENED,
+                serde_json::json!({
+                    "raw": parsed.raw,
+                    "scheme": parsed.scheme,
+                    "host": parsed.host,
+                    "path": parsed.path,
+                }),
+                serde_json::json!({
+                    "ok": true,
+                    "route": route,
+                }),
+            );
+        }
         if let Ok(json) = serde_json::to_string(parsed) {
             let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_OPENED, json);
         }
-        if let Some(route) = self.route_mapper.map_route(parsed) {
+        if let Some(route) = route {
             let _ = handle.navigate(&route);
         }
         self.listener.on_deep_link(parsed);
@@ -467,8 +485,12 @@ impl DrakiPlugin for DeepLinkPlugin {
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-        if !self.initial_args.is_empty() {
-            let urls = self.extract_from_args(&self.initial_args);
+        let mut all_args = self.initial_args.clone();
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            all_args.extend(hub.deep_link_take_initial_urls());
+        }
+        if !all_args.is_empty() {
+            let urls = self.extract_from_args(&all_args);
             for url in &urls {
                 self.dispatch_parsed(url, ctx.handle());
             }
@@ -491,6 +513,15 @@ impl DrakiPlugin for DeepLinkPlugin {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
         };
+        if plugin_event.plugin == PLUGIN_NAME && plugin_event.kind == SIMULATE_OPEN_KIND {
+            if draki_runtime::mock_io::global_hub().is_none() {
+                return;
+            }
+            if let Some(url) = parse_simulate_open_url(&plugin_event.payload) {
+                let _ = self.handle_url(&url, ctx.handle());
+            }
+            return;
+        }
         if plugin_event.plugin != SINGLE_INSTANCE_PLUGIN
             || plugin_event.kind != SINGLE_INSTANCE_SECOND_INSTANCE_KIND
         {
@@ -504,6 +535,28 @@ impl DrakiPlugin for DeepLinkPlugin {
             self.dispatch_parsed(&url, ctx.handle());
         }
     }
+}
+
+fn parse_simulate_open_url(payload: &str) -> Option<String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        return value
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if trimmed.starts_with('"') {
+        let raw: String = serde_json::from_str(trimmed).ok()?;
+        let s = raw.trim();
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -1039,5 +1092,97 @@ mod tests {
         assert_eq!(safe_fragment.host, None);
         assert_eq!(safe_fragment.path, "/notes/42");
         assert_eq!(safe_fragment.query_param("tab"), Some("2"));
+    }
+
+    #[test]
+    fn mock_io_ingests_initial_urls_journals_opened_and_gates_simulate_open() {
+        use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+        let hub = Arc::new(MockIoHub::new());
+        hub.deep_link_push_url("draki://docs/mock-start?src=seed");
+
+        let _guard = install_scoped(Arc::clone(&hub));
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MockDeepLink",
+            "dev.draki.mockdeeplink",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            16,
+        );
+        let cmd_rx = host.command_receiver();
+        let plugin = DeepLinkPlugin::new(["draki"])
+            .unwrap()
+            .with_initial_args(vec!["draki://docs/cli-arg".to_string()])
+            .with_route_mapper(|url: &DeepLinkUrl| {
+                Some(format!("/{}{}", url.host.as_deref().unwrap_or(""), url.path))
+            });
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        // Boot dispatches both initial_args and MockIoHub initial_urls.
+        let mut opened_raws = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let AppCommand::Plugin(pe) = cmd
+                && pe.plugin == PLUGIN_NAME
+                && pe.kind == EVENT_OPENED
+            {
+                let decoded: DeepLinkUrl = serde_json::from_str(&pe.payload).unwrap();
+                opened_raws.push(decoded.raw);
+            }
+        }
+        assert_eq!(
+            opened_raws,
+            vec!["draki://docs/cli-arg", "draki://docs/mock-start?src=seed"]
+        );
+
+        // simulate_open runs through the exact same parser, route mapper, event, and journal path.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SIMULATE_OPEN_KIND,
+            r#"{"url":"draki://notes/77?tab=preview"}"#,
+        )));
+        match cmd_rx.try_recv().expect("simulate_open plugin event") {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, EVENT_OPENED);
+                let decoded: DeepLinkUrl = serde_json::from_str(&pe.payload).unwrap();
+                assert_eq!(decoded.raw, "draki://notes/77?tab=preview");
+            }
+            other => panic!("expected PluginEvent, got {other:?}"),
+        }
+        assert_eq!(
+            cmd_rx.try_recv().expect("simulate_open navigate command"),
+            AppCommand::Navigate(Location::parse("/notes/77"))
+        );
+
+        let journal = hub.journal();
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "deep_link" && e.op == "take_initial_urls")
+        );
+        let opened_journal: Vec<_> = journal
+            .iter()
+            .filter(|e| e.plugin == PLUGIN_NAME && e.op == EVENT_OPENED)
+            .collect();
+        assert_eq!(opened_journal.len(), 3);
+        assert_eq!(opened_journal[2].response["route"], "/notes/77");
+
+        // Verify sequence numbers are strictly monotonic.
+        for pair in journal.windows(2) {
+            assert!(pair[0].seq < pair[1].seq);
+        }
+
+        // Dropping scope guard disables simulate_open.
+        drop(_guard);
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            SIMULATE_OPEN_KIND,
+            r#"{"url":"draki://notes/88"}"#,
+        )));
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
     }
 }

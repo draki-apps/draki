@@ -1604,9 +1604,9 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
     const icedRust = String(icedFiles[0]!.content);
     assertRustfmtValid(icedRust, "Iced runtime virtual page");
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("feed-list"), &state.data.rows,'), icedRust);
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("float-strip"), &state.data.cards,'), icedRust);
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid(Some("cards-grid"), &state.data.cards,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("feed-list"), __draki_vitems,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("float-strip"), __draki_vitems,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid(Some("cards-grid"), __draki_vitems,'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table(Some("sticky-table"), Some(iced::Element::from('), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table_measured(Some("plain-table"), None,'), icedRust);
     assert.ok(icedRust.includes(".with_viewport_size(420.0_f32)"), icedRust);
@@ -1693,7 +1693,9 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
 
     calls.length = 0;
     const icedExpr = emitIcedVirtualNode(nestedListNode, { ...mockHelpers, engine: "iced" });
-    assert.ok(icedExpr?.includes('draki_plugin_virtual::iced::virtual_list(Some("nested-list"), &item.items,'));
+    assert.ok(icedExpr?.includes("let __draki_vitems = &item.items;"), icedExpr);
+    assert.ok(icedExpr?.includes('draki_plugin_virtual::iced::virtual_list(Some("nested-list"), __draki_vitems, __draki_vcfg,'), icedExpr);
+    assert.ok(icedExpr?.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"), icedExpr);
     assert.ok(icedExpr?.includes(".with_scroll_offset(CUSTOM_OFFSET_F32)"));
     assert.ok(icedExpr?.includes("|item_1, index_1| iced::Element::from(LOOP_BODY)"));
     assert.ok(icedExpr?.includes("move |__scroll_offset: f32| Msg(__scroll_offset)"));
@@ -1759,7 +1761,8 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
     const icedRust = String(icedFiles[0]!.content);
     assertRustfmtValid(icedRust, "Iced ui-only virtual list");
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("ui-only-list"), &state.items,'), icedRust);
+    assert.ok(icedRust.includes("let __draki_vitems = &state.items;"), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("ui-only-list"), __draki_vitems, __draki_vcfg,'), icedRust);
     assert.ok(icedRust.includes(".with_scroll_offset((state.s0) as f32)"), icedRust);
 
     const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
@@ -1928,7 +1931,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list_measured(Some("resp-horiz"),'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_grid_measured(Some("resp-grid"),'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_table_measured(Some("resp-table"), Some(iced::Element::from('), icedRust);
-    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("fixed-list"), &state.data.rows,'), icedRust);
+    assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list(Some("fixed-list"), __draki_vitems, __draki_vcfg,'), icedRust);
     assert.ok(icedRust.includes('draki_plugin_virtual::iced::virtual_list_measured(Some("unthrottled-resp"), &state.data.rows,'), icedRust);
     assert.match(
       icedRust,
@@ -2614,6 +2617,20 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
 
 
+    // GPUI emits unified draki_plugin_virtual::VirtualItemMeasurement matching Iced
+    assert.ok(
+      gpuiRust.includes("let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement>"),
+      gpuiRust,
+    );
+    assert.ok(
+      gpuiRust.includes("draki_plugin_virtual::VirtualItemMeasurement { index: *idx, size: *size }"),
+      gpuiRust,
+    );
+    assert.ok(gpuiRust.includes("f32::round(__measurement.size) as i32"), gpuiRust);
+    assert.ok(gpuiRust.includes('format!("{}:{}", __measurement.index, __measurement.size)'), gpuiRust);
+    assert.ok(!gpuiRust.includes("__measurement.0"), gpuiRust);
+    assert.ok(!gpuiRust.includes("__measurement.1"), gpuiRust);
+
     // --- ICED ---
     const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
       iced({ outDir: "out", format: false }).emitAppRouter(tree, {
@@ -2622,13 +2639,16 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
     const icedRust = String(icedFiles[0]!.content);
     assertRustfmtValid(icedRust, "Iced auto-measured virtual page");
-    // Exactly 4 cache-backed widgets declare thread-local VirtualItemSizeCache
+    // Exactly 4 cache-backed widgets use the list-id-keyed Iced VirtualItemSizeCache helpers
     assert.equal(
-      icedRust.match(
-        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>/g,
-      )?.length,
+      icedRust.match(/draki_plugin_virtual::iced::iced_apply_cached_sizes\(__draki_vcache_key,/g)?.length,
       4,
     );
+    assert.equal(
+      icedRust.match(/draki_plugin_virtual::iced::iced_record_item_measurement\(__draki_vcache_key, __m\)/g)?.length,
+      4,
+    );
+    assert.ok(!icedRust.includes("__DRAKI_VMEASURE_CACHE"), icedRust);
 
     const icedHookAuto = sliceVirtualCall(icedRust, "hook-auto-list");
     assert.ok(
@@ -2639,11 +2659,14 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
     assert.ok(
       icedHookAuto.includes(
-        "move |__m: draki_plugin_virtual::VirtualItemMeasurement| { if let Ok(mut __draki_c) = __draki_vcache.try_borrow_mut() { __draki_c.record(__m.index, __m.size); } RouteEvent::Noop }",
+        "move |__m: draki_plugin_virtual::VirtualItemMeasurement| { draki_plugin_virtual::iced::iced_record_item_measurement(__draki_vcache_key, __m); RouteEvent::Noop }",
       ),
       icedHookAuto,
     );
-    assert.ok(!icedHookAuto.includes("should_update_virtual_window"), icedHookAuto);
+    assert.ok(
+      icedHookAuto.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      icedHookAuto,
+    );
 
     const icedCacheResp = sliceVirtualCall(icedRust, "cache-resp-list");
     assert.ok(
@@ -2660,7 +2683,10 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       icedCacheResp.includes("RouteEvent::Batch(vec![__draki_on_scroll(__m.offset), __draki_on_vp(__m.viewport)])"),
       icedCacheResp,
     );
-    assert.ok(icedCacheResp.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedCacheResp);
+    assert.ok(
+      icedCacheResp.includes("draki_plugin_virtual::iced::iced_record_item_measurement(__draki_vcache_key, __m); RouteEvent::Noop"),
+      icedCacheResp,
+    );
 
     const icedHookCb = sliceVirtualCall(icedRust, "hook-cb-list");
     assert.ok(
@@ -2679,12 +2705,15 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const icedSetterFloat = sliceVirtualCall(icedRust, "setter-float-list");
     assert.ok(
       icedSetterFloat.startsWith(
-        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-float-list"), &state.data.rows,',
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-float-list"), __draki_vitems, __draki_vcfg,',
       ),
       icedSetterFloat,
     );
     assert.ok(icedSetterFloat.includes("SetLastSizeFloat(__measurement.size)"), icedSetterFloat);
-    assert.ok(!icedSetterFloat.includes("should_update_virtual_window"), icedSetterFloat);
+    assert.ok(
+      icedSetterFloat.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
+      icedSetterFloat,
+    );
 
     const icedSetterInt = sliceVirtualCall(icedRust, "setter-int-list");
     assert.ok(
@@ -2705,7 +2734,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const icedSetterStr = sliceVirtualCall(icedRust, "setter-str-list");
     assert.ok(
       icedSetterStr.startsWith(
-        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-str-list"), &state.data.rows,',
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-str-list"), __draki_vitems, __draki_vcfg,',
       ),
       icedSetterStr,
     );
@@ -2717,7 +2746,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const icedSetterBool = sliceVirtualCall(icedRust, "setter-bool-list");
     assert.ok(
       icedSetterBool.startsWith(
-        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-bool-list"), &state.data.rows,',
+        'draki_plugin_virtual::iced::virtual_list_auto_measured(Some("setter-bool-list"), __draki_vitems, __draki_vcfg,',
       ),
       icedSetterBool,
     );
@@ -2730,7 +2759,10 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ),
       icedAutoCacheGrid,
     );
-    assert.ok(icedAutoCacheGrid.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedAutoCacheGrid);
+    assert.ok(
+      icedAutoCacheGrid.includes("draki_plugin_virtual::iced::iced_record_item_measurement(__draki_vcache_key, __m); RouteEvent::Noop"),
+      icedAutoCacheGrid,
+    );
 
     const icedAutoCbGrid = sliceVirtualCall(icedRust, "auto-cb-grid");
     assert.ok(
@@ -2748,7 +2780,10 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ),
       icedAutoCacheTable,
     );
-    assert.ok(icedAutoCacheTable.includes("__draki_c.record(__m.index, __m.size); } RouteEvent::Noop"), icedAutoCacheTable);
+    assert.ok(
+      icedAutoCacheTable.includes("draki_plugin_virtual::iced::iced_record_item_measurement(__draki_vcache_key, __m); RouteEvent::Noop"),
+      icedAutoCacheTable,
+    );
 
     const icedAutoCbTable = sliceVirtualCall(icedRust, "auto-cb-table");
     assert.ok(
@@ -2763,7 +2798,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const icedOptOut = sliceVirtualCall(icedRust, "opt-out-list");
     assert.ok(
       icedOptOut.startsWith(
-        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-list"), &state.data.rows,',
+        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-list"), __draki_vitems, __draki_vcfg,',
       ),
       icedOptOut,
     );
@@ -2771,7 +2806,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const icedOptOutHook = sliceVirtualCall(icedRust, "opt-out-hook-list");
     assert.ok(
       icedOptOutHook.startsWith(
-        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-hook-list"), &state.data.rows,',
+        'draki_plugin_virtual::iced::virtual_list(Some("opt-out-hook-list"), __draki_vitems, __draki_vcfg,',
       ),
       icedOptOutHook,
     );
@@ -2850,7 +2885,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       layoutViewSection,
     );
     assert.ok(
-      layoutViewSection.includes("__draki_c.record(__m.index, __m.size); } AppMessage::Noop"),
+      layoutViewSection.includes("draki_plugin_virtual::iced::iced_record_item_measurement(__draki_vcache_key, __m); AppMessage::Noop"),
       layoutViewSection,
     );
     assert.ok(
@@ -2886,7 +2921,13 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
         {
           name: "item_measured",
           kind: "action",
-          params: [{ name: "measurement", rustType: "(usize, f32)", tsType: "unknown" }],
+          params: [
+            {
+              name: "measurement",
+              rustType: "draki_plugin_virtual::VirtualItemMeasurement",
+              tsType: "unknown",
+            },
+          ],
         },
       ],
     };
@@ -3037,7 +3078,11 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.equal(emptyCheckCount, 3, icedRust);
 
     assert.ok(
-      icedRust.includes("let __draki_vcache_check = std::rc::Rc::clone(&__draki_vcache);"),
+      icedRust.includes('let __draki_vcache_key = "perf-table-cache";'),
+      icedRust,
+    );
+    assert.ok(
+      icedRust.includes("draki_plugin_virtual::iced::iced_has_cached_sizes(__draki_vcache_key)"),
       icedRust,
     );
     assert.ok(
@@ -3046,5 +3091,45 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ),
       icedRust,
     );
+  });
+
+  test("wrapIcedBoxStyle emits min_size, flex, and flex_shrink parity on Iced", () => {
+    const styledDoc = runWithEvalContext({}, () => {
+      const [items] = useUiState(["A", "B"], "items");
+      return validateAndLowerNode(
+        <VirtualList
+          id="styled-vlist"
+          items={items}
+          estimateSize={32}
+          style={{ minWidth: 160, minHeight: 80, flex: 2 }}
+        >
+          {(label) => <Text>{label}</Text>}
+        </VirtualList>,
+      );
+    });
+    const mockHelpers: EngineEmitHelpers = {
+      engine: "iced",
+      isRoutedPage: true,
+      devtools: false,
+      emitChild: () => "CHILD",
+      emitSingleChild: () => "CHILD",
+      emitStringRefExpr: () => '""',
+      emitOwnedStringExpr: () => '"".to_string()',
+      emitBoolExpr: () => "false",
+      emitStringListExpr: () => "Vec::new()",
+      emitExpr: () => "EXPR",
+      emitLength: () => undefined,
+      isUnitAction: () => false,
+      getLocalSetterDecl: () => ({ id: "s0", kind: "float", initial: 0 }),
+      emitUnitAction: () => "MSG",
+      emitEventCallback: ({ eventParam, payloadExpr }) => `move |${eventParam}: f32| Msg(${payloadExpr})`,
+      allocElementId: () => '"id"',
+    };
+
+    const expr = emitIcedVirtualNode(styledDoc, mockHelpers);
+    assert.ok(expr, "expected Iced virtual expression");
+    assert.ok(expr.includes("draki_plugin_virtual::iced::min_size("), expr);
+    assert.ok(expr.includes("160.0_f32, 80.0_f32)"), expr);
+    assert.ok(expr.includes(".width(iced::Length::FillPortion(2))"), expr);
   });
 });

@@ -10,6 +10,7 @@ use std::thread::ThreadId;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+use draki_runtime::mock_io::MockIoHub;
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
 use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
@@ -381,6 +382,82 @@ impl HotkeyBackend for WebHotkeyBackend {
                 Err(poisoned) => panic!("web hotkey registry mutex poisoned: {poisoned}"),
             }
         })))
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
+    }
+}
+
+/// Deterministic [`HotkeyBackend`] wrapping [`WebHotkeyBackend`] and journaling registrations
+/// into [`draki_runtime::mock_io::MockIoHub`] without grabbing OS-level hotkeys.
+pub struct MockIoHotkeyBackend {
+    inner: WebHotkeyBackend,
+    hub: Arc<MockIoHub>,
+    shortcuts: Mutex<HashMap<u32, String>>,
+}
+
+impl MockIoHotkeyBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self {
+            inner: WebHotkeyBackend::new(),
+            hub,
+            shortcuts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    pub fn inner(&self) -> &WebHotkeyBackend {
+        &self.inner
+    }
+}
+
+impl HotkeyBackend for MockIoHotkeyBackend {
+    fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
+        let native_id = self.inner.register(shortcut)?;
+        let shortcut_str = shortcut.to_string();
+        {
+            let mut guard = self
+                .shortcuts
+                .lock()
+                .expect("mock io hotkey registry mutex poisoned");
+            guard.insert(native_id, shortcut_str.clone());
+        }
+        let _ = self.hub.global_hotkey_register(&shortcut_str);
+        Ok(native_id)
+    }
+
+    fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
+        self.inner.unregister(native_id)?;
+        let removed = {
+            let mut guard = self
+                .shortcuts
+                .lock()
+                .expect("mock io hotkey registry mutex poisoned");
+            guard.remove(&native_id)
+        };
+        if let Some(shortcut_str) = removed {
+            let _ = self.hub.global_hotkey_unregister(&shortcut_str);
+        }
+        Ok(())
+    }
+
+    fn event_source(&self) -> Box<dyn HotkeyEventSource> {
+        self.inner.event_source()
+    }
+
+    fn start_inline_dispatch(
+        &self,
+        dispatcher: InlineHotkeyDispatcher,
+    ) -> Result<Option<InlineHotkeyGuard>, HotkeyError> {
+        self.inner.start_inline_dispatch(dispatcher)
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {

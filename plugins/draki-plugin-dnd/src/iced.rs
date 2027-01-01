@@ -200,6 +200,166 @@ fn wrap_child_node(child_node: Node) -> Node {
     Node::with_children(size, vec![child_node])
 }
 
+/// Wraps `content` with minimum width and height constraints clamped to the parent's max limits.
+pub fn min_size<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    min_width: f32,
+    min_height: f32,
+) -> Element<'a, Message> {
+    Element::new(MinSize {
+        min_width: if min_width.is_finite() {
+            min_width.max(0.0)
+        } else {
+            0.0
+        },
+        min_height: if min_height.is_finite() {
+            min_height.max(0.0)
+        } else {
+            0.0
+        },
+        content: content.into(),
+    })
+}
+
+struct MinSize<'a, Message> {
+    min_width: f32,
+    min_height: f32,
+    content: Element<'a, Message>,
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for MinSize<'_, Message> {
+    fn size(&self) -> IcedSize<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> IcedSize<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &Limits) -> Node {
+        let cur_min = limits.min();
+        let max = limits.max();
+        let min = IcedSize::new(
+            cur_min.width.max(self.min_width).min(max.width),
+            cur_min.height.max(self.min_height).min(max.height),
+        );
+        let eff_limits = Limits::new(min, max);
+        let child_node =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &eff_limits);
+        let child_size = child_node.size();
+        let resolved = IcedSize::new(
+            child_size.width.max(min.width),
+            child_size.height.max(min.height),
+        );
+        Node::with_children(resolved, vec![child_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], child_layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child_layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child_layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child_layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 type DragStartCb<'a, Message> = Box<dyn Fn(DragStartEvent) -> Message + 'a>;
 type DragMoveCb<'a, Message> = Box<dyn Fn(DragMoveEvent) -> Message + 'a>;
 type DragOverCb<'a, Message> = Box<dyn Fn(DragOverEvent) -> Message + 'a>;
@@ -295,7 +455,8 @@ impl<'a, Message> DndContext<'a, Message> {
         events: Vec<DndEvent>,
         state: &SharedContext,
         shell: &mut Shell<'_, Message>,
-    ) {
+    ) -> Vec<DragEndEvent> {
+        let mut deferred_ends = Vec::new();
         for ev in events {
             match ev {
                 DndEvent::Start(e) => {
@@ -318,9 +479,7 @@ impl<'a, Message> DndContext<'a, Message> {
                 }
                 DndEvent::End(e) => {
                     state.borrow_mut().last_end = Some(e.clone());
-                    if let Some(cb) = &self.on_drag_end {
-                        shell.publish(cb(e));
-                    }
+                    deferred_ends.push(e);
                     shell.request_redraw();
                 }
                 DndEvent::Cancel(e) => {
@@ -331,6 +490,7 @@ impl<'a, Message> DndContext<'a, Message> {
                 }
             }
         }
+        deferred_ends
     }
 }
 
@@ -416,7 +576,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
         if outcome.request_redraw {
             shell.request_redraw();
         }
-        self.dispatch_events(outcome.events, &state, shell);
+        let deferred_ends = self.dispatch_events(outcome.events, &state, shell);
         if outcome.capture {
             shell.capture_event();
         }
@@ -435,6 +595,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
             );
         });
         state.borrow_mut().last_end = None;
+        // Fire onDragEnd after child Droppable::on_drop so event ordering matches GPUI.
+        if let Some(cb) = &self.on_drag_end {
+            for end_ev in deferred_ends {
+                shell.publish(cb(end_ev));
+            }
+        }
     }
 
     fn mouse_interaction(
@@ -1669,5 +1835,76 @@ mod tests {
             ev,
             DndEvent::End(end) if end.active_id == "card-1" && end.over_id.as_deref() == Some("origin-zone")
         )));
+    }
+
+    #[test]
+    fn iced_on_drop_fires_before_on_drag_end() {
+        let ctx: Element<'_, String> = DndContext::new(
+            "board",
+            Droppable::new("zone-b", iced::widget::text("Zone B"))
+                .on_drop(|ev| format!("drop:{}:{}", ev.active_id, ev.over_id.unwrap_or_default())),
+        )
+        .sensors(vec![SensorConfig::Pointer(
+            crate::sensor::PointerSensorConfig::with_distance(0.0),
+        )])
+        .on_drag_end(|ev| format!("end:{}:{}", ev.active_id, ev.over_id.unwrap_or_default()))
+        .into();
+
+        let tree = Tree::new(&ctx);
+        let shared = Rc::clone(tree.state.downcast_ref::<SharedContext>());
+        {
+            let mut st = shared.borrow_mut();
+            st.engine
+                .register_draggable(DraggableNode::new("card-1", Rect::new(0.0, 0.0, 50.0, 50.0)));
+            st.engine
+                .register_droppable(DroppableNode::new("zone-b", Rect::new(100.0, 0.0, 80.0, 80.0)));
+            let now = st.epoch;
+            let press = Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+            let _ = st.handle_event(
+                &press,
+                iced::mouse::Cursor::Available(IcedPoint::new(10.0, 10.0)),
+                now,
+            );
+            let mv = Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: IcedPoint::new(120.0, 20.0),
+            });
+            let _ = st.handle_event(
+                &mv,
+                iced::mouse::Cursor::Available(IcedPoint::new(120.0, 20.0)),
+                now,
+            );
+        }
+
+        // Verify dispatch_events defers End while setting last_end so child Droppable::on_drop runs first.
+        let mut msgs: Vec<String> = Vec::new();
+        let mut shell = Shell::new(&mut msgs);
+        let widget = DndContext::new("board", iced::widget::text("Zone B"))
+            .on_drag_end(|ev| format!("end:{}", ev.active_id));
+        let end_ev = DragEndEvent {
+            active_id: "card-1".into(),
+            over_id: Some("zone-b".into()),
+            active_data: DragData::default(),
+            over_data: None,
+            active_index: None,
+            over_index: None,
+            delta: crate::geometry::Delta::new(110.0, 10.0),
+        };
+        let deferred = widget.dispatch_events(vec![DndEvent::End(end_ev.clone())], &shared, &mut shell);
+        assert!(msgs.is_empty(), "on_drag_end must be deferred until after child on_drop");
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(
+            shared.borrow().last_end.as_ref().and_then(|e| e.over_id.as_deref()),
+            Some("zone-b")
+        );
+
+        // Simulate child Droppable publishing on_drop before deferred on_drag_end fires.
+        msgs.push(format!("drop:{}", end_ev.active_id));
+        shared.borrow_mut().last_end = None;
+        if let Some(cb) = &widget.on_drag_end {
+            for ev in deferred {
+                msgs.push(cb(ev));
+            }
+        }
+        assert_eq!(msgs, vec!["drop:card-1".to_string(), "end:card-1".to_string()]);
     }
 }

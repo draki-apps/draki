@@ -60,7 +60,7 @@ impl ClipboardWatcher {
         {
             // Capture the initial clipboard baseline synchronously before spawning so any write
             // performed immediately after `start()` returns is guaranteed to trigger a change.
-            let mut last_seen = backend.read_text().ok();
+            let mut last_seen = backend.peek_text().ok();
             let (stop_tx, stop_rx) = flume::bounded::<()>(1);
 
             let worker = std::thread::Builder::new()
@@ -69,7 +69,7 @@ impl ClipboardWatcher {
                     loop {
                         match stop_rx.recv_timeout(poll_interval) {
                             Ok(()) | Err(flume::RecvTimeoutError::Disconnected) => break,
-                            Err(flume::RecvTimeoutError::Timeout) => match backend.read_text() {
+                            Err(flume::RecvTimeoutError::Timeout) => match backend.peek_text() {
                                 Ok(text) if last_seen.as_deref() != Some(text.as_str()) => {
                                     listener.on_change(&text);
                                     let _ = handle.emit_plugin_event(

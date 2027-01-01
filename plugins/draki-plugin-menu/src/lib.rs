@@ -22,7 +22,8 @@ pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
 pub use backend::{
     ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu,
     DEFAULT_WEB_POPUP_HISTORY_CAPACITY, InMemoryItemKind, InMemoryItemState, InMemoryMenuBackend,
-    InlineMenuDispatcher, MenuBackend, MenuEventSource, MenuHandle, WebMenuBackend,
+    InlineMenuDispatcher, MenuBackend, MenuEventSource, MenuHandle, MockIoMenuBackend,
+    WebMenuBackend,
 };
 pub use config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem};
 pub use error::MenuError;
@@ -91,9 +92,14 @@ pub struct MenuPlugin {
 }
 
 impl MenuPlugin {
-    /// Creates a menu plugin backed by the native desktop [`NativeMenuBackend`].
+    /// Creates a menu plugin backed by the native desktop [`NativeMenuBackend`], automatically
+    /// routing through [`MockIoMenuBackend`] when [`draki_runtime::mock_io::global_hub()`] is
+    /// active.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(config: MenuConfig) -> Result<Self, MenuError> {
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            return Self::with_backend(config, Box::new(MockIoMenuBackend::new(hub)));
+        }
         Self::with_backend(config, Box::new(NativeMenuBackend::new()))
     }
 
@@ -2089,5 +2095,95 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["b"]
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mock_io_routes_new_with_all_targets_and_journals_register_and_popup() {
+        use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+        let hub = Arc::new(MockIoHub::new());
+        {
+            let _guard = install_scoped(Arc::clone(&hub));
+
+            let plugin = MenuPlugin::new(sample_menu_config()).expect("create mock menu plugin");
+            assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+            assert_eq!(plugin.supported_engines(), GUI_ENGINES);
+
+            // Works on Linux CI as well as macOS, Windows, and Wasm!
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "MockMenuLinux",
+                "dev.draki.mockmenu.linux",
+                EngineKind::Gpui,
+                TargetPlatform::Linux,
+                16,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin)
+                .expect("mock menu plugin must register on Linux/ALL_TARGETS");
+            host.boot().expect("boot mock menu plugin");
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "popup",
+                r#"{"id":"editor-context","x":48.0,"y":96.0}"#,
+            )));
+            match rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected ContextMenuOpened event")
+            {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "context_menu_opened");
+                    let decoded: MenuEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        MenuEvent::ContextMenuOpened {
+                            id: "editor-context".to_string(),
+                            x: Some(48.0),
+                            y: Some(96.0),
+                        }
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "trigger",
+                "file.save",
+            )));
+            match rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected ItemClicked event")
+            {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "item_clicked");
+                    let decoded: MenuEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        MenuEvent::ItemClicked {
+                            id: "file.save".to_string()
+                        }
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        let snap = hub.menu_snapshot();
+        assert_eq!(snap.registered_menus.len(), 1);
+        assert_eq!(snap.popups.len(), 1);
+        assert!(snap.popups[0].contains("editor-context"));
+
+        let journal = hub.journal();
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[0].seq, 1);
+        assert_eq!(journal[0].plugin, "menu");
+        assert_eq!(journal[0].op, "register");
+        assert_eq!(journal[1].seq, 2);
+        assert_eq!(journal[1].plugin, "menu");
+        assert_eq!(journal[1].op, "popup");
     }
 }

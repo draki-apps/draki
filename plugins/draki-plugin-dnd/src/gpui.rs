@@ -8,13 +8,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui::{
-    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    InspectorElementId, InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _, Window,
-    deferred, div, point, px,
+    AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FocusHandle,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement as _,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _, Window, deferred, div,
+    point, px,
 };
 
 use crate::collision::BuiltinCollision;
@@ -24,8 +25,8 @@ use crate::sensor::{KeyboardKey, SensorConfig};
 use crate::sortable::{BuiltinSortingStrategy, SortableContainer};
 use crate::state::{DndConfig, DndEngine};
 use crate::types::{
-    AutoScrollConfig, DndEvent, DragCancelEvent, DragData, DragEndEvent, DragMoveEvent,
-    DragOverEvent, DragStartEvent, DraggableNode, DroppableNode,
+    AutoScrollConfig, DndEvent, DragCancelEvent, DragCancelReason, DragData, DragEndEvent,
+    DragMoveEvent, DragOverEvent, DragStartEvent, DraggableNode, DroppableNode,
 };
 
 pub type DragStartCallback = Rc<dyn Fn(DragStartEvent, &mut Window, &mut App)>;
@@ -47,6 +48,7 @@ struct GpuiDndCallbacks {
 struct GpuiDndState {
     engine: DndEngine,
     epoch: Instant,
+    focus_handle: Option<FocusHandle>,
     focused_draggable: Option<String>,
     callbacks: GpuiDndCallbacks,
 }
@@ -56,6 +58,7 @@ impl GpuiDndState {
         Self {
             engine: DndEngine::new(config),
             epoch: Instant::now(),
+            focus_handle: None,
             focused_draggable: None,
             callbacks: GpuiDndCallbacks::default(),
         }
@@ -325,7 +328,7 @@ impl Element for DndContext {
             Rc::new(RefCell::new(GpuiDndState::new(cfg.clone())))
         };
 
-        let pending_tick_events = {
+        let (pending_tick_events, focus_handle) = {
             let mut st = state_rc.borrow_mut();
             st.engine.set_config(cfg);
             st.callbacks.on_drag_start = self.on_drag_start.clone();
@@ -333,30 +336,39 @@ impl Element for DndContext {
             st.callbacks.on_drag_over = self.on_drag_over.clone();
             st.callbacks.on_drag_end = self.on_drag_end.clone();
             st.callbacks.on_drag_cancel = self.on_drag_cancel.clone();
+            let fh = st.focus_handle.get_or_insert_with(|| cx.focus_handle()).clone();
             let ms = st.now_ms();
             let evs = st.engine.on_tick(ms);
             if st.engine.has_pending_delay() {
                 window.request_animation_frame();
             }
-            evs
+            (evs, fh)
         };
         if !pending_tick_events.is_empty() {
-            dispatch_gpui_events(&state_rc, pending_tick_events, window, cx);
+            let state_defer = Rc::clone(&state_rc);
+            window.defer(cx, move |window, cx| {
+                dispatch_gpui_events(&state_defer, pending_tick_events, window, cx);
+            });
         }
 
         let key_state = Rc::clone(&state_rc);
-        let mut root_div = div().flex().flex_col().capture_key_down(
-            move |ev: &KeyDownEvent, window, cx| {
+        let mut root_div = div()
+            .flex()
+            .flex_col()
+            .track_focus(&focus_handle)
+            .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
                 if let Some(kb_key) = map_gpui_key(ev.keystroke.key.as_str()) {
                     let events = {
                         let mut st = key_state.borrow_mut();
                         let focused = st.focused_draggable.clone();
                         st.engine.on_key_down(kb_key, focused.as_deref())
                     };
-                    dispatch_gpui_events(&key_state, events, window, cx);
+                    if !events.is_empty() {
+                        cx.stop_propagation();
+                        dispatch_gpui_events(&key_state, events, window, cx);
+                    }
                 }
-            },
-        );
+            });
         if let Some(child) = self.child.take() {
             root_div = root_div.child(child);
         }
@@ -405,15 +417,20 @@ impl Element for DndContext {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if layout_state.state_rc.borrow().engine.active().is_some() {
+            window.set_window_cursor_style(CursorStyle::ClosedHand);
+        }
+
         let state_down = Rc::clone(&layout_state.state_rc);
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
                 return;
             }
             let pt = point_from_gpui(ev.position);
-            let (events, needs_frame) = {
+            let (events, needs_frame, hit_focus_handle) = {
                 let mut st = state_down.borrow_mut();
                 let ms = st.now_ms();
+                let mut focus_to_grab = None;
                 if let Some(hit) = st
                     .engine
                     .draggables()
@@ -423,38 +440,88 @@ impl Element for DndContext {
                     .map(|d| d.id.clone())
                 {
                     st.focused_draggable = Some(hit);
+                    focus_to_grab = st.focus_handle.clone();
                 }
                 let evs = st.engine.on_pointer_down(pt, ms);
-                (evs, st.engine.has_pending_delay())
+                (evs, st.engine.has_pending_delay(), focus_to_grab)
             };
+            if let Some(fh) = hit_focus_handle {
+                window.focus(&fh, cx);
+            }
             if needs_frame {
                 window.request_animation_frame();
+            }
+            if !events.is_empty() {
+                cx.stop_propagation();
             }
             dispatch_gpui_events(&state_down, events, window, cx);
         });
 
         let state_move = Rc::clone(&layout_state.state_rc);
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
+            if phase != DispatchPhase::Capture {
                 return;
             }
             let pt = point_from_gpui(ev.position);
-            let events = {
+            let (events, capture) = {
                 let mut st = state_move.borrow_mut();
-                let ms = st.now_ms();
-                st.engine.on_pointer_move(pt, ms)
+                let was_active = st.engine.active().is_some();
+                if was_active && !window.is_window_active() {
+                    (st.engine.cancel(DragCancelReason::PointerLost), true)
+                } else {
+                    let ms = st.now_ms();
+                    let evs = st.engine.on_pointer_move(pt, ms);
+                    let cap = was_active || st.engine.active().is_some();
+                    (evs, cap)
+                }
             };
+            if capture {
+                cx.stop_propagation();
+            }
             dispatch_gpui_events(&state_move, events, window, cx);
         });
 
         let state_up = Rc::clone(&layout_state.state_rc);
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
                 return;
             }
             let pt = point_from_gpui(ev.position);
-            let events = state_up.borrow_mut().engine.on_pointer_up(pt);
+            let vp = window.viewport_size();
+            let vp_rect = Rect::new(0.0, 0.0, f32::from(vp.width), f32::from(vp.height));
+            let (events, was_active) = {
+                let mut st = state_up.borrow_mut();
+                let active = st.engine.active().is_some();
+                let evs = if active && !vp_rect.contains_point(pt) {
+                    st.engine.cancel(DragCancelReason::PointerLost)
+                } else {
+                    st.engine.on_pointer_up(pt)
+                };
+                (evs, active)
+            };
+            if was_active {
+                cx.stop_propagation();
+            }
             dispatch_gpui_events(&state_up, events, window, cx);
+        });
+
+        let state_exit = Rc::clone(&layout_state.state_rc);
+        window.on_mouse_event(move |_ev: &MouseExitEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let events = {
+                let mut st = state_exit.borrow_mut();
+                if st.engine.active().is_some() {
+                    st.engine.cancel(DragCancelReason::PointerLost)
+                } else {
+                    Vec::new()
+                }
+            };
+            if !events.is_empty() {
+                cx.stop_propagation();
+                dispatch_gpui_events(&state_exit, events, window, cx);
+            }
         });
 
         with_context(Rc::clone(&layout_state.state_rc), || {
@@ -512,7 +579,7 @@ pub struct DraggableLayoutState {
 
 impl Element for Draggable {
     type RequestLayoutState = DraggableLayoutState;
-    type PrepaintState = ();
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -573,6 +640,12 @@ impl Element for Draggable {
             crate::geometry::Transform::IDENTITY
         };
 
+        let hitbox = if !self.disabled && !self.handle_only {
+            Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        } else {
+            None
+        };
+
         with_draggable_scope(self.id.clone(), || {
             if transform.is_identity() {
                 layout_state.wrapper.prepaint(window, cx);
@@ -582,6 +655,7 @@ impl Element for Draggable {
                 });
             }
         });
+        hitbox
     }
 
     fn paint(
@@ -590,10 +664,13 @@ impl Element for Draggable {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         layout_state: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(hitbox) = prepaint.as_ref() {
+            window.set_cursor_style(CursorStyle::OpenHand, hitbox);
+        }
         with_draggable_scope(self.id.clone(), || {
             layout_state.wrapper.paint(window, cx);
         });
@@ -626,7 +703,7 @@ pub struct DragHandleLayoutState {
 
 impl Element for DragHandle {
     type RequestLayoutState = DragHandleLayoutState;
-    type PrepaintState = ();
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -660,14 +737,18 @@ impl Element for DragHandle {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        if !self.disabled
-            && let (Some(ctx), Some(draggable_id)) = (current_context(), current_draggable_id())
-        {
-            ctx.borrow_mut()
-                .engine
-                .register_handle_rect(&draggable_id, rect_from_gpui(bounds));
-        }
+        let hitbox = if !self.disabled {
+            if let (Some(ctx), Some(draggable_id)) = (current_context(), current_draggable_id()) {
+                ctx.borrow_mut()
+                    .engine
+                    .register_handle_rect(&draggable_id, rect_from_gpui(bounds));
+            }
+            Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        } else {
+            None
+        };
         layout_state.wrapper.prepaint(window, cx);
+        hitbox
     }
 
     fn paint(
@@ -676,10 +757,13 @@ impl Element for DragHandle {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         layout_state: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(hitbox) = prepaint.as_ref() {
+            window.set_cursor_style(CursorStyle::OpenHand, hitbox);
+        }
         layout_state.wrapper.paint(window, cx);
     }
 }

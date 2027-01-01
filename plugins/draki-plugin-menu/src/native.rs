@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -295,6 +295,30 @@ thread_local! {
     // `MenuPlugin` to stay `Send + 'static` without unsafe Send wrappers.
     static MAIN_THREAD_MENUS: RefCell<MainThreadMenuStore> =
         RefCell::new(MainThreadMenuStore::default());
+
+    // Guards against re-entrant modal OS context menu invocations on the same main thread
+    // while `show_context_menu_for_nsview` / `show_context_menu_for_hwnd` runs a nested loop.
+    static NATIVE_POPUP_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NativePopupGuard;
+
+impl NativePopupGuard {
+    fn try_enter() -> Result<Self, MenuError> {
+        let already_open = NATIVE_POPUP_IN_PROGRESS.with(|flag| flag.replace(true));
+        if already_open {
+            return Err(MenuError::BackendFailed(
+                "a native context menu popup is already in progress on this thread".to_string(),
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for NativePopupGuard {
+    fn drop(&mut self) {
+        let _ = NATIVE_POPUP_IN_PROGRESS.try_with(|flag| flag.set(false));
+    }
 }
 
 static NEXT_MENU_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -515,6 +539,7 @@ impl MenuHandle for NativeMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
+        let _popup_guard = NativePopupGuard::try_enter()?;
         // Clone the handle and resolve the live target inside TLS, then release the RefMut borrow
         // before entering the blocking OS modal context menu runloop.
         let (menu, target) = self.with_store(|store| {
@@ -1639,5 +1664,21 @@ mod tests {
         })
         .join()
         .expect("owner thread test must succeed");
+    }
+
+    #[test]
+    fn native_popup_guard_rejects_same_thread_reentrancy_and_resets_on_drop() {
+        let guard = NativePopupGuard::try_enter().expect("first popup entry succeeds");
+        let err = NativePopupGuard::try_enter()
+            .err()
+            .expect("re-entrant popup entry must be rejected");
+        assert!(matches!(
+            err,
+            MenuError::BackendFailed(ref msg) if msg.contains("already in progress")
+        ));
+        drop(guard);
+
+        let second = NativePopupGuard::try_enter().expect("entry succeeds again after drop");
+        drop(second);
     }
 }

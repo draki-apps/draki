@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
     ALL_TARGETS, DESKTOP_TARGETS, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, TargetPlatform,
     validate_app_id,
@@ -487,6 +488,48 @@ impl WindowStateStore for InMemoryWindowStateStore {
             .expect("in-memory window state store mutex poisoned");
         *guard = Some(state.clone());
         Ok(())
+    }
+}
+
+/// [`WindowStateStore`] backed by [`MockIoHub`] (`window_load_state` / `window_save_state`).
+#[derive(Debug, Clone)]
+pub struct MockIoWindowStateStore {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoWindowStateStore {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl WindowStateStore for MockIoWindowStateStore {
+    fn load(&self) -> Result<Option<WindowState>, WindowError> {
+        let Some(raw) = self.hub.window_load_state() else {
+            return Ok(None);
+        };
+        let state: WindowState = serde_json::from_str(&raw)?;
+        state.validate()?;
+        Ok(Some(state))
+    }
+
+    fn save(&self, state: &WindowState) -> Result<(), WindowError> {
+        state.validate()?;
+        let payload = serde_json::to_string(state)?;
+        self.hub.window_save_state(&payload);
+        Ok(())
+    }
+
+    fn supported_targets(&self) -> &'static [TargetPlatform] {
+        ALL_TARGETS
+    }
+
+    fn supported_engines(&self) -> &'static [EngineKind] {
+        GUI_ENGINES
     }
 }
 

@@ -1,6 +1,7 @@
 //! Thin Iced 0.14 windowed virtual list, grid, and table adapters backed by [`crate::Virtualizer`].
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 use iced::advanced::layout::{self, Layout};
@@ -18,6 +19,322 @@ use crate::window::{
     VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, compute_virtual_window,
     sanitize_non_negative,
 };
+
+const ICED_ITEM_SIZE_CACHE_CAP: usize = 256;
+
+#[derive(Default)]
+struct IcedSizeCacheStore {
+    map: HashMap<String, VirtualItemSizeCache>,
+    order: VecDeque<String>,
+}
+
+impl IcedSizeCacheStore {
+    fn touch(&mut self, id: &str) {
+        if self.order.back().is_some_and(|existing| existing == id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self.order.remove(pos).expect("indexed cache id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.to_owned());
+        }
+        while self.order.len() > ICED_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut VirtualItemSizeCache> {
+        if !self.map.contains_key(id) {
+            return None;
+        }
+        self.touch(id);
+        self.map.get_mut(id)
+    }
+
+    fn get_or_insert(&mut self, id: &str) -> &mut VirtualItemSizeCache {
+        if !self.map.contains_key(id) {
+            self.map
+                .insert(id.to_owned(), VirtualItemSizeCache::default());
+        }
+        self.touch(id);
+        self.map.get_mut(id).expect("iced item size cache inserted")
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+
+    fn snapshot(&mut self, id: &str) -> BTreeMap<usize, f32> {
+        if self.map.contains_key(id) {
+            self.touch(id);
+        }
+        self.map
+            .get(id)
+            .map(VirtualItemSizeCache::snapshot)
+            .unwrap_or_default()
+    }
+}
+
+thread_local! {
+    static ICED_ITEM_SIZE_CACHES: RefCell<IcedSizeCacheStore> =
+        RefCell::new(IcedSizeCacheStore::default());
+}
+
+/// Records an item measurement into the thread-local Iced [`VirtualItemSizeCache`] keyed by `id`.
+///
+/// Returns `true` if the item's measured size changed by at least [`ITEM_MEASURE_EPSILON`] (`0.5px`).
+pub fn iced_record_item_measurement(id: &str, measurement: VirtualItemMeasurement) -> bool {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return false;
+        };
+        store
+            .get_or_insert(id)
+            .record(measurement.index, measurement.size)
+    })
+}
+
+/// Returns `true` if the thread-local Iced [`VirtualItemSizeCache`] for `id` has at least one entry.
+pub fn iced_has_cached_sizes(id: &str) -> bool {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|store| store.map.get(id).map(|cache| !cache.is_empty()))
+            .unwrap_or(false)
+    })
+}
+
+/// Evaluates [`crate::window::should_update_virtual_window`] with cached Iced item sizes for `id`.
+pub fn iced_should_update_cached_window(
+    id: &str,
+    cfg: &VirtualWindowConfig,
+    prev_off: f32,
+    prev_vp: f32,
+    next_off: f32,
+    next_vp: f32,
+) -> bool {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return crate::window::should_update_virtual_window(
+                cfg, prev_off, prev_vp, next_off, next_vp,
+            );
+        };
+        let Some(cache) = store.get_mut(id) else {
+            return crate::window::should_update_virtual_window(
+                cfg, prev_off, prev_vp, next_off, next_vp,
+            );
+        };
+        if cache.is_empty() {
+            return crate::window::should_update_virtual_window(
+                cfg, prev_off, prev_vp, next_off, next_vp,
+            );
+        }
+        let live = cache.apply_to_config(cfg.clone());
+        crate::window::should_update_virtual_window(&live, prev_off, prev_vp, next_off, next_vp)
+    })
+}
+
+/// Applies cached Iced item sizes keyed by `id` onto `cfg`, evicting entries `>= item_count`.
+pub fn iced_apply_cached_sizes(
+    id: &str,
+    item_count: usize,
+    cfg: VirtualWindowConfig,
+) -> VirtualWindowConfig {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return cfg;
+        };
+        let Some(cache) = store.get_mut(id) else {
+            return cfg;
+        };
+        cache.retain_in_bounds(item_count);
+        cache.apply_to_config(cfg)
+    })
+}
+
+/// Returns a snapshot of cached Iced item sizes recorded for `id`.
+pub fn iced_cached_item_sizes(id: &str) -> BTreeMap<usize, f32> {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        slot.try_borrow_mut()
+            .map(|mut store| store.snapshot(id))
+            .unwrap_or_default()
+    })
+}
+
+/// Clears the thread-local Iced [`VirtualItemSizeCache`] for `id`.
+pub fn clear_iced_item_size_cache(id: &str) {
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(id);
+        }
+    });
+}
+
+/// Wraps `content` with minimum width and height constraints clamped to the parent's max limits.
+pub fn min_size<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    min_width: f32,
+    min_height: f32,
+) -> Element<'a, M> {
+    Element::new(MinSize {
+        min_width: sanitize_non_negative(min_width),
+        min_height: sanitize_non_negative(min_height),
+        content: content.into(),
+    })
+}
+
+struct MinSize<'a, M> {
+    min_width: f32,
+    min_height: f32,
+    content: Element<'a, M>,
+}
+
+impl<M> Widget<M, Theme, iced::Renderer> for MinSize<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.content]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let cur_min = limits.min();
+        let max = limits.max();
+        let min = Size::new(
+            cur_min.width.max(self.min_width).min(max.width),
+            cur_min.height.max(self.min_height).min(max.height),
+        );
+        let eff_limits = layout::Limits::new(min, max);
+        let child_node =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &eff_limits);
+        let child_size = child_node.size();
+        let resolved = Size::new(
+            child_size.width.max(min.width),
+            child_size.height.max(min.height),
+        );
+        layout::Node::with_children(resolved, vec![child_node])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child_layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], child_layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child_layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child_layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, iced::Renderer>> {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
 
 type ItemMeasureCallback<'a, M> = Rc<dyn Fn(VirtualItemMeasurement) -> M + 'a>;
 
@@ -163,6 +480,7 @@ impl<M> Widget<M, Theme, iced::Renderer> for MeasureItem<'_, M> {
                         index: self.index,
                         size: measured,
                     }));
+                    shell.request_redraw();
                 }
             }
         }

@@ -128,9 +128,9 @@ function emitGpuiMeasurePayload(node: IrNode, helpers: EngineEmitHelpers): strin
   const val = node.props.on_measure_item;
   if (val?.kind === "local_setter") {
     const decl = helpers.getLocalSetterDecl(val.field);
-    if (decl?.kind === "int") return "f32::round(__measurement.1) as i32";
-    if (decl?.kind === "float") return "__measurement.1";
-    if (decl?.kind === "string") return 'format!("{}:{}", __measurement.0, __measurement.1)';
+    if (decl?.kind === "int") return "f32::round(__measurement.size) as i32";
+    if (decl?.kind === "float") return "__measurement.size";
+    if (decl?.kind === "string") return 'format!("{}:{}", __measurement.index, __measurement.size)';
     if (decl?.kind === "bool") return "true";
   }
   return "__measurement";
@@ -164,7 +164,7 @@ function emitGpuiVirtualBlock(
   if (hasMeasure) {
     const measureCb = emitOnMeasureItemCallback(node, helpers, {
       eventParam: "__measurement",
-      eventType: "(usize, f32)",
+      eventType: "draki_plugin_virtual::VirtualItemMeasurement",
       payloadExpr: emitGpuiMeasurePayload(node, helpers),
     });
     stmts.push(`let __draki_on_measure = ${measureCb};`);
@@ -207,7 +207,7 @@ function emitGpuiVirtualBlock(
     stmts.push(
       "std::thread_local! { static __DRAKI_VMEASURE_SENT: std::cell::RefCell<std::collections::HashMap<String, std::collections::BTreeMap<usize, f32>>> = std::cell::RefCell::new(std::collections::HashMap::new()); }",
       `let __draki_measured = draki_plugin_virtual::gpui::gpui_cached_item_sizes(${elId});`,
-      "let __draki_measure_pairs: Vec<(usize, f32)> = if __draki_measured.is_empty() { Vec::new() } else { __DRAKI_VMEASURE_SENT.with(|__slot| { let mut map = __slot.borrow_mut(); let prev = if let Some(existing) = map.get_mut(__draki_vkey) { existing } else { map.entry(String::from(__draki_vkey)).or_default() }; let mut out = Vec::new(); for (idx, size) in &__draki_measured { let changed = prev.get(idx).map(|prev_size| (prev_size - size).abs() >= 0.5_f32).unwrap_or(true); if changed { if out.is_empty() { out.reserve(__draki_measured.len()); } prev.insert(*idx, *size); out.push((*idx, *size)); } } out }) };",
+      "let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement> = if __draki_measured.is_empty() { Vec::new() } else { __DRAKI_VMEASURE_SENT.with(|__slot| { let mut map = __slot.borrow_mut(); let prev = if let Some(existing) = map.get_mut(__draki_vkey) { existing } else { map.entry(String::from(__draki_vkey)).or_default() }; let mut out = Vec::new(); for (idx, size) in &__draki_measured { let changed = prev.get(idx).map(|prev_size| (prev_size - size).abs() >= 0.5_f32).unwrap_or(true); if changed { if out.is_empty() { out.reserve(__draki_measured.len()); } prev.insert(*idx, *size); out.push(draki_plugin_virtual::VirtualItemMeasurement { index: *idx, size: *size }); } } out }) };",
     );
   }
 

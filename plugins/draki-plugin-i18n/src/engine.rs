@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{AppHandle, PluginEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,13 +152,140 @@ struct EngineState {
     missing_key_policy: MissingKeyPolicy,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Pluggable loader for reading i18n catalog files and querying the system locale.
+pub trait CatalogFileLoader: Send + Sync {
+    fn read_catalog_file(
+        &self,
+        path: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<String, I18nError>;
+
+    fn system_locale(&self) -> Option<String>;
+}
+
+/// Default OS-backed [`CatalogFileLoader`] enforcing allowed-root containment on native targets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsCatalogLoader;
+
+impl CatalogFileLoader for FsCatalogLoader {
+    fn read_catalog_file(
+        &self,
+        path: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<String, I18nError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = allowed_roots;
+            Err(I18nError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "loading i18n catalog files from disk is not supported on wasm32; use load_catalog_json instead",
+                ),
+            })
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let safe_path = validate_catalog_file(path, allowed_roots)?;
+            std::fs::read_to_string(&safe_path).map_err(|source| I18nError::Io {
+                path: safe_path,
+                source,
+            })
+        }
+    }
+
+    fn system_locale(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            detect_web_locales().into_iter().next()
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+                if let Ok(raw) = std::env::var(key)
+                    && let Some(tag) = normalize_posix_locale(&raw)
+                {
+                    return Some(tag);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_posix_locale(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "C" | "POSIX") {
+        return None;
+    }
+    let without_encoding = trimmed.split(['.', '@']).next().unwrap_or(trimmed);
+    if without_encoding.is_empty() || matches!(without_encoding, "C" | "POSIX") {
+        return None;
+    }
+    Some(without_encoding.replace('_', "-"))
+}
+
+/// Deterministic [`CatalogFileLoader`] backed by [`MockIoHub`] with zero host OS/filesystem I/O.
+#[derive(Debug, Clone)]
+pub struct MockIoCatalogLoader {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoCatalogLoader {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl CatalogFileLoader for MockIoCatalogLoader {
+    fn read_catalog_file(
+        &self,
+        path: &Path,
+        _allowed_roots: &[PathBuf],
+    ) -> Result<String, I18nError> {
+        let key = path.to_string_lossy();
+        self.hub
+            .i18n_read_file(&key)
+            .ok_or_else(|| I18nError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "mock i18n catalog file not found",
+                ),
+            })
+    }
+
+    fn system_locale(&self) -> Option<String> {
+        self.hub.i18n_system_locale()
+    }
+}
+
+fn active_catalog_loader(explicit: &Option<Arc<dyn CatalogFileLoader>>) -> Arc<dyn CatalogFileLoader> {
+    if let Some(loader) = explicit {
+        return Arc::clone(loader);
+    }
+    if let Some(hub) = draki_runtime::mock_io::global_hub() {
+        return Arc::new(MockIoCatalogLoader::new(hub));
+    }
+    Arc::new(FsCatalogLoader)
+}
 
 struct EngineInner {
     state: RwLock<EngineState>,
     listeners: Mutex<Vec<Arc<dyn I18nEventListener>>>,
     app_handle: Mutex<Option<AppHandle>>,
     allowed_roots: Mutex<Vec<PathBuf>>,
+    loader: Mutex<Option<Arc<dyn CatalogFileLoader>>>,
 }
 
 /// Thread-safe, cloneable dynamic internationalization engine supporting static startup catalogs,
@@ -230,20 +358,36 @@ impl I18nEngine {
             direction_overrides: BTreeMap::new(),
             missing_key_policy: MissingKeyPolicy::default(),
         };
+        let initial_loader = draki_runtime::mock_io::global_hub()
+            .map(|hub| Arc::new(MockIoCatalogLoader::new(hub)) as Arc<dyn CatalogFileLoader>);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 state: RwLock::new(state),
                 listeners: Mutex::new(Vec::new()),
                 app_handle: Mutex::new(None),
                 allowed_roots: Mutex::new(Vec::new()),
+                loader: Mutex::new(initial_loader),
             }),
         })
     }
 
     /// Creates an [`I18nEngine`] whose `default_locale` is `fallback` and whose initial
+    /// `current_locale` is initialized from [`CatalogFileLoader::system_locale`] (automatically
+    /// routing through [`MockIoHub`] when Mock IO is active).
+    pub fn with_system_locale(fallback: &str) -> Result<Self, I18nError> {
+        let loader = active_catalog_loader(&None);
+        let preferred: Vec<String> = loader.system_locale().into_iter().collect();
+        Self::from_preferred_locales(&preferred, fallback)
+    }
+
+    /// Creates an [`I18nEngine`] whose `default_locale` is `fallback` and whose initial
     /// `current_locale` is initialized from [`detect_web_locales`] when a valid BCP-47 locale is
-    /// reported by the browser.
+    /// reported by the browser (or [`MockIoHub::i18n_system_locale`] when Mock IO is active).
     pub fn with_web_navigator_locale(fallback: &str) -> Result<Self, I18nError> {
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            let preferred: Vec<String> = hub.i18n_system_locale().into_iter().collect();
+            return Self::from_preferred_locales(&preferred, fallback);
+        }
         let detected = detect_web_locales();
         Self::from_preferred_locales(&detected, fallback)
     }
@@ -264,14 +408,28 @@ impl I18nEngine {
             direction_overrides: BTreeMap::new(),
             missing_key_policy: MissingKeyPolicy::default(),
         };
+        let initial_loader = draki_runtime::mock_io::global_hub()
+            .map(|hub| Arc::new(MockIoCatalogLoader::new(hub)) as Arc<dyn CatalogFileLoader>);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 state: RwLock::new(state),
                 listeners: Mutex::new(Vec::new()),
                 app_handle: Mutex::new(None),
                 allowed_roots: Mutex::new(Vec::new()),
+                loader: Mutex::new(initial_loader),
             }),
         })
+    }
+
+    /// Overrides the [`CatalogFileLoader`] used by this engine for `load_catalog_file`.
+    pub fn with_catalog_loader(self, loader: Arc<dyn CatalogFileLoader>) -> Self {
+        *self.inner.loader.lock().expect("i18n loader lock poisoned") = Some(loader);
+        self
+    }
+
+    fn resolve_loader(&self) -> Arc<dyn CatalogFileLoader> {
+        let guard = self.inner.loader.lock().expect("i18n loader lock poisoned");
+        active_catalog_loader(&guard)
     }
 
     pub(crate) fn attach_handle(&self, handle: AppHandle) {
@@ -461,34 +619,15 @@ impl I18nEngine {
     ) -> Result<usize, I18nError> {
         let parsed = Locale::parse(locale)?;
         let path_ref = path.as_ref();
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = parsed;
-            Err(I18nError::Io {
-                path: path_ref.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "loading i18n catalog files from disk is not supported on wasm32; use load_catalog_json instead",
-                ),
-            })
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let roots = self
-                .inner
-                .allowed_roots
-                .lock()
-                .expect("i18n allowed roots poisoned")
-                .clone();
-            let safe_path = validate_catalog_file(path_ref, &roots)?;
-            let raw = std::fs::read_to_string(&safe_path).map_err(|source| I18nError::Io {
-                path: safe_path.clone(),
-                source,
-            })?;
-            self.load_catalog_json(parsed.as_str(), &raw)
-        }
+        let roots = self
+            .inner
+            .allowed_roots
+            .lock()
+            .expect("i18n allowed roots poisoned")
+            .clone();
+        let loader = self.resolve_loader();
+        let raw = loader.read_catalog_file(path_ref, &roots)?;
+        self.load_catalog_json(parsed.as_str(), &raw)
     }
 
     /// Removes all loaded catalog entries, overrides, and direction overrides for `locale`.

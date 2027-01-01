@@ -6,7 +6,9 @@ mod shortcut;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use draki_runtime::{AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, TargetPlatform};
+use draki_runtime::{
+    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent, TargetPlatform,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,7 +18,7 @@ pub use backend::NativeHotkeyBackend;
 pub use backend::WebKeydownListenerGuard;
 pub use backend::{
     ChannelHotkeyEventSource, HotkeyBackend, HotkeyEventSource, InlineHotkeyDispatcher,
-    InlineHotkeyGuard, RawHotkeyEvent, WebHotkeyBackend,
+    InlineHotkeyGuard, MockIoHotkeyBackend, RawHotkeyEvent, WebHotkeyBackend,
 };
 pub use shortcut::{KeyCode, Shortcut, ShortcutModifiers, ShortcutParseError};
 
@@ -147,9 +149,14 @@ pub struct GlobalHotkeyPlugin {
 }
 
 impl GlobalHotkeyPlugin {
-    /// Creates a global hotkey plugin backed by the native desktop [`NativeHotkeyBackend`].
+    /// Creates a global hotkey plugin backed by the native desktop [`NativeHotkeyBackend`],
+    /// automatically routing through [`MockIoHotkeyBackend`] when
+    /// [`draki_runtime::mock_io::global_hub()`] is active.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            return Self::with_backend(Arc::new(MockIoHotkeyBackend::new(hub)));
+        }
         Self::with_backend(Arc::new(NativeHotkeyBackend::new()))
     }
 
@@ -474,9 +481,71 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
         }
     }
 
+    fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
+        let SystemEvent::Plugin(plugin_event) = event else {
+            return;
+        };
+        if plugin_event.plugin != PLUGIN_NAME || plugin_event.kind != "simulate_trigger" {
+            return;
+        }
+        if draki_runtime::mock_io::global_hub().is_none() {
+            return;
+        }
+        let Some((target_id, press_state)) = parse_simulate_trigger_payload(&plugin_event.payload)
+        else {
+            return;
+        };
+        let native_id = {
+            let guard = self
+                .registered
+                .lock()
+                .expect("hotkey registry mutex poisoned");
+            guard
+                .iter()
+                .find_map(|(&native_id, entry)| (entry.id == target_id).then_some(native_id))
+        };
+        if let Some(native_id) = native_id {
+            let _ = dispatch_registered_hotkey(
+                &self.registered,
+                Some(ctx.handle()),
+                self.listener.as_ref(),
+                RawHotkeyEvent {
+                    native_id,
+                    state: press_state,
+                },
+            );
+        }
+    }
+
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         self.teardown(false);
     }
+}
+
+fn parse_simulate_trigger_payload(raw: &str) -> Option<(String, HotkeyPressState)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        let id = val.get("id")?.as_str()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let state = match val.get("state").and_then(|s| s.as_str()) {
+            None | Some("pressed") => HotkeyPressState::Pressed,
+            Some("released") => HotkeyPressState::Released,
+            Some(_) => return None,
+        };
+        return Some((id.to_string(), state));
+    }
+    if trimmed.starts_with('"') {
+        let id: String = serde_json::from_str(trimmed).ok()?;
+        let id = id.trim();
+        return (!id.is_empty()).then(|| (id.to_string(), HotkeyPressState::Pressed));
+    }
+    Some((trimmed.to_string(), HotkeyPressState::Pressed))
 }
 
 #[cfg(test)]
@@ -1567,6 +1636,120 @@ mod tests {
         assert_eq!(
             *unregistered_log.lock().expect("unregistered_log"),
             vec![third_native_id, first_native_id]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mock_io_routes_new_journals_registrations_and_gates_simulate_trigger() {
+        use draki_runtime::PluginEvent;
+        use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+        let hub = Arc::new(MockIoHub::new());
+        let sc = Shortcut::parse_for_platform("Ctrl+Shift+K", TargetPlatform::Linux).unwrap();
+
+        {
+            let _guard = install_scoped(Arc::clone(&hub));
+            let mut plugin = GlobalHotkeyPlugin::new();
+            assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+            assert_eq!(plugin.supported_engines(), GUI_ENGINES);
+            plugin.register_shortcut("palette", sc).unwrap();
+
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "MockHotkey",
+                "dev.draki.mockhotkey",
+                EngineKind::Gpui,
+                TargetPlatform::Wasm,
+                16,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin)
+                .expect("mock global hotkey must register on ALL_TARGETS");
+            host.boot().expect("boot mock global hotkey");
+
+            assert_eq!(hub.global_hotkey_snapshot().registered, vec![sc.to_string()]);
+
+            // Plain id simulate_trigger emits exact `triggered` event.
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "simulate_trigger",
+                "palette",
+            )));
+            match rx.try_recv().expect("expected triggered event") {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "triggered");
+                    let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        HotkeyEvent {
+                            id: "palette".to_string(),
+                            shortcut: sc,
+                            state: HotkeyPressState::Pressed,
+                        }
+                    );
+                }
+                other => panic!("expected triggered PluginEvent, got {other:?}"),
+            }
+
+            // JSON object simulate_trigger with explicit state also works.
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "simulate_trigger",
+                r#"{"id":"palette","state":"released"}"#,
+            )));
+            match rx.try_recv().expect("expected released triggered event") {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "triggered");
+                    let decoded: HotkeyEvent = serde_json::from_str(&pe.payload).unwrap();
+                    assert_eq!(decoded.state, HotkeyPressState::Released);
+                }
+                other => panic!("expected triggered PluginEvent, got {other:?}"),
+            }
+
+            // Unknown id is ignored cleanly.
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "simulate_trigger",
+                "nonexistent",
+            )));
+            assert!(rx.try_recv().is_err());
+
+            // Dropping host triggers shutdown & unregisters from hub.
+            drop(host);
+        }
+
+        assert!(hub.global_hotkey_snapshot().registered.is_empty());
+        let journal = hub.journal();
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[0].seq, 1);
+        assert_eq!(journal[0].plugin, "global_hotkey");
+        assert_eq!(journal[0].op, "register");
+        assert_eq!(journal[1].seq, 2);
+        assert_eq!(journal[1].op, "unregister");
+
+        // Without active mock_io hub, `simulate_trigger` MUST be ignored.
+        let mut web_plugin = GlobalHotkeyPlugin::web();
+        web_plugin.register_shortcut("palette", sc).unwrap();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "NoMockHotkey",
+            "dev.draki.nomockhotkey",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(web_plugin).unwrap();
+        host.boot().unwrap();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "simulate_trigger",
+            "palette",
+        )));
+        assert!(
+            rx.try_recv().is_err(),
+            "simulate_trigger must be a no-op when mock_io is inactive"
         );
     }
 }

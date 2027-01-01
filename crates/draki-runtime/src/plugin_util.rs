@@ -95,6 +95,49 @@ pub fn parse_plugin_result_payload(payload: &str) -> String {
     payload.to_string()
 }
 
+/// Returns `true` when `kind` represents a plugin result event.
+///
+/// Matches the canonical generic kinds (`"result"`, `"picked"`, `"saved"`,
+/// `"captured"`) and command-scoped `<command>_result` kinds with a non-empty
+/// command prefix.
+pub fn is_plugin_result_kind(kind: &str) -> bool {
+    matches!(kind, "result" | "picked" | "saved" | "captured")
+        || kind
+            .strip_suffix("_result")
+            .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Returns `true` when `kind` represents a plugin error event.
+///
+/// Matches the canonical generic kinds (`"error"`, `"failed"`) and
+/// command-scoped `<command>_error` kinds with a non-empty command prefix.
+pub fn is_plugin_error_kind(kind: &str) -> bool {
+    matches!(kind, "error" | "failed")
+        || kind
+            .strip_suffix("_error")
+            .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Returns `true` when plugin event `kind` can resolve a pending `command`.
+///
+/// Command-scoped `<cmd>_result` / `<cmd>_error` events match only when
+/// `cmd == command`. Generic result/error kinds (`"result"`, `"picked"`,
+/// `"saved"`, `"captured"`, `"error"`, `"failed"`) match any pending command
+/// on the same plugin. Non-result/non-error kinds never match.
+pub fn plugin_event_matches_command(kind: &str, command: &str) -> bool {
+    if !is_plugin_result_kind(kind) && !is_plugin_error_kind(kind) {
+        return false;
+    }
+    if let Some(prefix) = kind
+        .strip_suffix("_result")
+        .or_else(|| kind.strip_suffix("_error"))
+        .filter(|prefix| !prefix.is_empty())
+    {
+        return prefix == command;
+    }
+    true
+}
+
 /// Validates an application identifier used for paths, sockets, and storage keys.
 ///
 /// The identifier must be non-empty, free of surrounding whitespace, must not
@@ -626,6 +669,55 @@ mod tests {
         assert_eq!(extract_plugin_correlation_id(r#"{"other":1}"#), None);
         assert_eq!(extract_plugin_correlation_id("not-json"), None);
         assert_eq!(extract_plugin_correlation_id("[]"), None);
+    }
+
+    #[test]
+    fn plugin_result_and_error_kind_matchers_align_across_engines() {
+        for kind in [
+            "result",
+            "picked",
+            "saved",
+            "captured",
+            "pick_file_result",
+            "get_result",
+        ] {
+            assert!(is_plugin_result_kind(kind), "expected result kind: {kind}");
+            assert!(!is_plugin_error_kind(kind), "unexpected error kind: {kind}");
+        }
+
+        for kind in ["error", "failed", "pick_file_error", "persist_error"] {
+            assert!(is_plugin_error_kind(kind), "expected error kind: {kind}");
+            assert!(!is_plugin_result_kind(kind), "unexpected result kind: {kind}");
+        }
+
+        for kind in ["", "_result", "_error", "pick_file", "left_click", "changed"] {
+            assert!(!is_plugin_result_kind(kind), "unexpected result kind: {kind}");
+            assert!(!is_plugin_error_kind(kind), "unexpected error kind: {kind}");
+            assert!(
+                !plugin_event_matches_command(kind, "pick_file"),
+                "non-reply kind must not match: {kind}"
+            );
+        }
+
+        assert!(plugin_event_matches_command("pick_file_result", "pick_file"));
+        assert!(plugin_event_matches_command("pick_file_error", "pick_file"));
+        assert!(!plugin_event_matches_command("pick_file_result", "save_file"));
+        assert!(!plugin_event_matches_command("pick_file_error", "save_file"));
+
+        assert!(plugin_event_matches_command("result", "read"));
+        assert!(plugin_event_matches_command("picked", "pick_file"));
+        assert!(plugin_event_matches_command("saved", "save_file"));
+        assert!(plugin_event_matches_command("captured", "capture"));
+        assert!(plugin_event_matches_command("error", "read"));
+        assert!(plugin_event_matches_command("failed", "write"));
+
+        assert!(!plugin_event_matches_command("_result", ""));
+        assert!(!plugin_event_matches_command("_error", ""));
+        assert!(!plugin_event_matches_command("pick_file_result", ""));
+        assert!(!is_plugin_result_kind("RESULT"));
+        assert!(!is_plugin_error_kind("Error"));
+        assert!(is_plugin_result_kind("error_result") && !is_plugin_error_kind("error_result"));
+        assert!(is_plugin_error_kind("result_error") && !is_plugin_result_kind("result_error"));
     }
 
     #[test]

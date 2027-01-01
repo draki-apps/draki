@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
     BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata, SystemEvent, TargetPlatform,
 };
@@ -20,7 +21,9 @@ use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::XcapBackend;
-pub use backend::{CaptureBackend, WebCanvasCaptureBackend};
+pub use backend::{
+    CaptureBackend, MOCK_MONITOR_ID, MOCK_WINDOW_ID, MockIoCaptureBackend, WebCanvasCaptureBackend,
+};
 pub use image_ops::{CapturedImage, MonitorInfo, WindowCaptureInfo};
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -165,12 +168,28 @@ pub struct ScreenshotPlugin {
     client: ScreenshotClient,
     permission_reason: String,
     allowed_output_dir: Option<PathBuf>,
+    /// Hub captured by [`ScreenshotPlugin::new`] when Mock IO is active; routes
+    /// `capture_primary` events through deterministic mock output instead of the host FS.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    mock_hub: Option<Arc<MockIoHub>>,
 }
 
 impl ScreenshotPlugin {
     /// Creates a screenshot plugin backed by the native desktop `XcapBackend`.
+    ///
+    /// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), the plugin
+    /// is backed by [`MockIoCaptureBackend`] instead (no `xcap`, no macOS screen-recording
+    /// permission), and `capture_primary` events write no files under `/tmp`: frames go to
+    /// `<hub output dir>/screenshots/capture-NNNN.png` when the hub has an output directory,
+    /// otherwise a virtual `mock://screenshots/capture-NNNN.png` path is reported.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
+        if let Some(hub) = mock_io::global_hub() {
+            let mut plugin =
+                Self::with_backend(Arc::new(MockIoCaptureBackend::new(Arc::clone(&hub))));
+            plugin.mock_hub = Some(hub);
+            return plugin;
+        }
         Self::with_backend(Arc::new(XcapBackend::new()))
     }
 
@@ -185,6 +204,7 @@ impl ScreenshotPlugin {
             client: ScreenshotClient::new(backend),
             permission_reason: DEFAULT_PERMISSION_REASON.to_string(),
             allowed_output_dir: None,
+            mock_hub: None,
         }
     }
 
@@ -250,6 +270,28 @@ impl Default for ScreenshotPlugin {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Captures the primary mock display through `hub` and returns the reported location.
+///
+/// Writes `<hub output dir>/screenshots/capture-NNNN.png` when the hub has an output directory,
+/// otherwise performs no I/O and returns the virtual `mock://screenshots/capture-NNNN.png`.
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_primary_via_mock_hub(hub: &MockIoHub) -> Result<String, ScreenshotError> {
+    let capture = hub.screenshot_capture("primary");
+    let file_name = format!("capture-{:04}.png", capture.seq);
+    let Some(output_dir) = hub.output_dir() else {
+        return Ok(format!("mock://screenshots/{file_name}"));
+    };
+    let png = CapturedImage::new(capture.width, capture.height, capture.rgba)?.to_png_bytes()?;
+    let target = output_dir.join("screenshots").join(&file_name);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, &png)?;
+    target.to_str().map(str::to_string).ok_or_else(|| {
+        ScreenshotError::InvalidOutputPath("screenshot path is not valid UTF-8".to_string())
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -584,6 +626,26 @@ impl DrakiPlugin for ScreenshotPlugin {
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                if let Some(hub) = self.mock_hub.as_deref() {
+                    match capture_primary_via_mock_hub(hub) {
+                        Ok(location) => {
+                            let serialized =
+                                format!("\"{}\"", draki_runtime::json_escape_string(&location));
+                            let _ =
+                                ctx.handle()
+                                    .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+                        }
+                        Err(err) => {
+                            let _ = ctx.handle().emit_plugin_event(
+                                PLUGIN_NAME,
+                                "error",
+                                err.to_string(),
+                            );
+                        }
+                    }
+                    return;
+                }
+
                 let (target_path, is_auto) = match resolve_and_validate_output_path(
                     &self.allowed_output_dir(),
                     &plugin_event.payload,
@@ -1697,8 +1759,6 @@ mod tests {
                     target: TargetPlatform::Wasm,
                 })
             ));
-
-
         }
     }
 }

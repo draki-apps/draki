@@ -15,8 +15,8 @@ use draki_runtime::{
 use serde_json::Value;
 
 pub use engine::{
-    DummyI18nEventListener, I18nEngine, I18nEvent, I18nEventListener, MissingKeyPolicy,
-    PLUGIN_NAME, detect_web_locales,
+    CatalogFileLoader, DummyI18nEventListener, FsCatalogLoader, I18nEngine, I18nEvent,
+    I18nEventListener, MissingKeyPolicy, MockIoCatalogLoader, PLUGIN_NAME, detect_web_locales,
 };
 pub use error::I18nError;
 pub use format::{
@@ -34,6 +34,7 @@ const OUTBOUND_EVENT_KINDS: &[&str] = &[
     "overrides_cleared",
     "missing_key",
     "resolve_result",
+    "load_file_error",
     "error",
 ];
 
@@ -150,7 +151,12 @@ impl DrakiPlugin for I18nPlugin {
                 "error": err.to_string(),
             })
             .to_string();
-            let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, "error", body);
+            let error_kind = if plugin_event.kind == "load_file" {
+                "load_file_error"
+            } else {
+                "error"
+            };
+            let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, error_kind, body);
         }
     }
 

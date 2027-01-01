@@ -4,6 +4,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use draki_bdd_harness::{Step, parse_feature_file, resolve_workspace_file, run_feature_with_tag};
+use draki_runtime::mock_io::{
+    DEFAULT_MOCK_PICK_FILE, MockIoHub, MockIoJournalEntry, MockIoScopeGuard, MockNotificationEntry,
+    global_hub, install_scoped, is_mock_io_enabled,
+};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AnimClock, AnimDebugSnapshot, AppCommand, AppHandle, AppLifecycle,
     BootContext, BundleFormat, CARGO_ENCODED_RUSTFLAGS_SEP, ChartOverride, CommandReceiver,
@@ -173,6 +177,20 @@ struct ChartDebugOutputs {
     charts_empty_after_clear: bool,
 }
 
+struct MockIoOutputs {
+    clipboard_after_write: String,
+    dialog_picks: Vec<Option<String>>,
+    notifications_sent: Vec<MockNotificationEntry>,
+    opened_urls: Vec<String>,
+    bare_secret: Option<String>,
+    scoped_secret: Option<String>,
+    deleted_secret_found: bool,
+    screenshot_seq: u64,
+    screenshot_dims: (u32, u32, usize),
+    journal_entries: Vec<MockIoJournalEntry>,
+    jsonl_entries: Vec<MockIoJournalEntry>,
+}
+
 #[derive(Default)]
 struct RuntimeWorld {
     lifecycle: Option<AppLifecycle>,
@@ -196,6 +214,19 @@ struct RuntimeWorld {
     engine_inspection: Option<EngineInspectionOutputs>,
     anim_debug_out: Option<AnimDebugOutputs>,
     chart_debug_out: Option<ChartDebugOutputs>,
+    mock_io_guard: Option<MockIoScopeGuard>,
+    mock_io_temp_dir: Option<std::path::PathBuf>,
+    mock_io_journal_path: Option<std::path::PathBuf>,
+    mock_io_out: Option<MockIoOutputs>,
+}
+
+impl Drop for RuntimeWorld {
+    fn drop(&mut self) {
+        self.mock_io_guard = None;
+        if let Some(dir) = self.mock_io_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl RuntimeWorld {
@@ -1010,6 +1041,163 @@ impl RuntimeWorld {
                 assert!(out.overrides_empty_after_clear_all);
                 assert!(out.charts_empty_after_clear);
             }
+            "a scoped MockIoHub initialized from a JSON seed with clipboard, FIFO dialog queues including cancel, secret store, and JSONL journal output" =>
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+
+                static NEXT_BDD_DIR_ID: AtomicU64 = AtomicU64::new(0);
+                // Drop any previous guard before installing a new one to preserve LIFO restoration.
+                self.mock_io_guard = None;
+                if let Some(prev_dir) = self.mock_io_temp_dir.take() {
+                    let _ = std::fs::remove_dir_all(prev_dir);
+                }
+
+                let dir_id = NEXT_BDD_DIR_ID.fetch_add(1, Ordering::Relaxed);
+                let temp_dir = std::env::temp_dir()
+                    .join(format!("draki-bdd-mock-io-{}-{dir_id}", std::process::id()));
+                let journal_path = temp_dir.join("mock_io.jsonl");
+                let seed = r#"{
+                    "clipboard": { "text": "bdd-initial" },
+                    "dialog": { "pick_file": [null, "/bdd/seeded.md"] },
+                    "opener": { "existing_paths": ["/bdd/seeded.md"] },
+                    "secret_store": {
+                        "api_token": "bdd-bare-secret",
+                        "dev.draki.bdd::token": "bdd-scoped-secret"
+                    },
+                    "screenshot": { "width": 4, "height": 4 }
+                }"#;
+                let hub = Arc::new(
+                    MockIoHub::from_seed_json(seed)
+                        .expect("valid mock io seed")
+                        .with_journal_path(&journal_path),
+                );
+                self.mock_io_temp_dir = Some(temp_dir);
+                self.mock_io_journal_path = Some(journal_path);
+                self.mock_io_guard = Some(install_scoped(hub));
+                assert!(is_mock_io_enabled());
+            }
+            "clipboard, dialog, notification, opener, secret store, and screenshot mock operations are executed through global_hub()" =>
+            {
+                let hub = global_hub().expect("scoped global_hub");
+                assert_eq!(hub.clipboard_read(), "bdd-initial");
+                hub.clipboard_write("bdd-next");
+                let clipboard_after_write = hub.clipboard_snapshot().text;
+
+                let dialog_picks = vec![
+                    hub.dialog_pick_file(),
+                    hub.dialog_pick_file(),
+                    hub.dialog_pick_file(),
+                ];
+
+                hub.notification_send(MockNotificationEntry {
+                    title: "BDD Alert".to_string(),
+                    body: Some("Mocked cleanly".to_string()),
+                    ..Default::default()
+                })
+                .expect("notification send");
+                let notifications_sent = hub.notification_snapshot().sent;
+
+                assert!(hub.opener_path_exists("/bdd/seeded.md"));
+                hub.opener_open_url("https://draki.dev/docs");
+                let opened_urls = hub.opener_snapshot().opened_urls;
+
+                let bare_secret = hub.secret_get("any.svc", "api_token");
+                let scoped_secret = hub.secret_get("dev.draki.bdd", "token");
+                assert!(hub.secret_delete("any.svc", "api_token"));
+                let deleted_secret_found = hub.secret_has("any.svc", "api_token");
+
+                let capture = hub.screenshot_capture("main");
+                let journal_entries = hub.journal();
+                let journal_path = self.mock_io_journal_path.as_ref().expect("journal path");
+                let raw_jsonl =
+                    std::fs::read_to_string(journal_path).expect("read flushed jsonl journal");
+                let jsonl_entries: Vec<MockIoJournalEntry> = raw_jsonl
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("parse jsonl line"))
+                    .collect();
+
+                self.mock_io_out = Some(MockIoOutputs {
+                    clipboard_after_write,
+                    dialog_picks,
+                    notifications_sent,
+                    opened_urls,
+                    bare_secret,
+                    scoped_secret,
+                    deleted_secret_found,
+                    screenshot_seq: capture.seq,
+                    screenshot_dims: (capture.width, capture.height, capture.rgba.len()),
+                    journal_entries,
+                    jsonl_entries,
+                });
+            }
+            "dialog pops seeded responses including explicit cancel before falling back to defaults" =>
+            {
+                let out = self.mock_io_out.as_ref().expect("mock_io executed");
+                assert_eq!(out.clipboard_after_write, "bdd-next");
+                assert_eq!(
+                    out.dialog_picks,
+                    vec![
+                        None,
+                        Some("/bdd/seeded.md".to_string()),
+                        Some(DEFAULT_MOCK_PICK_FILE.to_string()),
+                    ]
+                );
+                assert_eq!(
+                    out.notifications_sent,
+                    vec![MockNotificationEntry {
+                        title: "BDD Alert".to_string(),
+                        body: Some("Mocked cleanly".to_string()),
+                        ..Default::default()
+                    }]
+                );
+                assert_eq!(out.opened_urls, vec!["https://draki.dev/docs"]);
+                assert_eq!(out.screenshot_seq, 1);
+                assert_eq!(out.screenshot_dims, (4, 4, 4 * 4 * 4));
+            }
+            "secret store resolves bare and service-scoped keys without leaking secret values into the journal" =>
+            {
+                let out = self.mock_io_out.as_ref().expect("mock_io executed");
+                assert_eq!(out.bare_secret.as_deref(), Some("bdd-bare-secret"));
+                assert_eq!(out.scoped_secret.as_deref(), Some("bdd-scoped-secret"));
+                assert!(!out.deleted_secret_found);
+                assert!(
+                    out.journal_entries
+                        .iter()
+                        .any(|e| e.plugin == "secret_store" && e.op == "get")
+                );
+                for entry in &out.journal_entries {
+                    let line = serde_json::to_string(entry).expect("serialize journal entry");
+                    assert!(!line.contains("bdd-bare-secret"));
+                    assert!(!line.contains("bdd-scoped-secret"));
+                }
+            }
+            "the in-memory journal and flushed JSONL file record strictly monotonic sequence numbers matching every operation" =>
+            {
+                let out = self.mock_io_out.as_ref().expect("mock_io executed");
+                assert_eq!(out.journal_entries, out.jsonl_entries);
+                let recorded_ops: Vec<(u64, &str, &str)> = out
+                    .journal_entries
+                    .iter()
+                    .map(|e| (e.seq, e.plugin.as_str(), e.op.as_str()))
+                    .collect();
+                assert_eq!(
+                    recorded_ops,
+                    vec![
+                        (1, "clipboard", "read"),
+                        (2, "clipboard", "write"),
+                        (3, "dialog", "pick_file"),
+                        (4, "dialog", "pick_file"),
+                        (5, "dialog", "pick_file"),
+                        (6, "notification", "send"),
+                        (7, "opener", "open_url"),
+                        (8, "secret_store", "get"),
+                        (9, "secret_store", "get"),
+                        (10, "secret_store", "delete"),
+                        (11, "secret_store", "has"),
+                        (12, "screenshot", "capture"),
+                    ]
+                );
+            }
             other => panic!("Unhandled BDD step on line {}: {}", step.line, other),
         }
     }
@@ -1025,5 +1213,5 @@ fn bdd_core_runtime() {
     let count = run_feature_with_tag::<RuntimeWorld>(&feature, "runtime", |world, step| {
         world.execute(step);
     });
-    assert_eq!(count, 8, "expected 8 @runtime scenarios");
+    assert_eq!(count, 9, "expected 9 @runtime scenarios");
 }

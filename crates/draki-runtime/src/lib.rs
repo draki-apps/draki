@@ -4,6 +4,7 @@ pub mod anim_debug;
 pub mod chart_debug;
 pub mod clock;
 pub mod lifecycle;
+pub mod mock_io;
 pub mod plugin;
 pub mod plugin_util;
 pub mod router;
@@ -28,6 +29,7 @@ pub use lifecycle::{
     AppHandle, AppLifecycle, CommandReceiver, CommandRecvError, CommandRecvTimeoutError,
     CommandTryRecvError, DEFAULT_COMMAND_CAPACITY, HostWindowConfig, ListenerGuard, ListenerId,
 };
+pub use mock_io::{MockIoHub, MockIoJournalEntry, MockIoScopeGuard, MockIoSeed};
 pub use plugin::{
     AppCommand, BootContext, DrakiPlugin, DummySystemEventListener, PRIMARY_WINDOW_LABEL,
     PluginBundleMetadata, PluginError, PluginEvent, PluginMetadata, SystemEvent,
@@ -39,7 +41,8 @@ pub use plugin_util::PluginEventPump;
 #[cfg(unix)]
 pub use plugin_util::{ensure_secure_unix_dir, ensure_secure_unix_dir_for_uid, unix_euid};
 pub use plugin_util::{
-    extract_plugin_correlation_id, json_escape_string, parse_plugin_result_payload, validate_app_id,
+    extract_plugin_correlation_id, is_plugin_error_kind, is_plugin_result_kind, json_escape_string,
+    parse_plugin_result_payload, plugin_event_matches_command, validate_app_id,
 };
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,

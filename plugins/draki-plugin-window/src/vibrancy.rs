@@ -1,6 +1,67 @@
+use std::sync::Arc;
+
 use draki_runtime::WindowHandleRef;
+use draki_runtime::mock_io::MockIoHub;
 
 use crate::{VibrancyEffect, WindowError};
+
+/// Pluggable backend for applying window vibrancy or backdrop blur effects.
+pub trait VibrancyBackend: Send + Sync {
+    fn apply_vibrancy(
+        &self,
+        window: &WindowHandleRef<'_>,
+        effect: VibrancyEffect,
+    ) -> Result<(), WindowError>;
+}
+
+/// Default native vibrancy backend delegating to [`apply_vibrancy_effect`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeVibrancyBackend;
+
+impl VibrancyBackend for NativeVibrancyBackend {
+    fn apply_vibrancy(
+        &self,
+        window: &WindowHandleRef<'_>,
+        effect: VibrancyEffect,
+    ) -> Result<(), WindowError> {
+        apply_vibrancy_effect(window, effect)
+    }
+}
+
+/// Deterministic Mock IO vibrancy backend recording effects in [`MockIoHub`] without FFI.
+#[derive(Debug, Clone)]
+pub struct MockIoVibrancyBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoVibrancyBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+}
+
+impl VibrancyBackend for MockIoVibrancyBackend {
+    fn apply_vibrancy(
+        &self,
+        window: &WindowHandleRef<'_>,
+        effect: VibrancyEffect,
+    ) -> Result<(), WindowError> {
+        let name = match effect {
+            VibrancyEffect::None => "none",
+            VibrancyEffect::HudWindow => "hud-window",
+            VibrancyEffect::Sidebar => "sidebar",
+            VibrancyEffect::Mica => "mica",
+            VibrancyEffect::Acrylic => "acrylic",
+            VibrancyEffect::Blur => "blur",
+        };
+        self.hub.window_set_vibrancy(window.window_id(), name);
+        Ok(())
+    }
+}
 
 /// Applies a platform vibrancy or backdrop blur effect to a native window handle.
 pub fn apply_vibrancy_effect(

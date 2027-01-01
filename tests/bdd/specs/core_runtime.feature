@@ -63,3 +63,10 @@ Feature: Core Runtime Lifecycle, Theme, Engine Capabilities, Clock, and Debug Re
     Given cleared global chart_debug overrides and live chart stores
     When global and per-chart ChartOverride patches and LiveChartSnapshot updates are recorded and cleared
     Then overrides merge non-None fields incrementally, clear single or all entries cleanly, and live snapshots upsert by chart_id
+
+  Scenario: MockIoHub loads JSON seeds, honors thread-local scoping, and records a canonical monotonic journal
+    Given a scoped MockIoHub initialized from a JSON seed with clipboard, FIFO dialog queues including cancel, secret store, and JSONL journal output
+    When clipboard, dialog, notification, opener, secret store, and screenshot mock operations are executed through global_hub()
+    Then dialog pops seeded responses including explicit cancel before falling back to defaults
+    And secret store resolves bare and service-scoped keys without leaking secret values into the journal
+    And the in-memory journal and flushed JSONL file record strictly monotonic sequence numbers matching every operation

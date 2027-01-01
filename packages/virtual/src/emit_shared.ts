@@ -312,7 +312,7 @@ export function emitOnMeasureItemCallback(
   const val = node.props.on_measure_item;
   if (!val) return undefined;
   const eventParam = options?.eventParam ?? "__measurement";
-  const eventType = options?.eventType ?? "(usize, f32)";
+  const eventType = options?.eventType ?? "draki_plugin_virtual::VirtualItemMeasurement";
   const payloadExpr = options?.payloadExpr ?? eventParam;
   return helpers.emitEventCallback({
     val,

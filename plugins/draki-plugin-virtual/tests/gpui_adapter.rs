@@ -844,3 +844,129 @@ fn gpui_cache_grid_table_horizontal_auto_measure_and_stale_entry_eviction() {
         vec![0, 1]
     );
 }
+
+#[test]
+fn gpui_programmatic_scroll_offset_updates_scroll_handle_while_user_scroll_wins() {
+    use draki_plugin_virtual::gpui::clear_gpui_item_size_cache;
+
+    let id = "prog-scroll-sync-list";
+    clear_gpui_item_size_cache(id);
+    let _cleanup = CacheCleanup(id);
+
+    let items: Vec<usize> = (0..100).collect();
+    let handle = ScrollHandle::new();
+
+    // Frame 1: initial render at 0.
+    let mut rendered = Vec::new();
+    let _ = virtual_list(
+        id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0)
+            .with_scroll_offset(0.0),
+        |_item, idx| {
+            rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(rendered, vec![0, 1, 2, 3, 4]);
+    assert_eq!(scroll_offset_from_handle(&handle, false), 0.0);
+
+    // Frame 2: caller changes programmatic scrollOffset to 400.0 while handle stayed at 0.0.
+    // ScrollHandle must be updated to 400.0 instead of silently overwriting cfg.scroll_offset.
+    rendered.clear();
+    let _ = virtual_list(
+        id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0)
+            .with_scroll_offset(400.0),
+        |_item, idx| {
+            rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(scroll_offset_from_handle(&handle, false), 400.0);
+    assert_eq!(rendered, vec![10, 11, 12, 13, 14]);
+
+    // Frame 3: user scrolls handle directly to 800.0 while cfg.scroll_offset stays 400.0.
+    // User scroll must win and leave handle at 800.0.
+    set_scroll_handle_offset(&handle, 800.0, false);
+    rendered.clear();
+    let _ = virtual_list(
+        id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0)
+            .with_scroll_offset(400.0),
+        |_item, idx| {
+            rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(scroll_offset_from_handle(&handle, false), 800.0);
+    assert_eq!(rendered, vec![20, 21, 22, 23, 24]);
+
+    // Frame 4: programmatic jump back to 0.0 while handle stayed at 800.0 updates handle to 0.0.
+    rendered.clear();
+    let _ = virtual_list(
+        id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0)
+            .with_scroll_offset(0.0),
+        |_item, idx| {
+            rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    assert_eq!(scroll_offset_from_handle(&handle, false), 0.0);
+    assert_eq!(rendered, vec![0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn gpui_sticky_items_include_measurement_sink_in_auto_measured_list() {
+    use draki_plugin_virtual::gpui::{
+        clear_gpui_item_size_cache, gpui_record_item_measurements, virtual_list_auto_measured,
+    };
+
+    let id = "sticky-auto-measure-list";
+    clear_gpui_item_size_cache(id);
+    let _cleanup = CacheCleanup(id);
+
+    let items: Vec<usize> = (0..50).collect();
+    let handle = ScrollHandle::new();
+    set_scroll_handle_offset(&handle, 400.0, false);
+
+    // Record measured height for sticky index 0 (120px) and verify the sticky wrapper renders
+    // cleanly as a flex-column Div with sticky + scroll children and uses cached sizes.
+    assert!(gpui_record_item_measurements(id, &[(0, 120.0)]));
+    let mut rendered = Vec::new();
+    let mut el = virtual_list_auto_measured(
+        id,
+        &handle,
+        &items,
+        VirtualWindowConfig::new(items.len(), 40.0)
+            .with_viewport_size(120.0)
+            .with_overscan(0)
+            .with_sticky_indices(vec![0]),
+        |_item, idx| {
+            rendered.push(idx);
+            div().into_any_element()
+        },
+    );
+    // 0:[0,120), 1:[120,160), ... 8:[400,440), 9:[440,480), 10:[480,520) + sticky 0.
+    assert_eq!(rendered, vec![8, 9, 10, 0]);
+    let root = el
+        .downcast_mut::<Div>()
+        .expect("sticky auto-measured list returns outer flex-col Div");
+    assert_eq!(root.style().flex_direction, Some(FlexDirection::Column));
+}

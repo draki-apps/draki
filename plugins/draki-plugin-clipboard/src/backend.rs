@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
 };
@@ -62,6 +63,15 @@ pub trait ClipboardBackend: Send + Sync {
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError>;
     fn clear(&self) -> Result<(), ClipboardError>;
 
+    /// Reads clipboard text for background change polling ([`crate::ClipboardWatcher`]).
+    ///
+    /// Defaults to [`Self::read_text`]. Backends that journal reads (such as
+    /// [`MockIoClipboardBackend`]) override this with a side-effect-free snapshot so polling
+    /// never pollutes deterministic journals.
+    fn peek_text(&self) -> Result<String, ClipboardError> {
+        self.read_text()
+    }
+
     /// Declares the target platforms supported by this backend.
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         ALL_TARGETS
@@ -92,6 +102,10 @@ impl<B: ClipboardBackend + ?Sized> ClipboardBackend for Arc<B> {
 
     fn clear(&self) -> Result<(), ClipboardError> {
         (**self).clear()
+    }
+
+    fn peek_text(&self) -> Result<String, ClipboardError> {
+        (**self).peek_text()
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -206,9 +220,8 @@ impl WebClipboard {
 fn browser_clipboard() -> Result<web_sys::Clipboard, ClipboardError> {
     use wasm_bindgen::{JsCast, JsValue};
 
-    let window = web_sys::window().ok_or_else(|| {
-        ClipboardError::Unsupported("browser window is unavailable".to_string())
-    })?;
+    let window = web_sys::window()
+        .ok_or_else(|| ClipboardError::Unsupported("browser window is unavailable".to_string()))?;
     let navigator = window.navigator();
     let raw = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).map_err(|_| {
         ClipboardError::Unsupported("navigator.clipboard property access failed".to_string())
@@ -269,10 +282,100 @@ impl ClipboardBackend for WebClipboard {
     }
 }
 
-/// Native OS clipboard adapter backed by `arboard` on desktop and a stub adapter on WASM.
-pub struct SystemClipboard {
+/// [`ClipboardBackend`] routing text through a shared [`MockIoHub`] (journaled) and holding
+/// RGBA images in a local slot, so the OS pasteboard is never touched.
+///
+/// Text and image remain mutually exclusive like a real pasteboard: writing one replaces the
+/// other. An empty hub clipboard text reads back as [`ClipboardError::Empty`].
+#[derive(Debug)]
+pub struct MockIoClipboardBackend {
+    hub: Arc<MockIoHub>,
+    image: Mutex<Option<ClipboardImage>>,
+}
+
+impl MockIoClipboardBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self {
+            hub,
+            image: Mutex::new(None),
+        }
+    }
+
+    /// Returns a backend bound to [`mock_io::global_hub`] when Mock IO is active.
+    pub fn from_global() -> Option<Self> {
+        mock_io::global_hub().map(Self::new)
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    fn image_slot(&self) -> std::sync::MutexGuard<'_, Option<ClipboardImage>> {
+        self.image
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl ClipboardBackend for MockIoClipboardBackend {
+    fn read_text(&self) -> Result<String, ClipboardError> {
+        let text = self.hub.clipboard_read();
+        if text.is_empty() {
+            Err(ClipboardError::Empty)
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        *self.image_slot() = None;
+        self.hub.clipboard_write(text);
+        Ok(())
+    }
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        self.image_slot().clone().ok_or(ClipboardError::Empty)
+    }
+
+    fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        image.validate()?;
+        *self.image_slot() = Some(image.clone());
+        self.hub.clipboard_clear();
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), ClipboardError> {
+        *self.image_slot() = None;
+        self.hub.clipboard_clear();
+        Ok(())
+    }
+
+    fn peek_text(&self) -> Result<String, ClipboardError> {
+        let snapshot = self.hub.clipboard_snapshot();
+        if snapshot.text.is_empty() {
+            Err(ClipboardError::Empty)
+        } else {
+            Ok(snapshot.text)
+        }
+    }
+}
+
+enum SystemClipboardInner {
+    /// Deterministic Mock IO clipboard selected when a [`MockIoHub`] is active at construction.
+    Mock(MockIoClipboardBackend),
     #[cfg(not(target_arch = "wasm32"))]
-    inner: Mutex<arboard::Clipboard>,
+    Os(Mutex<arboard::Clipboard>),
+    #[cfg(target_arch = "wasm32")]
+    Unsupported,
+}
+
+/// Native OS clipboard adapter backed by `arboard` on desktop and a stub adapter on WASM.
+///
+/// When `draki_runtime::mock_io::global_hub()` is active at construction (e.g.
+/// `DRAKI_MOCK_IO=1`), [`SystemClipboard::new`] selects a [`MockIoClipboardBackend`] instead, so
+/// `arboard` and the OS pasteboard are never touched.
+pub struct SystemClipboard {
+    inner: SystemClipboardInner,
 }
 
 impl SystemClipboard {
@@ -284,15 +387,25 @@ impl SystemClipboard {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self, ClipboardError> {
+        if let Some(mock) = MockIoClipboardBackend::from_global() {
+            return Ok(Self {
+                inner: SystemClipboardInner::Mock(mock),
+            });
+        }
         let clipboard = arboard::Clipboard::new().map_err(map_arboard_error)?;
         Ok(Self {
-            inner: Mutex::new(clipboard),
+            inner: SystemClipboardInner::Os(Mutex::new(clipboard)),
         })
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn new() -> Result<Self, ClipboardError> {
-        Ok(Self {})
+        Ok(Self {
+            inner: match MockIoClipboardBackend::from_global() {
+                Some(mock) => SystemClipboardInner::Mock(mock),
+                None => SystemClipboardInner::Unsupported,
+            },
+        })
     }
 }
 
@@ -309,37 +422,69 @@ fn map_arboard_error(err: arboard::Error) -> ClipboardError {
 #[cfg(not(target_arch = "wasm32"))]
 impl ClipboardBackend for SystemClipboard {
     fn read_text(&self) -> Result<String, ClipboardError> {
-        let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
-        guard.get_text().map_err(map_arboard_error)
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.read_text(),
+            SystemClipboardInner::Os(os) => {
+                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                guard.get_text().map_err(map_arboard_error)
+            }
+        }
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
-        let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
-        guard.set_text(text).map_err(map_arboard_error)
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.write_text(text),
+            SystemClipboardInner::Os(os) => {
+                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                guard.set_text(text).map_err(map_arboard_error)
+            }
+        }
     }
 
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
-        let image = {
-            let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
-            guard.get_image().map_err(map_arboard_error)?
-        };
-        ClipboardImage::new(image.width, image.height, image.bytes.into_owned())
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.read_image(),
+            SystemClipboardInner::Os(os) => {
+                let image = {
+                    let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                    guard.get_image().map_err(map_arboard_error)?
+                };
+                ClipboardImage::new(image.width, image.height, image.bytes.into_owned())
+            }
+        }
     }
 
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
         image.validate()?;
-        let data = arboard::ImageData {
-            width: image.width,
-            height: image.height,
-            bytes: std::borrow::Cow::Borrowed(&image.rgba),
-        };
-        let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
-        guard.set_image(data).map_err(map_arboard_error)
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.write_image(image),
+            SystemClipboardInner::Os(os) => {
+                let data = arboard::ImageData {
+                    width: image.width,
+                    height: image.height,
+                    bytes: std::borrow::Cow::Borrowed(&image.rgba),
+                };
+                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                guard.set_image(data).map_err(map_arboard_error)
+            }
+        }
     }
 
     fn clear(&self) -> Result<(), ClipboardError> {
-        let mut guard = self.inner.lock().expect("system clipboard mutex poisoned");
-        guard.clear().map_err(map_arboard_error)
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.clear(),
+            SystemClipboardInner::Os(os) => {
+                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                guard.clear().map_err(map_arboard_error)
+            }
+        }
+    }
+
+    fn peek_text(&self) -> Result<String, ClipboardError> {
+        match &self.inner {
+            SystemClipboardInner::Mock(mock) => mock.peek_text(),
+            SystemClipboardInner::Os(_) => self.read_text(),
+        }
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -354,18 +499,27 @@ impl ClipboardBackend for SystemClipboard {
 #[cfg(target_arch = "wasm32")]
 impl ClipboardBackend for SystemClipboard {
     fn read_text(&self) -> Result<String, ClipboardError> {
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.read_text();
+        }
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard read is unavailable on wasm32".to_string(),
         ))
     }
 
-    fn write_text(&self, _text: &str) -> Result<(), ClipboardError> {
+    fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.write_text(text);
+        }
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard write is unavailable on wasm32".to_string(),
         ))
     }
 
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.read_image();
+        }
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard image read is unavailable on wasm32".to_string(),
         ))
@@ -373,15 +527,28 @@ impl ClipboardBackend for SystemClipboard {
 
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
         image.validate()?;
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.write_image(image);
+        }
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard image write is unavailable on wasm32".to_string(),
         ))
     }
 
     fn clear(&self) -> Result<(), ClipboardError> {
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.clear();
+        }
         Err(ClipboardError::Unsupported(
             "synchronous system clipboard clear is unavailable on wasm32".to_string(),
         ))
+    }
+
+    fn peek_text(&self) -> Result<String, ClipboardError> {
+        if let SystemClipboardInner::Mock(mock) = &self.inner {
+            return mock.peek_text();
+        }
+        self.read_text()
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {

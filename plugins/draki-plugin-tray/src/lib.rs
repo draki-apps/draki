@@ -6,14 +6,15 @@ mod config;
 use std::sync::Arc;
 
 use draki_runtime::{
-    BootContext, DESKTOP_TARGETS, DrakiPlugin, EngineKind, NATIVE_GUI_ENGINES, PluginError,
-    PluginEvent, SystemEvent, TargetPlatform, extract_plugin_correlation_id, json_escape_string,
+    BootContext, DrakiPlugin, EngineKind, PluginError, PluginEvent, SystemEvent, TargetPlatform,
+    extract_plugin_correlation_id, json_escape_string,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use backend::{
-    ChannelTrayEventSource, CreatedTray, TrayBackend, TrayEventSource, TrayInstance,
+    ChannelTrayEventSource, CreatedTray, InMemoryTrayBackend, MockIoTrayBackend, TrayBackend,
+    TrayEventSource, TrayInstance,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{NativeTrayBackend, TrayEventHandlerGuard};
@@ -109,9 +110,14 @@ pub struct TrayPlugin {
 }
 
 impl TrayPlugin {
-    /// Creates a tray plugin backed by the native desktop [`NativeTrayBackend`].
+    /// Creates a tray plugin backed by the native desktop [`NativeTrayBackend`], automatically
+    /// routing through [`MockIoTrayBackend`] when [`draki_runtime::mock_io::global_hub()`] is
+    /// active.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(config: TrayConfig) -> Result<Self, TrayError> {
+        if let Some(hub) = draki_runtime::mock_io::global_hub() {
+            return Self::with_backend(config, Box::new(MockIoTrayBackend::new(hub)));
+        }
         Self::with_backend(config, Box::new(NativeTrayBackend::new()))
     }
 
@@ -170,12 +176,29 @@ impl TrayPlugin {
         serde_json::json!({ "tooltip": tooltip }).to_string()
     }
 
+    fn emit_tray_event(&self, ctx: &BootContext, tray_event: &TrayEvent) {
+        self.listener.on_tray_event(tray_event);
+        let payload = serde_json::to_string(tray_event).unwrap_or_else(|_| "{}".to_string());
+        let _ = ctx
+            .handle()
+            .emit_plugin_event(PLUGIN_NAME, tray_event.event_kind(), payload);
+    }
+
     fn handle_plugin_event(&mut self, ctx: &BootContext, plugin_event: &PluginEvent) {
         let outcome = match plugin_event.kind.as_str() {
             SET_MENU_COMMAND | "set_menu" => parse_set_menu_payload(&plugin_event.payload)
                 .and_then(|items| self.set_menu(items).map_err(|err| err.to_string())),
             SET_TOOLTIP_COMMAND | "set_tooltip" => parse_set_tooltip_payload(&plugin_event.payload)
                 .and_then(|tooltip| self.set_tooltip(tooltip).map_err(|err| err.to_string())),
+            "simulate_click" if draki_runtime::mock_io::global_hub().is_some() => {
+                parse_simulate_click_payload(&plugin_event.payload)
+                    .map(|tray_event| self.emit_tray_event(ctx, &tray_event))
+            }
+            "simulate_menu_click" if draki_runtime::mock_io::global_hub().is_some() => {
+                parse_simulate_menu_click_payload(&plugin_event.payload).map(|id| {
+                    self.emit_tray_event(ctx, &TrayEvent::MenuItemClicked { id });
+                })
+            }
             _ => return,
         };
 
@@ -238,6 +261,67 @@ fn parse_set_tooltip_payload(raw: &str) -> Result<Option<String>, String> {
     }
 }
 
+fn parse_simulate_click_payload(raw: &str) -> Result<TrayEvent, String> {
+    let trimmed = raw.trim();
+    let kind_str = if trimmed.is_empty() {
+        "left_click".to_string()
+    } else if trimmed.starts_with('{') {
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid `simulate_click` JSON payload: {err}"))?;
+        parsed
+            .get("kind")
+            .or_else(|| parsed.get("button"))
+            .or_else(|| parsed.get("click"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("left_click")
+            .trim()
+            .to_ascii_lowercase()
+    } else if trimmed.starts_with('"') {
+        serde_json::from_str::<String>(trimmed)
+            .map_err(|err| format!("invalid `simulate_click` JSON string payload: {err}"))?
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    };
+
+    match kind_str.as_str() {
+        "left_click" | "left" => Ok(TrayEvent::LeftClick),
+        "right_click" | "right" => Ok(TrayEvent::RightClick),
+        "double_click" | "double" => Ok(TrayEvent::DoubleClick),
+        other => Err(format!(
+            "invalid `simulate_click` kind `{other}` (expected `left_click`, `right_click`, or `double_click`)"
+        )),
+    }
+}
+
+fn parse_simulate_menu_click_payload(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let id = if trimmed.starts_with('{') {
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid `simulate_menu_click` JSON payload: {err}"))?;
+        parsed
+            .get("id")
+            .or_else(|| parsed.get("menu_id"))
+            .or_else(|| parsed.get("itemId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    } else if trimmed.starts_with('"') {
+        serde_json::from_str::<String>(trimmed)
+            .map_err(|err| format!("invalid `simulate_menu_click` JSON string payload: {err}"))?
+            .trim()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if id.is_empty() {
+        return Err("invalid `simulate_menu_click` payload: menu item id must not be empty".into());
+    }
+    Ok(id)
+}
+
 fn quote_json(value: &str) -> String {
     format!("\"{}\"", json_escape_string(value))
 }
@@ -269,11 +353,11 @@ impl DrakiPlugin for TrayPlugin {
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
-        DESKTOP_TARGETS
+        self.backend.supported_targets()
     }
 
     fn supported_engines(&self) -> &'static [EngineKind] {
-        NATIVE_GUI_ENGINES
+        self.backend.supported_engines()
     }
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
@@ -346,7 +430,9 @@ mod tests {
         legacy_cfg.validate().expect("legacy config stays valid");
     }
 
-    use draki_runtime::{AppCommand, AppLifecycle, EngineKind};
+    use draki_runtime::{
+        ALL_TARGETS, AppCommand, AppLifecycle, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES,
+    };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1509,5 +1595,148 @@ mod tests {
                 "failed backend set_tooltip must not overwrite stored config"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mock_io_routes_new_journals_updates_and_gates_simulated_clicks() {
+        use draki_runtime::mock_io::{MockIoHub, install_scoped};
+
+        let hub = Arc::new(MockIoHub::new());
+        {
+            let _guard = install_scoped(Arc::clone(&hub));
+
+            let cfg = TrayConfig::new("mock-tray")
+                .with_tooltip("Initial Tip")
+                .with_menu(vec![TrayMenuItem::Action {
+                    id: "open".to_string(),
+                    label: "Open".to_string(),
+                    enabled: true,
+                }]);
+            let plugin = TrayPlugin::new(cfg).expect("create mock tray plugin");
+            assert_eq!(plugin.supported_targets(), ALL_TARGETS);
+            assert_eq!(plugin.supported_engines(), NATIVE_GUI_ENGINES);
+
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "MockTray",
+                "dev.draki.mocktray",
+                EngineKind::Iced,
+                TargetPlatform::Wasm,
+                16,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin)
+                .expect("mock tray must register on ALL_TARGETS");
+            host.boot().expect("boot mock tray");
+
+            // Runtime tooltip and menu updates journal into MockIoHub.
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                SET_TOOLTIP_COMMAND,
+                TrayPlugin::set_tooltip_event_payload(Some("Updated Tip")),
+            )));
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                SET_MENU_COMMAND,
+                TrayPlugin::set_menu_event_payload(&[TrayMenuItem::Action {
+                    id: "quit".to_string(),
+                    label: "Quit".to_string(),
+                    enabled: true,
+                }])
+                .unwrap(),
+            )));
+
+            // Simulated clicks and menu clicks emit exact TrayEvent plugin events.
+            for (payload, expected_kind, expected_event) in [
+                ("left_click", "left_click", TrayEvent::LeftClick),
+                (
+                    r#"{"kind":"right_click"}"#,
+                    "right_click",
+                    TrayEvent::RightClick,
+                ),
+                (r#""double_click""#, "double_click", TrayEvent::DoubleClick),
+            ] {
+                host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                    PLUGIN_NAME,
+                    "simulate_click",
+                    payload,
+                )));
+                match rx.try_recv().expect("expected simulated click event") {
+                    AppCommand::Plugin(pe) => {
+                        assert_eq!(pe.plugin, PLUGIN_NAME);
+                        assert_eq!(pe.kind, expected_kind);
+                        assert_eq!(
+                            serde_json::from_str::<TrayEvent>(&pe.payload).unwrap(),
+                            expected_event
+                        );
+                    }
+                    other => panic!("expected AppCommand::Plugin, got {other:?}"),
+                }
+            }
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "simulate_menu_click",
+                r#"{"id":"quit"}"#,
+            )));
+            match rx.try_recv().expect("expected simulated menu click event") {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    assert_eq!(pe.kind, "menu_item_clicked");
+                    assert_eq!(
+                        serde_json::from_str::<TrayEvent>(&pe.payload).unwrap(),
+                        TrayEvent::MenuItemClicked {
+                            id: "quit".to_string()
+                        }
+                    );
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+
+        let snap = hub.tray_snapshot();
+        assert_eq!(snap.tooltip.as_deref(), Some("Updated Tip"));
+        assert_eq!(snap.menu_updates.len(), 2);
+        let journal = hub.journal();
+        assert_eq!(journal.len(), 4);
+        assert_eq!(
+            journal.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            journal.iter().map(|e| e.op.as_str()).collect::<Vec<_>>(),
+            vec!["set_tooltip", "update_menu", "set_tooltip", "update_menu"]
+        );
+
+        // When mock_io is inactive, simulate_click and simulate_menu_click are ignored.
+        let plugin = TrayPlugin::with_backend(
+            TrayConfig::new("inmem"),
+            Box::new(InMemoryTrayBackend::new()),
+        )
+        .unwrap();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "NoMockTray",
+            "dev.draki.nomocktray",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "simulate_click",
+            "left_click",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "simulate_menu_click",
+            "quit",
+        )));
+        assert_eq!(
+            rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
     }
 }

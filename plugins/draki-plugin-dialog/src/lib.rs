@@ -12,7 +12,8 @@ use draki_runtime::{
 use serde::Serialize;
 
 pub use backend::{
-    DEFAULT_WEB_HISTORY_CAPACITY, DialogBackend, NativeDialogBackend, WebDialogBackend,
+    DEFAULT_WEB_HISTORY_CAPACITY, DialogBackend, MockIoDialogBackend, NativeDialogBackend,
+    ScriptedDialogBackend, WebDialogBackend,
 };
 pub use error::DialogError;
 pub use options::{
@@ -27,6 +28,11 @@ pub struct DialogPlugin<B: DialogBackend = NativeDialogBackend> {
 }
 
 impl DialogPlugin<NativeDialogBackend> {
+    /// Creates a dialog plugin backed by [`NativeDialogBackend`].
+    ///
+    /// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), the
+    /// native backend transparently routes every dialog through [`MockIoDialogBackend`], so no
+    /// modal OS panel is ever spawned and responses are deterministic.
     pub fn native() -> Self {
         Self::new(NativeDialogBackend::new())
     }
@@ -145,11 +151,7 @@ impl<B: DialogBackend> DialogPlugin<B> {
         Ok(result)
     }
 
-    fn emit_if_attached<T: Serialize>(
-        &self,
-        kind: &str,
-        value: &T,
-    ) -> Result<(), DialogError> {
+    fn emit_if_attached<T: Serialize>(&self, kind: &str, value: &T) -> Result<(), DialogError> {
         let Some(ref handle) = self.handle else {
             return Ok(());
         };
@@ -157,11 +159,7 @@ impl<B: DialogBackend> DialogPlugin<B> {
     }
 }
 
-fn emit_result<T: Serialize>(
-    handle: &AppHandle,
-    kind: &str,
-    value: &T,
-) -> Result<(), DialogError> {
+fn emit_result<T: Serialize>(handle: &AppHandle, kind: &str, value: &T) -> Result<(), DialogError> {
     let payload = serde_json::to_string(value)?;
     handle.emit_plugin_event("dialog", kind, payload)?;
     Ok(())
@@ -382,18 +380,8 @@ mod tests {
         ));
 
         for bad_ext in [
-            "",
-            "   ",
-            "...",
-            "rs.",
-            "tar..gz",
-            "*.rs",
-            "foo/bar",
-            "foo\\bar",
-            "tar gz",
-            "\0",
-            "rs\0",
-            ".\0md",
+            "", "   ", "...", "rs.", "tar..gz", "*.rs", "foo/bar", "foo\\bar", "tar gz", "\0",
+            "rs\0", ".\0md",
         ] {
             assert!(
                 matches!(
@@ -612,13 +600,12 @@ mod tests {
             "pick_file",
             "{invalid json",
         )));
-        let bad_filter_payload = serde_json::to_string(&FileDialogOptions::new().add_filter(
-            FileFilter {
+        let bad_filter_payload =
+            serde_json::to_string(&FileDialogOptions::new().add_filter(FileFilter {
                 name: "Empty".to_string(),
                 extensions: Vec::new(),
-            },
-        ))
-        .expect("serialize bad filter");
+            }))
+            .expect("serialize bad filter");
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             "dialog",
             "pick_file",
@@ -735,7 +722,11 @@ mod tests {
             Ok(())
         });
         host.boot().expect("boot host");
-        let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+        let ctx = booted_ctx
+            .lock()
+            .expect("ctx mutex poisoned")
+            .take()
+            .unwrap();
 
         let mut plugin = DialogPlugin::new(Arc::clone(&mock));
         plugin.on_boot(&ctx).expect("boot dialog plugin");
@@ -777,7 +768,11 @@ mod tests {
         );
         assert_eq!(
             plugin
-                .message(&MessageDialogOptions::new().title("Notice").buttons(MessageButtons::Ok))
+                .message(
+                    &MessageDialogOptions::new()
+                        .title("Notice")
+                        .buttons(MessageButtons::Ok)
+                )
                 .unwrap(),
             MessageDialogResult::Ok
         );
@@ -845,11 +840,7 @@ mod tests {
                 .buttons(MessageButtons::Ok);
             assert_eq!(bounded.message(&opts).unwrap(), MessageDialogResult::Ok);
         }
-        let titles: Vec<String> = bounded
-            .history()
-            .into_iter()
-            .map(|o| o.title)
-            .collect();
+        let titles: Vec<String> = bounded.history().into_iter().map(|o| o.title).collect();
         assert_eq!(titles, vec!["Notice 3", "Notice 4"]);
 
         let cap_one = WebDialogBackend::new().with_history_capacity(0);

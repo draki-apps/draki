@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
 };
 use url::Url;
 
+use crate::policy::{std_canonicalize, std_is_executable, std_is_symlink};
 use crate::{AllowedSchemes, OpenerError};
 
 /// Default maximum number of opened URLs retained in [`WebOpener`]'s ring buffer.
@@ -40,6 +42,28 @@ pub trait OpenerBackend: Send + Sync {
     /// [`crate::OpenerPlugin`] to pre-check `Path::exists()`).
     fn supports_local_paths(&self) -> bool {
         !cfg!(target_arch = "wasm32")
+    }
+
+    /// Returns whether `path` exists. Defaults to the host filesystem (`Path::exists`); virtual
+    /// backends such as [`MockIoOpenerBackend`] override it so [`crate::OpenerPlugin`]'s
+    /// pre-checks never touch the real filesystem.
+    fn path_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    /// Resolves `path` for [`crate::PathPolicy`] checks. Defaults to `std::fs::canonicalize`.
+    fn canonicalize_path(&self, path: &Path) -> std::io::Result<PathBuf> {
+        std_canonicalize(path)
+    }
+
+    /// Returns whether `path` is an executable file (Unix mode bits on the host by default).
+    fn is_executable_path(&self, path: &Path) -> bool {
+        std_is_executable(path)
+    }
+
+    /// Returns whether `path` itself is a symbolic link (without following it).
+    fn is_symlink_path(&self, path: &Path) -> bool {
+        std_is_symlink(path)
     }
 
     /// Declares the target platforms supported by this backend.
@@ -78,6 +102,22 @@ impl<B: OpenerBackend + ?Sized> OpenerBackend for Arc<B> {
         (**self).supports_local_paths()
     }
 
+    fn path_exists(&self, path: &Path) -> bool {
+        (**self).path_exists(path)
+    }
+
+    fn canonicalize_path(&self, path: &Path) -> std::io::Result<PathBuf> {
+        (**self).canonicalize_path(path)
+    }
+
+    fn is_executable_path(&self, path: &Path) -> bool {
+        (**self).is_executable_path(path)
+    }
+
+    fn is_symlink_path(&self, path: &Path) -> bool {
+        (**self).is_symlink_path(path)
+    }
+
     fn supported_targets(&self) -> &'static [TargetPlatform] {
         (**self).supported_targets()
     }
@@ -88,6 +128,10 @@ impl<B: OpenerBackend + ?Sized> OpenerBackend for Arc<B> {
 }
 
 /// Default OS launcher delegating to `open::that_detached` and native file manager reveal commands.
+///
+/// When `draki_runtime::mock_io::global_hub()` is active (e.g. `DRAKI_MOCK_IO=1`), every launch
+/// and path-metadata query is routed through [`MockIoOpenerBackend`], so no browser, Finder,
+/// or Explorer process is spawned and the host filesystem is never inspected.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemOpener;
 
@@ -100,6 +144,9 @@ impl SystemOpener {
 #[cfg(not(target_arch = "wasm32"))]
 impl OpenerBackend for SystemOpener {
     fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        if let Some(mock) = MockIoOpenerBackend::from_global() {
+            return mock.open_url(url);
+        }
         open::that_detached(url.as_str()).map_err(|err| OpenerError::ExecutionFailed {
             target: url.to_string(),
             message: err.to_string(),
@@ -107,6 +154,9 @@ impl OpenerBackend for SystemOpener {
     }
 
     fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
+        if let Some(mock) = MockIoOpenerBackend::from_global() {
+            return mock.open_path(path);
+        }
         if !path.exists() {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
@@ -119,6 +169,9 @@ impl OpenerBackend for SystemOpener {
     }
 
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
+        if let Some(mock) = MockIoOpenerBackend::from_global() {
+            return mock.reveal_in_file_manager(path);
+        }
         if !path.exists() {
             return Err(OpenerError::PathNotFound {
                 path: path.to_path_buf(),
@@ -186,6 +239,34 @@ impl OpenerBackend for SystemOpener {
                 target: target_dir.display().to_string(),
                 message: err.to_string(),
             })
+        }
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        match MockIoOpenerBackend::from_global() {
+            Some(mock) => mock.path_exists(path),
+            None => path.exists(),
+        }
+    }
+
+    fn canonicalize_path(&self, path: &Path) -> std::io::Result<PathBuf> {
+        match MockIoOpenerBackend::from_global() {
+            Some(mock) => mock.canonicalize_path(path),
+            None => std_canonicalize(path),
+        }
+    }
+
+    fn is_executable_path(&self, path: &Path) -> bool {
+        match MockIoOpenerBackend::from_global() {
+            Some(mock) => mock.is_executable_path(path),
+            None => std_is_executable(path),
+        }
+    }
+
+    fn is_symlink_path(&self, path: &Path) -> bool {
+        match MockIoOpenerBackend::from_global() {
+            Some(mock) => mock.is_symlink_path(path),
+            None => std_is_symlink(path),
         }
     }
 
@@ -464,5 +545,178 @@ mod tests {
                 "expected `{expected}` for {raw:?}, got {err:?}"
             );
         }
+    }
+}
+
+/// One action captured by [`RecordingOpenerBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedOpenerAction {
+    Url(String),
+    Path(PathBuf),
+    Reveal(PathBuf),
+}
+
+/// In-memory [`OpenerBackend`] that records launches instead of spawning OS processes.
+///
+/// Path metadata queries keep the host filesystem defaults, so tests can point it at temporary
+/// directories. Use [`MockIoOpenerBackend`] for a fully virtual filesystem.
+#[derive(Debug, Default)]
+pub struct RecordingOpenerBackend {
+    actions: Mutex<Vec<RecordedOpenerAction>>,
+    next_error: Mutex<Option<String>>,
+}
+
+impl RecordingOpenerBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all recorded actions in call order.
+    pub fn actions(&self) -> Vec<RecordedOpenerAction> {
+        self.actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Drops all recorded actions.
+    pub fn clear(&self) {
+        self.actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Arms (or clears with `None`) a persistent error returned by every subsequent launch.
+    pub fn set_next_error(&self, error: Option<&str>) {
+        *self
+            .next_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = error.map(str::to_string);
+    }
+
+    fn record(&self, target: String, action: RecordedOpenerAction) -> Result<(), OpenerError> {
+        let armed = self
+            .next_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(message) = armed {
+            return Err(OpenerError::ExecutionFailed { target, message });
+        }
+        self.actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(action);
+        Ok(())
+    }
+}
+
+impl OpenerBackend for RecordingOpenerBackend {
+    fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        self.record(url.to_string(), RecordedOpenerAction::Url(url.to_string()))
+    }
+
+    fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
+        self.record(
+            path.display().to_string(),
+            RecordedOpenerAction::Path(path.to_path_buf()),
+        )
+    }
+
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
+        self.record(
+            path.display().to_string(),
+            RecordedOpenerAction::Reveal(path.to_path_buf()),
+        )
+    }
+}
+
+/// [`OpenerBackend`] backed by a shared [`MockIoHub`] with a fully virtual filesystem.
+///
+/// Launches are journaled by the hub instead of spawning processes, and path existence /
+/// executable queries consult the hub's seeded path tables (`opener_add_existing_path`,
+/// `opener_add_executable_path`) so [`crate::PathPolicy`] is still enforced without touching
+/// the host filesystem.
+#[derive(Debug, Clone)]
+pub struct MockIoOpenerBackend {
+    hub: Arc<MockIoHub>,
+}
+
+impl MockIoOpenerBackend {
+    pub fn new(hub: Arc<MockIoHub>) -> Self {
+        Self { hub }
+    }
+
+    /// Returns a backend bound to [`mock_io::global_hub`] when Mock IO is active.
+    pub fn from_global() -> Option<Self> {
+        mock_io::global_hub().map(Self::new)
+    }
+
+    pub fn hub(&self) -> &Arc<MockIoHub> {
+        &self.hub
+    }
+
+    fn require_existing(&self, path: &Path) -> Result<String, OpenerError> {
+        let text = path.to_string_lossy().into_owned();
+        if self.hub.opener_path_exists(&text) {
+            Ok(text)
+        } else {
+            Err(OpenerError::PathNotFound {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+}
+
+/// Purely lexical normalization (`.` and `..` resolution) used for virtual canonicalization.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::ParentDir);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+impl OpenerBackend for MockIoOpenerBackend {
+    fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        self.hub.opener_open_url(url.as_str());
+        Ok(())
+    }
+
+    fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
+        let text = self.require_existing(path)?;
+        self.hub.opener_open_path(&text);
+        Ok(())
+    }
+
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
+        let text = self.require_existing(path)?;
+        self.hub.opener_reveal_path(&text);
+        Ok(())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        self.hub.opener_path_exists(&path.to_string_lossy())
+    }
+
+    fn canonicalize_path(&self, path: &Path) -> std::io::Result<PathBuf> {
+        Ok(lexical_normalize(path))
+    }
+
+    fn is_executable_path(&self, path: &Path) -> bool {
+        self.hub.opener_is_executable(&path.to_string_lossy())
+    }
+
+    fn is_symlink_path(&self, _path: &Path) -> bool {
+        false
     }
 }
