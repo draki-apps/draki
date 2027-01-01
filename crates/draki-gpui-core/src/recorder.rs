@@ -582,6 +582,8 @@ pub fn extract_native_window_id(window: &Window) -> Option<u32> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+        #[allow(clippy::useless_conversion)]
+        // `c_ulong` is `u32` on Windows LLP64 and `u64` on 64-bit Unix.
         RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok().filter(|&id| id != 0),
         _ => None,
     }
