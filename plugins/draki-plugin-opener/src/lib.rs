@@ -501,7 +501,7 @@ mod tests {
 
         let plugin = OpenerPlugin::web();
         assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
         plugin.open_url("https://draki.dev/web").unwrap();
@@ -532,12 +532,12 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebOpenerApp",
             "dev.draki.webopener",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         host.register_plugin(plugin)
-            .expect("opener plugin must support EngineKind::Web + TargetPlatform::Wasm");
+            .expect("opener plugin must support EngineKind::Gpui + TargetPlatform::Wasm");
         host.boot().unwrap();
     }
 
@@ -668,14 +668,13 @@ mod tests {
         assert_eq!(sys.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(sys.supported_engines(), DESKTOP_ENGINES);
         assert!(!sys.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!sys.metadata().supports_engine(EngineKind::Web));
         assert!(sys.metadata().supports_engine(EngineKind::Iced));
         assert!(sys.metadata().supports_engine(EngineKind::Gpui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebSysOpenerReject",
             "dev.draki.websysopenerreject",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );

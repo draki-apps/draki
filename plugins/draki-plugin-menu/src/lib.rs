@@ -170,7 +170,7 @@ impl MenuPlugin {
     }
 
     /// Drains any pending queued menu events synchronously when running without a background OS
-    /// event pump (e.g. on `EngineKind::Web` or `TargetPlatform::Wasm`).
+    /// event pump (e.g. on `TargetPlatform::Wasm`).
     pub fn drain_inline_events(&self) {
         let Some(active) = &self.active else {
             return;
@@ -302,7 +302,7 @@ impl DrakiPlugin for MenuPlugin {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (pump, inline_source) = if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web
+        let (pump, inline_source) = if !ctx.target().is_desktop()
         {
             (
                 None,
@@ -1151,7 +1151,7 @@ mod tests {
         let wasm_plugin = MenuPlugin::web(sample_menu_config()).unwrap();
         assert_eq!(wasm_plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(wasm_plugin.supported_engines(), GUI_ENGINES);
-        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1178,12 +1178,10 @@ mod tests {
                         .metadata()
                         .supports_target(TargetPlatform::Wasm)
                 );
-                assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-
                 let mut reject_wasm = AppLifecycle::with_target_and_capacity(
                     "WebRejectNativeMenu",
                     "dev.draki.webrejectnativemenu",
-                    EngineKind::Web,
+                    EngineKind::Gpui,
                     TargetPlatform::Wasm,
                     4,
                 );
@@ -1196,38 +1194,19 @@ mod tests {
                 ));
             }
 
-            let mut reject_web_engine = AppLifecycle::with_target_and_capacity(
-                "WebEngineRejectNativeMenu",
-                "dev.draki.webenginerejectnativemenu",
-                EngineKind::Web,
-                TargetPlatform::Macos,
-                4,
-            );
-            assert!(matches!(
-                reject_web_engine.register_plugin(
-                    MenuPlugin::with_backend(
-                        sample_menu_config(),
-                        Box::new(NativeMenuBackend::new()),
-                    )
-                    .unwrap()
-                ),
-                Err(PluginError::UnsupportedEngine {
-                    plugin: PLUGIN_NAME,
-                    engine: EngineKind::Web,
-                })
-            ));
+
         }
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebMenu",
             "dev.draki.webmenu",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         wasm_host
             .register_plugin(wasm_plugin)
-            .expect("menu plugin must support EngineKind::Web + TargetPlatform::Wasm");
+            .expect("menu plugin must support EngineKind::Gpui + TargetPlatform::Wasm");
         wasm_host
             .boot()
             .expect("web menu boot must succeed without spawning an OS event pump thread");
@@ -1705,7 +1684,7 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebMenuDemo",
             "dev.draki.webmenudemo",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );
@@ -1918,7 +1897,7 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebMenuImmediate",
             "dev.draki.webmenu.immediate",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             32,
         );

@@ -32,11 +32,11 @@ Feature: Window State Persistence, Controller Commands, and Vibrancy
     And the host is dropped without calling shutdown
     Then reloading the file window state store returns size 1680x1050 at position 0,24 with vibrancy "blur"
 
-  Scenario: Persist and restore window state through WebWindowStateStore on Web engine
+  Scenario: Persist and restore window state through WebWindowStateStore on Wasm target
     Given a web window state store for app id "dev.draki.web-studio"
     Then the web store key equals "draki:window:dev.draki.web-studio"
     When I save a valid window state of size 1366x768 at position 12,24 with vibrancy "none" to the web store
-    And a window plugin backed by the web store boots on engine "Web" and target "Wasm"
+    And a window plugin backed by the web store boots on engine "Gpui" and target "Wasm"
     Then the tracker snapshot has size 1366x768
     When the live tracker updates size to 1600x900
     And the host shuts down
@@ -137,10 +137,10 @@ Feature: Window State Persistence, Controller Commands, and Vibrancy
 
   Scenario Outline: Support GUI_ENGINES compatibility for WindowPlugin and enforce NATIVE_GUI_ENGINES on file-backed stores
     When I register WindowPlugin on engine "<engine>" and target "<target>"
-    Then window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Web and Wasm
+    Then window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Wasm
 
     Examples:
       | engine | target |
       | Iced   | Macos  |
       | Gpui   | Linux  |
-      | Web    | Wasm   |
+      | Gpui   | Wasm   |

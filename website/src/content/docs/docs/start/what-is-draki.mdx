@@ -1,6 +1,6 @@
 ---
 title: What is Draki?
-description: Understand Draki's compile-time TSX-to-Native Rust UI model, zero-JS runtime guarantee, and three pluggable rendering engines.
+description: Understand Draki's compile-time TSX-to-Native Rust UI model, zero-JS runtime guarantee, and pluggable GPUI and Iced rendering engines.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -19,7 +19,7 @@ Draki eliminates the tradeoff by running TypeScript strictly as a **build-time m
 1. **Pure GUI-free Rust contracts**: Your domain models (`#[draki_model]`) and mutations (`#[draki_actions]`) live in `app/**/{page,layout}.rs` with zero GUI imports.
 2. **Typed TSX projection**: `@draki/core` parses those Rust contracts into strongly typed `.draki/*.gen.ts` handles (`model` and `actions`).
 3. **Zero syntax illusion**: Dynamic view derivations use explicit fluent operators (`draki_ops`: `.filter()`, `.containsCi()`, `.select()`, `.branch()`, `.each()`). Accidental native JS operators (`===`, `!`) on symbolic values throw a compile-time `StaticEvalError`.
-4. **Pure Rust output**: Target backends emit native code for **GPUI 0.3**, **Iced 0.14**, or **Web / DOM (`web-sys`)**.
+4. **Pure Rust output**: Target backends emit native code for **GPUI 0.3** and **Iced 0.14** across desktop and WebAssembly.
 
 <Aside type="tip" title="Zero JavaScript Runtime">
   Once `draki build` finishes, neither Node.js, pnpm, nor any JS interpreter is required at runtime. The final binary links only Rust crates.
@@ -33,7 +33,6 @@ Every Draki project declares its rendering engine in `draki.json`:
 | :--- | :--- | :--- | :--- |
 | `gpui` | `@draki/gpui-core` | `draki-gpui-core` | macOS, Linux, Windows, WebAssembly (WebGPU / WebGL2) |
 | `iced` | `@draki/iced-core` | `draki-iced-core` | macOS, Linux, Windows, WebAssembly |
-| `web` | `@draki/web-core` | `draki-web-core` | WebAssembly (`web-sys` DOM & SSR) |
 
 ## Next Steps
 

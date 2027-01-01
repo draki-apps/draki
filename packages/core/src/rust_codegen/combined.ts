@@ -93,14 +93,6 @@ export const GPUI_COMBINED_EMIT: CombinedEmitConfig = {
   batchExpr: (binding) => `super::GpuiEffect::Batch(${binding})`,
 };
 
-export const WEB_COMBINED_EMIT: CombinedEmitConfig = {
-  effectType: "draki_web_core::WebEffect",
-  noneExpr: "draki_web_core::WebEffect::None",
-  alwaysReturnEffect: false,
-  syncContractReturnsEffect: false,
-  batchBinding: "effects",
-  batchExpr: (binding) => `draki_web_core::WebEffect::Batch(${binding})`,
-};
 
 export function emitCombinedStateModule(
   opts: EmitCombinedModuleOptions,

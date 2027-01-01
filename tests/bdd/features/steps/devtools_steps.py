@@ -22,13 +22,13 @@ def step_devtools_pause_anim(context) -> None:
 
 @when("I send DevTools click_node on the backend primary counter button")
 def step_devtools_click_primary_counter(context) -> None:
-    target = "counter-inc" if context.engine == "web" else "contract-inc-btn"
+    target = "contract-inc-btn"
     context.last_snapshot = context.devtools_screen.click_node(target, await_frame=True)
 
 
 @when('I send DevTools type_into the backend editable input with "{text}"')
 def step_devtools_type_backend_input(context, text: str) -> None:
-    target = "code-editor" if context.engine == "web" else "task-input"
+    target = "task-input"
     context.last_snapshot = context.devtools_screen.type_into(
         target,
         text,
@@ -39,19 +39,19 @@ def step_devtools_type_backend_input(context, text: str) -> None:
 
 @when("I send DevTools focus_input on the backend editable input")
 def step_devtools_focus_backend_input(context) -> None:
-    target = "code-editor" if context.engine == "web" else "task-input"
+    target = "task-input"
     context.last_snapshot = context.devtools_screen.focus_input(target, await_frame=True)
 
 
 @when("I set DevTools style override on the backend primary heading with bg \"{hex_color}\"")
 def step_style_override_backend_heading(context, hex_color: str) -> None:
-    target = "engine-badge" if context.engine == "web" else "overview-heading"
+    target = "overview-heading"
     context.devtools_screen.set_style_override(target, bg=hex_color, await_frame=True)
 
 
 @when("I select the backend primary heading in DevTools")
 def step_select_backend_heading(context) -> None:
-    target = "engine-badge" if context.engine == "web" else "overview-heading"
+    target = "overview-heading"
     context.devtools_screen.select_element(target, await_frame=True)
 
 
@@ -67,7 +67,7 @@ def step_assert_devtools_primary_window(context) -> None:
 
 @then("DevTools live nodes should report visible tracked nodes on window main")
 def step_assert_devtools_live_nodes_main(context) -> None:
-    target = "engine-badge" if context.engine == "web" else "overview-heading"
+    target = "overview-heading"
     context.devtools_screen.assert_live_node(target, window_label="main")
 
 
@@ -88,13 +88,13 @@ def step_assert_devtools_screenshot_not_found(context, window_label: str) -> Non
 
 @then('the DevTools snapshot should have style override bg "{hex_color}" on the backend primary heading')
 def step_assert_override_backend_heading(context, hex_color: str) -> None:
-    target = "engine-badge" if context.engine == "web" else "overview-heading"
+    target = "overview-heading"
     context.devtools_screen.assert_style_override_bg(target, hex_color)
 
 
 @then("the DevTools snapshot should report the backend primary heading as selected")
 def step_assert_selected_backend_heading(context) -> None:
-    target = "engine-badge" if context.engine == "web" else "overview-heading"
+    target = "overview-heading"
     context.devtools_screen.assert_selected_node(target)
 
 
@@ -113,11 +113,11 @@ def step_assert_anim_paused(context, expected: str) -> None:
 
 @then("the backend primary counter should reflect the DevTools click")
 def step_assert_backend_counter_incremented(context) -> None:
-    target = "counter-value" if context.engine == "web" else "contract-count"
+    target = "contract-count"
     context.app.wait_for_text(target, "Count: 1", contains=False)
 
 
 @then('the backend editable input should have text "{expected}"')
 def step_assert_backend_input_text(context, expected: str) -> None:
-    target = "code-editor" if context.engine == "web" else "task-input"
+    target = "task-input"
     context.app.wait_for_text(target, expected, contains=False)

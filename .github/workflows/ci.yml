@@ -118,10 +118,6 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Lint draki-gpui-core on wasm32-unknown-unknown
         run: cargo clippy --target wasm32-unknown-unknown -p draki-gpui-core --features motion,chart -- -D warnings
-      - name: Lint draki-web-core & draki-plugin-virtual on wasm32-unknown-unknown
-        run: |
-          cargo clippy --target wasm32-unknown-unknown -p draki-web-core -- -D warnings
-          cargo check --target wasm32-unknown-unknown -p draki-plugin-virtual --no-default-features --features web
       - name: Compile GPUI WASM examples
         run: pnpm build:wasm-examples
       - name: Typecheck & build Astro documentation website

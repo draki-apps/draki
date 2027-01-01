@@ -21,7 +21,6 @@ packages/*/dist/
 website/dist/
 website/.astro/
 website/public/wasm-examples/
-examples/showcase-web/dist/
 
 # OS / Editor / Local Scratch
 .DS_Store

@@ -9,10 +9,7 @@ from behave import given, then, when
 
 @given("the showcase application is running")
 def step_launch_showcase(context) -> None:
-    if context.engine == "web":
-        context.app.launch(mode="fresh")
-    else:
-        context.app.launch(title_hint="Draki Showcase")
+    context.app.launch(title_hint="Draki Showcase")
 
 
 @when('I click "{test_id}"')

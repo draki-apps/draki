@@ -69,8 +69,6 @@ def _suite_behave_tags(suite: str, engine: str) -> list[str]:
 
 
 def _target_examples(suite: str, engine: str) -> list[str]:
-    if engine == "web":
-        return ["showcase-web"]
     if suite == "multi-window":
         return [f"multi-window-{engine}"]
     if suite in ("all", "devtools"):
@@ -102,33 +100,6 @@ def run_host_codegen(engine: str, *, suite: str = "showcase") -> None:
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
 
-def run_web(
-    *,
-    build: bool,
-    suite: str,
-    behave_args: list[str],
-) -> int:
-    """Build (optional) and run headless Playwright Web WASM Behave scenarios natively."""
-    if suite == "multi-window":
-        raise ValueError("multi-window suite applies only to native engines (iced, gpui)")
-    if build:
-        build_script = REPO_ROOT / "scripts" / "build-web-showcase.sh"
-        if not build_script.is_file():
-            raise FileNotFoundError(f"Web showcase build script not found: {build_script}")
-        print(f"[draki-bdd] Building web showcase via {build_script}...", flush=True)
-        subprocess.run(["bash", str(build_script)], cwd=REPO_ROOT, check=True)
-
-    env = _build_behave_env("web")
-    behave_cmd = [
-        _resolve_python(),
-        "-m",
-        "behave",
-        *_suite_behave_tags(suite, "web"),
-        *behave_args,
-    ]
-    print(f"[draki-bdd] Running web suite ({platform.system()}): {' '.join(behave_cmd)}", flush=True)
-    return subprocess.run(behave_cmd, cwd=BDD_ROOT, env=env).returncode
-
 
 def run_native(
     *,
@@ -138,9 +109,6 @@ def run_native(
     behave_args: list[str],
 ) -> int:
     """Build (optional) and run Behave natively on Linux, macOS, or Windows."""
-    if engine == "web":
-        return run_web(build=build, suite=suite, behave_args=behave_args)
-
     packages = _target_examples(suite, engine)
     if build:
         cmd = ["cargo", "build"]
@@ -236,8 +204,8 @@ def run_in_docker(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Draki BDD suite for Iced, GPUI, or Web.")
-    parser.add_argument("--engine", choices=["iced", "gpui", "web"], required=True)
+    parser = argparse.ArgumentParser(description="Run Draki BDD suite for Iced or GPUI.")
+    parser.add_argument("--engine", choices=["iced", "gpui"], required=True)
     parser.add_argument(
         "--suite",
         choices=["showcase", "devtools", "multi-window", "all"],
@@ -257,9 +225,6 @@ def main() -> int:
         help="Force execution inside the Linux Docker container",
     )
     args, behave_args = parser.parse_known_args()
-
-    if args.engine == "web":
-        return run_web(build=not args.skip_build, suite=args.suite, behave_args=behave_args)
 
     if not args.skip_codegen:
         run_host_codegen(args.engine, suite=args.suite)

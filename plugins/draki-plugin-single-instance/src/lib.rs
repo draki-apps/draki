@@ -238,7 +238,7 @@ impl SingleInstanceGuard {
 /// Cross-platform plugin enforcing a single running instance per application identifier.
 ///
 /// Uses OS IPC sockets/locks on desktop targets and [`WebSingleInstanceCoordinator`]
-/// (`localStorage` tab leases + `BroadcastChannel`) on `EngineKind::Web` / `TargetPlatform::Wasm`.
+/// (`localStorage` tab leases + `BroadcastChannel`) on `TargetPlatform::Wasm`.
 pub struct SingleInstancePlugin {
     app_id_override: Option<String>,
     socket_dir: Option<PathBuf>,
@@ -295,8 +295,7 @@ impl SingleInstancePlugin {
         self
     }
 
-    /// Attaches a custom [`WebSingleInstanceCoordinator`] used when running on `EngineKind::Web`
-    /// or `TargetPlatform::Wasm`.
+    /// Attaches a custom [`WebSingleInstanceCoordinator`] used when running on `TargetPlatform::Wasm`.
     pub fn with_web_coordinator(mut self, coordinator: WebSingleInstanceCoordinator) -> Self {
         self.web_coordinator = Some(coordinator);
         self
@@ -337,9 +336,7 @@ impl DrakiPlugin for SingleInstancePlugin {
         }
         config = config.with_focus_on_second_instance(self.focus_on_second_instance);
 
-        let use_web = cfg!(target_arch = "wasm32")
-            || !ctx.target().is_desktop()
-            || ctx.engine() == EngineKind::Web;
+        let use_web = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
         if use_web {
             let coordinator = match &self.web_coordinator {
                 Some(existing) => existing.clone(),
@@ -672,7 +669,6 @@ mod tests {
         assert_eq!(web_plugin.supported_engines(), ALL_ENGINES);
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
-        assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
 
@@ -693,7 +689,7 @@ mod tests {
         let mut wasm_primary = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );
@@ -712,7 +708,7 @@ mod tests {
         let mut wasm_secondary = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );
@@ -764,14 +760,14 @@ mod tests {
         let lease_host_a = AppLifecycle::with_target_and_capacity(
             "TabA",
             "dev.draki.lease",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         let lease_host_b = AppLifecycle::with_target_and_capacity(
             "TabB",
             "dev.draki.lease",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
@@ -1276,7 +1272,7 @@ mod tests {
         let host = AppLifecycle::with_target_and_capacity(
             "Tabs",
             "dev.draki.fifo-tabs",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );

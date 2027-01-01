@@ -1,4 +1,4 @@
-@headless @iced @gpui @web
+@headless @iced @gpui
 Feature: Native MenuBar & ContextMenu Plugin
   As a Draki application developer
   I want to define declarative application menu bars and right-click context menus via an external plugin

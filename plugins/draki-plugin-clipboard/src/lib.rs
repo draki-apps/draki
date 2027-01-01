@@ -142,7 +142,7 @@ where
         let Some(interval) = self.watch_interval else {
             return Ok(());
         };
-        if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
+        if !ctx.target().is_desktop() {
             return Ok(());
         }
         self.watcher.take();
@@ -665,7 +665,7 @@ mod tests {
     fn web_clipboard_supports_all_engines_and_synchronized_buffer_operations() {
         let plugin = ClipboardPlugin::web();
         assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
         assert!(matches!(plugin.read_text(), Err(ClipboardError::Empty)));
@@ -682,13 +682,13 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebClipboardApp",
             "dev.draki.webclip",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         let web_plugin = ClipboardPlugin::web().with_default_watching();
         host.register_plugin(web_plugin)
-            .expect("clipboard plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+            .expect("clipboard plugin must register on EngineKind::Gpui + TargetPlatform::Wasm");
         host.boot()
             .expect("web clipboard boot skips OS watcher thread cleanly");
     }
@@ -734,14 +734,13 @@ mod tests {
         assert_eq!(desktop_only.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(desktop_only.supported_engines(), DESKTOP_ENGINES);
         assert!(!desktop_only.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!desktop_only.metadata().supports_engine(EngineKind::Web));
         assert!(desktop_only.metadata().supports_engine(EngineKind::Iced));
         assert!(desktop_only.metadata().supports_engine(EngineKind::Gpui));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebClipRejectStub",
             "dev.draki.webcliprejectstub",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );
@@ -753,20 +752,7 @@ mod tests {
             })
         ));
 
-        let mut web_on_linux = AppLifecycle::with_target_and_capacity(
-            "WebEngineClipRejectStub",
-            "dev.draki.webenginecliprejectstub",
-            EngineKind::Web,
-            TargetPlatform::Linux,
-            4,
-        );
-        assert!(matches!(
-            web_on_linux.register_plugin(ClipboardPlugin::new(Arc::new(DesktopOnlyClipboard))),
-            Err(PluginError::UnsupportedEngine {
-                plugin: "clipboard",
-                engine: EngineKind::Web,
-            })
-        ));
+
 
         // Verify SystemClipboard's declared capabilities deterministically without touching live OS I/O.
         assert_eq!(SystemClipboard::SUPPORTED_TARGETS, DESKTOP_TARGETS);

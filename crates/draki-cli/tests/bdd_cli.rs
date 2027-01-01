@@ -55,7 +55,6 @@ fn parse_engine(raw: &str) -> Engine {
     match raw {
         "iced" => Engine::Iced,
         "gpui" => Engine::Gpui,
-        "web" => Engine::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -377,10 +376,10 @@ fn exec_cli_step(world: &mut CliWorld, step: &Step) {
         }
         r#"a WASM-only package manifest is rejected for target "macos""# => {
             let manifest: DrakiPackageManifest =
-                serde_json::from_str(r#"{"engine": "web", "targets": ["wasm"]}"#)
+                serde_json::from_str(r#"{"engine": "gpui", "targets": ["wasm"]}"#)
                     .expect("parse manifest");
             let err = manifest
-                .check_target_compatibility("@draki/web-core", TargetPlatform::Macos)
+                .check_target_compatibility("@draki/plugin-wasm-only", TargetPlatform::Macos)
                 .expect_err("wasm-only package must fail on macos");
             assert!(matches!(
                 err,
@@ -519,13 +518,13 @@ iced = { workspace = true, features = ["svg"] }
                 "RUSTFLAGS must be ignored when encoded is set"
             );
         }
-        r#"build_engine_cfg_env runs for engine "web" with only ambient RUSTFLAGS "-C target-feature=+simd128""# =>
+        r#"build_engine_cfg_env runs for engine "iced" with only ambient RUSTFLAGS "-C target-feature=+simd128""# =>
         {
             let ambient = AmbientRustflags {
                 encoded: None,
                 rustflags: Some("-C target-feature=+simd128".to_string()),
             };
-            world.cfg_env = Some(build_engine_cfg_env(Engine::Web, &ambient));
+            world.cfg_env = Some(build_engine_cfg_env(Engine::Iced, &ambient));
         }
         r#"CARGO_ENCODED_RUSTFLAGS preserves "-C" and "target-feature=+simd128""# => {
             let (key, val) = world.cfg_env.as_ref().expect("cfg_env");
@@ -561,28 +560,34 @@ iced = { workspace = true, features = ["svg"] }
             world.targets_text =
                 Some(format_targets_output(None, false).expect("format targets text"));
         }
-        r#"the text targets report lists "iced", "gpui", and "web""# => {
+        r#"the text targets report lists "iced" and "gpui""# => {
             let text_out = world.targets_text.as_deref().expect("targets_text");
-            for engine in ["iced", "gpui", "web"] {
+            for engine in ["iced", "gpui"] {
                 assert!(
                     text_out.contains(&format!("Engine: {engine} (")),
                     "expected `{engine}` in targets text report:\n{text_out}"
                 );
             }
         }
-        r#"format_targets_output runs filtered to engine "web" in JSON mode"# => {
+        r#"format_targets_output runs filtered to engine "gpui" in JSON mode"# => {
             world.targets_json =
-                Some(format_targets_output(Some(Engine::Web), true).expect("format targets json"));
+                Some(format_targets_output(Some(Engine::Gpui), true).expect("format targets json"));
         }
-        r#"the JSON targets report contains only engine "web" with wasm bundle support"# => {
+        r#"the JSON targets report contains only engine "gpui" with wasm bundle support"# => {
             let json_out = world.targets_json.as_deref().expect("targets_json");
             let arr: serde_json::Value =
                 serde_json::from_str(json_out).expect("valid JSON targets report");
             let list = arr.as_array().expect("JSON array");
             assert_eq!(list.len(), 1);
-            assert_eq!(list[0]["engine"], "web");
+            assert_eq!(list[0]["engine"], "gpui");
             assert_eq!(list[0]["supportsWasmBundle"], true);
-            assert_eq!(list[0]["targets"][0]["platform"], "wasm");
+            assert!(
+                list[0]["targets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["platform"] == "wasm")
+            );
         }
         "build_cargo_debug_args runs for Iced with devtools and time-travel enabled" => {
             world.debug_args = build_cargo_debug_args(&CargoDebugArgs {
@@ -663,15 +668,15 @@ iced = { workspace = true, features = ["svg"] }
             world.parsed_config = Some(cfg);
             world.resolved_configs = resolved;
         }
-        r#"configured_engines lists "iced", "gpui", and "web""# => {
+        r#"configured_engines lists "iced" and "gpui""# => {
             let cfg = world.parsed_config.as_ref().expect("parsed_config");
             assert_eq!(
                 cfg.configured_engines(),
-                vec![Engine::Iced, Engine::Gpui, Engine::Web]
+                vec![Engine::Iced, Engine::Gpui]
             );
         }
         "each resolved target isolates its outDir, plugins, devtools, and bundle settings" => {
-            assert_eq!(world.resolved_configs.len(), 3);
+            assert_eq!(world.resolved_configs.len(), 2);
             let iced = &world.resolved_configs[0];
             assert_eq!(iced.engine, Engine::Iced);
             assert_eq!(iced.out_dir, "./src/generated/iced");
@@ -688,33 +693,19 @@ iced = { workspace = true, features = ["svg"] }
             assert_eq!(gpui.engine, Engine::Gpui);
             assert_eq!(gpui.out_dir, "./src/generated/gpui");
             assert_eq!(gpui.default_theme, ThemeMode::Light);
-            assert!(gpui.devtools);
+            assert!(!gpui.devtools);
             assert_eq!(gpui.plugins, vec!["mdx", "global-hotkey"]);
             assert!(gpui.targets.is_empty());
-            assert_eq!(
-                gpui.bundle.as_ref().and_then(|b| b.product_name.as_deref()),
-                Some("Draki Multi")
-            );
-
-            let web = &world.resolved_configs[2];
-            assert_eq!(web.engine, Engine::Web);
-            assert_eq!(web.out_dir, "./src/generated/web");
-            assert!(!web.devtools);
-            assert!(web.plugins.is_empty());
-            assert!(web.targets.is_empty());
-            let web_cfg = web.web.as_ref().expect("web config");
-            assert_eq!(web_cfg.mount_id.as_deref(), Some("multi-root"));
-            assert_eq!(web_cfg.use_hash_routing, Some(true));
-            let web_bundle = web.bundle.as_ref().expect("web bundle merged");
-            assert_eq!(web_bundle.identifier.as_deref(), Some("dev.draki.multi"));
-            assert_eq!(web_bundle.targets, vec![BundleFormat::Wasm]);
+            let gpui_bundle = gpui.bundle.as_ref().expect("gpui bundle merged");
+            assert_eq!(gpui_bundle.identifier.as_deref(), Some("dev.draki.multi"));
+            assert_eq!(gpui_bundle.product_name.as_deref(), Some("Draki Multi"));
+            assert_eq!(gpui_bundle.targets, vec![BundleFormat::Wasm]);
         }
         "a targets-only draki.json defaults to its first canonical engine and rejects unconfigured engines" =>
         {
             let targets_only = DrakiConfig::parse_str(
                 r#"{
                     "targets": {
-                        "web": { "outDir": "./src/gen/web" },
                         "gpui": { "outDir": "./src/gen/gpui" }
                     }
                 }"#,
@@ -733,7 +724,7 @@ iced = { workspace = true, features = ["svg"] }
                 ConfigError::UnconfiguredEngine {
                     requested: Engine::Iced,
                     ref configured,
-                } if configured == &[Engine::Gpui, Engine::Web]
+                } if configured == &[Engine::Gpui]
             ));
         }
         "resolve_all_engines rejects colliding output paths across configured engines" => {
@@ -742,7 +733,7 @@ iced = { workspace = true, features = ["svg"] }
                     "engine": "iced",
                     "targets": {
                         "iced": { "outDir": "./src/generated" },
-                        "web": { "outDir": "src/generated/" }
+                        "gpui": { "outDir": "src/generated/" }
                     }
                 }"#,
                 Path::new("draki.json"),
@@ -755,7 +746,7 @@ iced = { workspace = true, features = ["svg"] }
                 err,
                 ConfigError::ConflictingOutputPath {
                     first: Engine::Iced,
-                    second: Engine::Web,
+                    second: Engine::Gpui,
                     ref path,
                 } if path == Path::new("src/generated/mod.rs")
             ));
@@ -763,14 +754,14 @@ iced = { workspace = true, features = ["svg"] }
         r#"clap parses "--engine" and "--all-engines" flags across build, run, dev, bundle, and eval"# =>
         {
             world.parsed_engine_cmds = [
-                "cargo-draki draki build --engine web --codegen-only",
+                "cargo-draki draki build --engine gpui --codegen-only",
                 "draki build --all-engines --codegen-only",
                 "draki run --engine gpui",
-                "draki dev --engine web",
-                "draki bundle --engine web --dry-run",
-                "draki eval --entry app/page.tsx --engine web --xml",
+                "draki dev --engine iced",
+                "draki bundle --engine gpui --dry-run",
+                "draki eval --entry app/page.tsx --engine iced --xml",
                 "draki add @draki/ui --engine gpui --dry-run",
-                "draki sync --engine web --dry-run",
+                "draki sync --engine iced --dry-run",
             ]
             .into_iter()
             .map(|line| {
@@ -794,7 +785,7 @@ iced = { workspace = true, features = ["svg"] }
             assert!(matches!(
                 world.parsed_engine_cmds[0],
                 Commands::Build {
-                    engine: Some(Engine::Web),
+                    engine: Some(Engine::Gpui),
                     all_engines: false,
                     codegen_only: true,
                     ..
@@ -819,14 +810,14 @@ iced = { workspace = true, features = ["svg"] }
             assert!(matches!(
                 world.parsed_engine_cmds[3],
                 Commands::Dev {
-                    engine: Some(Engine::Web),
+                    engine: Some(Engine::Iced),
                     ..
                 }
             ));
             assert!(matches!(
                 world.parsed_engine_cmds[4],
                 Commands::Bundle {
-                    engine: Some(Engine::Web),
+                    engine: Some(Engine::Gpui),
                     dry_run: true,
                     ..
                 }
@@ -834,7 +825,7 @@ iced = { workspace = true, features = ["svg"] }
             assert!(matches!(
                 world.parsed_engine_cmds[5],
                 Commands::Eval {
-                    engine: Some(Engine::Web),
+                    engine: Some(Engine::Iced),
                     xml: true,
                     ..
                 }
@@ -850,7 +841,7 @@ iced = { workspace = true, features = ["svg"] }
             assert!(matches!(
                 world.parsed_engine_cmds[7],
                 Commands::Sync {
-                    engine: Some(Engine::Web),
+                    engine: Some(Engine::Iced),
                     dry_run: true,
                     ..
                 }
@@ -869,36 +860,34 @@ iced = { workspace = true, features = ["svg"] }
                 "plugins": ["screenshot", "mdx"],
                 "targets": {
                     "iced": { "outDir": "./src/gen/iced" },
-                    "web": {
-                        "outDir": "./src/gen/web",
-                        "plugins": ["mdx"],
-                        "web": { "mountId": "bdd-web-root" }
+                    "gpui": {
+                        "outDir": "./src/gen/gpui",
+                        "plugins": ["mdx"]
                     }
                 }
             }"#;
             fs::write(&config_path, raw_json).expect("write draki.json");
             let raw_cfg = DrakiConfig::load(&config_path).expect("load draki.json");
-            let web_cfg = raw_cfg
-                .resolve_for_engine(Some(Engine::Web))
-                .expect("resolve web");
+            let gpui_cfg = raw_cfg
+                .resolve_for_engine(Some(Engine::Gpui))
+                .expect("resolve gpui");
 
             let materialized_path = {
                 let prepared = prepare_resolved_codegen_config(
                     dir,
                     &config_path,
                     Some(&raw_cfg),
-                    Some(&web_cfg),
+                    Some(&gpui_cfg),
                 )
-                .expect("materialize resolved web config");
+                .expect("materialize resolved gpui config");
                 assert!(prepared.is_materialized());
                 let json: serde_json::Value = serde_json::from_str(
                     &fs::read_to_string(prepared.path()).expect("read materialized config"),
                 )
                 .expect("valid materialized JSON");
-                assert_eq!(json["engine"], "web");
-                assert_eq!(json["outDir"], "./src/gen/web");
+                assert_eq!(json["engine"], "gpui");
+                assert_eq!(json["outDir"], "./src/gen/gpui");
                 assert_eq!(json["plugins"], serde_json::json!(["mdx"]));
-                assert_eq!(json["web"]["mountId"], "bdd-web-root");
                 assert!(json.get("targets").is_none());
                 prepared.path().to_path_buf()
             };
@@ -919,5 +908,5 @@ fn bdd_cli_scenarios() {
     );
     let feature = parse_feature_file(path);
     let executed = run_feature_with_tag::<CliWorld>(&feature, "@cli", exec_cli_step);
-    assert_eq!(executed, 13);
+    assert_eq!(executed, 12);
 }

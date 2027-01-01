@@ -59,9 +59,9 @@ Feature: Cross-Platform Clipboard Backends, Image Validation, and RAII Watcher
     When the plugin host boots and then shuts down
     Then teardown finishes in under 5 seconds and backend strong count returns to 2
 
-  Scenario: Skip spawning a background watcher thread on Web engine
+  Scenario: Skip spawning a background watcher thread on Wasm target
     Given an in-memory clipboard backend wrapped in ClipboardPlugin with default watching
-    When the clipboard plugin boots on engine "Web" and target "Wasm"
+    When the clipboard plugin boots on engine "Gpui" and target "Wasm"
     Then no background watcher thread is spawned and backend strong count remains 2
 
   Scenario Outline: Support ALL_ENGINES compatibility for ClipboardPlugin
@@ -72,5 +72,5 @@ Feature: Cross-Platform Clipboard Backends, Image Validation, and RAII Watcher
       | engine | target  |
       | Iced   | Macos   |
       | Gpui   | Linux   |
-      | Web    | Wasm    |
+      | Gpui   | Wasm    |
       | Iced   | Windows |

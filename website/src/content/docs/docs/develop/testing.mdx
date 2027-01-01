@@ -1,6 +1,6 @@
 ---
 title: Testing & BDD
-description: Verify Draki apps across compile-time TSX evaluation tests, pure-Rust contract tests, headless WebTestDriver, and Gherkin BDD scenarios.
+description: Verify Draki apps across compile-time TSX evaluation tests, pure-Rust contract tests, and Gherkin BDD scenarios.
 ---
 
 Because Draki cleanly separates compile-time view lowering from GUI-free Rust state, you can test nearly 100% of application behavior without launching a display server.
@@ -44,10 +44,6 @@ Inspect evaluated IR for any TSX page directly from the CLI:
 draki eval --entry examples/profile-demo/app/page.tsx --xml
 ```
 
-## 3. Headless Web Engine Driver (`WebTestDriver`)
-
-For `"engine": "web"` apps, `draki-web-core` includes a headless `WebTestDriver` that executes generated router apps, simulates DOM clicks and input updates, and asserts on rendered `WebNode` trees inside standard `cargo test`.
-
-## 4. Executable Gherkin BDD Suites
+## 3. Executable Gherkin BDD Suites
 
 Draki maintains executable `.feature` suites under `tests/bdd/features/` covering cross-engine keyboard shortcuts, drag-and-drop, and multi-window lifecycle flows across GPUI and Iced.

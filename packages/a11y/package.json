@@ -39,8 +39,7 @@
   "draki": {
     "engines": [
       "iced",
-      "gpui",
-      "web"
+      "gpui"
     ],
     "crates": {
       "draki-plugin-a11y": "0.2"

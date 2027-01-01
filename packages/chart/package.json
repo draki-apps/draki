@@ -39,8 +39,7 @@
   "draki": {
     "engines": [
       "iced",
-      "gpui",
-      "web"
+      "gpui"
     ],
     "crates": {
       "draki-chart": "0.2"
@@ -56,14 +55,6 @@
       },
       "gpui": {
         "draki-gpui-core": {
-          "version": "0.2",
-          "features": [
-            "chart"
-          ]
-        }
-      },
-      "web": {
-        "draki-web-core": {
           "version": "0.2",
           "features": [
             "chart"

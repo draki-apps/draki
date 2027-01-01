@@ -122,9 +122,8 @@ export default function ArchitectureSeparationVisual() {
         </text>
 
         {[
-          { y: 112, title: 'GPUI 0.3', sub: 'Desktop + WASM', accent: '#e85d3f' },
-          { y: 184, title: 'Iced 0.14', sub: 'Desktop + WASM', accent: '#0ea5e9' },
-          { y: 256, title: 'Web / DOM', sub: 'web-sys WASM', accent: '#f59e0b' },
+          { y: 136, title: 'GPUI 0.3', sub: 'Desktop + WASM', accent: '#e85d3f' },
+          { y: 214, title: 'Iced 0.14', sub: 'Desktop + WASM', accent: '#0ea5e9' },
         ].map((row) => (
           <g key={row.title}>
             <rect
@@ -190,7 +189,7 @@ export default function ArchitectureSeparationVisual() {
 
         <rect x="12" y="364" width="316" height="74" rx="12" fill="#12141c" stroke="rgba(255,255,255,0.12)" />
         <text x="170" y="392" textAnchor="middle" fill="#f8f8fa" fontSize="13.5" fontWeight="600">
-          GPUI 0.3 · Iced 0.14 · Web WASM
+          GPUI 0.3 · Iced 0.14 · Desktop & WASM
         </text>
         <text x="170" y="416" textAnchor="middle" fill="#8e94a7" fontSize="11" fontFamily="JetBrains Mono Variable, monospace">
           Zero JavaScript runtime shipped

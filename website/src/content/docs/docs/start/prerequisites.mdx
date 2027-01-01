@@ -15,7 +15,7 @@ Install Rust via [rustup](https://rustup.rs/). Draki uses Rust **Edition 2024** 
 rustup component add rustfmt clippy
 ```
 
-For compiling GPUI or Web engine targets to WebAssembly, add the `wasm32-unknown-unknown` target and install `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`:
+For compiling GPUI or Iced applications to WebAssembly, add the `wasm32-unknown-unknown` target and install `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`:
 
 ```bash
 rustup target add wasm32-unknown-unknown

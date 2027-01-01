@@ -1,5 +1,5 @@
-@showcase @devtools @iced @gpui @web
-Feature: Cross-Backend DevTools Protocol Consistency (Iced, GPUI, Web)
+@showcase @devtools @iced @gpui
+Feature: Cross-Backend DevTools Protocol Consistency (Iced, GPUI)
 
   Scenario: DevTools health, windows, live nodes, and on-demand PNG screenshot are consistent across backends
     Given the showcase application is running

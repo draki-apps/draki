@@ -273,7 +273,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -640,7 +639,7 @@ impl UpdaterWorld {
                 );
                 return;
             }
-            "UpdaterPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm and Web" => {
+            "UpdaterPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm" => {
                 let make_plugin = || {
                     let cfg = UpdaterConfig::new("1.0.0", ENDPOINT).unwrap();
                     let engine = Arc::new(UpdaterEngine::new(
@@ -682,20 +681,7 @@ impl UpdaterWorld {
                     })
                 ));
 
-                let mut web_host = AppLifecycle::with_target_and_capacity(
-                    "WebUpdater",
-                    "dev.draki.updater.web",
-                    EngineKind::Web,
-                    TargetPlatform::Linux,
-                    8,
-                );
-                assert!(matches!(
-                    web_host.register_plugin(make_plugin()),
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: PLUGIN_NAME,
-                        engine: EngineKind::Web,
-                    })
-                ));
+
                 return;
             }
             _ => {}

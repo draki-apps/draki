@@ -66,4 +66,4 @@ Feature: Verified Application Updater Plugin
     When the updater lifecycle shuts down
     And I invoke check_for_update directly on the engine after shutdown
     Then AppHandle receives no further updater events
-    And UpdaterPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm and Web
+    And UpdaterPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm

@@ -58,7 +58,6 @@ jobs:
             "packages/mdx"
             "packages/iced-core"
             "packages/gpui-core"
-            "packages/web-core"
             "packages/dnd"
             "packages/ui"
             "packages/gpui-kit"

@@ -2189,24 +2189,9 @@ mod tests {
         assert_eq!(plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(plugin.supported_engines(), DESKTOP_ENGINES);
         let meta = plugin.metadata();
-        assert!(!meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
-
-        let mut web_engine_host = AppLifecycle::with_target_and_capacity(
-            "WebEngineDesktop",
-            "dev.draki.webengine",
-            EngineKind::Web,
-            TargetPlatform::Linux,
-            8,
-        );
-        assert!(matches!(
-            web_engine_host.register_plugin(plugin),
-            Err(PluginError::UnsupportedEngine {
-                plugin: PLUGIN_NAME,
-                engine: EngineKind::Web,
-            })
-        ));
+        assert!(!meta.supports_target(TargetPlatform::Wasm));
     }
 
     #[test]

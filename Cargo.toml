@@ -12,7 +12,6 @@ members = [
     "crates/draki-chart",
     "crates/draki-iced-core",
     "crates/draki-gpui-core",
-    "crates/draki-web-core",
     "plugins/draki-plugin-window",
     "plugins/draki-plugin-multi-window",
     "plugins/draki-plugin-clipboard",
@@ -40,7 +39,6 @@ members = [
     "examples/multi-window-gpui",
     "examples/showcase-iced",
     "examples/showcase-gpui",
-    "examples/showcase-web",
     "examples/gpui-wasm-counter",
     "examples/gpui-wasm-charts",
     "examples/gpui-wasm-studio",
@@ -65,7 +63,6 @@ draki-motion = { version = "0.2.3", path = "crates/draki-motion" }
 draki-ops = { version = "0.2.3", path = "crates/draki-ops" }
 draki-plugin-screenshot = { version = "0.2.3", path = "plugins/draki-plugin-screenshot" }
 draki-runtime = { version = "0.2.3", path = "crates/draki-runtime" }
-draki-web-core = { version = "0.2.3", path = "crates/draki-web-core" }
 
 [profile.wasm-release]
 inherits = "release"

@@ -130,11 +130,8 @@ struct EngineInspectionOutputs {
     parsed_bundles: Vec<Option<BundleFormat>>,
     iced_targets: [bool; 4],
     gpui_targets: [bool; 4],
-    web_wasm: bool,
-    web_macos: bool,
     iced_caps: EngineCapabilities,
     gpui_caps: EngineCapabilities,
-    web_caps: EngineCapabilities,
     iced_cfg_flags: Vec<String>,
     switched_rustflags: String,
     twice_rustflags: String,
@@ -668,7 +665,6 @@ impl RuntimeWorld {
                     &[
                         EngineKind::Iced,
                         EngineKind::Gpui,
-                        EngineKind::Web,
                     ]
                 );
                 self.engine_inspection = None;
@@ -715,11 +711,8 @@ impl RuntimeWorld {
                         EngineKind::Gpui.supports_target(TargetPlatform::Windows),
                         EngineKind::Gpui.supports_target(TargetPlatform::Wasm),
                     ],
-                    web_wasm: EngineKind::Web.supports_target(TargetPlatform::Wasm),
-                    web_macos: EngineKind::Web.supports_target(TargetPlatform::Macos),
                     iced_caps: EngineKind::Iced.capabilities(),
                     gpui_caps: EngineKind::Gpui.capabilities(),
-                    web_caps: EngineKind::Web.capabilities(),
                     iced_cfg_flags: EngineKind::Iced.rustc_cfg_flags(),
                     switched_rustflags,
                     twice_rustflags,
@@ -752,7 +745,7 @@ impl RuntimeWorld {
                     ]
                 );
             }
-            "Iced and Gpui support desktop plus Wasm, and Web supports Wasm only" =>
+            "Iced and Gpui support desktop plus Wasm" =>
             {
                 let out = self
                     .engine_inspection
@@ -762,9 +755,6 @@ impl RuntimeWorld {
                 assert_eq!(out.gpui_targets, [true, true, true, true]);
                 assert!(out.iced_caps.supports_raw_window_handle && out.iced_caps.supports_wasm_bundle);
                 assert!(out.gpui_caps.supports_raw_window_handle && out.gpui_caps.supports_wasm_bundle);
-
-                assert!(out.web_wasm && !out.web_macos);
-                assert!(!out.web_caps.supports_raw_window_handle && out.web_caps.supports_wasm_bundle);
             }
             "merge_cargo_encoded_rustflags respects CARGO_ENCODED_RUSTFLAGS precedence, preserves user flags and lookalikes, and stays idempotent across engine switches" =>
             {
@@ -773,7 +763,7 @@ impl RuntimeWorld {
                     .as_ref()
                     .expect("engine inspection executed");
                 assert!(out.iced_cfg_flags.contains(&"engine=\"iced\"".to_string()));
-                assert!(out.iced_cfg_flags.contains(&"cfg(web)".to_string()));
+                assert!(out.iced_cfg_flags.contains(&"cfg(gpui)".to_string()));
 
                 let parts: Vec<&str> = out
                     .switched_rustflags

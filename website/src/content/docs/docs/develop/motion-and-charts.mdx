@@ -7,7 +7,7 @@ Draki includes two engine-agnostic pure-Rust rendering kernels—`draki-motion` 
 
 ## Physics Motion (`@draki/motion`)
 
-Install `@draki/motion` via `draki add @draki/motion`. It automatically enables the `motion` feature on your companion crate (`draki-gpui-core`, `draki-iced-core`, or `draki-web-core`).
+Install `@draki/motion` via `draki add @draki/motion`. It automatically enables the `motion` feature on your companion crate (`draki-gpui-core` or `draki-iced-core`).
 
 ### Analytical Springs & Collapsible Panels
 
@@ -34,7 +34,7 @@ Available primitives and presets:
 
 ## Native Charts (`@draki/chart`)
 
-Install `@draki/chart` via `draki add @draki/chart`. `draki-chart` compiles a pure-Rust `DisplayList` scene graph that GPUI and Iced paint directly onto GPU vector paths and Web emits as crisp SVG.
+Install `@draki/chart` via `draki add @draki/chart`. `draki-chart` compiles a pure-Rust `DisplayList` scene graph that GPUI and Iced paint directly onto GPU vector paths (with built-in SVG export).
 
 Supported chart types:
 `LineChart`, `AreaChart`, `BarChart`, `StackedBarChart`, `HorizontalBarChart`, `ComboChart`, `DonutChart`, `PieChart`, `ScatterChart`, `RadarChart`, `RadialChart`, and `Sparkline`.

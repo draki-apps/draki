@@ -1,4 +1,4 @@
-@headless @iced @gpui @web
+@headless @iced @gpui
 Feature: Compile-Time and Dynamic Runtime Internationalization (i18n) Plugin
   As a Draki application developer
   I want an external i18n plugin extending Draki core without modifying core packages

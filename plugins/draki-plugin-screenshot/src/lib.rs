@@ -133,7 +133,7 @@ impl ScreenshotClient {
     }
 }
 
-/// JSON payload emitted for `"captured"` plugin events on `wasm32` / `EngineKind::Web`
+/// JSON payload emitted for `"captured"` plugin events on `wasm32` / `TargetPlatform::Wasm`
 /// where screenshots are encoded in memory instead of written to the local filesystem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebCapturedPayload {
@@ -549,9 +549,7 @@ impl DrakiPlugin for ScreenshotPlugin {
             return;
         }
 
-        let use_in_memory = cfg!(target_arch = "wasm32")
-            || !ctx.target().is_desktop()
-            || ctx.engine() == EngineKind::Web;
+        let use_in_memory = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
         if use_in_memory {
             let outcome = self.capture_primary().and_then(|captured| {
                 let png = captured.to_png_bytes()?;
@@ -983,7 +981,6 @@ mod tests {
         assert_eq!(default_plugin.supported_engines(), GUI_ENGINES);
         let meta_info = default_plugin.metadata();
         assert!(meta_info.supports_target(TargetPlatform::Wasm));
-        assert!(meta_info.supports_engine(EngineKind::Web));
         assert!(meta_info.supports_engine(EngineKind::Iced));
         assert!(meta_info.supports_engine(EngineKind::Gpui));
         assert_eq!(
@@ -1023,17 +1020,17 @@ mod tests {
             )]
         );
 
-        // Registers cleanly on EngineKind::Web + TargetPlatform::Wasm.
+        // Registers cleanly on EngineKind::Gpui + TargetPlatform::Wasm.
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "SnapToolWeb",
             "dev.draki.snap.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         wasm_host
             .register_plugin(ScreenshotPlugin::web())
-            .expect("screenshot plugin must support EngineKind::Web on Wasm");
+            .expect("screenshot plugin must support EngineKind::Gpui on Wasm");
     }
 
     #[test]
@@ -1078,7 +1075,7 @@ mod tests {
         let mut denied_web_host = AppLifecycle::with_target_and_capacity(
             "WebSnapDenied",
             "dev.draki.websnap.denied",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
@@ -1108,7 +1105,7 @@ mod tests {
         let mut web_host = AppLifecycle::with_target_and_capacity(
             "WebSnap",
             "dev.draki.websnap",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
@@ -1686,12 +1683,10 @@ mod tests {
                     .metadata()
                     .supports_target(TargetPlatform::Wasm)
             );
-            assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-
             let mut wasm_host = AppLifecycle::with_target_and_capacity(
                 "WebSnapRejectNative",
                 "dev.draki.websnaprejectnative",
-                EngineKind::Web,
+                EngineKind::Gpui,
                 TargetPlatform::Wasm,
                 4,
             );
@@ -1703,20 +1698,7 @@ mod tests {
                 })
             ));
 
-            let mut web_on_linux = AppLifecycle::with_target_and_capacity(
-                "WebEngineSnapRejectNative",
-                "dev.draki.webenginesnaprejectnative",
-                EngineKind::Web,
-                TargetPlatform::Linux,
-                4,
-            );
-            assert!(matches!(
-                web_on_linux.register_plugin(ScreenshotPlugin::new()),
-                Err(draki_runtime::PluginError::UnsupportedEngine {
-                    plugin: PLUGIN_NAME,
-                    engine: EngineKind::Web,
-                })
-            ));
+
         }
     }
 }

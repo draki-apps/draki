@@ -1,5 +1,5 @@
 export interface EngineSpec {
-  id: 'gpui' | 'iced' | 'web';
+  id: 'gpui' | 'iced';
   name: string;
   badge: string;
   npmPackage: string;
@@ -53,24 +53,6 @@ export const ENGINE_SPECS: EngineSpec[] = [
     .on_press(Message::Data(page_msg::Message::Increment)),
 ].spacing(12)`,
   },
-  {
-    id: 'web',
-    name: 'Web / DOM',
-    badge: 'Pure Rust web-sys',
-    npmPackage: '@draki/web-core',
-    companionCrate: 'draki-web-core',
-    summary:
-      'Declarative WebNode virtual DOM, CSS style lowering, SSR HTML emission, SVG chart rendering, and headless WebTestDriver — zero JS framework bundle shipped.',
-    targets: ['WASM'],
-    bundles: ['wasm'],
-    wasmSupport: true,
-    rawWindowHandle: false,
-    cfgFlag: '#[cfg(engine = "web")]',
-    emittedRust: `draki_web_core::WebNode::element("section")
-  .class("draki-card")
-  .child(draki_web_core::WebNode::text(&self.data.headline))
-  .on_click(Message::Data(page_msg::Message::Refresh))`,
-  },
 ];
 
 export const PLUGIN_GROUPS = [
@@ -117,7 +99,7 @@ export const FAQ_ITEMS = [
   {
     question: 'Does Draki embed V8, QuickJS, or a WebView inside my app?',
     answer:
-      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI, Iced, or web-sys.',
+      'No. TypeScript and JSX execute strictly at compile time inside the partial evaluator. The generated src/generated/mod.rs is 100% pure Rust compiled directly against GPUI or Iced (for native desktop and WebAssembly).',
   },
   {
     question: 'How do the live GPUI demos on this site run without COOP/COEP headers?',

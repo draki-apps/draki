@@ -1,6 +1,6 @@
 ---
 title: Choosing an Engine
-description: Compare GPUI 0.3, Iced 0.14, and Web/DOM engines and branch platform Rust code with automatic #[cfg(engine = "...")] flags.
+description: Compare GPUI 0.3 and Iced 0.14 engines across desktop and WebAssembly, and branch platform Rust code with automatic #[cfg(engine = "...")] flags.
 ---
 
 Draki decouples your application's business logic, router, and declarative view primitives from the underlying renderer. Inspect live engine capabilities at any time with:
@@ -12,17 +12,17 @@ draki targets --json
 
 ## Engine Capability Matrix
 
-| Capability | GPUI (`gpui`) | Iced (`iced`) | Web (`web`) |
-| :--- | :---: | :---: | :---: |
-| **macOS / Linux / Windows Desktop** | Yes | Yes | No |
-| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes | Yes (`web-sys` keyed VDOM + SSR Hydration) |
-| **Raw Window Handle** | Yes | Yes | No |
-| **GPU Motion (`draki-motion`)** | Yes | Yes | Yes (CSS / RAF) |
-| **GPU / SVG Charts (`draki-chart`)** | Yes (GPU paths) | Yes | Yes (SVG) |
-| **Native Vector Lottie (`<Lottie>`)** | Yes (`DrakiLottie` GPU paths) | Yes | Yes (SVG) |
-| **Runtime Virtualization (`@draki/virtual`)** | Yes (auto-measured) | Yes (auto-measured) | Yes (`ResizeObserver` auto-measured) |
-| **Multi-Window Plugin** | Yes | Yes | No |
-| **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` | `@draki/ui` / `WebHtml` |
+| Capability | GPUI (`gpui`) | Iced (`iced`) |
+| :--- | :---: | :---: |
+| **macOS / Linux / Windows Desktop** | Yes | Yes |
+| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes |
+| **Raw Window Handle** | Yes | Yes |
+| **GPU Motion (`draki-motion`)** | Yes | Yes |
+| **GPU Charts (`draki-chart`)** | Yes (GPU paths) | Yes |
+| **Native Vector Lottie (`<Lottie>`)** | Yes (`DrakiLottie` GPU paths) | Yes |
+| **Runtime Virtualization (`@draki/virtual`)** | Yes (auto-measured) | Yes (auto-measured) |
+| **Multi-Window Plugin** | Yes | Yes |
+| **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` |
 
 ## Compile-Time Engine Branching in TSX (`useEngine()` / `useTarget()`)
 
@@ -34,9 +34,6 @@ import { useEngine, Text } from "@draki/core";
 export function RendererBadge() {
   const target = useEngine();
 
-  if (target.isWeb) {
-    return <Text>Running on Web DOM / SSR Hydration</Text>;
-  }
   if (target.capabilities.nativeBlur) {
     return <Text>Desktop GPU surface ({target.engine}) with backdrop blur</Text>;
   }
@@ -78,11 +75,7 @@ Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, a single 
   "appDir": "./app",
   "targets": {
     "gpui": { "outDir": "./src/generated/gpui" },
-    "iced": { "outDir": "./src/generated/iced" },
-    "web": {
-      "outDir": "./src/generated/web",
-      "web": { "mountSelector": "#draki-app", "syncBrowserHistory": true }
-    }
+    "iced": { "outDir": "./src/generated/iced" }
   }
 }
 ```
@@ -90,7 +83,7 @@ Because `#[draki_model]` and `#[draki_actions]` modules stay GUI-free, a single 
 Build a specific target or every configured engine from the CLI:
 
 ```bash
-draki build --engine web --codegen-only
+draki build --engine iced --codegen-only
 draki build --all-engines --codegen-only
 ```
 

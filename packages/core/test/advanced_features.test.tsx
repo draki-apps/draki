@@ -1569,15 +1569,15 @@ describe("@draki/core advanced features: keyed <For>, struct/struct-list useUiSt
     assert.match(xml, /dyn:height="index"/);
   });
 
-  test("DEFAULT_ENGINE_CAPABILITIES enables gpui.nativeLottie and web.nativeTooltipNode", () => {
+  test("DEFAULT_ENGINE_CAPABILITIES enables gpui.nativeLottie and iced.nativeTooltipNode", () => {
     assert.equal(DEFAULT_ENGINE_CAPABILITIES.gpui?.nativeLottie, true);
-    assert.equal(DEFAULT_ENGINE_CAPABILITIES.web?.nativeTooltipNode, true);
+    assert.equal(DEFAULT_ENGINE_CAPABILITIES.iced?.nativeTooltipNode, true);
 
     const gpuiCaps = runWithEvalContext({ engine: "gpui" }, () => useEngine().capabilities);
     assert.equal(gpuiCaps.nativeLottie, true);
 
-    const webCaps = runWithEvalContext({ engine: "web" }, () => useEngine().capabilities);
-    assert.equal(webCaps.nativeTooltipNode, true);
+    const icedCaps = runWithEvalContext({ engine: "iced" }, () => useEngine().capabilities);
+    assert.equal(icedCaps.nativeTooltipNode, true);
   });
 
   test("end-to-end evaluatePageFile handles keyed <For>, struct/struct-list useUiState, and dynamic styles via esbuild JSX transform", async () => {
@@ -2757,7 +2757,7 @@ export default function Page() {
         ],
         parallelSlots: [],
       },
-      { engine: "web" },
+      { engine: "gpui" },
     );
     const rootElem = manifest.elements[0]!;
     const cardTextElem = rootElem.children[1]!.children[0]!;

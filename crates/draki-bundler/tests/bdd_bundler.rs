@@ -243,13 +243,13 @@ fn parse_platform(raw: &str) -> TargetPlatform {
 fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
     let text = step.text.as_str();
     match text {
-        "plan_bundle runs for Web engine without an explicit target" => {
+        r#"plan_bundle runs for Gpui engine targeting "wasm""# => {
             let plan = plan_bundle(&BundlePlanRequest {
-                engine: EngineKind::Web,
+                engine: EngineKind::Gpui,
                 target_dir: PathBuf::from("target"),
-                binary_name: "web-demo".to_string(),
+                binary_name: "wasm-demo".to_string(),
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
-                target: None,
+                target: Some("wasm".to_string()),
                 requested_formats: None,
                 configured_formats: Vec::new(),
                 runner: BuildRunner::Auto,
@@ -259,7 +259,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 release: true,
                 emit_updater_manifest: false,
             })
-            .expect("Web plan_bundle without target should default to wasm");
+            .expect("Gpui plan_bundle targeting wasm succeeds");
             world.plan = Some(plan);
         }
         r#"the planned bundle defaults to triple "wasm32-unknown-unknown" and format "wasm""# => {
@@ -314,31 +314,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             .expect_err("unknown triple must fail");
             assert!(matches!(err, BundlerError::UnsupportedTarget { .. }));
         }
-        r#"plan_bundle rejects "web" targeting "x86_64-unknown-linux-gnu""# => {
-            let web_err = plan_bundle(&BundlePlanRequest {
-                engine: EngineKind::Web,
-                target_dir: PathBuf::from("target"),
-                binary_name: "demo".to_string(),
-                host_triple: "x86_64-unknown-linux-gnu".to_string(),
-                target: Some("x86_64-unknown-linux-gnu".to_string()),
-                requested_formats: None,
-                configured_formats: Vec::new(),
-                runner: BuildRunner::Auto,
-                out_dir: None,
-                explicit_binary: None,
-                project_dir: None,
-                release: true,
-                emit_updater_manifest: false,
-            })
-            .expect_err("web on linux must fail");
-            assert!(matches!(
-                web_err,
-                BundlerError::EngineUnsupportedTarget {
-                    engine: EngineKind::Web,
-                    target: TargetPlatform::Linux
-                }
-            ));
-        }
+
         r#"plan_bundle rejects format "dmg" on Linux target "x86_64-unknown-linux-gnu""# => {
             let err = plan_bundle(&BundlePlanRequest {
                 engine: EngineKind::Iced,

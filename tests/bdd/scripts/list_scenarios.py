@@ -48,7 +48,7 @@ def main() -> int:
     parser.add_argument(
         "--tag",
         default=None,
-        help="Optional tag filter (e.g. showcase, devtools, multi-window, iced, gpui, web)",
+        help="Optional tag filter (e.g. showcase, devtools, multi-window, iced, gpui)",
     )
     args = parser.parse_args()
     for feature in sorted((BDD_ROOT / "features").glob("*.feature")):

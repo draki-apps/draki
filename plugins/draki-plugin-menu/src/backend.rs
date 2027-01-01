@@ -13,7 +13,7 @@ const IN_MEMORY_EVENT_CAPACITY: usize = 128;
 pub const DEFAULT_WEB_POPUP_HISTORY_CAPACITY: usize = 256;
 
 /// Synchronous callback registered by [`crate::MenuPlugin`] for inline event dispatch on hosts
-/// without a background OS pump thread (`EngineKind::Web` / `TargetPlatform::Wasm`).
+/// without a background OS pump thread (`TargetPlatform::Wasm`).
 pub type InlineMenuDispatcher = Arc<dyn Fn(&MenuEvent) + Send + Sync>;
 
 /// Owning handle representing active menu bar and context menu resources; dropping releases them.

@@ -200,11 +200,11 @@ impl DeepLinkWorld {
             return;
         }
 
-        if text.starts_with("a web lifecycle on engine \"Web\" and target \"Wasm\" with DeepLinkPlugin and web location \"")
+        if text.starts_with("a web lifecycle on engine \"Gpui\" and target \"Wasm\" with DeepLinkPlugin and web location \"")
         {
             let quoted: Vec<&str> = text.split('"').collect();
             self.schemes = vec!["draki".to_string()];
-            self.engine = Some(EngineKind::Web);
+            self.engine = Some(EngineKind::Gpui);
             self.target = Some(TargetPlatform::Wasm);
             self.web_location = Some(quoted[5].to_string());
             return;

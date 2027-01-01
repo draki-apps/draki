@@ -205,7 +205,7 @@ fn resolve_bundle_execution_with_target_dir(
     let wasm_target = args.target.as_deref().is_some_and(|target| {
         let lower = target.trim().to_ascii_lowercase();
         lower == "wasm" || lower.starts_with("wasm32")
-    }) || (args.target.is_none() && config.engine == Engine::Web);
+    });
     let binary_name = if wasm_target {
         cargo_meta
             .lib_name
@@ -228,22 +228,6 @@ fn resolve_bundle_execution_with_target_dir(
     .unwrap_or_else(|| "draki-app".to_string());
 
     let mut bundle_config = config.bundle.clone().unwrap_or_default();
-    if config.engine == Engine::Web {
-        bundle_config.wasm.mount_id = config
-            .web
-            .as_ref()
-            .and_then(extract_web_mount_id)
-            .or_else(|| {
-                bundle_config
-                    .wasm
-                    .mount_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| is_safe_html_id(id))
-                    .map(ToString::to_string)
-            })
-            .or_else(|| Some("draki-app".to_string()));
-    }
     if bundle_config.version.is_none() {
         bundle_config.version = cargo_meta.version;
     }
@@ -297,13 +281,10 @@ fn resolve_bundle_execution_with_target_dir(
         && let Some(build_cmd) = plan.build_command.as_mut()
     {
         let devtools_feature = match config.engine {
-            Engine::Iced => Some("draki-iced-core/devtools"),
-            Engine::Gpui => Some("draki-gpui-core/devtools"),
-            Engine::Web => None,
+            Engine::Iced => "draki-iced-core/devtools",
+            Engine::Gpui => "draki-gpui-core/devtools",
         };
-        if let Some(feature) = devtools_feature {
-            append_cargo_feature(&mut build_cmd.args, feature);
-        }
+        append_cargo_feature(&mut build_cmd.args, devtools_feature);
     }
 
     let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
@@ -325,29 +306,6 @@ fn resolve_bundle_execution_with_target_dir(
         plugin_metadata,
         plan,
     })
-}
-
-fn is_safe_html_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-}
-
-fn extract_web_mount_id(web: &crate::config::WebJsonConfig) -> Option<String> {
-    if let Some(selector) = web.mount_selector.as_deref().map(str::trim)
-        && let Some(id) = selector.strip_prefix('#')
-        && is_safe_html_id(id)
-    {
-        return Some(id.to_string());
-    }
-    web.mount_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| is_safe_html_id(s))
-        .map(ToString::to_string)
 }
 
 fn execute_bundle_build_step(
@@ -719,9 +677,7 @@ mod tests {
             format_targets_output(Some(Engine::Iced), false).expect("render iced targets table");
         let gpui_text =
             format_targets_output(Some(Engine::Gpui), false).expect("render gpui targets table");
-        let web_text =
-            format_targets_output(Some(Engine::Web), false).expect("render web targets table");
-        assert_eq!(all_text, format!("{iced_text}\n{gpui_text}\n{web_text}"));
+        assert_eq!(all_text, format!("{iced_text}\n{gpui_text}"));
 
         assert!(iced_text.contains("Engine: iced"));
         assert!(iced_text.contains("wasm-bundle=true"));
@@ -737,20 +693,14 @@ mod tests {
         assert!(gpui_text.contains("dmg"));
         assert!(gpui_text.contains("deb"));
 
-        assert!(web_text.contains("Engine: web"));
-        assert!(web_text.contains("wasm-bundle=true"));
-        assert!(web_text.contains("wasm32-unknown-unknown"));
-
         let all_json_str = format_targets_output(None, true).expect("render all json");
         let all_parsed: serde_json::Value = serde_json::from_str(&all_json_str).unwrap();
         let all_arr = all_parsed.as_array().expect("all json array");
-        assert_eq!(all_arr.len(), 3);
+        assert_eq!(all_arr.len(), 2);
         assert_eq!(all_arr[0]["engine"], "iced");
         assert_eq!(all_arr[0]["supportsWasmBundle"], true);
         assert_eq!(all_arr[1]["engine"], "gpui");
         assert_eq!(all_arr[1]["supportsWasmBundle"], true);
-        assert_eq!(all_arr[2]["engine"], "web");
-        assert_eq!(all_arr[2]["supportsWasmBundle"], true);
 
         let gpui_json_str = format_targets_output(Some(Engine::Gpui), true).expect("render json");
         let gpui_parsed: serde_json::Value = serde_json::from_str(&gpui_json_str).unwrap();
@@ -779,308 +729,6 @@ mod tests {
             .filter_map(|t| t["platform"].as_str())
             .collect();
         assert_eq!(iced_platforms, vec!["macos", "linux", "windows", "wasm"]);
-
-        let web_json = format_targets_output(Some(Engine::Web), true).expect("render web json");
-        let web_parsed: serde_json::Value = serde_json::from_str(&web_json).unwrap();
-        let web_arr = web_parsed.as_array().expect("json array");
-        assert_eq!(web_arr.len(), 1);
-        assert_eq!(web_arr[0]["engine"], "web");
-        assert_eq!(web_arr[0]["package"], "@draki/web-core");
-        assert_eq!(web_arr[0]["companionCrate"], "draki-web-core");
-        assert_eq!(web_arr[0]["supportsWasmBundle"], true);
-        assert_eq!(web_arr[0]["supportsRawWindowHandle"], false);
-        let targets = web_arr[0]["targets"].as_array().expect("targets array");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0]["platform"], "wasm");
-    }
-
-    #[test]
-    fn web_engine_bundle_defaults_to_wasm_dom_mount_and_rejects_desktop_targets() {
-        let tmp = TempDir::new().expect("temp dir");
-        let project = tmp.path().join("web-demo");
-        let out_dir = tmp.path().join("dist");
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join("Cargo.toml"),
-            "[package]\nname = \"web-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        fs::write(project.join("draki.json"), r#"{"engine": "web"}"#).unwrap();
-
-        let fake_wasm = project.join("web_demo.wasm");
-        fs::write(&fake_wasm, b"\0asm\x01\0\0\0").unwrap();
-
-        let plan = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect("web engine should default to wasm target");
-        assert_eq!(plan.plan.target_platform, TargetPlatform::Wasm);
-        assert_eq!(plan.plan.target_triple, "wasm32-unknown-unknown");
-        assert_eq!(plan.plan.formats, vec![BundleFormat::Wasm]);
-        assert_eq!(
-            plan.bundle_config.wasm.mount_id.as_deref(),
-            Some("draki-app")
-        );
-        let build_cmd = plan
-            .plan
-            .build_command
-            .as_ref()
-            .expect("web bundle should plan cargo build");
-        assert!(
-            build_cmd.args.contains(&"--lib".to_string()),
-            "web WASM build must pass --lib so cdylib is not overwritten by bin: {:?}",
-            build_cmd.args
-        );
-        assert!(
-            !build_cmd.args.contains(&"--bin".to_string()),
-            "web WASM build must not pass --bin: {:?}",
-            build_cmd.args
-        );
-
-        // `web.mountId` and `web.mountSelector` fall back into `bundle.wasm.mount_id`
-        fs::write(
-            project.join("draki.json"),
-            r#"{"engine": "web", "web": {"mountId": "custom-web-id"}}"#,
-        )
-        .unwrap();
-        let web_id_plan = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect("web.mountId should resolve into bundle.wasm.mount_id");
-        assert_eq!(
-            web_id_plan.bundle_config.wasm.mount_id.as_deref(),
-            Some("custom-web-id")
-        );
-
-        fs::write(
-            project.join("draki.json"),
-            r##"{"engine": "web", "web": {"mountSelector": "#selector-root", "mountId": "ignored-id"}, "bundle": {"wasm": {"mountId": "lower-precedence-id"}}}"##,
-        )
-        .unwrap();
-        let selector_plan = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect("web.mountSelector (#id) should override web.mountId and bundle.wasm.mountId");
-        assert_eq!(
-            selector_plan.bundle_config.wasm.mount_id.as_deref(),
-            Some("selector-root")
-        );
-
-        // Invalid web.mountSelector / web.mountId fall back to valid bundle.wasm.mountId,
-        // and all-invalid IDs fall back safely to `"draki-app"`.
-        fs::write(
-            project.join("draki.json"),
-            r##"{"engine": "web", "web": {"mountSelector": "#123-bad", "mountId": "app/bad"}, "bundle": {"wasm": {"mountId": "bundle-fallback"}}}"##,
-        )
-        .unwrap();
-        let fallback_plan = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect("invalid web mount ids should fall back to valid bundle.wasm.mountId");
-        assert_eq!(
-            fallback_plan.bundle_config.wasm.mount_id.as_deref(),
-            Some("bundle-fallback")
-        );
-
-        fs::write(
-            project.join("draki.json"),
-            r##"{"engine": "web", "web": {"mountSelector": ".non-id"}, "bundle": {"wasm": {"mountId": "123-invalid"}}}"##,
-        )
-        .unwrap();
-        let default_fallback_plan = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: Some(out_dir.clone()),
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect("all-invalid mount ids should fall back to draki-app");
-        assert_eq!(
-            default_fallback_plan.bundle_config.wasm.mount_id.as_deref(),
-            Some("draki-app")
-        );
-
-        // Restore minimal web draki.json for desktop rejection check
-        fs::write(project.join("draki.json"), r#"{"engine": "web"}"#).unwrap();
-
-        let bad_target = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: None,
-            target: Some("macos".to_string()),
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: None,
-            binary: None,
-            skip_codegen: true,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect_err("web engine must reject macos target");
-        assert!(matches!(
-            bad_target.downcast_ref::<BundlerError>(),
-            Some(BundlerError::EngineUnsupportedTarget {
-                engine: draki_runtime::EngineKind::Web,
-                target: TargetPlatform::Macos,
-            })
-        ));
-
-        let mock_tools = tmp.path().join("mock-tools");
-        create_mock_wasm_bindgen(&mock_tools);
-
-        cmd_bundle_with_tool_paths(
-            &BundleCliArgs {
-                config: project.join("draki.json"),
-                engine: None,
-                target: None,
-                bundles: None,
-                runner: CliBuildRunner::Auto,
-                out_dir: Some(out_dir.clone()),
-                binary: Some(fake_wasm),
-                skip_codegen: true,
-                debug: false,
-                no_sign: true,
-                updater: false,
-                dry_run: false,
-            },
-            Some(vec![mock_tools]),
-        )
-        .expect("web engine bundle with explicit wasm binary should succeed");
-
-        let html = fs::read_to_string(out_dir.join("wasm/index.html")).expect("read index.html");
-        assert!(html.contains("<div id=\"draki-app\"></div>"));
-        assert!(!html.contains("<canvas"));
-    }
-
-    fn create_mock_wasm_bindgen(tools_dir: &Path) {
-        fs::create_dir_all(tools_dir).expect("create mock tools dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mock_bindgen = tools_dir.join("wasm-bindgen");
-            fs::write(
-                &mock_bindgen,
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 out_dir=\"\"\n\
-                 out_name=\"\"\n\
-                 input=\"\"\n\
-                 while [ \"$#\" -gt 0 ]; do\n\
-                   case \"$1\" in\n\
-                     --target) shift 2 ;;\n\
-                     --out-dir) out_dir=\"$2\"; shift 2 ;;\n\
-                     --out-name) out_name=\"$2\"; shift 2 ;;\n\
-                     --*) shift ;;\n\
-                     *) input=\"$1\"; shift ;;\n\
-                   esac\n\
-                 done\n\
-                 [ -n \"$out_dir\" ] && [ -n \"$out_name\" ] && [ -n \"$input\" ]\n\
-                 printf 'export default async function init() {}\\n' > \"$out_dir/$out_name.js\"\n\
-                 cp \"$input\" \"$out_dir/${out_name}_bg.wasm\"\n",
-            )
-            .expect("write mock wasm-bindgen");
-            let mut perms = fs::metadata(&mock_bindgen)
-                .expect("stat mock wasm-bindgen")
-                .permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&mock_bindgen, perms).expect("chmod mock wasm-bindgen");
-        }
-        #[cfg(windows)]
-        {
-            let mock_bindgen = tools_dir.join("wasm-bindgen.cmd");
-            fs::write(
-                &mock_bindgen,
-                "@echo off\r\n\
-                 setlocal enabledelayedexpansion\r\n\
-                 set \"out_dir=\"\r\n\
-                 set \"out_name=\"\r\n\
-                 set \"input=\"\r\n\
-                 :loop\r\n\
-                 if \"%~1\"==\"\" goto done\r\n\
-                 if \"%~1\"==\"--target\" goto skip2\r\n\
-                 if \"%~1\"==\"--out-dir\" goto set_out_dir\r\n\
-                 if \"%~1\"==\"--out-name\" goto set_out_name\r\n\
-                 set \"arg=%~1\"\r\n\
-                 if \"!arg:~0,2!\"==\"--\" (shift & goto loop)\r\n\
-                 set \"input=%~1\"\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :skip2\r\n\
-                 shift\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :set_out_dir\r\n\
-                 set \"out_dir=%~2\"\r\n\
-                 shift\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :set_out_name\r\n\
-                 set \"out_name=%~2\"\r\n\
-                 shift\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :done\r\n\
-                 if \"%out_dir%\"==\"\" exit /b 1\r\n\
-                 if \"%out_name%\"==\"\" exit /b 1\r\n\
-                 if \"%input%\"==\"\" exit /b 1\r\n\
-                 >\"%out_dir%\\%out_name%.js\" echo export default async function init() {}\r\n\
-                 copy /Y \"%input%\" \"%out_dir%\\%out_name%_bg.wasm\" >nul\r\n",
-            )
-            .expect("write mock wasm-bindgen.cmd");
-        }
     }
 
     #[test]
@@ -1908,61 +1556,7 @@ fn main() {
             "unexpected wasm devtools error for gpui: {gpui_msg}"
         );
 
-        // Web defaults to WASM, so `devtools: true` must also fail with the WASM devtools guard.
-        let web_project = tmp.path().join("desktop-devtools-web");
-        fs::create_dir_all(&web_project).unwrap();
-        fs::write(
-            web_project.join("draki.json"),
-            r#"{"engine": "web", "devtools": true}"#,
-        )
-        .unwrap();
 
-        let web_wasm_err = resolve_bundle_execution(&BundleCliArgs {
-            config: web_project.join("draki.json"),
-            engine: None,
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: None,
-            binary: None,
-            skip_codegen: false,
-            debug: true,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect_err("debug Web WASM bundle with devtools: true must fail fast");
-
-        let web_wasm_msg = web_wasm_err.to_string();
-        assert!(
-            web_wasm_msg.contains("WebAssembly") && web_wasm_msg.contains("\"devtools\": true"),
-            "unexpected wasm devtools error for web: {web_wasm_msg}"
-        );
-
-        // Web is WASM-only, so desktop targets fail upfront with `EngineUnsupportedTarget`.
-        let web_desktop_err = resolve_bundle_execution(&BundleCliArgs {
-            config: web_project.join("draki.json"),
-            engine: None,
-            target: Some("linux".to_string()),
-            bundles: Some(vec![BundleFormat::Deb]),
-            runner: CliBuildRunner::Auto,
-            out_dir: None,
-            binary: None,
-            skip_codegen: false,
-            debug: true,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect_err("Web desktop bundle must fail fast with EngineUnsupportedTarget");
-
-        assert!(matches!(
-            web_desktop_err.downcast_ref::<BundlerError>(),
-            Some(BundlerError::EngineUnsupportedTarget {
-                engine: draki_runtime::EngineKind::Web,
-                target: TargetPlatform::Linux,
-            })
-        ));
     }
 
     #[test]
@@ -2070,9 +1664,9 @@ fn main() {
     fn resolves_multi_engine_bundle_targets_with_isolated_plugins_devtools_and_packages() {
         let tmp = TempDir::new().expect("temp dir");
         let project = tmp.path().join("multi-app");
-        let web_core_dir = project.join("node_modules/@draki/web-core");
+        let gpui_wasm_dir = project.join("node_modules/@draki/plugin-gpui-wasm");
         let iced_tray_dir = project.join("node_modules/@draki/plugin-iced-tray");
-        fs::create_dir_all(&web_core_dir).unwrap();
+        fs::create_dir_all(&gpui_wasm_dir).unwrap();
         fs::create_dir_all(&iced_tray_dir).unwrap();
 
         fs::write(
@@ -2086,12 +1680,12 @@ fn main() {
                 "name": "multi-app",
                 "dependencies": {
                     "@draki/plugin-iced-tray": "0.1.0",
-                    "@draki/web-core": "0.1.0"
+                    "@draki/plugin-gpui-wasm": "0.1.0"
                 }
             }"#,
         )
         .unwrap();
-        // Desktop-only iced package with bundleMetadata: must be skipped when bundling `web`,
+        // Desktop-only iced package with bundleMetadata: must be skipped when bundling `gpui`,
         // and merged when bundling `iced`.
         fs::write(
             iced_tray_dir.join("package.json"),
@@ -2107,16 +1701,16 @@ fn main() {
             }"#,
         )
         .unwrap();
-        // WASM-only web package with bundleMetadata: must be skipped when bundling `iced`.
+        // WASM-only gpui package with bundleMetadata: must be skipped when bundling `iced`.
         fs::write(
-            web_core_dir.join("package.json"),
+            gpui_wasm_dir.join("package.json"),
             r#"{
-                "name": "@draki/web-core",
+                "name": "@draki/plugin-gpui-wasm",
                 "draki": {
-                    "engine": "web",
+                    "engine": "gpui",
                     "targets": ["wasm"],
                     "bundleMetadata": {
-                        "macosInfoPlist": [["NSWebOnlyMarker", "web-only"]]
+                        "macosInfoPlist": [["NSGpuiWasmMarker", "gpui-wasm-only"]]
                     }
                 }
             }"#,
@@ -2136,24 +1730,23 @@ fn main() {
                     "iced": {
                         "outDir": "./src/generated/iced"
                     },
-                    "web": {
-                        "outDir": "./src/generated/web",
+                    "gpui": {
+                        "outDir": "./src/generated/gpui",
                         "devtools": false,
                         "plugins": [],
-                        "web": { "mountId": "multi-web-root" },
-                        "bundle": { "targets": ["wasm"] }
+                        "bundle": { "targets": ["wasm"], "wasm": { "mountId": "multi-wasm-root" } }
                     }
                 }
             }"#,
         )
         .unwrap();
 
-        // 1. `--engine web` overrides `devtools: false` so release WASM succeeds, skips iced-only
-        //    desktop package (target check + metadata), and drops desktop plugins completely.
-        let web_resolved = resolve_bundle_execution(&BundleCliArgs {
+        // 1. `--engine gpui --target wasm` overrides `devtools: false` so release WASM succeeds,
+        //    skips iced-only desktop package (target check + metadata), and drops desktop plugins.
+        let gpui_resolved = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
-            engine: Some(Engine::Web),
-            target: None,
+            engine: Some(Engine::Gpui),
+            target: Some("wasm".to_string()),
             bundles: None,
             runner: CliBuildRunner::Auto,
             out_dir: None,
@@ -2164,30 +1757,30 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect("multi-engine web release bundle should resolve cleanly");
-        assert_eq!(web_resolved.config.engine, Engine::Web);
-        assert_eq!(web_resolved.config.out_dir, "./src/generated/web");
-        assert!(!web_resolved.config.devtools);
-        assert_eq!(web_resolved.plan.target_platform, TargetPlatform::Wasm);
-        assert_eq!(web_resolved.plan.formats, vec![BundleFormat::Wasm]);
+        .expect("multi-engine gpui release wasm bundle should resolve cleanly");
+        assert_eq!(gpui_resolved.config.engine, Engine::Gpui);
+        assert_eq!(gpui_resolved.config.out_dir, "./src/generated/gpui");
+        assert!(!gpui_resolved.config.devtools);
+        assert_eq!(gpui_resolved.plan.target_platform, TargetPlatform::Wasm);
+        assert_eq!(gpui_resolved.plan.formats, vec![BundleFormat::Wasm]);
         assert_eq!(
-            web_resolved.bundle_config.wasm.mount_id.as_deref(),
-            Some("multi-web-root")
+            gpui_resolved.bundle_config.wasm.mount_id.as_deref(),
+            Some("multi-wasm-root")
         );
         assert_eq!(
-            web_resolved.bundle_config.identifier.as_deref(),
+            gpui_resolved.bundle_config.identifier.as_deref(),
             Some("dev.acme.multi")
         );
         assert_eq!(
-            web_resolved.plugin_metadata.macos_info_plist,
-            vec![("NSWebOnlyMarker".to_string(), "web-only".to_string())]
+            gpui_resolved.plugin_metadata.macos_info_plist,
+            vec![("NSGpuiWasmMarker".to_string(), "gpui-wasm-only".to_string())]
         );
-        assert!(web_resolved.plugin_metadata.macos_url_schemes.is_empty());
-        assert!(web_resolved.plugin_metadata.windows_url_schemes.is_empty());
-        assert!(web_resolved.plugin_metadata.linux_mime_types.is_empty());
+        assert!(gpui_resolved.plugin_metadata.macos_url_schemes.is_empty());
+        assert!(gpui_resolved.plugin_metadata.windows_url_schemes.is_empty());
+        assert!(gpui_resolved.plugin_metadata.linux_mime_types.is_empty());
 
         // 2. `--engine iced` inherits `devtools: true`, so release fails fast while `--debug`
-        //    succeeds, forwards `draki-iced-core/devtools`, keeps iced metadata, and excludes `@draki/web-core`.
+        //    succeeds, forwards `draki-iced-core/devtools`, keeps iced metadata, and excludes gpui-only package.
         let iced_release_err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
             engine: Some(Engine::Iced),
@@ -2219,7 +1812,7 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect("multi-engine iced debug bundle should ignore web-only engine package");
+        .expect("multi-engine iced debug bundle should ignore gpui-only engine package");
         assert_eq!(iced_resolved.config.engine, Engine::Iced);
         assert_eq!(iced_resolved.config.out_dir, "./src/generated/iced");
         assert!(iced_resolved.config.devtools);
@@ -2253,39 +1846,15 @@ fn main() {
                 .plugin_metadata
                 .macos_info_plist
                 .iter()
-                .any(|(k, _)| k == "NSWebOnlyMarker"),
-            "web-only package metadata must not leak into iced target"
+                .any(|(k, _)| k == "NSGpuiWasmMarker"),
+            "gpui-only package metadata must not leak into iced target"
         );
         assert_eq!(
             iced_resolved.plugin_metadata.macos_url_schemes,
             vec!["multiapp"]
         );
 
-        // 3. Unconfigured `--engine gpui` is rejected upfront with configured engine list.
-        let gpui_err = resolve_bundle_execution(&BundleCliArgs {
-            config: project.join("draki.json"),
-            engine: Some(Engine::Gpui),
-            target: None,
-            bundles: None,
-            runner: CliBuildRunner::Auto,
-            out_dir: None,
-            binary: None,
-            skip_codegen: false,
-            debug: false,
-            no_sign: true,
-            updater: false,
-            dry_run: true,
-        })
-        .expect_err("unconfigured engine must be rejected in multi-engine bundle");
-        assert!(matches!(
-            gpui_err.downcast_ref::<crate::config::ConfigError>(),
-            Some(crate::config::ConfigError::UnconfiguredEngine {
-                requested: Engine::Gpui,
-                configured,
-            }) if configured == &[Engine::Iced, Engine::Web]
-        ));
-
-        // 4. Negative control: an engine-agnostic desktop-only package still blocks `--engine web`.
+        // 3. Negative control: an engine-agnostic desktop-only package still blocks WASM bundling.
         let shared_desktop_dir = project.join("node_modules/@draki/plugin-shared-fs");
         fs::create_dir_all(&shared_desktop_dir).unwrap();
         fs::write(
@@ -2302,7 +1871,7 @@ fn main() {
                 "name": "multi-app",
                 "dependencies": {
                     "@draki/plugin-iced-tray": "0.1.0",
-                    "@draki/web-core": "0.1.0",
+                    "@draki/plugin-gpui-wasm": "0.1.0",
                     "@draki/plugin-shared-fs": "0.1.0"
                 }
             }"#,
@@ -2310,8 +1879,8 @@ fn main() {
         .unwrap();
         let shared_err = resolve_bundle_execution(&BundleCliArgs {
             config: project.join("draki.json"),
-            engine: Some(Engine::Web),
-            target: None,
+            engine: Some(Engine::Gpui),
+            target: Some("wasm".to_string()),
             bundles: None,
             runner: CliBuildRunner::Auto,
             out_dir: None,
@@ -2322,7 +1891,7 @@ fn main() {
             updater: false,
             dry_run: true,
         })
-        .expect_err("engine-agnostic desktop-only package must still block web bundle");
+        .expect_err("engine-agnostic desktop-only package must still block wasm bundle");
         assert!(matches!(
             shared_err.downcast_ref::<crate::manifest::ManifestError>(),
             Some(crate::manifest::ManifestError::IncompatibleTarget {

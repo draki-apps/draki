@@ -57,13 +57,13 @@ Feature: Global Hotkey Plugin
     And re-staging "alpha" with "Ctrl+A" succeeds without double-unregister on shutdown
 
   @rust
-  Scenario: WebHotkeyBackend dispatches shortcuts inline on EngineKind::Web without spawning a pump thread
+  Scenario: WebHotkeyBackend dispatches shortcuts inline on TargetPlatform::Wasm without spawning a pump thread
     Given a GlobalHotkeyPlugin backed by WebHotkeyBackend
     When I stage hotkeys for target "Wasm":
       | id      | shortcut     |
       | save    | Ctrl+Shift+S |
       | palette | Meta+K       |
-    And I boot GlobalHotkeyPlugin directly on engine "Web" and target "Wasm"
+    And I boot GlobalHotkeyPlugin directly on engine "Gpui" and target "Wasm"
     Then the hotkey plugin has no active OS pump thread
     When WebHotkeyBackend dispatches key "KeyS" with ctrl=true alt=false shift=true meta=false
     Then inline dispatch_raw_event notifies HotkeyListener and AppHandle with hotkey "save"
@@ -72,4 +72,4 @@ Feature: Global Hotkey Plugin
 
   @rust
   Scenario: GlobalHotkeyPlugin enforces GUI_ENGINES on web and NATIVE_GUI_ENGINES on native backends
-    Then GlobalHotkeyPlugin accepts engines "Iced", "Gpui", and "Web" on web and rejects Web and Wasm on native backends
+    Then GlobalHotkeyPlugin accepts engines "Iced" and "Gpui" across desktop and Wasm and rejects Wasm on native backends

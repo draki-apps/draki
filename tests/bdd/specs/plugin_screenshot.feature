@@ -109,7 +109,7 @@ Feature: Screenshot Plugin
   @rust
   Scenario: WebCanvasCaptureBackend emits WebCapturedPayload JSON without writing to disk
     Given a WebCanvasCaptureBackend with a 4x3 synthetic surface
-    And a booted web lifecycle on engine "Web" and target "Wasm" with ScreenshotPlugin
+    And a booted web lifecycle on engine "Gpui" and target "Wasm" with ScreenshotPlugin
     When I dispatch plugin event "capture_primary" with an explicit temp path
     Then the emitted plugin event "captured" contains a valid WebCapturedPayload matching 4x3 PNG without touching disk
 

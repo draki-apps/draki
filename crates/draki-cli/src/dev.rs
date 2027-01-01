@@ -156,11 +156,6 @@ pub fn build_cargo_debug_args(spec: &CargoDebugArgs<'_>) -> Vec<String> {
                 }
             }
         }
-        Engine::Web => {
-            if spec.devtools {
-                features.push("draki-web-core/devtools");
-            }
-        }
     }
 
     if !features.is_empty() {
@@ -231,13 +226,7 @@ pub fn format_debug_banner(
 ) -> String {
     let mut out = format!("[draki] Debug & DevTools ({engine})\n");
     if let Some(port) = devtools_port {
-        if matches!(engine, Engine::Web) {
-            out.push_str(
-                "  • Draki DevTools:  window.__drakiDevTools (browser WASM DevTools bridge)\n",
-            );
-        } else {
-            out.push_str(&format!("  • Draki DevTools:  http://127.0.0.1:{port}\n"));
-        }
+        out.push_str(&format!("  • Draki DevTools:  http://127.0.0.1:{port}\n"));
     }
 
     match engine {
@@ -261,16 +250,6 @@ pub fn format_debug_banner(
             } else {
                 out.push_str(
                     "  • Iced DevTools:   Pass --iced-debug or --time-travel to enable F12 Comet DevTools\n",
-                );
-            }
-        }
-        Engine::Web => {
-            out.push_str(
-                "  • Web Runtime:     DOM / WASM (`draki bundle --target wasm` for static web bundle)\n",
-            );
-            if iced_debug || time_travel {
-                out.push_str(
-                    "  • Note:            --iced-debug / --time-travel only apply to Iced and were ignored\n",
                 );
             }
         }
@@ -1216,7 +1195,7 @@ mod tests {
             "/workspace/project/src/generated/routes/home.rs",
             "app/.draki/page.gen.ts",
             "/workspace/project/app/settings/.draki/page.gen.ts",
-            ".draki.resolved.web.1234.1.json",
+            ".draki.resolved.gpui.1234.1.json",
             "/workspace/project/.draki.resolved.iced.99.2.json",
             "target/debug/build/demo/out.rs",
             "node_modules/@draki/core/src/index.ts",
@@ -1361,33 +1340,7 @@ mod tests {
                 "draki-gpui-core/inspector"
             ]
         );
-        assert_eq!(
-            build_cargo_debug_args(&CargoDebugArgs {
-                engine: Engine::Web,
-                devtools: false,
-                ..base_iced
-            }),
-            vec!["run"]
-        );
-        assert_eq!(
-            build_cargo_debug_args(&CargoDebugArgs {
-                engine: Engine::Web,
-                devtools: true,
-                ..base_iced
-            }),
-            vec!["run", "--features", "draki-web-core/devtools"]
-        );
-        assert_eq!(
-            build_cargo_debug_args(&CargoDebugArgs {
-                subcommand: "build",
-                engine: Engine::Web,
-                release: true,
-                devtools: true,
-                iced_debug: true,
-                time_travel: true,
-            }),
-            vec!["build", "--release", "--features", "draki-web-core/devtools"]
-        );
+
     }
 
     #[test]
@@ -1649,13 +1602,7 @@ mod tests {
         assert!(iced_tt_banner.contains("iced/time-travel"));
         assert!(!iced_tt_banner.contains("iced/debug"));
 
-        let web_banner = format_debug_banner(Engine::Web, Some(9229), false, false);
-        assert!(web_banner.contains("window.__drakiDevTools"));
-        assert!(!web_banner.contains("http://127.0.0.1:9229"));
 
-        let web_no_dt = format_debug_banner(Engine::Web, None, true, true);
-        assert!(!web_no_dt.contains("window.__drakiDevTools"));
-        assert!(web_no_dt.contains("only apply to Iced and were ignored"));
     }
 
     #[test]
@@ -2421,29 +2368,29 @@ mod tests {
                 "engine": "iced",
                 "targets": {
                     "iced": { "outDir": "./src/gen/iced" },
-                    "web": { "outDir": "./src/gen/web" }
+                    "gpui": { "outDir": "./src/gen/gpui" }
                 }
             }"#,
         )
         .unwrap();
         assert!(
-            reload_resolved_config_if_json(&ts_cfg, Some(Engine::Web))
+            reload_resolved_config_if_json(&ts_cfg, Some(Engine::Gpui))
                 .expect("ts config reload")
                 .is_none()
         );
 
-        let (raw_reloaded, web_reloaded) =
-            reload_resolved_config_if_json(&json_cfg, Some(Engine::Web))
-                .expect("web target reload")
-                .expect("web target should reload");
+        let (raw_reloaded, gpui_reloaded) =
+            reload_resolved_config_if_json(&json_cfg, Some(Engine::Gpui))
+                .expect("gpui target reload")
+                .expect("gpui target should reload");
         assert!(
             raw_reloaded.is_multi_engine(),
             "raw config must retain multi-engine targets so codegen materializes on reload"
         );
         assert_eq!(raw_reloaded.targets.len(), 2);
-        assert_eq!(web_reloaded.engine, Engine::Web);
-        assert_eq!(web_reloaded.out_dir, "./src/gen/web");
-        assert!(web_reloaded.targets.is_empty());
+        assert_eq!(gpui_reloaded.engine, Engine::Gpui);
+        assert_eq!(gpui_reloaded.out_dir, "./src/gen/gpui");
+        assert!(gpui_reloaded.targets.is_empty());
 
         let (raw_default, default_reloaded) = reload_resolved_config_if_json(&json_cfg, None)
             .expect("default target reload")
@@ -2453,6 +2400,15 @@ mod tests {
         assert_eq!(default_reloaded.out_dir, "./src/gen/iced");
         assert!(default_reloaded.targets.is_empty());
 
+        fs::write(
+            &json_cfg,
+            r#"{
+                "targets": {
+                    "iced": { "outDir": "./src/gen/iced" }
+                }
+            }"#,
+        )
+        .unwrap();
         let err = reload_resolved_config_if_json(&json_cfg, Some(Engine::Gpui))
             .expect_err("unconfigured engine must be reported");
         assert!(
@@ -2506,13 +2462,11 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
 
@@ -2542,42 +2496,11 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
-            ]
-        );
-
-        let web_env = build_dev_cargo_env(
-            Engine::Web,
-            9333,
-            &RecordEnvConfig::default(),
-            &AmbientRustflags {
-                encoded: Some(gpui_env[2].1.clone()),
-                rustflags: None,
-            },
-        );
-        assert_eq!(
-            web_env[2].1.split('\x1f').collect::<Vec<_>>(),
-            vec![
-                "-D",
-                "warnings",
-                "--cfg",
-                "engine=\"web\"",
-                "--cfg",
-                "web",
-                "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
-                "--check-cfg",
-                "cfg(iced)",
-                "--check-cfg",
-                "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
     }

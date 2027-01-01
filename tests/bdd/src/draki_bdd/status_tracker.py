@@ -9,32 +9,26 @@ from pathlib import Path
 from . import config
 
 STATUS_PATH = config.BDD_ROOT / "BDD_STATUS.md"
-ENGINES = ("iced", "gpui", "web")
+ENGINES = ("iced", "gpui")
 
 
 def parse_existing_statuses(path: Path) -> dict[tuple[str, str], dict[str, str]]:
-    """Read previously recorded statuses keyed by (feature, scenario).
-
-    Supports both legacy 2-engine rows (`iced | gpui`) and 3-engine rows (`iced | gpui | web`).
-    """
+    """Read previously recorded statuses keyed by (feature, scenario)."""
     if not path.exists():
         return {}
     out: dict[tuple[str, str], dict[str, str]] = {}
     row_re = re.compile(
-        r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|\s*(\[.\]|-)\s*\|\s*(\[.\]|-)\s*(?:\|\s*(\[.\]|-)\s*)?\|$"
+        r"^\|\s*\d+\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|\s*(\[.\]|-)\s*\|\s*(\[.\]|-)\s*(?:\|\s*(?:\[.\]|-)\s*)?\|$"
     )
     for line in path.read_text(encoding="utf-8").splitlines():
         m = row_re.match(line.strip())
         if not m:
             continue
-        feat, scen, iced_val, gpui_val, web_val = m.groups()
-        row: dict[str, str] = {
+        feat, scen, iced_val, gpui_val = m.groups()
+        out[(feat.strip(), scen.strip())] = {
             "iced": iced_val.strip(),
             "gpui": gpui_val.strip(),
         }
-        if web_val is not None:
-            row["web"] = web_val.strip()
-        out[(feat.strip(), scen.strip())] = row
     return out
 
 
@@ -110,7 +104,7 @@ def update_status_file(
                 if cells[eng] == "-":
                     cells[eng] = "[?]"
         rows.append(
-            f"| {idx:<3} | `{feat}` | {scen} | {cells['iced']} | {cells['gpui']} | {cells['web']} |"
+            f"| {idx:<3} | `{feat}` | {scen} | {cells['iced']} | {cells['gpui']} |"
         )
 
     lines = [
@@ -127,12 +121,11 @@ def update_status_file(
         (
             f"Scenarios: {len(discovered)} total · "
             f"iced {active_counts['iced']} active · "
-            f"gpui {active_counts['gpui']} active · "
-            f"web {active_counts['web']} active"
+            f"gpui {active_counts['gpui']} active"
         ),
         "",
-        "| #   | Feature | Scenario | iced | gpui | web |",
-        "| --- | ------- | -------- | ---- | ---- | --- |",
+        "| #   | Feature | Scenario | iced | gpui |",
+        "| --- | ------- | -------- | ---- | ---- |",
         *rows,
         "",
     ]

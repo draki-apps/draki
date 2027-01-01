@@ -18,7 +18,7 @@ use crate::shortcut::{KeyCode, Shortcut, ShortcutModifiers};
 use crate::{HotkeyError, HotkeyPressState};
 
 /// Synchronous dispatcher invoked inline for backends operating without an OS pump thread
-/// (e.g. `wasm32` / `EngineKind::Web`).
+/// (e.g. `wasm32` / `TargetPlatform::Wasm`).
 pub type InlineHotkeyDispatcher = Arc<dyn Fn(RawHotkeyEvent) + Send + Sync>;
 
 /// RAII guard owning an active inline hotkey dispatch subscription (and browser `keydown`
@@ -62,7 +62,7 @@ pub trait HotkeyBackend: Send + Sync {
     fn event_source(&self) -> Box<dyn HotkeyEventSource>;
 
     /// Attaches an inline synchronous event dispatcher (used when no background OS event pump
-    /// thread is spawned, such as `wasm32` / `EngineKind::Web`). Dropping the returned RAII
+    /// thread is spawned, such as `wasm32` / `TargetPlatform::Wasm`). Dropping the returned RAII
     /// [`InlineHotkeyGuard`] detaches both the callback and any browser DOM listeners.
     fn start_inline_dispatch(
         &self,
@@ -165,7 +165,7 @@ fn dispatch_with_web_state(
     Some(raw)
 }
 
-/// Browser/in-memory [`HotkeyBackend`] for `wasm32` and `EngineKind::Web` hosts.
+/// Browser/in-memory [`HotkeyBackend`] for `wasm32` (`TargetPlatform::Wasm`) hosts.
 ///
 /// Registers [`Shortcut`] bindings in memory without spawning OS threads and exposes
 /// [`Self::dispatch_key_event`] for matching key combinations deterministically. On `wasm32`,

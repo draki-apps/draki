@@ -1186,7 +1186,7 @@ mod tests {
 
     #[test]
     fn validates_plugin_supported_engines_and_exposes_plugin_metadata() {
-        use crate::target::{DESKTOP_ENGINES, GUI_ENGINES};
+        use crate::target::GUI_ENGINES;
 
         struct EngineScopedPlugin {
             name: &'static str,
@@ -1208,45 +1208,44 @@ mod tests {
             }
         }
 
-        let mut web_host = AppLifecycle::with_target_and_capacity(
-            "WebApp",
-            "dev.draki.web",
-            EngineKind::Web,
+        let mut gpui_host = AppLifecycle::with_target_and_capacity(
+            "WasmApp",
+            "dev.draki.wasm",
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );
 
-        let desktop_only = EngineScopedPlugin {
-            name: "desktop-engine-only",
+        let iced_only = EngineScopedPlugin {
+            name: "iced-engine-only",
             targets: ALL_TARGETS,
-            engines: DESKTOP_ENGINES,
+            engines: &[EngineKind::Iced],
         };
-        let desktop_meta = desktop_only.metadata();
-        assert!(desktop_meta.supports_engine(EngineKind::Iced));
-        assert!(desktop_meta.supports_engine(EngineKind::Gpui));
-        assert!(!desktop_meta.supports_engine(EngineKind::Web));
-        let err = web_host
-            .register_plugin(desktop_only)
+        let iced_meta = iced_only.metadata();
+        assert!(iced_meta.supports_engine(EngineKind::Iced));
+        assert!(!iced_meta.supports_engine(EngineKind::Gpui));
+        let err = gpui_host
+            .register_plugin(iced_only)
             .err()
-            .expect("desktop-only engine plugin must fail on web engine");
+            .expect("iced-only engine plugin must fail on gpui engine");
         assert!(matches!(
             err,
             PluginError::UnsupportedEngine {
-                plugin: "desktop-engine-only",
-                engine: EngineKind::Web,
+                plugin: "iced-engine-only",
+                engine: EngineKind::Gpui,
             }
         ));
 
-        let skipped = web_host
+        let skipped = gpui_host
             .register_plugin_if_supported(EngineScopedPlugin {
-                name: "desktop-engine-only",
+                name: "iced-engine-only",
                 targets: ALL_TARGETS,
-                engines: DESKTOP_ENGINES,
+                engines: &[EngineKind::Iced],
             })
             .unwrap();
         assert!(!skipped);
 
-        let accepted = web_host
+        let accepted = gpui_host
             .register_plugin_if_supported(EngineScopedPlugin {
                 name: "gui-plugin",
                 targets: ALL_TARGETS,
@@ -1255,10 +1254,9 @@ mod tests {
             .unwrap();
         assert!(accepted);
 
-        let metadata = web_host.plugin_metadata();
+        let metadata = gpui_host.plugin_metadata();
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].name, "gui-plugin");
-        assert!(metadata[0].supports_engine(EngineKind::Web));
         assert!(metadata[0].supports_engine(EngineKind::Iced));
         assert!(metadata[0].supports_engine(EngineKind::Gpui));
         assert!(metadata[0].supports_target(TargetPlatform::Wasm));

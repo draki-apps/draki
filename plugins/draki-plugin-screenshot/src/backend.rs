@@ -27,7 +27,7 @@ pub trait CaptureBackend: Send + Sync {
     }
 }
 
-/// Browser `<canvas>` capture backend for `wasm32` / `EngineKind::Web` applications.
+/// Browser `<canvas>` capture backend for `wasm32` (`TargetPlatform::Wasm`) applications.
 ///
 /// On `wasm32`, resolves an `HtmlCanvasElement` (by optional `canvas_id` or first `<canvas>`
 /// element in `document`) and reads RGBA pixels via `CanvasRenderingContext2d::get_image_data`.

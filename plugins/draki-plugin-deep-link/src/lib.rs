@@ -473,7 +473,7 @@ impl DrakiPlugin for DeepLinkPlugin {
                 self.dispatch_parsed(url, ctx.handle());
             }
         }
-        if !ctx.target().is_desktop() || ctx.engine() == EngineKind::Web {
+        if !ctx.target().is_desktop() {
             let href = self
                 .web_location_override
                 .clone()
@@ -879,18 +879,18 @@ mod tests {
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         let wasm_plugin = DeepLinkPlugin::new(["draki"]).unwrap();
         assert_eq!(wasm_plugin.supported_targets(), ALL_TARGETS);
         assert_eq!(wasm_plugin.supported_engines(), ALL_ENGINES);
-        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(wasm_plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(wasm_plugin.metadata().supports_target(TargetPlatform::Wasm));
         wasm_host
             .register_plugin(wasm_plugin)
-            .expect("deep-link plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+            .expect("deep-link plugin must register on EngineKind::Gpui + TargetPlatform::Wasm");
         wasm_host.boot().unwrap();
     }
 
@@ -954,12 +954,12 @@ mod tests {
         );
         assert_eq!(parse_web_location("draki://docs/1", &[]), None);
 
-        // 6. Verify on_boot dispatches web location on EngineKind::Web + TargetPlatform::Wasm.
+        // 6. Verify on_boot dispatches web location on TargetPlatform::Wasm.
         let listener = RecordingListener::new();
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebDeepLink",
             "dev.draki.webdeeplink",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );

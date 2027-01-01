@@ -51,7 +51,7 @@ Feature: Deep Link Plugin
       | https://app.draki.dev/?deep_link=javascript%3Aalert(1)                         | false   |                 |                |
       | https://app.draki.dev/?deep_link=evil%3A%2F%2Fbad                              | false   |                 |                |
       | https://app.draki.dev/index.html#plain-anchor                                  | false   |                 |                |
-    Given a web lifecycle on engine "Web" and target "Wasm" with DeepLinkPlugin and web location "https://app.draki.dev/#/workspace/42?mode=split"
+    Given a web lifecycle on engine "Gpui" and target "Wasm" with DeepLinkPlugin and web location "https://app.draki.dev/#/workspace/42?mode=split"
     When the deep-link lifecycle boots
     Then AppHandle receives deep-link opened path "/workspace/42" query "mode=split" and Navigate "/workspace/42"
 

@@ -1,7 +1,7 @@
 {
   "name": "draki",
   "version": "0.2.3",
-  "description": "Draki — compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Web/WASM)",
+  "description": "Draki \u2014 compile-time TSX-to-Native declarative routing and view framework for Rust UI engines (Iced, GPUI, Web/WASM)",
   "type": "module",
   "license": "MIT",
   "homepage": "https://draki-apps.github.io/draki/",
@@ -61,8 +61,7 @@
   "draki": {
     "engines": [
       "iced",
-      "gpui",
-      "web"
+      "gpui"
     ],
     "crates": {
       "draki": "0.2",

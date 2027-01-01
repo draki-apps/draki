@@ -7,7 +7,7 @@ description: Complete field-by-field configuration reference for draki.json pars
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `engine` | `"iced" \| "gpui" \| "web"` | *(required unless `targets` defines one)* | Default target rendering engine; also injects `#[cfg(engine = "...")]` |
+| `engine` | `"iced" \| "gpui"` | *(required unless `targets` defines one)* | Default target rendering engine; also injects `#[cfg(engine = "...")]` |
 | `enginePackage` | `string` | auto | Optional override for custom engine target npm package |
 | `appDir` | `string` | `"./app"` | Root directory scanned by the file-based App Router |
 | `outDir` | `string` | `"./src/generated"` | Output directory for generated Rust module & embedded fonts |
@@ -16,13 +16,12 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `format` | `boolean` | `true` | Format generated Rust output with `rustfmt` |
 | `devtools` | `boolean` | `false` | Emit DevTools manifest & instrumentation into generated code |
 | `window` | `WindowConfig` | `null` | Declarative initial window size, title, and chrome |
-| `web` | `WebJsonConfig` | `null` | Browser mount selector, history routing, and system theme sync for `"web"` |
 | `plugins` | `string[]` | `[]` | Enabled plugins (supports inline `"deep-link:scheme"` shorthand) |
 | `mdx` | `MdxConfig` | `null` | Compile-time `@draki/mdx` prose and Shiki theme settings |
 | `css` | `string` | `null` | Optional custom CSS entrypoint for theme tokens |
 | `stylePlugin` | `string` | `null` | Optional custom style lowering plugin path |
 | `bundle` | `BundleConfig` | `null` | Cross-platform desktop and WASM packaging metadata |
-| `targets` | `Record<"iced" \| "gpui" \| "web", TargetEngineOverride>` | `{}` | Per-engine configuration overrides selected via `--engine` or `--all-engines` |
+| `targets` | `Record<"iced" \| "gpui", TargetEngineOverride>` | `{}` | Per-engine configuration overrides selected via `--engine` or `--all-engines` |
 
 ## `window` (`WindowConfig`)
 
@@ -37,19 +36,9 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `transparentTitlebar` | `boolean` | macOS/Windows unified transparent titlebar |
 | `blurredBackground` | `boolean` | Enable OS vibrancy / blurred translucent surface |
 
-## `web` (`WebJsonConfig`)
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `mountSelector` | `string` | CSS selector for the browser mount root (default: `"#draki-app"`) |
-| `mountId` | `string` | Shorthand element ID for the mount root |
-| `useHashRouting` | `boolean` | Use URL hash routing (`#/path`) instead of HTML5 History API |
-| `syncBrowserHistory` | `boolean` | Synchronize router transitions with `window.history` and `popstate` |
-| `syncSystemTheme` | `boolean` | Follow browser `prefers-color-scheme` changes automatically |
-
 ## `targets` (`Record<Engine, TargetEngineOverride>`)
 
-Each key under `targets` (`"iced"`, `"gpui"`, or `"web"`) may override any top-level project setting for that target engine: `enginePackage`, `appDir`, `outDir`, `defaultTheme`, `fileName`, `format`, `devtools`, `window`, `web`, `plugins`, `mdx`, `css`, `stylePlugin`, and `bundle`. Build one target with `draki build --engine <name>` or all configured targets with `draki build --all-engines`.
+Each key under `targets` (`"iced"` or `"gpui"`) may override any top-level project setting for that target engine: `enginePackage`, `appDir`, `outDir`, `defaultTheme`, `fileName`, `format`, `devtools`, `window`, `plugins`, `mdx`, `css`, `stylePlugin`, and `bundle`. Build one target with `draki build --engine <name>` or all configured targets with `draki build --all-engines`.
 
 ## `mdx` (`MdxConfig`)
 

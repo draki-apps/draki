@@ -11,7 +11,7 @@ export type PrimitiveTag = string;
 
 export interface PrimitiveLowerContext {
   readonly tag: string;
-  /** Active target engine identifier during compile-time lowering (e.g. `"iced"`, `"gpui"`, `"web"`, or `"unknown"`). */
+  /** Active target engine identifier during compile-time lowering (e.g. `"iced"`, `"gpui"`, or `"unknown"`). */
   readonly engine: string;
   /** Resolved compile-time capability flags for the active target engine. */
   readonly capabilities: Readonly<import("../target.ts").EngineCapabilities>;

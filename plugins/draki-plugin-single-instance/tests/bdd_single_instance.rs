@@ -40,7 +40,7 @@ fn web_host(app_id: &str) -> AppLifecycle {
     AppLifecycle::with_target_and_capacity(
         "WebSingleInstanceBdd",
         app_id,
-        EngineKind::Web,
+        EngineKind::Gpui,
         TargetPlatform::Wasm,
         16,
     )

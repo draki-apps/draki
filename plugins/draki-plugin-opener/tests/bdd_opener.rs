@@ -91,7 +91,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }

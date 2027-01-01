@@ -83,4 +83,4 @@ Feature: URL Scheme Allowlist, Local Path Validation, and Web Opener Policy
       | engine | target |
       | Iced   | Macos  |
       | Gpui   | Linux  |
-      | Web    | Wasm   |
+      | Gpui   | Wasm   |

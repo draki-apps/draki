@@ -593,15 +593,14 @@ mod tests {
         assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
-        assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
 
-        // Web engine + WASM target registers, boots, and shuts down cleanly.
+        // WASM target registers, boots, and shuts down cleanly.
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );
@@ -690,7 +689,7 @@ mod tests {
             let mut host = AppLifecycle::with_target_and_capacity(
                 "WebEditor",
                 "dev.draki.web-editor",
-                EngineKind::Web,
+                EngineKind::Gpui,
                 TargetPlatform::Wasm,
                 16,
             );
@@ -812,12 +811,11 @@ mod tests {
         assert_eq!(file_plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(file_plugin.supported_engines(), NATIVE_GUI_ENGINES);
         assert!(!file_plugin.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!file_plugin.metadata().supports_engine(EngineKind::Web));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebFileStoreReject",
             "dev.draki.webfilestorereject",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );
@@ -826,23 +824,6 @@ mod tests {
             Err(PluginError::UnsupportedPlatform {
                 plugin: "window",
                 target: TargetPlatform::Wasm,
-            })
-        ));
-
-        let mut web_on_linux = AppLifecycle::with_target_and_capacity(
-            "WebEngineFileStoreReject",
-            "dev.draki.webenginefilestorereject",
-            EngineKind::Web,
-            TargetPlatform::Linux,
-            4,
-        );
-        assert!(matches!(
-            web_on_linux.register_plugin(WindowPlugin::with_file(
-                dir.path().join("window-state-web.json")
-            )),
-            Err(PluginError::UnsupportedEngine {
-                plugin: "window",
-                engine: EngineKind::Web,
             })
         ));
 

@@ -39,8 +39,7 @@
   "draki": {
     "engines": [
       "iced",
-      "gpui",
-      "web"
+      "gpui"
     ],
     "compilerPlugin": true,
     "crates": {
@@ -60,14 +59,6 @@
           "version": "0.2",
           "features": [
             "gpui"
-          ]
-        }
-      },
-      "web": {
-        "draki-plugin-virtual": {
-          "version": "0.2",
-          "features": [
-            "web"
           ]
         }
       }

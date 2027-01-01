@@ -216,7 +216,6 @@ const PLUGIN_SPECS: Record<string, string[]> = {
     "plugins/draki-plugin-dnd/tests/features/drag_lifecycle_and_sensors.feature",
     "plugins/draki-plugin-dnd/tests/features/collision_and_modifiers.feature",
     "plugins/draki-plugin-dnd/tests/features/sortable_and_plugin_integration.feature",
-    "packages/dnd/test/features/web_engine_codegen.feature",
   ],
   "draki-plugin-global-hotkey": ["tests/bdd/specs/plugin_global_hotkey.feature"],
   "draki-plugin-i18n": ["tests/bdd/features/11_i18n_dynamic.feature"],
@@ -252,7 +251,6 @@ const CORE_CRATE_SPECS: Record<string, string[]> = {
     "tests/bdd/features/13_app_router_advanced.feature",
     "tests/bdd/features/15_in_app_shortcuts.feature",
   ],
-  "draki-web-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
 };
 
 const TS_PACKAGE_SPECS: Record<string, string[]> = {
@@ -267,7 +265,6 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
   dnd: [
     "packages/dnd/test/features/compiler_extension_and_primitives.feature",
     "packages/dnd/test/features/dual_engine_codegen.feature",
-    "packages/dnd/test/features/web_engine_codegen.feature",
   ],
   draki: ["tests/bdd/specs/core_facade.feature"],
   "gpui-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
@@ -280,7 +277,6 @@ const TS_PACKAGE_SPECS: Record<string, string[]> = {
   tailwind: ["tests/bdd/specs/core_tailwind_mdx_and_kits.feature"],
   ui: ["tests/bdd/specs/core_tailwind_mdx_and_kits.feature"],
   virtual: ["tests/bdd/features/10_virtual_list.feature"],
-  "web-core": ["tests/bdd/specs/core_engines_iced_gpui_web.feature"],
 };
 
 function featureTags(rel: string): string[] {
@@ -303,10 +299,6 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       ...collectFeatureFiles("packages"),
     ];
     assert.ok(
-      featureTags("tests/bdd/features/16_web_showcase_e2e.feature").includes("@showcase"),
-      "Expected tests/bdd/features/16_web_showcase_e2e.feature to carry @showcase tag",
-    );
-    assert.ok(
       featureTags("tests/bdd/features/17_devtools_cross_backend.feature").includes("@showcase"),
       "Expected tests/bdd/features/17_devtools_cross_backend.feature to carry @showcase tag",
     );
@@ -319,7 +311,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       ...headlessFeatures,
       ...collectFeatureFiles("tests/bdd/multi-window/features"),
     ];
-    assert.ok(allFeatureFiles.length >= 40, `Expected >= 40 feature files, found ${allFeatureFiles.length}`);
+    assert.ok(allFeatureFiles.length >= 38, `Expected >= 40 feature files, found ${allFeatureFiles.length}`);
 
     let totalScenarios = 0;
     for (const rel of allFeatureFiles) {
@@ -359,7 +351,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 12 core crates in crates/ load every registered Gherkin spec via executable Rust BDD runners", () => {
+  test("all 11 core crates in crates/ load every registered Gherkin spec via executable Rust BDD runners", () => {
     const actualCrates = listSubdirs("crates");
     assert.deepEqual(actualCrates, Object.keys(CORE_CRATE_SPECS).sort());
 
@@ -375,7 +367,7 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
     }
   });
 
-  test("all 16 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
+  test("all 15 TS packages in packages/ load every registered Gherkin spec and are wired into package.json", () => {
     const actualPackages = listSubdirs("packages");
     assert.deepEqual(actualPackages, Object.keys(TS_PACKAGE_SPECS).sort());
 
@@ -400,8 +392,8 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
         .filter((line) => line.length > 0),
     );
     assert.ok(
-      discovered.size >= 44,
-      `scripts/run-ts-tests.mjs must discover at least 44 test files, found ${discovered.size}`,
+      discovered.size >= 43,
+      `scripts/run-ts-tests.mjs must discover at least 43 test files, found ${discovered.size}`,
     );
     assert.ok(
       discovered.has("tests/bdd/bdd_coverage_audit.test.ts"),
@@ -452,23 +444,9 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       ciYml.includes("cargo clippy --workspace --all-targets -- -D warnings"),
       "ci.yml must run workspace clippy across all targets",
     );
-    assert.ok(
-      ciYml.includes("cargo clippy --target wasm32-unknown-unknown -p draki-web-core"),
-      "ci.yml must lint draki-web-core on wasm32-unknown-unknown",
-    );
 
     const bddYml = readFileSync(join(REPO_ROOT, ".github/workflows/bdd.yml"), "utf8");
-    assert.ok(bddYml.includes("--engine web"), "bdd.yml must run --engine web");
     assert.ok(bddYml.includes("PYTHONUTF8"), "bdd.yml must set PYTHONUTF8 for Windows UTF-8 safety");
-
-    const dndCargoToml = readFileSync(
-      join(REPO_ROOT, "plugins/draki-plugin-dnd/Cargo.toml"),
-      "utf8",
-    );
-    assert.ok(
-      dndCargoToml.includes('draki-plugin-dnd = { path = ".", features = ["web"] }'),
-      "draki-plugin-dnd dev-dependencies must enable feature `web` so `cargo test --workspace` executes bdd_dnd_web_all_rust_scenarios",
-    );
   });
 
   test("ts-harness rejects misspelled Scenario Outline placeholders and supports multiple Examples blocks", () => {

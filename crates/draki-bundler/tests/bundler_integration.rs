@@ -252,26 +252,36 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         ]
     );
 
-    // plan_bundle passes --lib (never --bin) for EngineKind::Web WASM builds
-    let web_plan = plan_bundle(&BundlePlanRequest {
-        engine: EngineKind::Web,
+    // plan_bundle passes --lib for WASM builds when the project declares a library target
+    let wasm_lib_project = TempDir::new().expect("wasm lib temp dir");
+    fs::create_dir_all(wasm_lib_project.path().join("src")).unwrap();
+    fs::write(
+        wasm_lib_project.path().join("Cargo.toml"),
+        "[package]\nname = \"webapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n",
+    )
+    .unwrap();
+    fs::write(wasm_lib_project.path().join("src/lib.rs"), "").unwrap();
+    let wasm_lib_plan = plan_bundle(&BundlePlanRequest {
+        engine: EngineKind::Gpui,
         target_dir: PathBuf::from("/work/target"),
         binary_name: "webapp".to_string(),
         host_triple: "aarch64-apple-darwin".to_string(),
-        target: None,
+        target: Some("wasm".to_string()),
         requested_formats: None,
         configured_formats: Vec::new(),
         runner: BuildRunner::Auto,
         out_dir: None,
         explicit_binary: None,
-        project_dir: None,
+        project_dir: Some(wasm_lib_project.path().to_path_buf()),
         release: true,
         emit_updater_manifest: false,
     })
-    .expect("web wasm bundle plan should succeed");
-    let web_cmd = web_plan.build_command.expect("web build command present");
+    .expect("gpui wasm lib bundle plan should succeed");
+    let wasm_lib_cmd = wasm_lib_plan
+        .build_command
+        .expect("wasm lib build command present");
     assert_eq!(
-        web_cmd.args,
+        wasm_lib_cmd.args,
         vec![
             "build",
             "--release",
@@ -1885,39 +1895,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         }
     ));
 
-    // 2b. Engine-unsupported target platform (Web is WASM-only and does not support desktop),
-    // including explicit format requests and prebuilt `--binary` inputs.
-    let fake_linux = create_dummy_binary(tmp.path(), "demo-linux", b"\x7fELF\x02\x01\x01\x00");
-    for (desktop_target, requested_formats, explicit_binary) in [
-        ("linux", None, None),
-        ("x86_64-unknown-linux-gnu", None, None),
-        ("linux", Some(vec![BundleFormat::Deb]), None),
-        ("linux", Some(vec![BundleFormat::Deb]), Some(fake_linux)),
-    ] {
-        let web_desktop_err = plan_bundle(&BundlePlanRequest {
-            engine: EngineKind::Web,
-            target_dir: tmp.path().join("target"),
-            binary_name: "demo".to_string(),
-            host_triple: "aarch64-apple-darwin".to_string(),
-            target: Some(desktop_target.to_string()),
-            requested_formats,
-            configured_formats: Vec::new(),
-            runner: BuildRunner::Auto,
-            out_dir: None,
-            explicit_binary,
-            project_dir: None,
-            release: true,
-            emit_updater_manifest: false,
-        })
-        .expect_err("Web must fail fast for desktop target in plan_bundle");
-        assert!(matches!(
-            web_desktop_err,
-            BundlerError::EngineUnsupportedTarget {
-                engine: EngineKind::Web,
-                target: TargetPlatform::Linux,
-            }
-        ));
-    }
+
 
     // 2c. Positive plan_bundle controls: GPUI succeeds for desktop and WASM, Iced succeeds for WASM.
     let gpui_desktop_plan = plan_bundle(&BundlePlanRequest {

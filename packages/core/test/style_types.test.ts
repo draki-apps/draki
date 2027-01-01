@@ -61,7 +61,6 @@ function typecheckVirtualTsx(sourceText: string): TypecheckDiagnostic[] {
       "@draki/core/jsx-runtime": ["packages/core/src/jsx-runtime.ts"],
       "@draki/gpui-core": ["packages/gpui-core/src/index.ts"],
       "@draki/iced-core": ["packages/iced-core/src/index.ts"],
-      "@draki/web-core": ["packages/web-core/src/index.ts"],
       "@draki/dnd": ["packages/dnd/src/index.ts"],
       "@draki/virtual": ["packages/virtual/src/index.ts"],
       "@draki/a11y": ["packages/a11y/src/index.ts"],
@@ -244,7 +243,6 @@ import {
 } from "@draki/core";
 import { GpuiButton, GpuiGlass, GpuiSidebar, GpuiSurface, GpuiTabBar } from "@draki/gpui-core";
 import { Float, Pin, VerticalSlider } from "@draki/iced-core";
-import { WebHtml } from "@draki/web-core";
 import { Draggable } from "@draki/dnd";
 import { VirtualList } from "@draki/virtual";
 import { Landmark, SkipLink } from "@draki/a11y";
@@ -333,7 +331,6 @@ export const validTree = (
     <Pin style={{ width: 100, height: 40 }} />
     <Float style={{ scale: 1.1, translateY: -4 }} />
     <VerticalSlider value={50} style={{ width: 24, height: 120, backgroundColor: "#e4e4e7" }} />
-    <WebHtml tag="section" style={{ fontFamily: geist, padding: 16, backgroundColor: "#fff" }} />
     <Draggable id="card-1" style={{ padding: 8, borderRadius: 8, backgroundColor: "#fff" }} />
     <VirtualList items={["a", "b"]} style={{ width: "100%", height: 240, borderRadius: 8 }}>
       {(item) => <Text>{item}</Text>}

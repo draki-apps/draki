@@ -1,4 +1,4 @@
-"""Typed cross-backend DevTools protocol clients for Iced, GPUI (HTTP) and Web (WASM bridge)."""
+"""Typed cross-backend DevTools protocol clients for Iced and GPUI (HTTP)."""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ def parse_live_windows_response(data: dict[str, Any]) -> LiveWindowsResponse:
 
 
 class BaseDevToolsClient(ABC):
-    """Unified DevTools protocol contract shared identically by Iced, GPUI, and Web drivers."""
+    """Unified DevTools protocol contract shared identically by Iced and GPUI drivers."""
 
     @abstractmethod
     def close(self) -> None: ...
@@ -459,80 +459,3 @@ class DevToolsClient(BaseDevToolsClient):
         resp.raise_for_status()
         return resp.json()
 
-
-class WebDevToolsClient(BaseDevToolsClient):
-    """Playwright-backed DevTools client talking to `window.__drakiDevTools` in Web WASM."""
-
-    def __init__(self, get_page: Callable[[], Any]) -> None:
-        self._get_page = get_page
-
-    def close(self) -> None:
-        return
-
-    def _call_bridge(self, method: str, *args: Any) -> dict[str, Any]:
-        page = self._get_page()
-        raw = page.evaluate(
-            """([fnName, fnArgs]) => {
-                const bridge = window.__drakiDevTools;
-                if (!bridge || typeof bridge[fnName] !== 'function') {
-                    throw new Error(
-                        `window.__drakiDevTools.${fnName} is unavailable (enable Web devtools)`
-                    );
-                }
-                return bridge[fnName](...fnArgs);
-            }""",
-            [method, list(args)],
-        )
-        if isinstance(raw, str):
-            return json.loads(raw)
-        if isinstance(raw, dict):
-            return raw
-        raise DevToolsError(f"Unexpected __drakiDevTools.{method}() return type: {type(raw)!r}")
-
-    def health(self) -> dict[str, Any]:
-        return self._call_bridge("health")
-
-    def snapshot(self) -> dict[str, Any]:
-        return self._call_bridge("snapshot")
-
-    def nodes(self) -> LiveNodesResponse:
-        return parse_live_nodes_response(self._call_bridge("nodes"))
-
-    def windows(self) -> LiveWindowsResponse:
-        return parse_live_windows_response(self._call_bridge("windows"))
-
-    def screenshot(
-        self,
-        *,
-        window_label: str | None = None,
-        timeout: float | None = None,
-    ) -> bytes:
-        del timeout
-        if window_label is not None:
-            wins = self.windows()
-            if wins.get(window_label) is None:
-                raise DevToolsWindowNotFoundError(
-                    f"Web DevTools window {window_label!r} not found (open: {wins.labels})"
-                )
-        page = self._get_page()
-        return bytes(page.screenshot(type="png"))
-
-    def command(
-        self,
-        payload: dict[str, Any],
-        *,
-        await_frame: bool = False,
-        timeout_ms: int | None = None,
-    ) -> dict[str, Any]:
-        del await_frame, timeout_ms
-        # Strip transport-only wait flags before forwarding to the Rust DevToolsCommand serde bridge.
-        clean = {k: v for k, v in payload.items() if k not in ("await_frame", "timeout_ms")}
-        snap = self._call_bridge("command", json.dumps(clean))
-        page = self._get_page()
-        page.evaluate(
-            """() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))"""
-        )
-        return snap
-
-    def trace(self) -> dict[str, Any]:
-        return self._call_bridge("trace")

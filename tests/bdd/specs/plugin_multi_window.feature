@@ -184,4 +184,4 @@ Feature: Multi-Window Lifecycle, Bus Commands, Messaging, and Close Policies
       | engine | target |
       | Iced   | Macos  |
       | Gpui   | Linux  |
-      | Web    | Wasm   |
+      | Gpui   | Wasm   |

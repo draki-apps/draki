@@ -484,7 +484,6 @@ export {
   emitContractRustModule,
   GPUI_CONTRACT_EMIT,
   ICED_CONTRACT_EMIT,
-  WEB_CONTRACT_EMIT,
   type ContractEmitConfig,
   type EmittedContractRustModule,
 } from "./rust_codegen/contract.ts";
@@ -493,7 +492,6 @@ export {
   emitCombinedStateModule,
   GPUI_COMBINED_EMIT,
   ICED_COMBINED_EMIT,
-  WEB_COMBINED_EMIT,
   type CombinedAutoModuleView,
   type CombinedEmitConfig,
   type CombinedViewFields,

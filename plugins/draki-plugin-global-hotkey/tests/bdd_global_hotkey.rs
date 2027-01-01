@@ -131,7 +131,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -359,7 +358,7 @@ impl HotkeyWorld {
                 let plugin = self.plugin.as_ref().expect("direct plugin");
                 assert!(
                     !plugin.has_active_pump(),
-                    "EngineKind::Web must never spawn an OS hotkey pump thread"
+                    "TargetPlatform::Wasm must never spawn an OS hotkey pump thread"
                 );
                 return;
             }
@@ -373,14 +372,14 @@ impl HotkeyWorld {
                 assert!(web.registered_shortcuts().is_empty());
                 return;
             }
-            "GlobalHotkeyPlugin accepts engines \"Iced\", \"Gpui\", and \"Web\" on web and rejects Web and Wasm on native backends" => {
+            "GlobalHotkeyPlugin accepts engines \"Iced\" and \"Gpui\" across desktop and Wasm and rejects Wasm on native backends" => {
                 let probe = GlobalHotkeyPlugin::web();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), GUI_ENGINES);
                 for (engine, target) in [
                     (EngineKind::Iced, TargetPlatform::Linux),
                     (EngineKind::Gpui, TargetPlatform::Macos),
-                    (EngineKind::Web, TargetPlatform::Wasm),
+                    (EngineKind::Gpui, TargetPlatform::Wasm),
                 ] {
                     let mut host = AppLifecycle::with_target_and_capacity(
                         "GuiHotkeys",
@@ -404,7 +403,7 @@ impl HotkeyWorld {
                     let mut wasm_host = AppLifecycle::with_target_and_capacity(
                         "WasmRejectNativeHotkeys",
                         "dev.draki.wasmrejectnativehotkeys",
-                        EngineKind::Web,
+                        EngineKind::Gpui,
                         TargetPlatform::Wasm,
                         4,
                     );
@@ -413,21 +412,6 @@ impl HotkeyWorld {
                         Err(PluginError::UnsupportedPlatform {
                             plugin: PLUGIN_NAME,
                             target: TargetPlatform::Wasm,
-                        })
-                    ));
-
-                    let mut web_linux_host = AppLifecycle::with_target_and_capacity(
-                        "WebLinuxRejectNativeHotkeys",
-                        "dev.draki.weblinuxrejectnativehotkeys",
-                        EngineKind::Web,
-                        TargetPlatform::Linux,
-                        4,
-                    );
-                    assert!(matches!(
-                        web_linux_host.register_plugin(GlobalHotkeyPlugin::new()),
-                        Err(PluginError::UnsupportedEngine {
-                            plugin: PLUGIN_NAME,
-                            engine: EngineKind::Web,
                         })
                     ));
                 }

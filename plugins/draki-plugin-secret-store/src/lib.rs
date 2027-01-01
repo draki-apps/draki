@@ -1456,7 +1456,6 @@ mod tests {
         assert_eq!(web_plugin.supported_engines(), ALL_ENGINES);
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
-        assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
 
@@ -1472,7 +1471,7 @@ mod tests {
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.web",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
@@ -1948,14 +1947,13 @@ mod tests {
         assert_eq!(os_plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(os_plugin.supported_engines(), DESKTOP_ENGINES);
         assert!(!os_plugin.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!os_plugin.metadata().supports_engine(EngineKind::Web));
         assert!(os_plugin.metadata().supports_engine(EngineKind::Iced));
         assert!(os_plugin.metadata().supports_engine(EngineKind::Gpui));
 
         let mut web_host = AppLifecycle::with_target_and_capacity(
             "WebHost",
             "dev.draki.webhost",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );

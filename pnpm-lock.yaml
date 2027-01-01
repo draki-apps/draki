@@ -544,21 +544,6 @@ importers:
         specifier: ^5.7.0
         version: 5.7.0(react@19.3.1)
 
-  examples/showcase-web:
-    dependencies:
-      '@draki/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@draki/tailwind':
-        specifier: workspace:*
-        version: link:../../packages/tailwind
-      '@draki/virtual':
-        specifier: workspace:*
-        version: link:../../packages/virtual
-      '@draki/web-core':
-        specifier: workspace:*
-        version: link:../../packages/web-core
-
   packages/a11y:
     dependencies:
       '@draki/core':
@@ -599,9 +584,6 @@ importers:
       '@draki/iced-core':
         specifier: workspace:*
         version: link:../iced-core
-      '@draki/web-core':
-        specifier: workspace:*
-        version: link:../web-core
 
   packages/draki:
     dependencies:
@@ -746,16 +728,6 @@ importers:
       '@draki/core':
         specifier: workspace:*
         version: link:../core
-
-  packages/web-core:
-    dependencies:
-      '@draki/core':
-        specifier: workspace:*
-        version: link:../core
-    devDependencies:
-      '@draki/tailwind':
-        specifier: workspace:*
-        version: link:../tailwind
 
   website:
     dependencies:

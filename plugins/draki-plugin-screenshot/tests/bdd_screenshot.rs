@@ -123,7 +123,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -498,7 +497,7 @@ impl ScreenshotWorld {
                 for (engine, target) in [
                     (EngineKind::Iced, TargetPlatform::Linux),
                     (EngineKind::Gpui, TargetPlatform::Macos),
-                    (EngineKind::Web, TargetPlatform::Wasm),
+                    (EngineKind::Gpui, TargetPlatform::Wasm),
                 ] {
                     let mut host = AppLifecycle::with_target_and_capacity(
                         "GuiSnap",
@@ -522,7 +521,7 @@ impl ScreenshotWorld {
                     let mut wasm_host = AppLifecycle::with_target_and_capacity(
                         "WasmRejectNativeSnap",
                         "dev.draki.wasmrejectnativesnap",
-                        EngineKind::Web,
+                        EngineKind::Gpui,
                         TargetPlatform::Wasm,
                         4,
                     );
@@ -531,21 +530,6 @@ impl ScreenshotWorld {
                         Err(PluginError::UnsupportedPlatform {
                             plugin: PLUGIN_NAME,
                             target: TargetPlatform::Wasm,
-                        })
-                    ));
-
-                    let mut web_linux_host = AppLifecycle::with_target_and_capacity(
-                        "WebLinuxRejectNativeSnap",
-                        "dev.draki.weblinuxrejectnativesnap",
-                        EngineKind::Web,
-                        TargetPlatform::Linux,
-                        4,
-                    );
-                    assert!(matches!(
-                        web_linux_host.register_plugin(ScreenshotPlugin::new()),
-                        Err(PluginError::UnsupportedEngine {
-                            plugin: PLUGIN_NAME,
-                            engine: EngineKind::Web,
                         })
                     ));
                 }

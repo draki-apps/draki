@@ -37,7 +37,6 @@ import {
   defaultRangeExtractor,
   emitGpuiVirtualNode,
   emitIcedVirtualNode,
-  emitWebVirtualNode,
   registerVirtualPlugin,
   stickyRangeExtractor,
   useVirtualizer,
@@ -1429,17 +1428,16 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     };
     const expectedMajorMinor = pkg.version.split(".").slice(0, 2).join(".");
     assert.equal(pkg.draki.compilerPlugin, true);
-    assert.deepEqual(pkg.draki.engines, ["iced", "gpui", "web"]);
+    assert.deepEqual(pkg.draki.engines, ["iced", "gpui"]);
     assert.equal(pkg.draki.crates["draki-plugin-virtual"], expectedMajorMinor);
     assert.deepEqual(pkg.draki.engineCrates.iced?.["draki-plugin-virtual"]?.features, ["iced"]);
     assert.deepEqual(pkg.draki.engineCrates.gpui?.["draki-plugin-virtual"]?.features, ["gpui"]);
-    assert.deepEqual(pkg.draki.engineCrates.web?.["draki-plugin-virtual"]?.features, ["web"]);
 
     // 2. Verify auto-registration and createCompilerPlugin contract.
     assert.ok(getCompilerPlugins().some((p) => p.name === VIRTUAL_PLUGIN_NAME));
     const freshPlugin = createCompilerPlugin();
     assert.equal(freshPlugin.name, "@draki/virtual");
-    assert.deepEqual(freshPlugin.supportedEngines, ["iced", "gpui", "web"]);
+    assert.deepEqual(freshPlugin.supportedEngines, ["iced", "gpui"]);
     const unregister = registerVirtualPlugin();
     try {
       unregister();
@@ -1459,14 +1457,12 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const unknownNode: IrNode = { tag: "UnrelatedWidget", props: {}, children: [] };
     assert.equal(emitIcedVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
     assert.equal(emitGpuiVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
-    assert.equal(emitWebVirtualNode(unknownNode, {} as EngineEmitHelpers), undefined);
 
     // 3. Emit full runtime-virtualized Rust across Iced, GPUI, and Web for VirtualList (vertical + horizontal),
     //    VirtualGrid, VirtualTable (sticky & non-sticky), and both int & float scroll offset states.
-    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+    const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
-      import("../../web-core/src/index.ts"),
     ]);
 
     const contract: RustContractSpec = {
@@ -1639,24 +1635,6 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(gpuiRust.includes(".with_lanes(3)"), gpuiRust);
     assert.ok(gpuiRust.includes(".with_horizontal(true)"), gpuiRust);
 
-    // --- WEB ---
-    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
-      generateWebAppRs(tree, "/virtual-runtime/out"),
-    );
-    assertRustfmtValid(webRust, "Web runtime virtual page");
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("feed-list", &state.data.rows,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("float-strip", &state.data.cards,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_grid("cards-grid", &state.data.cards,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table("sticky-table", Some('), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table_measured("plain-table", None,'), webRust);
-    assert.ok(webRust.includes(".with_viewport_size(358.0_f32)"), webRust);
-    assert.ok(
-      webRust.includes(".with_viewport_size((state.ui.virtual_plain_h_table_viewport_size) as f32)"),
-      webRust,
-    );
-    assert.ok(webRust.includes("move |__scroll_offset: f32|"), webRust);
-    assert.ok(webRust.includes("f32::round(__scroll_offset) as i32"), webRust);
-    assert.ok(webRust.includes("SetVirtualFloatHStripScrollOffset(__scroll_offset)"), webRust);
   });
 
   test("uses upgraded Wave-2 EngineEmitHelpers hooks and nested <For> loop variable names when provided", () => {
@@ -1721,20 +1699,12 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(icedExpr?.includes("move |__scroll_offset: f32| Msg(__scroll_offset)"));
     assert.deepEqual(calls, ["emitLoopChild:item_1:index_1:false:true"]);
 
-    calls.length = 0;
-    const webExpr = emitWebVirtualNode(nestedListNode, { ...mockHelpers, engine: "web" });
-    assert.ok(webExpr?.includes('draki_plugin_virtual::web::virtual_list("nested-list", &item.items,'));
-    assert.ok(webExpr?.includes(".with_scroll_offset(CUSTOM_OFFSET_F32)"));
-    assert.ok(webExpr?.includes("|item_1, index_1| LOOP_BODY"));
-    assert.ok(webExpr?.includes("move |__scroll_offset: f32| Msg(__scroll_offset)"));
-    assert.deepEqual(calls, ["emitLoopChild:item_1:index_1:false:true"]);
   });
 
   test("emits valid Iced, GPUI, and Web Rust for standalone useUiState string[] virtual lists with auto-allocated scroll state", async (t: TestContext) => {
-    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+    const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
-      import("../../web-core/src/index.ts"),
     ]);
 
     const doc: IrDocument = runWithEvalContext({}, (ctx) => {
@@ -1800,19 +1770,12 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(gpuiRust.includes('inputs.ensure_scroll_handle("page_home_ui-only-list", Some("ui-only-list"))'), gpuiRust);
     assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_list("ui-only-list", &__draki_vscroll, &(state.items)[..],'), gpuiRust);
 
-    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
-      generateWebAppRs(tree, "/virtual-ui-only/out"),
-    );
-    assertRustfmtValid(webRust, "Web ui-only virtual list");
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("ui-only-list", &state.items,'), webRust);
-    assert.ok(webRust.includes(".with_scroll_offset((state.s0) as f32)"), webRust);
   });
 
   test("emits responsive virtual_*_measured with throttling on Iced and resize callbacks on Web while preserving fixed-height emission", async (t: TestContext) => {
-    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+    const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
-      import("../../web-core/src/index.ts"),
     ]);
 
     const contract: RustContractSpec = {
@@ -2055,28 +2018,12 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(gpuiRust.includes('draki_plugin_virtual::gpui::virtual_table("resp-table", &__draki_vscroll, Some('), gpuiRust);
     assert.ok(!gpuiRust.includes("_measured("), gpuiRust);
 
-    // --- WEB ---
-    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
-      generateWebAppRs(tree, "/virtual-responsive/out"),
-    );
-    assertRustfmtValid(webRust, "Web responsive virtual page");
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("resp-list", &state.data.rows,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("resp-horiz", &state.data.cards,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_grid_measured("resp-grid", &state.data.cards,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_table_measured("resp-table", Some('), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("fixed-list", &state.data.rows,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list("throttled-fixed", __draki_vitems, __draki_vcfg,'), webRust);
-    assert.ok(webRust.includes('draki_plugin_virtual::web::virtual_list_measured("throttled-resp", __draki_vitems, __draki_vcfg,'), webRust);
-    assert.ok(webRust.includes("move |__viewport_size: f32|"), webRust);
-    assert.ok(webRust.includes("SetVirtualRespHListViewportSize(f32::round(__viewport_size) as i32)"), webRust);
-    assert.ok(webRust.includes("AppMessage::Noop"), webRust);
   });
 
   test("emits static and dynamic BTreeMap measuredSizes across Iced, GPUI, and Web and validates inputs", async (t: TestContext) => {
-    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+    const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
-      import("../../web-core/src/index.ts"),
     ]);
 
     const contract: RustContractSpec = {
@@ -2214,14 +2161,10 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const gpuiFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>
       gpui({ outDir: "out", format: false }).emitAppRouter(tree, { projectDir: "/virtual-measured" }),
     );
-    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
-      generateWebAppRs(tree, "/virtual-measured/out"),
-    );
 
     const targets: Array<[string, string]> = [
       ["Iced measuredSizes", String(icedFiles[0]!.content)],
       ["GPUI measuredSizes", String(gpuiFiles[0]!.content)],
-      ["Web measuredSizes", webRust],
     ];
     for (const [label, rust] of targets) {
       assertRustfmtValid(rust, label);
@@ -2305,10 +2248,9 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
   });
 
   test("emits auto-measured virtual_list/grid/table Rust across GPUI, Web, and Iced for measureItems and onMeasureItem", async (t: TestContext) => {
-    const [{ iced }, { gpui }, { generateWebAppRs }] = await Promise.all([
+    const [{ iced }, { gpui }] = await Promise.all([
       import("../../iced-core/src/index.ts"),
       import("../../gpui-core/src/index.ts"),
-      import("../../web-core/src/index.ts"),
     ]);
 
     const contract: RustContractSpec = {
@@ -2558,7 +2500,7 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     const sliceVirtualCall = (rust: string, id: string): string => {
       const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const callRe = new RegExp(
-        `draki_plugin_virtual::(?:gpui|web|iced)::virtual_[a-z_]+\\((?:Some\\()?"${escapedId}"`,
+        `draki_plugin_virtual::(?:gpui|iced)::virtual_[a-z_]+\\((?:Some\\()?"${escapedId}"`,
       );
       const match = callRe.exec(rust);
       assert.ok(match, `Missing virtual_* call for widget id "${id}"`);
@@ -2671,172 +2613,6 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
       ),
     );
 
-    // --- WEB ---
-    const webRust = withCompilerPlugins([virtualCompilerPlugin], () =>
-      generateWebAppRs(tree, "/virtual-auto-measure/out"),
-    );
-    assertRustfmtValid(webRust, "Web auto-measured virtual page");
-    // Exactly 4 cache-backed widgets declare thread-local VirtualItemSizeCache
-    assert.equal(
-      webRust.match(
-        /std::thread_local! \{ static __DRAKI_VMEASURE_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<draki_plugin_virtual::VirtualItemSizeCache>>>>/g,
-      )?.length,
-      4,
-    );
-
-    const webHookAuto = sliceVirtualCall(webRust, "hook-auto-list");
-    assert.ok(
-      webHookAuto.startsWith(
-        'draki_plugin_virtual::web::virtual_list_with_cache("hook-auto-list", &state.data.rows,',
-      ),
-      webHookAuto,
-    );
-    assert.ok(webHookAuto.includes("__draki_vcache,"), webHookAuto);
-    assert.ok(webHookAuto.includes("|_: f32| AppMessage::Noop"), webHookAuto);
-    assert.ok(webHookAuto.includes("|| AppMessage::Noop,"), webHookAuto);
-    assert.ok(!webHookAuto.includes("should_update_virtual_window"), webHookAuto);
-
-    const webCacheResp = sliceVirtualCall(webRust, "cache-resp-list");
-    assert.ok(
-      webCacheResp.startsWith(
-        'draki_plugin_virtual::web::virtual_list_with_cache("cache-resp-list", __draki_vitems, __draki_vcfg, __draki_vcache,',
-      ),
-      webCacheResp,
-    );
-    assert.ok(
-      webCacheResp.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
-      webCacheResp,
-    );
-    assert.ok(webCacheResp.includes("SetVirtualCacheHRespHListViewportSize"), webCacheResp);
-    assert.ok(webCacheResp.includes("|| AppMessage::Noop,"), webCacheResp);
-
-    const webHookCb = sliceVirtualCall(webRust, "hook-cb-list");
-    assert.ok(
-      webHookCb.startsWith(
-        'draki_plugin_virtual::web::virtual_list_auto_measured("hook-cb-list", &state.data.rows,',
-      ),
-      webHookCb,
-    );
-    assert.ok(
-      webHookCb.includes("move |__idx: usize, __size: f32| __draki_on_measure((__idx, __size))"),
-      webHookCb,
-    );
-    assert.ok(webHookCb.includes("ItemMeasured(__measurement)"), webHookCb);
-    assert.ok(webHookCb.includes("SetVirtualHookHCbHListViewportSize"), webHookCb);
-    assert.ok(!webHookCb.includes("__draki_vcache"), webHookCb);
-
-    const webSetterFloat = sliceVirtualCall(webRust, "setter-float-list");
-    assert.ok(
-      webSetterFloat.startsWith(
-        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-float-list", &state.data.rows,',
-      ),
-      webSetterFloat,
-    );
-    assert.ok(webSetterFloat.includes("SetLastSizeFloat(__measurement.1)"), webSetterFloat);
-    assert.ok(webSetterFloat.includes("|_: f32| AppMessage::Noop"), webSetterFloat);
-    assert.ok(!webSetterFloat.includes("should_update_virtual_window"), webSetterFloat);
-
-    const webSetterInt = sliceVirtualCall(webRust, "setter-int-list");
-    assert.ok(
-      webSetterInt.startsWith(
-        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-int-list", __draki_vitems, __draki_vcfg,',
-      ),
-      webSetterInt,
-    );
-    assert.ok(
-      webSetterInt.includes("draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg_check,"),
-      webSetterInt,
-    );
-    assert.ok(webSetterInt.includes("SetLastSizeInt(f32::round(__measurement.1) as i32)"), webSetterInt);
-    assert.ok(webSetterInt.includes("|_: f32| AppMessage::Noop"), webSetterInt);
-
-    const webSetterStr = sliceVirtualCall(webRust, "setter-str-list");
-    assert.ok(
-      webSetterStr.startsWith(
-        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-str-list", &state.data.rows,',
-      ),
-      webSetterStr,
-    );
-    assert.ok(
-      webSetterStr.includes('SetLastSizeStr(format!("{}:{}", __measurement.0, __measurement.1))'),
-      webSetterStr,
-    );
-
-    const webSetterBool = sliceVirtualCall(webRust, "setter-bool-list");
-    assert.ok(
-      webSetterBool.startsWith(
-        'draki_plugin_virtual::web::virtual_list_auto_measured("setter-bool-list", &state.data.rows,',
-      ),
-      webSetterBool,
-    );
-    assert.ok(webSetterBool.includes("SetHasMeasured(true)"), webSetterBool);
-
-    const webAutoCacheGrid = sliceVirtualCall(webRust, "auto-cache-grid");
-    assert.ok(
-      webAutoCacheGrid.startsWith(
-        'draki_plugin_virtual::web::virtual_grid_with_cache("auto-cache-grid", &state.data.cards,',
-      ),
-      webAutoCacheGrid,
-    );
-    assert.ok(webAutoCacheGrid.includes("__draki_vcache,"), webAutoCacheGrid);
-    assert.ok(webAutoCacheGrid.includes("|| AppMessage::Noop,"), webAutoCacheGrid);
-
-    const webAutoCbGrid = sliceVirtualCall(webRust, "auto-cb-grid");
-    assert.ok(
-      webAutoCbGrid.startsWith(
-        'draki_plugin_virtual::web::virtual_grid_auto_measured("auto-cb-grid", &state.data.cards,',
-      ),
-      webAutoCbGrid,
-    );
-    assert.ok(webAutoCbGrid.includes("ItemMeasured(__measurement)"), webAutoCbGrid);
-    assert.ok(webAutoCbGrid.includes("SetVirtualAutoHCbHGridViewportSize"), webAutoCbGrid);
-
-    const webAutoCacheTable = sliceVirtualCall(webRust, "auto-cache-table");
-    assert.ok(
-      webAutoCacheTable.startsWith(
-        'draki_plugin_virtual::web::virtual_table_with_cache("auto-cache-table", Some(',
-      ),
-      webAutoCacheTable,
-    );
-    assert.ok(webAutoCacheTable.includes("__draki_vcache,"), webAutoCacheTable);
-    assert.ok(webAutoCacheTable.includes("|| AppMessage::Noop,"), webAutoCacheTable);
-
-    const webAutoCbTable = sliceVirtualCall(webRust, "auto-cb-table");
-    assert.ok(
-      webAutoCbTable.startsWith(
-        'draki_plugin_virtual::web::virtual_table_auto_measured("auto-cb-table", None,',
-      ),
-      webAutoCbTable,
-    );
-    assert.ok(webAutoCbTable.includes("PingMeasured"), webAutoCbTable);
-    assert.ok(!webAutoCbTable.includes("ItemMeasured"), webAutoCbTable);
-
-    const webOptOut = sliceVirtualCall(webRust, "opt-out-list");
-    assert.ok(
-      webOptOut.startsWith('draki_plugin_virtual::web::virtual_list("opt-out-list", &state.data.rows,'),
-      webOptOut,
-    );
-    assert.ok(!webOptOut.includes("__draki_vcache"), webOptOut);
-
-    const webOptOutHook = sliceVirtualCall(webRust, "opt-out-hook-list");
-    assert.ok(
-      webOptOutHook.startsWith(
-        'draki_plugin_virtual::web::virtual_list("opt-out-hook-list", &state.data.rows,',
-      ),
-      webOptOutHook,
-    );
-    assert.ok(!webOptOutHook.includes("ItemMeasured"), webOptOutHook);
-    assert.ok(!webOptOutHook.includes("__draki_vcache"), webOptOutHook);
-
-    const webOptOutDirectResp = sliceVirtualCall(webRust, "opt-out-direct-resp");
-    assert.ok(
-      webOptOutDirectResp.startsWith(
-        'draki_plugin_virtual::web::virtual_list_measured("opt-out-direct-resp", &state.data.rows,',
-      ),
-      webOptOutDirectResp,
-    );
-    assert.ok(!webOptOutDirectResp.includes("ItemMeasured"), webOptOutDirectResp);
-    assert.ok(!webOptOutDirectResp.includes("__draki_vcache"), webOptOutDirectResp);
 
     // --- ICED ---
     const icedFiles = await withCompilerPlugins([virtualCompilerPlugin], () =>

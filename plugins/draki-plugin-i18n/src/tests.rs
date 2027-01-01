@@ -1365,7 +1365,7 @@ fn i18n_supports_web_engine_and_navigator_locale_detection() {
 
     let plugin = I18nPlugin::new("en").unwrap();
     assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
     assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
     // On non-wasm targets, detect_web_locales returns an empty vector cleanly.
@@ -1400,12 +1400,12 @@ fn i18n_supports_web_engine_and_navigator_locale_detection() {
     let mut host = AppLifecycle::with_target_and_capacity(
         "WebI18n",
         "dev.draki.webi18n",
-        EngineKind::Web,
+        EngineKind::Gpui,
         TargetPlatform::Wasm,
         16,
     );
     host.register_plugin(I18nPlugin::with_engine(resolved))
-        .expect("i18n plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+        .expect("i18n plugin must register on EngineKind::Gpui + TargetPlatform::Wasm");
     host.boot().unwrap();
 }
 

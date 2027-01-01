@@ -60,4 +60,3 @@ export {
 
 export { emitGpuiVirtualNode } from "./emit_gpui.ts";
 export { emitIcedVirtualNode } from "./emit_iced.ts";
-export { emitWebVirtualNode } from "./emit_web.ts";

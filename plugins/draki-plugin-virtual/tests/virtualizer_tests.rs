@@ -1096,20 +1096,20 @@ fn virtual_plugin_declares_all_engines_and_registers_on_web_engine() {
         .unwrap();
 
     assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-    assert!(plugin.supported_engines().contains(&EngineKind::Web));
-    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.supported_engines().contains(&EngineKind::Gpui));
+    assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
     assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
     let ctrl = plugin.controller();
     let mut host = AppLifecycle::with_target_and_capacity(
-        "WebVirtualApp",
-        "dev.draki.webvirtual",
-        EngineKind::Web,
+        "WasmVirtualApp",
+        "dev.draki.wasmvirtual",
+        EngineKind::Gpui,
         TargetPlatform::Wasm,
         16,
     );
     host.register_plugin(plugin)
-        .expect("virtual plugin must support EngineKind::Web + TargetPlatform::Wasm");
+        .expect("virtual plugin must support EngineKind::Gpui + TargetPlatform::Wasm");
     host.boot().unwrap();
 
     host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(

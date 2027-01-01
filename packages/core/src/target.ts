@@ -23,13 +23,12 @@ export interface EngineCapabilities {
 }
 
 export interface DrakiTargetInfo {
-  /** Active target engine identifier (e.g. `"iced"`, `"gpui"`, `"web"`, or a custom engine name). */
+  /** Active target engine identifier (e.g. `"iced"`, `"gpui"`, or a custom engine name). */
   readonly engine: string;
   /** Alias for `engine`. */
   readonly name: string;
   readonly isIced: boolean;
   readonly isGpui: boolean;
-  readonly isWeb: boolean;
   /** Resolved compile-time capability flags for the active engine. */
   readonly capabilities: Readonly<EngineCapabilities>;
 }
@@ -55,22 +54,6 @@ export const DEFAULT_ENGINE_CAPABILITIES: Readonly<
     nativeVirtualScroll: true,
   }),
   gpui: Object.freeze({
-    nativeQrCode: true,
-    nativeMarkdown: true,
-    nativeRichText: true,
-    nativeSlider: true,
-    nativeSelect: true,
-    nativeComboBox: true,
-    nativeLottie: true,
-    nativeBlur: true,
-    nativeFocus: true,
-    nativeScroll: true,
-    nativeTooltipNode: true,
-    nativeChart: true,
-    nativeMotion: true,
-    nativeVirtualScroll: true,
-  }),
-  web: Object.freeze({
     nativeQrCode: true,
     nativeMarkdown: true,
     nativeRichText: true,
@@ -114,7 +97,6 @@ export function createTargetInfo(
     name: resolvedEngine,
     isIced: lower === "iced",
     isGpui: lower === "gpui",
-    isWeb: lower === "web",
     capabilities: resolveEngineCapabilities(resolvedEngine, overrides),
   });
 }

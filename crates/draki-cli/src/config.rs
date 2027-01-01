@@ -35,13 +35,12 @@ use thiserror::Error;
 pub enum Engine {
     Iced,
     Gpui,
-    Web,
 }
 
 impl Engine {
     /// Returns all supported engines in display order.
     pub const fn all() -> &'static [Self] {
-        &[Self::Iced, Self::Gpui, Self::Web]
+        &[Self::Iced, Self::Gpui]
     }
 
     /// Converts to the runtime [`EngineKind`].
@@ -49,7 +48,6 @@ impl Engine {
         match self {
             Self::Iced => EngineKind::Iced,
             Self::Gpui => EngineKind::Gpui,
-            Self::Web => EngineKind::Web,
         }
     }
 
@@ -120,7 +118,6 @@ impl From<EngineKind> for Engine {
         match value {
             EngineKind::Iced => Self::Iced,
             EngineKind::Gpui => Self::Gpui,
-            EngineKind::Web => Self::Web,
         }
     }
 }
@@ -214,22 +211,6 @@ pub struct WindowConfig {
     pub exclude_from_switcher: Option<bool>,
 }
 
-/// Optional declarative Web engine configuration in `draki.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebJsonConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mount_selector: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mount_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub use_hash_routing: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync_browser_history: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync_system_theme: Option<bool>,
-}
-
 /// Per-engine configuration overrides nested under `targets.<engine>` in `draki.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,8 +231,6 @@ pub struct TargetEngineOverride {
     pub devtools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web: Option<WebJsonConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,8 +264,6 @@ pub struct DrakiConfig {
     pub devtools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web: Option<WebJsonConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,8 +300,6 @@ struct RawDrakiConfig {
     #[serde(default)]
     window: Option<WindowConfig>,
     #[serde(default)]
-    web: Option<WebJsonConfig>,
-    #[serde(default)]
     plugins: Vec<String>,
     #[serde(default)]
     mdx: Option<MdxConfig>,
@@ -359,7 +334,6 @@ impl TryFrom<RawDrakiConfig> for DrakiConfig {
             format: raw.format,
             devtools: raw.devtools,
             window: raw.window,
-            web: raw.web,
             plugins: raw.plugins,
             mdx: raw.mdx,
             css: raw.css,
@@ -399,7 +373,6 @@ impl DrakiConfig {
             format: default_format(),
             devtools: false,
             window: None,
-            web: None,
             plugins: Vec::new(),
             mdx: None,
             css: None,
@@ -464,7 +437,6 @@ impl DrakiConfig {
                 format: ov.format.unwrap_or(self.format),
                 devtools: ov.devtools.unwrap_or(self.devtools),
                 window: merge_window_config(self.window.clone(), ov.window.clone()),
-                web: merge_web_config(self.web.clone(), ov.web.clone()),
                 plugins: ov.plugins.clone().unwrap_or_else(|| self.plugins.clone()),
                 mdx: merge_mdx_config(self.mdx.clone(), ov.mdx.clone()),
                 css: ov.css.clone().or_else(|| self.css.clone()),
@@ -726,24 +698,6 @@ fn merge_window_config(
     }
 }
 
-fn merge_web_config(
-    base: Option<WebJsonConfig>,
-    override_cfg: Option<WebJsonConfig>,
-) -> Option<WebJsonConfig> {
-    match (base, override_cfg) {
-        (None, None) => None,
-        (Some(b), None) => Some(b),
-        (None, Some(o)) => Some(o),
-        (Some(b), Some(o)) => Some(WebJsonConfig {
-            mount_selector: o.mount_selector.or(b.mount_selector),
-            mount_id: o.mount_id.or(b.mount_id),
-            use_hash_routing: o.use_hash_routing.or(b.use_hash_routing),
-            sync_browser_history: o.sync_browser_history.or(b.sync_browser_history),
-            sync_system_theme: o.sync_system_theme.or(b.sync_system_theme),
-        }),
-    }
-}
-
 fn merge_mdx_config(base: Option<MdxConfig>, override_cfg: Option<MdxConfig>) -> Option<MdxConfig> {
     match (base, override_cfg) {
         (None, None) => None,
@@ -924,7 +878,7 @@ mod tests {
 
     #[test]
     fn engine_helpers_and_capabilities_match_explicit_contract() {
-        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui, Engine::Web]);
+        assert_eq!(Engine::all(), &[Engine::Iced, Engine::Gpui]);
 
         assert_eq!(Engine::Iced.as_str(), "iced");
         assert_eq!(Engine::Iced.to_string(), "iced");
@@ -936,19 +890,14 @@ mod tests {
         assert_eq!(Engine::Gpui.package_name(), "@draki/gpui-core");
         assert_eq!(Engine::Gpui.companion_crate(), "draki-gpui-core");
 
-        assert_eq!(Engine::Web.as_str(), "web");
-        assert_eq!(Engine::Web.to_string(), "web");
-        assert_eq!(Engine::Web.package_name(), "@draki/web-core");
-        assert_eq!(Engine::Web.companion_crate(), "draki-web-core");
-        assert_eq!(Engine::Web.supported_targets(), &[TargetPlatform::Wasm]);
-        assert!(Engine::Web.supports_target(TargetPlatform::Wasm));
-        assert!(!Engine::Web.supports_target(TargetPlatform::Macos));
+        assert!(Engine::Iced.supports_target(TargetPlatform::Wasm));
+        assert!(Engine::Gpui.supports_target(TargetPlatform::Wasm));
         assert_eq!(
-            Engine::Web.supported_bundles(TargetPlatform::Wasm),
+            Engine::Gpui.supported_bundles(TargetPlatform::Wasm),
             &[BundleFormat::Wasm]
         );
         assert_eq!(
-            Engine::Web.default_bundles(TargetPlatform::Wasm),
+            Engine::Gpui.default_bundles(TargetPlatform::Wasm),
             &[BundleFormat::Wasm]
         );
 
@@ -1388,22 +1337,13 @@ mod tests {
                     "outDir": "./src/generated/gpui",
                     "enginePackage": "@acme/gpui-custom",
                     "defaultTheme": "light",
+                    "devtools": false,
                     "css": "./styles/gpui.css",
                     "stylePlugin": "uno",
-                    "plugins": ["mdx", "global-hotkey"]
-                },
-                "web": {
-                    "appDir": "./app-web",
-                    "outDir": "./src/generated/web",
-                    "devtools": false,
-                    "plugins": [],
-                    "web": {
-                        "mountId": "suite-root",
-                        "useHashRouting": true
-                    },
+                    "plugins": ["mdx", "global-hotkey"],
                     "bundle": {
                         "targets": ["wasm"],
-                        "wasm": { "title": "Acme Web" }
+                        "wasm": { "title": "Acme WASM" }
                     }
                 }
             }
@@ -1415,7 +1355,7 @@ mod tests {
         assert!(cfg.is_multi_engine());
         assert_eq!(
             cfg.configured_engines(),
-            vec![Engine::Iced, Engine::Gpui, Engine::Web]
+            vec![Engine::Iced, Engine::Gpui]
         );
 
         // Default resolution (`None`) picks top-level `engine` (`iced`) and merges `targets.iced`.
@@ -1445,34 +1385,22 @@ mod tests {
         assert_eq!(gpui.css.as_deref(), Some("./styles/gpui.css"));
         assert_eq!(gpui.style_plugin.as_deref(), Some("uno"));
         assert_eq!(gpui.plugins, vec!["mdx", "global-hotkey"]);
-
-        // Web resolution clears desktop plugins, disables devtools, and merges bundle metadata.
-        let web = cfg
-            .resolve_for_engine(Some(Engine::Web))
-            .expect("resolve web");
-        assert_eq!(web.engine, Engine::Web);
-        assert_eq!(web.app_dir, "./app-web");
-        assert_eq!(web.out_dir, "./src/generated/web");
-        assert!(!web.devtools);
-        assert!(web.plugins.is_empty());
-        let web_cfg = web.web.as_ref().expect("web target config");
-        assert_eq!(web_cfg.mount_id.as_deref(), Some("suite-root"));
-        assert_eq!(web_cfg.use_hash_routing, Some(true));
-        let web_bundle = web.bundle.as_ref().expect("merged web bundle");
-        assert_eq!(web_bundle.identifier.as_deref(), Some("dev.acme.suite"));
-        assert_eq!(web_bundle.product_name.as_deref(), Some("Acme Suite"));
-        assert_eq!(web_bundle.version.as_deref(), Some("1.0.0"));
-        assert_eq!(web_bundle.targets, vec![BundleFormat::Wasm]);
-        assert_eq!(web_bundle.wasm.title.as_deref(), Some("Acme Web"));
+        assert!(!gpui.devtools);
+        let gpui_bundle = gpui.bundle.as_ref().expect("merged gpui bundle");
+        assert_eq!(gpui_bundle.identifier.as_deref(), Some("dev.acme.suite"));
+        assert_eq!(gpui_bundle.product_name.as_deref(), Some("Acme Suite"));
+        assert_eq!(gpui_bundle.version.as_deref(), Some("1.0.0"));
+        assert_eq!(gpui_bundle.targets, vec![BundleFormat::Wasm]);
+        assert_eq!(gpui_bundle.wasm.title.as_deref(), Some("Acme WASM"));
 
         // All engines resolve without output collision.
         let all = cfg
             .resolve_all_engines()
             .expect("all engines resolve cleanly");
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         assert_eq!(
             all.iter().map(|c| c.engine).collect::<Vec<_>>(),
-            vec![Engine::Iced, Engine::Gpui, Engine::Web]
+            vec![Engine::Iced, Engine::Gpui]
         );
     }
 
@@ -1481,15 +1409,13 @@ mod tests {
         let raw = r#"{
             "appDir": "./app",
             "targets": {
-                "web": { "outDir": "./src/generated/web" },
                 "gpui": { "outDir": "./src/generated/gpui" }
             }
         }"#;
         let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
             .expect("targets-only config should parse");
-        // Canonical enum order: Iced < Gpui < Web, so Gpui is the default engine.
         assert_eq!(cfg.engine, Engine::Gpui);
-        assert_eq!(cfg.configured_engines(), vec![Engine::Gpui, Engine::Web]);
+        assert_eq!(cfg.configured_engines(), vec![Engine::Gpui]);
 
         let default_resolved = cfg
             .resolve_for_engine(None)
@@ -1505,7 +1431,7 @@ mod tests {
             ConfigError::UnconfiguredEngine {
                 requested: Engine::Iced,
                 ref configured,
-            } if configured == &[Engine::Gpui, Engine::Web]
+            } if configured == &[Engine::Gpui]
         ));
     }
 
@@ -1526,9 +1452,9 @@ mod tests {
         );
 
         let overridden = cfg
-            .resolve_for_engine(Some(Engine::Web))
+            .resolve_for_engine(Some(Engine::Gpui))
             .expect("single-engine config should permit --engine CLI override");
-        assert_eq!(overridden.engine, Engine::Web);
+        assert_eq!(overridden.engine, Engine::Gpui);
         assert_eq!(overridden.out_dir, "./src/generated");
         assert_eq!(
             overridden.engine_package, None,
@@ -1547,7 +1473,7 @@ mod tests {
                 "engine": "iced",
                 "targets": {
                     "iced": { "outDir": "./src/generated" },
-                    "web": { "outDir": "src/generated/" }
+                    "gpui": { "outDir": "src/generated/" }
                 }
             }"#,
             Path::new("draki.json"),
@@ -1560,7 +1486,7 @@ mod tests {
             err,
             ConfigError::ConflictingOutputPath {
                 first: Engine::Iced,
-                second: Engine::Web,
+                second: Engine::Gpui,
                 ref path,
             } if path == Path::new("src/generated/mod.rs")
         ));
@@ -1570,7 +1496,7 @@ mod tests {
                 "engine": "iced",
                 "targets": {
                     "iced": { "outDir": "./src/generated" },
-                    "web": { "outDir": "src/tmp/../generated" }
+                    "gpui": { "outDir": "src/tmp/../generated" }
                 }
             }"#,
             Path::new("draki.json"),
@@ -1580,7 +1506,7 @@ mod tests {
             parent_dir_collision.resolve_all_engines().unwrap_err(),
             ConfigError::ConflictingOutputPath {
                 first: Engine::Iced,
-                second: Engine::Web,
+                second: Engine::Gpui,
                 ref path,
             } if path == Path::new("src/generated/mod.rs")
         ));
@@ -1589,7 +1515,7 @@ mod tests {
             r#"{
                 "engine": "iced",
                 "targets": {
-                    "web": { "fileName": "web_app.rs" }
+                    "gpui": { "fileName": "gpui_app.rs" }
                 }
             }"#,
             Path::new("draki.json"),
@@ -1601,21 +1527,19 @@ mod tests {
         assert_eq!(non_colliding.len(), 2);
         assert_eq!(non_colliding[0].engine, Engine::Iced);
         assert_eq!(non_colliding[0].file_name, "mod.rs");
-        assert_eq!(non_colliding[1].engine, Engine::Web);
-        assert_eq!(non_colliding[1].file_name, "web_app.rs");
+        assert_eq!(non_colliding[1].engine, Engine::Gpui);
+        assert_eq!(non_colliding[1].file_name, "gpui_app.rs");
 
-        // Deep merge for `mdx` and `web` when both base and target specify partial fields.
+        // Deep merge for `mdx` when both base and target specify partial fields.
         let deep_merged = DrakiConfig::parse_str(
             r#"{
-                "engine": "web",
-                "web": { "mountId": "base-root", "syncSystemTheme": true },
+                "engine": "gpui",
                 "mdx": {
                     "prose": { "size": "base", "copyableCode": true },
                     "shiki": { "light": "github-light", "dark": "github-dark" }
                 },
                 "targets": {
-                    "web": {
-                        "web": { "useHashRouting": true },
+                    "gpui": {
                         "mdx": {
                             "prose": { "size": "lg" },
                             "shiki": { "dark": "nord" }
@@ -1628,10 +1552,6 @@ mod tests {
         .unwrap()
         .resolve_for_engine(None)
         .unwrap();
-        let web = deep_merged.web.as_ref().expect("merged web");
-        assert_eq!(web.mount_id.as_deref(), Some("base-root"));
-        assert_eq!(web.sync_system_theme, Some(true));
-        assert_eq!(web.use_hash_routing, Some(true));
         let mdx = deep_merged.mdx.as_ref().expect("merged mdx");
         assert_eq!(mdx.prose.as_ref().unwrap().size.as_deref(), Some("lg"));
         assert_eq!(mdx.prose.as_ref().unwrap().copyable_code, Some(true));

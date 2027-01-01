@@ -592,12 +592,12 @@ mod tests {
         fs::write(
             tmp.path().join("Cargo.toml"),
             r#"[package]
-name = "showcase-web"
+name = "gpui-wasm-studio"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "showcase_web"
+name = "gpui_wasm_studio"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
@@ -608,10 +608,9 @@ path = "src/bin/ssr_snapshot.rs"
         .unwrap();
         let layout = inspect_wasm_cargo_layout(tmp.path()).expect("layout");
         assert!(layout.build_lib);
-        assert_eq!(layout.artifact_name, "showcase_web");
+        assert_eq!(layout.artifact_name, "gpui_wasm_studio");
 
         for engine in [
-            draki_runtime::EngineKind::Web,
             draki_runtime::EngineKind::Gpui,
             draki_runtime::EngineKind::Iced,
         ] {
@@ -637,7 +636,7 @@ path = "src/bin/ssr_snapshot.rs"
                 "{engine:?} {cmd:?}"
             );
             assert!(
-                cmd.expected_binary_path.ends_with("showcase_web.wasm"),
+                cmd.expected_binary_path.ends_with("gpui_wasm_studio.wasm"),
                 "{engine:?} {}",
                 cmd.expected_binary_path.display()
             );

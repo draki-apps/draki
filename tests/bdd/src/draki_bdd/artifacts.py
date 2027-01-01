@@ -7,7 +7,7 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-ENGINES = ("iced", "gpui", "web")
+ENGINES = ("iced", "gpui")
 VIDEOS_DIR = "videos"
 TRACES_DIR = "traces"
 SUCCESS_SUBDIR = "success"
@@ -98,7 +98,7 @@ class ScenarioArtifacts:
 
 
 def generate_review_html(artifacts_root: Path) -> Path:
-    """Build a self-contained side-by-side Iced × GPUI × Web HTML5 video review dashboard."""
+    """Build a self-contained side-by-side Iced × GPUI HTML5 video review dashboard."""
     manifest_path = artifacts_root / MANIFEST_FILE
     entries: dict[str, dict] = {}
     if manifest_path.exists():
@@ -168,7 +168,7 @@ def generate_review_html(artifacts_root: Path) -> Path:
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Draki BDD Video Review — Iced × GPUI × Web</title>
+<title>Draki BDD Video Review — Iced × GPUI</title>
 <style>
   :root {{ color-scheme: dark; }}
   body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -184,7 +184,7 @@ def generate_review_html(artifacts_root: Path) -> Path:
   .card-hdr {{ margin-bottom: 14px; }}
   .feat {{ font-size: 12px; color: #38bdf8; font-family: ui-monospace, monospace; }}
   h2 {{ margin: 4px 0 0; font-size: 17px; font-weight: 600; }}
-  .grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }}
   @media (max-width: 1080px) {{ .grid {{ grid-template-columns: 1fr; }} }}
   .engine-col {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; }}
   .engine-col.empty {{ opacity: 0.55; }}
@@ -206,7 +206,7 @@ def generate_review_html(artifacts_root: Path) -> Path:
 </head>
 <body>
 <header>
-  <h1>Draki BDD Video Review (Iced × GPUI × Web)</h1>
+  <h1>Draki BDD Video Review (Iced × GPUI)</h1>
   <div class="summary">Total runs: <strong>{total}</strong> · <strong class="ok">{passed} passed</strong> · <strong class="bad">{failed} failed</strong></div>
 </header>
 {"".join(cards_html) or '<p class="muted">No scenario recordings yet.</p>'}

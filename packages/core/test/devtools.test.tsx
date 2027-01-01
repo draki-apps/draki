@@ -1106,46 +1106,46 @@ export default defineConfig({
     }
   });
 
-  test("runner parses engine=web and plugin metadata validates supportedEngines", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "draki-web-engine-meta-"));
+  test("runner rejects removed web engine and plugin metadata validates supportedEngines", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-engine-meta-"));
     try {
-      const webCfg = join(dir, "web.json");
-      await writeFile(webCfg, JSON.stringify({ engine: "web" }), "utf8");
-      const parsed = await parseDrakiJson(webCfg);
-      assert.equal(parsed.engine, "web");
+      const gpuiCfg = join(dir, "gpui.json");
+      await writeFile(gpuiCfg, JSON.stringify({ engine: "gpui" }), "utf8");
+      const parsed = await parseDrakiJson(gpuiCfg);
+      assert.equal(parsed.engine, "gpui");
 
-      const tuiCfg = join(dir, "tui.json");
-      await writeFile(tuiCfg, JSON.stringify({ engine: "tui" }), "utf8");
-      await assert.rejects(
-        () => parseDrakiJson(tuiCfg),
-        (err: unknown) =>
-          err instanceof StaticEvalError &&
-          err.message.includes('must specify "engine" as "iced", "gpui", or "web"'),
-      );
+      for (const unsupported of ["web", "tui"]) {
+        const badCfg = join(dir, `${unsupported}.json`);
+        await writeFile(badCfg, JSON.stringify({ engine: unsupported }), "utf8");
+        await assert.rejects(
+          () => parseDrakiJson(badCfg),
+          (err: unknown) =>
+            err instanceof StaticEvalError &&
+            err.message.includes('must specify "engine" as "iced" or "gpui"'),
+        );
+      }
 
-      const webAndIcedPlugin: CompilerPlugin = {
+      const icedOnlyPlugin: CompilerPlugin = {
         name: "@acme/draki-custom",
-        supportedEngines: ["iced", "web"],
+        supportedEngines: ["iced"],
         emitters: {
           iced: () => "iced_widget()",
-          web: () => "web_widget()",
           gpui: () => "should_not_run()",
         },
       };
-      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "web"), true);
-      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "iced"), true);
-      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "gpui"), false);
-      assert.equal(pluginSupportsEngine(webAndIcedPlugin, "custom"), false);
+      assert.equal(pluginSupportsEngine(icedOnlyPlugin, "iced"), true);
+      assert.equal(pluginSupportsEngine(icedOnlyPlugin, "gpui"), false);
+      assert.equal(pluginSupportsEngine(icedOnlyPlugin, "custom"), false);
 
       // Emitters-inferred and unrestricted fallback branches
-      assert.equal(pluginSupportsEngine({ emitters: { web: () => "" } }, "web"), true);
-      assert.equal(pluginSupportsEngine({ emitters: { web: () => "" } }, "gpui"), false);
-      assert.equal(pluginSupportsEngine({}, "web"), true);
+      assert.equal(pluginSupportsEngine({ emitters: { iced: () => "" } }, "iced"), true);
+      assert.equal(pluginSupportsEngine({ emitters: { iced: () => "" } }, "gpui"), false);
+      assert.equal(pluginSupportsEngine({}, "iced"), true);
 
       const dummyNode = { tag: "CustomWidget", props: {}, children: [] } as never;
-      const dummyHelpers = { engine: "web" } as EngineEmitHelpers;
-      withCompilerPlugins([webAndIcedPlugin], () => {
-        assert.equal(resolvePluginNodeEmitter("web", dummyNode, dummyHelpers), "web_widget()");
+      const dummyHelpers = { engine: "iced" } as EngineEmitHelpers;
+      withCompilerPlugins([icedOnlyPlugin], () => {
+        assert.equal(resolvePluginNodeEmitter("iced", dummyNode, dummyHelpers), "iced_widget()");
         assert.equal(resolvePluginNodeEmitter("gpui", dummyNode, dummyHelpers), undefined);
       });
 
@@ -1171,25 +1171,25 @@ export default defineConfig({
       await writeFile(
         join(dir, "package.json"),
         JSON.stringify({
-          name: "web-project",
+          name: "iced-project",
           dependencies: { "@acme/draki-gpui-only": "0.1.0" },
         }),
         "utf8",
       );
 
       clearCompilerPluginCache();
-      const implicitLoaded = await prepareCompilerPluginsForProject(dir, { engines: ["web"] });
+      const implicitLoaded = await prepareCompilerPluginsForProject(dir, { engines: ["iced"] });
       assert.equal(implicitLoaded.length, 0);
 
       await assert.rejects(
         () =>
           prepareCompilerPluginsForProject(dir, {
-            engines: ["web"],
+            engines: ["iced"],
             plugins: ["@acme/draki-gpui-only"],
           }),
         (err: unknown) =>
           err instanceof StaticEvalError &&
-          err.message.includes('does not support engine "web"'),
+          err.message.includes('does not support engine "iced"'),
       );
 
       const gpuiLoaded = await prepareCompilerPluginsForProject(dir, { engines: ["gpui"] });

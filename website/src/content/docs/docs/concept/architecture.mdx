@@ -12,9 +12,8 @@ app/**/{page,layout}.rs  ──▶  [@draki/core Contract Parser]  ──▶  ap
                                                                          │
 app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Canonical H-Tree IR (IrDocument)
   (TSX, useUiState,            (JSX flatten + Tailwind data-*            │
-   draki_ops, cva, twMerge)     desugar + Proxy guards + router)         ├──▶ @draki/gpui-core ──▶ GPUI 0.3
-                                                                         ├──▶ @draki/iced-core ──▶ Iced 0.14
-                                                                         └──▶ @draki/web-core  ──▶ Web / DOM
+   draki_ops, cva, twMerge)     desugar + Proxy guards + router)         ├──▶ @draki/gpui-core ──▶ GPUI 0.3 (Desktop & WASM)
+                                                                         └──▶ @draki/iced-core ──▶ Iced 0.14 (Desktop & WASM)
 ```
 
 ### Stage 1: Contract Projection (`*.rs` → `.draki/*.gen.ts`)

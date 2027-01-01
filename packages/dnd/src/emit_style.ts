@@ -1,6 +1,6 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import { DND_BOX_STYLE_PROPS } from "./box_props.ts";
-import { escapeRustString, formatRustFloat } from "./emit_shared.ts";
+import { formatRustFloat } from "./emit_shared.ts";
 
 const BOX_PROP_KEYS = DND_BOX_STYLE_PROPS;
 
@@ -8,15 +8,6 @@ function hasBoxStyle(node: IrNode): boolean {
   return BOX_PROP_KEYS.some((key) => node.props[key] !== undefined) || Boolean(node.debug?.className);
 }
 
-function colorCss(c: Extract<IrValue, { kind: "color" }>): string {
-  const r = Math.max(0, Math.min(255, Math.round(c.r)));
-  const g = Math.max(0, Math.min(255, Math.round(c.g)));
-  const b = Math.max(0, Math.min(255, Math.round(c.b)));
-  if (c.a !== undefined && c.a < 0.999) {
-    return `draki_web_core::WebColor::rgba(${r}, ${g}, ${b}, ${formatRustFloat(c.a)})`;
-  }
-  return `draki_web_core::WebColor::rgb(${r}, ${g}, ${b})`;
-}
 
 function icedColor(c: Extract<IrValue, { kind: "color" }>): string {
   if (c.a === 0) return "iced::Color::TRANSPARENT";
@@ -34,20 +25,6 @@ function gpuiColor(c: Extract<IrValue, { kind: "color" }>): string {
   return `draki_gpui_core::rgb_u8(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)})`;
 }
 
-function radiusCss(radius: IrValue): string | undefined {
-  if (radius.kind === "number") return `.radius(${formatRustFloat(radius.value)})`;
-  if (radius.kind !== "radius") return undefined;
-  const r = radius;
-  if (
-    r.top_left === r.top_right &&
-    r.top_right === r.bottom_right &&
-    r.bottom_right === r.bottom_left
-  ) {
-    return `.radius(${formatRustFloat(r.top_left)})`;
-  }
-  const css = `${r.top_left}px ${r.top_right}px ${r.bottom_right}px ${r.bottom_left}px`;
-  return `.custom_prop("border-radius", ${escapeRustString(css)})`;
-}
 
 function icedLength(val: IrValue | undefined): string | undefined {
   if (!val || val.kind !== "length") return undefined;
@@ -60,56 +37,14 @@ function icedLength(val: IrValue | undefined): string | undefined {
 export function wrapDndStyle(
   expr: string,
   node: IrNode,
-  engine: "iced" | "gpui" | "web",
+  engine: "iced" | "gpui",
   helpers: EngineEmitHelpers,
 ): string {
   if (!hasBoxStyle(node)) return expr;
-  if (engine === "web") return wrapWeb(expr, node);
   if (engine === "gpui") return wrapGpui(expr, node, helpers);
   return wrapIced(expr, node, helpers);
 }
 
-function wrapWeb(expr: string, node: IrNode): string {
-  let style = "draki_web_core::WebStyle::new()";
-  const width = node.props.width;
-  if (width?.kind === "length") {
-    if (width.mode === "fill") style += ".width(draki_web_core::WebLength::Fill)";
-    else if (width.mode === "shrink") style += ".width(draki_web_core::WebLength::Shrink)";
-    else if (width.mode === "fixed") style += `.width(draki_web_core::WebLength::Px(${formatRustFloat(width.value)}))`;
-  }
-  const height = node.props.height;
-  if (height?.kind === "length") {
-    if (height.mode === "fill") style += ".height(draki_web_core::WebLength::Fill)";
-    else if (height.mode === "shrink") style += ".height(draki_web_core::WebLength::Shrink)";
-    else if (height.mode === "fixed") style += `.height(draki_web_core::WebLength::Px(${formatRustFloat(height.value)}))`;
-  }
-  if (node.props.max_width?.kind === "number") {
-    style += `.max_width(draki_web_core::WebLength::Px(${formatRustFloat(node.props.max_width.value)}))`;
-  }
-  if (node.props.max_height?.kind === "number") {
-    style += `.max_height(draki_web_core::WebLength::Px(${formatRustFloat(node.props.max_height.value)}))`;
-  }
-  if (node.props.padding?.kind === "padding") {
-    const p = node.props.padding;
-    style += `.padding(draki_web_core::WebSpacing::trbl(${formatRustFloat(p.top)}, ${formatRustFloat(p.right)}, ${formatRustFloat(p.bottom)}, ${formatRustFloat(p.left)}))`;
-  }
-  if (node.props.bg?.kind === "color") style += `.bg(${colorCss(node.props.bg)})`;
-  if (node.props.color?.kind === "color") style += `.text_color(${colorCss(node.props.color)})`;
-  const radius = node.props.radius ? radiusCss(node.props.radius) : undefined;
-  if (radius) style += radius;
-  if (node.props.border_width?.kind === "number" || node.props.border_color?.kind === "color") {
-    const bw = node.props.border_width?.kind === "number" ? node.props.border_width.value : 1;
-    const bc =
-      node.props.border_color?.kind === "color"
-        ? colorCss(node.props.border_color)
-        : "draki_web_core::WebColor::rgba(0, 0, 0, 0.12_f32)";
-    style += `.border(${formatRustFloat(bw)}, ${bc})`;
-  }
-  let wrapped = `draki_web_core::container(${expr})`;
-  if (node.debug?.className) wrapped += `.class(${escapeRustString(node.debug.className)})`;
-  if (style !== "draki_web_core::WebStyle::new()") wrapped += `.style(${style})`;
-  return wrapped;
-}
 
 function wrapGpui(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
   let styled = "gpui::div().flex().flex_col()";

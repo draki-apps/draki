@@ -133,7 +133,7 @@ impl MultiWindowPlugin {
 
     /// Routes web open/focus/close/broadcast commands through `bridge`.
     ///
-    /// On [`EngineKind::Web`] or [`TargetPlatform::Wasm`], a bridge is installed automatically
+    /// On [`TargetPlatform::Wasm`], a bridge is installed automatically
     /// during boot when one was not configured.
     pub fn with_web_bridge(mut self, bridge: WebMultiWindowBridge) -> Self {
         self.web_bridge = Some(bridge);
@@ -169,7 +169,7 @@ impl MultiWindowPlugin {
         if self.web_bridge.is_some() {
             return;
         }
-        let use_web = ctx.engine() == EngineKind::Web || ctx.target() == TargetPlatform::Wasm;
+        let use_web = ctx.target() == TargetPlatform::Wasm;
         if !use_web {
             return;
         }
@@ -1027,15 +1027,14 @@ mod tests {
         assert_eq!(plugin.supported_engines(), GUI_ENGINES);
         let meta = plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
-        assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
 
-        // Registers, boots, opens/navigates/messages/closes cleanly on EngineKind::Web + Wasm.
+        // Registers, boots, opens/navigates/messages/closes cleanly on Wasm.
         let mut web_host = AppLifecycle::with_target_and_capacity(
             "WebMulti",
             "dev.draki.web.multi",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             32,
         );
@@ -1043,7 +1042,7 @@ mod tests {
         let registry = plugin.registry();
         web_host
             .register_plugin(plugin)
-            .expect("multi-window supports EngineKind::Web on Wasm");
+            .expect("multi-window supports EngineKind::Gpui on Wasm");
         web_host.boot().expect("web boot succeeds");
         assert_eq!(registry.labels(), vec!["main"]);
 
@@ -1142,7 +1141,7 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebBridge",
             "dev.draki.web.bridge",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             32,
         );

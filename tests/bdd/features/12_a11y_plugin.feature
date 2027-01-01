@@ -1,4 +1,4 @@
-@headless @iced @gpui @web
+@headless @iced @gpui
 Feature: Accessibility (a11y) Plugin, AccessKit Bridge, Focus Traps, and WCAG 2.1 Auditing
   As a Draki application developer
   I want an external accessibility plugin extending Draki core without modifying core internals

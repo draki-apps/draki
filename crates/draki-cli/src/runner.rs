@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::config::{DrakiConfig, Engine, MdxConfig, ThemeMode, WebJsonConfig, WindowConfig};
+use crate::config::{DrakiConfig, Engine, MdxConfig, ThemeMode, WindowConfig};
 use crate::manifest::CargoAddAction;
 use crate::pm::{PackageManager, detect_package_manager};
 
@@ -205,20 +205,8 @@ impl Drop for ResolvedCodegenConfig {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CodegenWasmBundleJson<'a> {
-    mount_id: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CodegenBundleJson<'a> {
-    wasm: CodegenWasmBundleJson<'a>,
-}
-
 /// Minimal single-engine JSON payload matching `@draki/core/src/runner.ts`'s `parseDrakiJson`.
-/// Omits `targets` and avoids serializing `bundle.wasm.mountId: null`.
+/// Omits `targets` and bundler-only fields.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CodegenRunnerJson<'a> {
@@ -233,8 +221,6 @@ struct CodegenRunnerJson<'a> {
     devtools: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<&'a WindowConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    web: Option<&'a WebJsonConfig>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     plugins: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,8 +229,6 @@ struct CodegenRunnerJson<'a> {
     css: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style_plugin: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundle: Option<CodegenBundleJson<'a>>,
 }
 
 /// Prepares the config path to pass to `@draki/core`'s `runner.ts`, reusing `abs_config` directly
@@ -271,13 +255,6 @@ pub fn prepare_resolved_codegen_config(
         });
     }
 
-    let bundle = resolved
-        .bundle
-        .as_ref()
-        .and_then(|b| b.wasm.mount_id.as_deref())
-        .map(|mount_id| CodegenBundleJson {
-            wasm: CodegenWasmBundleJson { mount_id },
-        });
     let payload = CodegenRunnerJson {
         engine: resolved.engine,
         engine_package: resolved.engine_package.as_deref(),
@@ -288,12 +265,10 @@ pub fn prepare_resolved_codegen_config(
         format: resolved.format,
         devtools: resolved.devtools,
         window: resolved.window.as_ref(),
-        web: resolved.web.as_ref(),
         plugins: &resolved.plugins,
         mdx: resolved.mdx.as_ref(),
         css: resolved.css.as_deref(),
         style_plugin: resolved.style_plugin.as_deref(),
-        bundle,
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .context("failed to serialize resolved codegen draki.json")?;
@@ -621,15 +596,11 @@ fn main() {
     let kv = "iced";
     #[cfg(engine = "gpui")]
     let kv = "gpui";
-    #[cfg(engine = "web")]
-    let kv = "web";
 
     #[cfg(iced)]
     let bare = "iced";
     #[cfg(gpui)]
     let bare = "gpui";
-    #[cfg(web)]
-    let bare = "web";
 
     #[cfg(user_extra)]
     let extra = "yes";
@@ -640,8 +611,6 @@ fn main() {
     assert_eq!(bare == "iced", cfg!(iced));
     assert_eq!(kv == "gpui", cfg!(engine = "gpui"));
     assert_eq!(bare == "gpui", cfg!(gpui));
-    assert_eq!(kv == "web", cfg!(engine = "web"));
-    assert_eq!(bare == "web", cfg!(web));
 
     println!("{kv}:{bare}:{extra}");
 }
@@ -699,23 +668,23 @@ fn main() {
             "gpui:gpui:yes"
         );
 
-        // 2b. Switching from GPUI to Web via ambient CARGO_ENCODED_RUSTFLAGS.
-        let web_env = vec![build_engine_cfg_env(
-            Engine::Web,
+        // 2b. Switching back from GPUI to Iced via ambient CARGO_ENCODED_RUSTFLAGS.
+        let iced_back_env = vec![build_engine_cfg_env(
+            Engine::Iced,
             &AmbientRustflags {
                 encoded: Some(gpui_env[0].1.clone()),
                 rustflags: Some("--not-a-valid-rustc-flag-must-be-ignored".to_string()),
             },
         )];
-        let web_out = run_isolated(&run_args, &web_env);
+        let iced_back_out = run_isolated(&run_args, &iced_back_env);
         assert!(
-            web_out.status.success(),
-            "web build failed: {}",
-            String::from_utf8_lossy(&web_out.stderr)
+            iced_back_out.status.success(),
+            "iced switch-back build failed: {}",
+            String::from_utf8_lossy(&iced_back_out.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&web_out.stdout).trim(),
-            "web:web:yes"
+            String::from_utf8_lossy(&iced_back_out.stdout).trim(),
+            "iced:iced:yes"
         );
 
         // 3. Unknown engine value still caught by `--check-cfg` under `#![deny(unexpected_cfgs)]`.
@@ -840,8 +809,8 @@ fn main() {
             "Drop must preserve legacy draki.config.ts"
         );
 
-        // CLI `--engine web` override on single-engine config materializes a watcher-ignored JSON config.
-        let cli_overridden = single_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
+        // CLI `--engine gpui` override on single-engine config materializes a watcher-ignored JSON config.
+        let cli_overridden = single_raw.resolve_for_engine(Some(Engine::Gpui)).unwrap();
         let materialized_path = {
             let guard = prepare_resolved_codegen_config(
                 tmp.path(),
@@ -861,7 +830,7 @@ fn main() {
                 .and_then(|s| s.to_str())
                 .expect("UTF-8 materialized filename");
             assert!(
-                file_name.starts_with(".draki.resolved.web.") && file_name.ends_with(".json"),
+                file_name.starts_with(".draki.resolved.gpui.") && file_name.ends_with(".json"),
                 "unexpected materialized filename: {file_name}"
             );
             assert!(
@@ -870,7 +839,7 @@ fn main() {
             );
             let parsed_json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
-            assert_eq!(parsed_json["engine"], "web");
+            assert_eq!(parsed_json["engine"], "gpui");
             assert!(parsed_json.get("targets").is_none());
             assert!(parsed_json.get("bundle").is_none());
             guard.path().to_path_buf()
@@ -881,7 +850,7 @@ fn main() {
             materialized_path.display()
         );
 
-        // Multi-engine config with bundle (without wasm.mountId) never emits `bundle.wasm.mountId: null`.
+        // Multi-engine config materializes isolated single-engine configs omitting targets and bundle.
         let multi_raw = DrakiConfig::parse_str(
             r#"{
                 "engine": "iced",
@@ -892,11 +861,9 @@ fn main() {
                 },
                 "targets": {
                     "iced": { "outDir": "./src/gen/iced" },
-                    "web": {
-                        "outDir": "./src/gen/web",
-                        "plugins": ["mdx"],
-                        "web": { "mountId": "web-root" },
-                        "bundle": { "wasm": { "mountId": "bundle-root" } }
+                    "gpui": {
+                        "outDir": "./src/gen/gpui",
+                        "plugins": ["mdx"]
                     }
                 }
             }"#,
@@ -919,10 +886,7 @@ fn main() {
             assert_eq!(iced_json["engine"], "iced");
             assert_eq!(iced_json["outDir"], "./src/gen/iced");
             assert!(iced_json.get("targets").is_none());
-            assert!(
-                iced_json.get("bundle").is_none(),
-                "bundle without wasm.mountId must be omitted so runner.ts never sees mountId: null"
-            );
+            assert!(iced_json.get("bundle").is_none());
             iced_guard.path().to_path_buf()
         };
         assert!(
@@ -930,26 +894,24 @@ fn main() {
             "Drop must clean up iced materialized config"
         );
 
-        let web_resolved = multi_raw.resolve_for_engine(Some(Engine::Web)).unwrap();
-        let web_path = {
-            let web_guard = prepare_resolved_codegen_config(
+        let gpui_resolved = multi_raw.resolve_for_engine(Some(Engine::Gpui)).unwrap();
+        let gpui_path = {
+            let gpui_guard = prepare_resolved_codegen_config(
                 tmp.path(),
                 &config_path,
                 Some(&multi_raw),
-                Some(&web_resolved),
+                Some(&gpui_resolved),
             )
             .unwrap();
-            assert!(web_guard.is_materialized());
-            let web_json: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(web_guard.path()).unwrap()).unwrap();
-            assert_eq!(web_json["engine"], "web");
-            assert_eq!(web_json["outDir"], "./src/gen/web");
-            assert_eq!(web_json["plugins"], serde_json::json!(["mdx"]));
-            assert_eq!(web_json["web"]["mountId"], "web-root");
-            assert_eq!(web_json["bundle"]["wasm"]["mountId"], "bundle-root");
-            web_guard.path().to_path_buf()
+            assert!(gpui_guard.is_materialized());
+            let gpui_json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(gpui_guard.path()).unwrap()).unwrap();
+            assert_eq!(gpui_json["engine"], "gpui");
+            assert_eq!(gpui_json["outDir"], "./src/gen/gpui");
+            assert_eq!(gpui_json["plugins"], serde_json::json!(["mdx"]));
+            gpui_guard.path().to_path_buf()
         };
-        assert!(!web_path.exists());
+        assert!(!gpui_path.exists());
 
         // Missing project_dir fails cleanly instead of panicking.
         let missing_dir = tmp.path().join("does-not-exist");
@@ -957,7 +919,7 @@ fn main() {
             &missing_dir,
             &missing_dir.join("draki.json"),
             Some(&multi_raw),
-            Some(&web_resolved),
+            Some(&gpui_resolved),
         )
         .expect_err("materializing into non-existent project_dir must fail");
         assert!(

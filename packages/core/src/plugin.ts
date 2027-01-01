@@ -2,10 +2,10 @@ import type { EngineCapabilities } from "./target.ts";
 import type { IrChild, IrExpr, IrNode, IrValue, LocalStateDecl } from "./types.ts";
 
 /** Canonical rendering engines supported by Draki. */
-export type DrakiEngine = "iced" | "gpui" | "web";
+export type DrakiEngine = "iced" | "gpui";
 
 /** Ordered list of all official Draki rendering engines. */
-export const ALL_DRAKI_ENGINES: readonly DrakiEngine[] = ["iced", "gpui", "web"];
+export const ALL_DRAKI_ENGINES: readonly DrakiEngine[] = ["iced", "gpui"];
 
 /**
  * Engine-provided emit facade passed to compiler plugin node emitters.
@@ -71,7 +71,7 @@ export type EngineNodeEmitter = (
 
 export interface CompilerPluginInitOptions {
   projectDir: string;
-  /** Active target engine name when building for a specific target (e.g. `"iced"`, `"gpui"`, `"web"`). */
+  /** Active target engine name when building for a specific target (e.g. `"iced"`, `"gpui"`). */
   engine?: string;
   /** Active target engine list for the current build. */
   engines?: readonly string[];
@@ -86,12 +86,12 @@ export interface CompilerPluginInitOptions {
 export interface CompilerPlugin {
   readonly name: string;
   /**
-   * Optional explicit list of engines supported by this plugin (e.g. `["iced", "gpui", "web"]`).
+   * Optional explicit list of engines supported by this plugin (e.g. `["iced", "gpui"]`).
    * When omitted, engine compatibility is inferred from `emitters` keys (or unrestricted when
    * `fallbackEmitter` is supplied or `emitters` is empty).
    */
   readonly supportedEngines?: readonly string[];
-  /** Per-engine node emitters keyed by target engine name (e.g. `"iced"`, `"gpui"`, `"web"`). */
+  /** Per-engine node emitters keyed by target engine name (e.g. `"iced"`, `"gpui"`). */
   readonly emitters?: Readonly<Record<string, EngineNodeEmitter>>;
   /** Optional fallback node emitter used when an engine has no dedicated entry in `emitters`. */
   readonly fallbackEmitter?: EngineNodeEmitter;

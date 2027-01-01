@@ -12,20 +12,20 @@ export interface EmittedContractRustModule {
 }
 
 export interface ContractEmitConfig {
-  /** Rust effect type, e.g. `iced::Task`, `GpuiEffect`, `draki_web_core::WebEffect`. */
+  /** Rust effect type, e.g. `iced::Task` or `GpuiEffect`. */
   effectType: string;
   /** No-op effect expression emitted when `update` returns an effect. */
   noneExpr: string;
   /**
    * Iced `update` always returns `Task`, even when the contract has no async methods.
-   * GPUI and Web return an effect only when an `async_action` exists.
+   * GPUI returns an effect only when an `async_action` exists.
    */
   alwaysReturnEffect: boolean;
   /** Iced actions may return `Task<()>` and are emitted as `call.discard()`. */
   supportsReturnsTask: boolean;
-  /** Iced uses `Task::perform`; GPUI and Web spawn the future. */
+  /** Iced uses `Task::perform`; GPUI spawns the future. */
   asyncStyle: "perform" | "spawn";
-  /** Spawn without a payload: GPUI binds `let _ = fut.await`, Web uses a statement. */
+  /** Spawn without a payload: GPUI binds `let _ = fut.await` or uses a statement. */
   discardAwait: "let_underscore" | "statement";
   /** GPUI message enums allow `clippy::large_enum_variant`. */
   allowLargeEnumVariant: boolean;
@@ -61,19 +61,6 @@ export const GPUI_CONTRACT_EMIT: ContractEmitConfig = {
   },
 };
 
-export const WEB_CONTRACT_EMIT: ContractEmitConfig = {
-  effectType: "draki_web_core::WebEffect",
-  noneExpr: "draki_web_core::WebEffect::None",
-  alwaysReturnEffect: false,
-  supportsReturnsTask: false,
-  asyncStyle: "spawn",
-  discardAwait: "statement",
-  allowLargeEnumVariant: false,
-  batchOnMount(calls) {
-    if (calls.length === 1) return calls[0]!;
-    return `draki_web_core::WebEffect::Batch(vec![${calls.join(", ")}])`;
-  },
-};
 
 function qualifyRustType(
   rustType: string,

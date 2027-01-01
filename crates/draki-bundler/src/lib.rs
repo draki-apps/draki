@@ -105,12 +105,7 @@ pub struct BundleOutput {
 
 /// Validates engine target/bundle capabilities and plans the exact compile + bundle pipeline.
 pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
-    let effective_target = match req.target.as_deref() {
-        Some(target) => Some(target),
-        None if req.engine == EngineKind::Web => Some("wasm"),
-        None => None,
-    };
-    let (target_triple, target_platform) = resolve_target_triple(effective_target)?;
+    let (target_triple, target_platform) = resolve_target_triple(req.target.as_deref())?;
 
     if !req.engine.supports_target(target_platform) {
         return Err(BundlerError::EngineUnsupportedTarget {
@@ -253,16 +248,11 @@ fn wasm_build_layout(
     }
     if let Some(project_dir) = req.project_dir.as_deref()
         && let Some(layout) = runner::inspect_wasm_cargo_layout(project_dir)
+        && layout.build_lib
     {
-        // A declared `[lib]` / `src/lib.rs` wins for every engine. Web still builds
-        // the package library when Cargo.toml has no explicit lib target, so an
-        // auxiliary `[[bin]]` cannot replace the wasm-bindgen cdylib.
-        if layout.build_lib || req.engine == EngineKind::Web {
-            return (true, layout.artifact_name);
-        }
-        return (false, fallback_name.to_string());
+        return (true, layout.artifact_name);
     }
-    (req.engine == EngineKind::Web, fallback_name.to_string())
+    (false, fallback_name.to_string())
 }
 
 fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {

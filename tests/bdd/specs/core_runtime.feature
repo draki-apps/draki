@@ -2,7 +2,7 @@
 Feature: Core Runtime Lifecycle, Theme, Engine Capabilities, Clock, and Debug Registries
   As a Draki host engine author
   I want engine-agnostic lifecycle management, theme state, target capabilities, animation clocks, and debug registries
-  So that Iced, GPUI, and Web shells share deterministic core runtime behavior
+  So that Iced and GPUI shells share deterministic core runtime behavior
 
   Scenario: AppLifecycle validates plugin uniqueness, target and engine compatibility, and conditional registration
     Given an AppLifecycle configured for engine "gpui" and target "wasm" with queue capacity 4
@@ -50,7 +50,7 @@ Feature: Core Runtime Lifecycle, Theme, Engine Capabilities, Clock, and Debug Re
     Given all supported Draki engines and target triples
     When target triples, bundle formats, engine capabilities, and rustc_cfg_flags are inspected
     Then TargetPlatform::from_triple and BundleFormat::parse map valid inputs and reject unknown strings
-    And Iced and Gpui support desktop plus Wasm, and Web supports Wasm only
+    And Iced and Gpui support desktop plus Wasm
     And merge_cargo_encoded_rustflags respects CARGO_ENCODED_RUSTFLAGS precedence, preserves user flags and lookalikes, and stays idempotent across engine switches
 
   Scenario: AnimClock and anim_debug control periodic waveforms, time scaling, pausing, scrubbing, and replay epochs

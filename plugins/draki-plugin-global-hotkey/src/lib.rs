@@ -265,7 +265,7 @@ impl GlobalHotkeyPlugin {
 
     /// Dispatches a [`RawHotkeyEvent`] synchronously to the registered listener and [`AppHandle`].
     ///
-    /// Useful on `EngineKind::Web` / `TargetPlatform::Wasm` where no background OS thread pump
+    /// Useful on `TargetPlatform::Wasm` where no background OS thread pump
     /// is spawned.
     pub fn dispatch_raw_event(&self, raw: RawHotkeyEvent) -> Option<HotkeyEvent> {
         dispatch_registered_hotkey(
@@ -408,9 +408,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
             .collect();
         self.handle = Some(ctx.handle().clone());
 
-        let skip_pump = cfg!(target_arch = "wasm32")
-            || !ctx.target().is_desktop()
-            || ctx.engine() == EngineKind::Web;
+        let skip_pump = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
         if skip_pump {
             let registry = Arc::clone(&self.registered);
             let handle = ctx.handle().clone();
@@ -1007,7 +1005,6 @@ mod tests {
         assert_eq!(web_plugin.supported_engines(), GUI_ENGINES);
         let meta = web_plugin.metadata();
         assert!(meta.supports_target(TargetPlatform::Wasm));
-        assert!(meta.supports_engine(EngineKind::Web));
         assert!(meta.supports_engine(EngineKind::Iced));
         assert!(meta.supports_engine(EngineKind::Gpui));
     }
@@ -1050,7 +1047,7 @@ mod tests {
         let mut web_host = AppLifecycle::with_target_and_capacity(
             "WebHotkeys",
             "dev.draki.webhotkeys",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             16,
         );
@@ -1071,11 +1068,11 @@ mod tests {
         plugin.on_boot(&ctx).expect("web hotkey boot must succeed");
         assert!(
             !plugin.has_active_pump(),
-            "EngineKind::Web / TargetPlatform::Wasm must NEVER spawn HotkeyEventPump OS thread"
+            "TargetPlatform::Wasm must NEVER spawn HotkeyEventPump OS thread"
         );
         assert!(
             plugin.has_inline_dispatch(),
-            "EngineKind::Web / TargetPlatform::Wasm must attach inline dispatch guard on boot"
+            "TargetPlatform::Wasm must attach inline dispatch guard on boot"
         );
         // Second boot is an idempotent no-op without re-registering shortcuts.
         plugin.on_boot(&ctx).expect("second web boot is idempotent");
@@ -1183,7 +1180,7 @@ mod tests {
         let mut lifecycle_web = AppLifecycle::with_target_and_capacity(
             "WebApp",
             "dev.draki.webapp",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
@@ -1226,7 +1223,7 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebBurst",
             "dev.draki.webburst",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             256,
         );
@@ -1257,12 +1254,10 @@ mod tests {
                     .metadata()
                     .supports_target(TargetPlatform::Wasm)
             );
-            assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
-
             let mut wasm_host = AppLifecycle::with_target_and_capacity(
                 "WebRejectNative",
                 "dev.draki.webrejectnative",
-                EngineKind::Web,
+                EngineKind::Gpui,
                 TargetPlatform::Wasm,
                 4,
             );
@@ -1274,20 +1269,7 @@ mod tests {
                 })
             ));
 
-            let mut web_on_linux = AppLifecycle::with_target_and_capacity(
-                "WebEngineRejectNative",
-                "dev.draki.webenginerejectnative",
-                EngineKind::Web,
-                TargetPlatform::Linux,
-                4,
-            );
-            assert!(matches!(
-                web_on_linux.register_plugin(GlobalHotkeyPlugin::new()),
-                Err(PluginError::UnsupportedEngine {
-                    plugin: PLUGIN_NAME,
-                    engine: EngineKind::Web,
-                })
-            ));
+
         }
     }
 
@@ -1342,7 +1324,7 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebInlineRollback",
             "dev.draki.webinlinerollback",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );

@@ -7,7 +7,7 @@ Draki ships three composable component layers so you can choose maximum cross-en
 
 ## 1. Cross-Engine Primitives (`@draki/core`)
 
-Available across GPUI, Iced, and Web engines:
+Available across GPUI and Iced engines:
 
 - **Layout**: `Container`, `Column`, `Row`, `Stack`, `Grid`, `Spacer`, `Divider`, `ScrollArea`, `Opaque`, `PaneGrid`
 - **Content & Media**: `Text`, `RichText`, `Span`, `Markdown`, `Svg`, `Image`, `QrCode`, `Lottie`, `Table`
@@ -16,7 +16,7 @@ Available across GPUI, Iced, and Web engines:
 
 ### Rich Interactive Primitives Across Desktop & Web
 
-All three engines (`gpui`, `iced`, and `web`) share unified rich primitives:
+Both engines (`gpui` and `iced`) share unified rich primitives:
 
 ```tsx
 import {
@@ -65,12 +65,12 @@ const [code, setCode] = useUiState("fn main() {}", "code");
 />
 ```
 
-- **`<ComboBox>`**: searchable filterable dropdown with `options`, `value`, `onSelect`, `onQueryChange`, and `disabled` across GPUI, Iced, and Web.
+- **`<ComboBox>`**: searchable filterable dropdown with `options`, `value`, `onSelect`, `onQueryChange`, and `disabled` across GPUI and Iced.
 - **`<Tooltip>`**: supports both string labels and custom widget `content` nodes with `position` (`"top" | "bottom" | "left" | "right" | "follow"`), `delay` (ms), and `gap`.
 - **`<Markdown>`**: accepts `content` or reactive `source`, `size` (base font size in px), and `onLinkClick`.
 - **`<PaneGrid>`**: interactive draggable split panes with `axis` (`"horizontal" | "vertical"`), initial `ratio`, `onResize`, and `onDrag`.
 - **`<TextEditor>`**: supports `highlight` (e.g. `"rust"`, `"ts"`, `"md"`, `"json"`, `"css"`, `"html"`), `syncPreview`, and `dirtyFlag`.
-- **`<Lottie>`**: renders baked vector animations natively via GPU paths on GPUI (`DrakiLottie`), Iced, and SVG on Web.
+- **`<Lottie>`**: renders baked vector animations natively via GPU paths on GPUI (`DrakiLottie`) and Iced.
 
 ## 2. Target-Agnostic UI Library (`@draki/ui`)
 
@@ -102,4 +102,3 @@ import { KitMarkdownEditor, KitMarkdownView } from "@draki/gpui-kit";
 | :--- | :--- |
 | `@draki/gpui-core` | `GpuiGlass`, `GpuiSurface`, `GpuiSidebar`, `GpuiTabBar`, `GpuiResizable`, `GpuiInput`, `GpuiButton`, `GpuiBadge`, `GpuiSwitch`, `GpuiMarkdown` |
 | `@draki/iced-core` | `Pin`, `Float`, `VerticalSlider` |
-| `@draki/web-core` | `WebHtml`, `WebCanvas`, `WebAnchor`, `WebPortal` |

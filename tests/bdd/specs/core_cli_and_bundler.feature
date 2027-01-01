@@ -34,7 +34,6 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
       | engine | pkg           | crate_dep       | npm_pkg          | main_marker        |
       | iced   | demo-iced-app | draki-iced-core | @draki/iced-core | App::run()         |
       | gpui   | demo-gpui-app | draki-gpui-core | @draki/gpui-core | App::run()         |
-      | web    | demo-web-app  | draki-web-core  | @draki/web-core  | draki_web_core     |
 
   @cli
   Scenario: Refuse to scaffold over an existing draki.json
@@ -108,16 +107,16 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
     When build_engine_cfg_env runs for engine "gpui" with ambient encoded flags "-C\u001fopt-level=2" and fallback RUSTFLAGS "-D warnings"
     Then CARGO_ENCODED_RUSTFLAGS preserves "-C" and "opt-level=2" with precedence over RUSTFLAGS
     And CARGO_ENCODED_RUSTFLAGS emits engine cfg flags for "gpui"
-    When build_engine_cfg_env runs for engine "web" with only ambient RUSTFLAGS "-C target-feature=+simd128"
+    When build_engine_cfg_env runs for engine "iced" with only ambient RUSTFLAGS "-C target-feature=+simd128"
     Then CARGO_ENCODED_RUSTFLAGS preserves "-C" and "target-feature=+simd128"
-    And CARGO_ENCODED_RUSTFLAGS emits engine cfg flags for "web"
+    And CARGO_ENCODED_RUSTFLAGS emits engine cfg flags for "iced"
 
   @cli
   Scenario: Format targets capability report in text and JSON
     When format_targets_output runs for all engines in text mode
-    Then the text targets report lists "iced", "gpui", and "web"
-    When format_targets_output runs filtered to engine "web" in JSON mode
-    Then the JSON targets report contains only engine "web" with wasm bundle support
+    Then the text targets report lists "iced" and "gpui"
+    When format_targets_output runs filtered to engine "gpui" in JSON mode
+    Then the JSON targets report contains only engine "gpui" with wasm bundle support
 
   @cli
   Scenario: Build dev debug cargo args, watched source filters, and recording environment
@@ -149,16 +148,8 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
           "gpui": {
             "outDir": "./src/generated/gpui",
             "defaultTheme": "light",
-            "plugins": ["mdx", "global-hotkey"]
-          },
-          "web": {
-            "outDir": "./src/generated/web",
             "devtools": false,
-            "plugins": [],
-            "web": {
-              "mountId": "multi-root",
-              "useHashRouting": true
-            },
+            "plugins": ["mdx", "global-hotkey"],
             "bundle": {
               "targets": ["wasm"]
             }
@@ -167,7 +158,7 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
       }
       """
     When DrakiConfig parses the multi-engine document and resolves all configured engines
-    Then configured_engines lists "iced", "gpui", and "web"
+    Then configured_engines lists "iced" and "gpui"
     And each resolved target isolates its outDir, plugins, devtools, and bundle settings
     And a targets-only draki.json defaults to its first canonical engine and rejects unconfigured engines
     And resolve_all_engines rejects colliding output paths across configured engines
@@ -180,13 +171,12 @@ Feature: Core CLI Toolchain and Cross-Platform Bundler
     And prepare_resolved_codegen_config materializes an isolated single-engine JSON config and removes it on drop
 
   @bundler
-  Scenario: Plan desktop and web bundles and reject unsupported targets or formats
-    When plan_bundle runs for Web engine without an explicit target
+  Scenario: Plan desktop and wasm bundles and reject unsupported targets or formats
+    When plan_bundle runs for Gpui engine targeting "wasm"
     Then the planned bundle defaults to triple "wasm32-unknown-unknown" and format "wasm"
     When plan_bundle runs for Iced engine targeting "x86_64-unknown-linux-gnu"
     Then the planned bundle targets platform "linux" with default Linux formats
     And plan_bundle rejects unknown target triple "mips64-unknown-plan9"
-    And plan_bundle rejects "web" targeting "x86_64-unknown-linux-gnu"
     And plan_bundle rejects format "dmg" on Linux target "x86_64-unknown-linux-gnu"
 
   @bundler

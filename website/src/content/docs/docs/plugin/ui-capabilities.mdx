@@ -5,15 +5,15 @@ description: Cross-engine UI capability packages for virtualization, drag-and-dr
 
 | npm Package | Rust Crate | Engines | Capabilities |
 | :--- | :--- | :--- | :--- |
-| `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced`, `web` | Runtime-windowed `VirtualList`, `VirtualGrid`, `VirtualTable`, `useVirtualizer`, auto-measurement (`measureItems`), dynamic viewport tracking, sticky headers |
-| `@draki/dnd` | `draki-plugin-dnd` | `gpui`, `iced`, `web` | Compiler plugin + cross-engine drag sources, drop zones, sortable lists |
-| `@draki/a11y` | `draki-plugin-a11y` | `gpui`, `iced`, `web` | AccessKit accessibility tree, focus traps, WCAG contrast auditor |
-| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced`, `web` | Compile-time message folding + dynamic runtime locale switching |
-| `@draki/mdx` | *(compile-time)* | `gpui`, `iced`, `web` | Lower `.mdx` pages into native widgets with Shiki themes & Prose typography |
+| `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced` | Runtime-windowed `VirtualList`, `VirtualGrid`, `VirtualTable`, `useVirtualizer`, auto-measurement (`measureItems`), dynamic viewport tracking, sticky headers |
+| `@draki/dnd` | `draki-plugin-dnd` | `gpui`, `iced` | Compiler plugin + cross-engine drag sources, drop zones, sortable lists |
+| `@draki/a11y` | `draki-plugin-a11y` | `gpui`, `iced` | AccessKit accessibility tree, focus traps, WCAG contrast auditor |
+| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced` | Compile-time message folding + dynamic runtime locale switching |
+| `@draki/mdx` | *(compile-time)* | `gpui`, `iced` | Lower `.mdx` pages into native widgets with Shiki themes & Prose typography |
 
 ## Runtime Virtualization & Auto-Measurement (`@draki/virtual`)
 
-`@draki/virtual` pairs a compile-time compiler plugin with `draki-plugin-virtual`'s native engine adapters for **Iced**, **GPUI**, and **Web** so dynamic lists with thousands of variable-height rows only instantiate widgets for the visible window plus `overscan`.
+`@draki/virtual` pairs a compile-time compiler plugin with `draki-plugin-virtual`'s native engine adapters for **Iced** and **GPUI** so dynamic lists with thousands of variable-height rows only instantiate widgets for the visible window plus `overscan`.
 
 ```tsx
 import { Container, Text } from "@draki/core";
@@ -45,8 +45,8 @@ const list = useVirtualizer({
 
 ### Key Runtime Capabilities
 
-- **Automatic Per-Item Measurement (`measureItems={true}`)**: renders each visible item, measures its real main-axis extent at runtime across Iced, GPUI, and Web, and feeds updates into `MeasuredSizeCache` with `0.5px` epsilon deduplication (`ITEM_MEASURE_EPSILON`) to prevent layout feedback loops.
-- **Dynamic Viewport Tracking**: when `viewportSize` (or a numeric `height` / `width`) is omitted, `@draki/virtual` allocates reactive viewport state automatically—tracking live Iced viewport bounds, GPUI scroll bounds, and Web browser `ResizeObserver` events.
+- **Automatic Per-Item Measurement (`measureItems={true}`)**: renders each visible item, measures its real main-axis extent at runtime across Iced and GPUI, and feeds updates into `MeasuredSizeCache` with `0.5px` epsilon deduplication (`ITEM_MEASURE_EPSILON`) to prevent layout feedback loops.
+- **Dynamic Viewport Tracking**: when `viewportSize` (or a numeric `height` / `width`) is omitted, `@draki/virtual` allocates reactive viewport state automatically—tracking live Iced viewport bounds and GPUI scroll bounds.
 - **Scroll Window-Change Throttling (`throttleScroll`)**: avoids redundant view rebuilds while scrolling inside the same visible slice window.
 - **Explicit & Cached Sizes (`measuredSizes`, `onMeasureItem`)**: pass pre-measured sizes or persist measurements across sessions, and programmatically jump via `list.scrollToIndex(idx, { align: "center" })` or `list.resetMeasurements()`.
 

@@ -171,14 +171,14 @@ impl SecretStoreWorld {
                 assert!(matches!(err, SecretStoreError::InvalidService { .. }));
                 return;
             }
-            "SecretStorePlugin registers cleanly across ALL_ENGINES including Iced, Gpui, and Web on Wasm" => {
+            "SecretStorePlugin registers cleanly across ALL_ENGINES including Iced and Gpui on Wasm" => {
                 let probe = SecretStorePlugin::web("dev.draki.all").unwrap();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), ALL_ENGINES);
                 for (engine, target) in [
                     (EngineKind::Iced, TargetPlatform::Linux),
                     (EngineKind::Gpui, TargetPlatform::Macos),
-                    (EngineKind::Web, TargetPlatform::Wasm),
+                    (EngineKind::Gpui, TargetPlatform::Wasm),
                 ] {
                     let mut host = AppLifecycle::with_target_and_capacity(
                         "SecretAll",

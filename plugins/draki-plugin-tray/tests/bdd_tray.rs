@@ -119,7 +119,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -494,38 +493,7 @@ impl TrayWorld {
             return;
         }
 
-        if let Some(rest) = text.strip_prefix("TrayPlugin rejects engine \"")
-            && let Some(engine_str) = rest.strip_suffix("\" with UnsupportedEngine")
-        {
-            let engine = parse_engine(engine_str);
-            let (_, rx) = flume::bounded(1);
-            let backend = MockTrayBackend::new(
-                rx,
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(Mutex::new(Vec::new())),
-            );
-            let plugin =
-                TrayPlugin::with_backend(TrayConfig::new("reject"), Box::new(backend)).unwrap();
-            let mut host = AppLifecycle::with_target_and_capacity(
-                "RejectEngine",
-                "dev.draki.rejectengine",
-                engine,
-                TargetPlatform::Linux,
-                8,
-            );
-            let err = host
-                .register_plugin(plugin)
-                .err()
-                .expect("unsupported engine must fail registration");
-            assert!(matches!(
-                err,
-                PluginError::UnsupportedEngine {
-                    plugin: PLUGIN_NAME,
-                    engine: actual,
-                } if actual == engine
-            ));
-            return;
-        }
+
 
         panic!("Unhandled BDD step on line {}: {}", step.line, step.text);
     }

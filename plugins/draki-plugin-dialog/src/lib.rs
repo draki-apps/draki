@@ -764,7 +764,7 @@ mod tests {
     fn web_dialog_backend_handles_messages_rejects_fs_pickers_and_registers_on_web_engine() {
         let plugin = DialogPlugin::web();
         assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
         assert_eq!(
@@ -827,12 +827,12 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebDialogApp",
             "dev.draki.webdialog",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         host.register_plugin(plugin)
-            .expect("dialog plugin must support EngineKind::Web + TargetPlatform::Wasm");
+            .expect("dialog plugin must support EngineKind::Gpui + TargetPlatform::Wasm");
         host.boot().unwrap();
     }
 
@@ -873,12 +873,11 @@ mod tests {
         assert_eq!(native.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(native.supported_engines(), NATIVE_GUI_ENGINES);
         assert!(!native.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!native.metadata().supports_engine(EngineKind::Web));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebNativeDialogReject",
             "dev.draki.webnativedialogreject",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );

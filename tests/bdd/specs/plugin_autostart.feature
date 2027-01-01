@@ -57,7 +57,6 @@ Feature: Autostart Plugin
     Then AppHandle receives autostart error containing "simulated enable failure"
 
   @rust
-  Scenario: AutostartPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm and Web
+  Scenario: AutostartPlugin enforces DESKTOP_ENGINES and DESKTOP_TARGETS rejecting Wasm
     Then AutostartPlugin accepts desktop engines "Iced" and "Gpui"
     And AutostartPlugin rejects target "Wasm" with UnsupportedPlatform
-    And AutostartPlugin rejects engine "Web" with UnsupportedEngine

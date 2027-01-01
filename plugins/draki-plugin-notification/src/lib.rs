@@ -527,7 +527,7 @@ mod tests {
     fn web_notification_backend_delivers_and_registers_on_web_engine() {
         let plugin = NotificationPlugin::web();
         assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-        assert!(plugin.metadata().supports_engine(EngineKind::Web));
+        assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
         assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
         let req = NotificationRequest::builder("Deploy Ready")
@@ -543,12 +543,12 @@ mod tests {
         let mut host = AppLifecycle::with_target_and_capacity(
             "WebNotify",
             "dev.draki.webnotify",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             8,
         );
         host.register_plugin(plugin)
-            .expect("notification plugin must support EngineKind::Web + TargetPlatform::Wasm");
+            .expect("notification plugin must support EngineKind::Gpui + TargetPlatform::Wasm");
         host.boot().unwrap();
     }
 
@@ -592,12 +592,11 @@ mod tests {
         assert_eq!(native_plugin.supported_targets(), DESKTOP_TARGETS);
         assert_eq!(native_plugin.supported_engines(), DESKTOP_ENGINES);
         assert!(!native_plugin.metadata().supports_target(TargetPlatform::Wasm));
-        assert!(!native_plugin.metadata().supports_engine(EngineKind::Web));
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WebNativeNotifyReject",
             "dev.draki.webnativenotifyreject",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );

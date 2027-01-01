@@ -17,9 +17,6 @@ pub mod iced;
 #[cfg(feature = "gpui")]
 pub mod gpui;
 
-#[cfg(feature = "web")]
-pub mod web;
-
 pub use error::VirtualError;
 pub use options::{
     KeyExtractor, ScrollAdjustment, ScrollAlignment, ScrollBehavior, ScrollDirection, ScrollTarget,

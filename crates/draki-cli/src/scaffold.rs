@@ -37,10 +37,7 @@ pub fn init_project(dir: &Path, engine: Engine, explicit_name: Option<&str>) -> 
     write_file(&dir.join("app/layout.tsx"), APP_LAYOUT_TSX)?;
     write_file(&dir.join("app/page.rs"), APP_PAGE_RS)?;
     write_file(&dir.join("app/page.tsx"), &render_app_page_tsx(&pkg_name))?;
-    if engine == Engine::Web {
-        write_file(&dir.join("src/lib.rs"), WEB_LIB_RS)?;
-    }
-    write_file(&dir.join("src/main.rs"), &render_main_rs(&pkg_name, engine))?;
+    write_file(&dir.join("src/main.rs"), &render_main_rs(engine))?;
 
     Ok(pkg_name)
 }
@@ -86,72 +83,6 @@ fn resolve_package_name(dir: &Path, explicit_name: Option<&str>) -> Result<Strin
     Ok(trimmed)
 }
 
-fn is_rust_2024_keyword(ident: &str) -> bool {
-    matches!(
-        ident,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "gen"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-            | "abstract"
-            | "become"
-            | "box"
-            | "do"
-            | "final"
-            | "macro"
-            | "override"
-            | "priv"
-            | "try"
-            | "typeof"
-            | "unsized"
-            | "virtual"
-            | "yield"
-    )
-}
-
-fn format_crate_ident(pkg_name: &str) -> String {
-    let ident = pkg_name.replace('-', "_");
-    if is_rust_2024_keyword(&ident) {
-        format!("r#{ident}")
-    } else {
-        ident
-    }
-}
-
 fn write_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
@@ -179,18 +110,6 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
         Engine::Gpui => {
             format!("gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"{crate_ver}\"")
         }
-        Engine::Web => format!("draki-web-core = \"{crate_ver}\""),
-    };
-
-    let lib_section = if engine == Engine::Web {
-        "\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n"
-    } else {
-        ""
-    };
-    let wasm_target_section = if engine == Engine::Web {
-        "\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwasm-bindgen = \"0.2\"\n"
-    } else {
-        ""
     };
 
     format!(
@@ -198,13 +117,13 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
 name = "{pkg_name}"
 version = "0.1.0"
 edition = "2024"
-{lib_section}
+
 [dependencies]
 {engine_deps}
 draki-contract = "{crate_ver}"
 draki-ops = "{crate_ver}"
 draki-runtime = "{crate_ver}"
-{wasm_target_section}"#
+"#
     )
 }
 
@@ -269,16 +188,7 @@ export default function HomePage() {{
     )
 }
 
-const WEB_LIB_RS: &str = r#"pub mod generated;
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn wasm_main() -> Result<(), wasm_bindgen::JsValue> {
-    generated::App::run().map_err(|err| wasm_bindgen::JsValue::from_str(&err.to_string()))
-}
-"#;
-
-fn render_main_rs(pkg_name: &str, engine: Engine) -> String {
+fn render_main_rs(engine: Engine) -> String {
     match engine {
         Engine::Iced => r#"mod generated;
 
@@ -298,17 +208,6 @@ pub fn main() {
 }
 "#
         .to_string(),
-        Engine::Web => {
-            let crate_ident = format_crate_ident(pkg_name);
-            format!(
-                r#"use {crate_ident}::generated::App;
-
-pub fn main() -> Result<(), draki_web_core::WebError> {{
-    App::run()
-}}
-"#
-            )
-        }
     }
 }
 
@@ -424,7 +323,7 @@ mod tests {
         );
         assert!(
             !dir.0.join("src/lib.rs").exists(),
-            "non-web init must not generate src/lib.rs"
+            "init must not generate src/lib.rs"
         );
 
         let cfg = DrakiConfig::load(&dir.0.join("draki.json")).unwrap();
@@ -483,67 +382,7 @@ mod tests {
         assert!(main_rs.contains("App::run()"));
     }
 
-    #[test]
-    fn init_scaffolds_web_project_without_build_rs() {
-        let dir = TempDir::new("web");
-        let name =
-            init_project(&dir.0, Engine::Web, Some("my-web-app")).expect("init web should succeed");
-        assert_eq!(name, "my-web-app");
-        assert!(!dir.0.join("build.rs").exists());
-        assert!(dir.0.join("src/lib.rs").is_file());
 
-        let cfg = DrakiConfig::load(&dir.0.join("draki.json")).unwrap();
-        assert_eq!(cfg.engine, Engine::Web);
-
-        let cargo_doc: toml::Value =
-            toml::from_str(&fs::read_to_string(dir.0.join("Cargo.toml")).unwrap())
-                .expect("valid Cargo.toml");
-        assert!(cargo_doc["dependencies"].get("draki-web-core").is_some());
-        let crate_types = cargo_doc["lib"]["crate-type"]
-            .as_array()
-            .expect("web Cargo.toml must declare [lib] crate-type");
-        let crate_type_strs: Vec<&str> =
-            crate_types.iter().filter_map(toml::Value::as_str).collect();
-        assert_eq!(crate_type_strs, vec!["cdylib", "rlib"]);
-        assert_eq!(
-            cargo_doc["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"]["wasm-bindgen"]
-                .as_str(),
-            Some("0.2")
-        );
-
-        let pkg_doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.0.join("package.json")).unwrap())
-                .expect("valid package.json");
-        assert!(pkg_doc["dependencies"].get("@draki/web-core").is_some());
-
-        let lib_rs = fs::read_to_string(dir.0.join("src/lib.rs")).unwrap();
-        assert!(lib_rs.contains("pub mod generated;"));
-        assert!(lib_rs.contains("#[cfg(target_arch = \"wasm32\")]"));
-        assert!(lib_rs.contains("#[wasm_bindgen::prelude::wasm_bindgen(start)]"));
-        assert!(lib_rs.contains("pub fn wasm_main() -> Result<(), wasm_bindgen::JsValue>"));
-        assert!(lib_rs.contains("generated::App::run().map_err("));
-
-        let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
-        assert!(main_rs.contains("use my_web_app::generated::App;"));
-        assert!(!main_rs.contains("mod generated;"));
-        assert!(main_rs.contains("draki_web_core::WebError"));
-        assert!(main_rs.contains("App::run()"));
-    }
-
-    #[test]
-    fn init_web_escapes_rust_2024_keyword_crate_names() {
-        for kw in ["gen", "match", "async", "try", "type"] {
-            let dir = TempDir::new(&format!("web-kw-{kw}"));
-            let name = init_project(&dir.0, Engine::Web, Some(kw))
-                .expect("keyword package name should scaffold cleanly");
-            assert_eq!(name, kw);
-            let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
-            assert!(
-                main_rs.contains(&format!("use r#{kw}::generated::App;")),
-                "expected raw crate ident for `{kw}` in src/main.rs, got:\n{main_rs}"
-            );
-        }
-    }
 
     #[test]
     fn init_refuses_to_overwrite_existing_draki_project_without_mutating_files() {

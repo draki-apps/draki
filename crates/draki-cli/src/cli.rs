@@ -1131,13 +1131,11 @@ mod tests {
                 "--cfg",
                 "iced",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
 
@@ -1171,13 +1169,11 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
 
@@ -1205,37 +1201,15 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
 
-        let web_cfg = DrakiConfig::for_engine(Engine::Web);
-        let web_plan = plan_build_launch(Some(&web_cfg), false, false, &empty);
-        assert_eq!(web_plan.engine, Engine::Web);
-        assert_eq!(web_plan.cargo_args, vec!["build"]);
-        assert_eq!(
-            web_plan.env_vars[0].1.split('\x1f').collect::<Vec<_>>(),
-            vec![
-                "--cfg",
-                "engine=\"web\"",
-                "--cfg",
-                "web",
-                "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
-                "--check-cfg",
-                "cfg(iced)",
-                "--check-cfg",
-                "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
-            ]
-        );
+
 
         let gpui_plain_cfg = DrakiConfig::for_engine(Engine::Gpui);
         let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
@@ -1546,13 +1520,11 @@ mod tests {
                 "--cfg",
                 "gpui",
                 "--check-cfg",
-                "cfg(engine,values(\"iced\",\"gpui\",\"web\"))",
+                "cfg(engine,values(\"iced\",\"gpui\"))",
                 "--check-cfg",
                 "cfg(iced)",
                 "--check-cfg",
                 "cfg(gpui)",
-                "--check-cfg",
-                "cfg(web)",
             ]
         );
     }
@@ -1796,12 +1768,12 @@ mod tests {
     #[test]
     fn parses_engine_override_and_all_engines_flags_across_subcommands() {
         let build_engine =
-            Cli::try_parse_from(["draki", "build", "--engine", "web", "--codegen-only"])
-                .expect("`draki build --engine web --codegen-only` should parse");
+            Cli::try_parse_from(["draki", "build", "--engine", "gpui", "--codegen-only"])
+                .expect("`draki build --engine gpui --codegen-only` should parse");
         assert!(matches!(
             build_engine.command,
             Commands::Build {
-                engine: Some(Engine::Web),
+                engine: Some(Engine::Gpui),
                 all_engines: false,
                 codegen_only: true,
                 ..
@@ -1834,24 +1806,24 @@ mod tests {
             }
         ));
 
-        let dev_engine = Cli::try_parse_from(["draki", "dev", "--engine", "web", "--codegen-only"])
-            .expect("`draki dev --engine web` should parse");
+        let dev_engine = Cli::try_parse_from(["draki", "dev", "--engine", "iced", "--codegen-only"])
+            .expect("`draki dev --engine iced` should parse");
         assert!(matches!(
             dev_engine.command,
             Commands::Dev {
-                engine: Some(Engine::Web),
+                engine: Some(Engine::Iced),
                 codegen_only: true,
                 ..
             }
         ));
 
         let bundle_engine =
-            Cli::try_parse_from(["draki", "bundle", "--engine", "web", "--dry-run"])
-                .expect("`draki bundle --engine web` should parse");
+            Cli::try_parse_from(["draki", "bundle", "--engine", "gpui", "--dry-run"])
+                .expect("`draki bundle --engine gpui` should parse");
         assert!(matches!(
             bundle_engine.command,
             Commands::Bundle {
-                engine: Some(Engine::Web),
+                engine: Some(Engine::Gpui),
                 dry_run: true,
                 ..
             }
@@ -1863,14 +1835,14 @@ mod tests {
             "--entry",
             "app/page.tsx",
             "--engine",
-            "web",
+            "iced",
             "--xml",
         ])
-        .expect("`draki eval --engine web` should parse");
+        .expect("`draki eval --engine iced` should parse");
         assert!(matches!(
             eval_engine.command,
             Commands::Eval {
-                engine: Some(Engine::Web),
+                engine: Some(Engine::Iced),
                 xml: true,
                 ..
             }
@@ -1888,12 +1860,12 @@ mod tests {
             }
         ));
 
-        let sync_engine = Cli::try_parse_from(["draki", "update", "-e", "web", "--dry-run"])
-            .expect("`draki update -e web` should parse");
+        let sync_engine = Cli::try_parse_from(["draki", "update", "-e", "iced", "--dry-run"])
+            .expect("`draki update -e iced` should parse");
         assert!(matches!(
             sync_engine.command,
             Commands::Sync {
-                engine: Some(Engine::Web),
+                engine: Some(Engine::Iced),
                 dry_run: true,
                 ..
             }
@@ -1912,7 +1884,7 @@ mod tests {
         let eval_with_engine = build_eval_runner_args(
             Path::new("/proj/app/layout.tsx"),
             EvalKind::Layout,
-            Some(Engine::Web),
+            Some(Engine::Gpui),
             true,
         );
         assert_eq!(
@@ -1924,7 +1896,7 @@ mod tests {
                 "--kind",
                 "layout",
                 "--engine",
-                "web",
+                "gpui",
                 "--xml",
             ]
         );
@@ -1935,8 +1907,7 @@ mod tests {
                 "devtools": true,
                 "targets": {
                     "iced": { "outDir": "./src/generated/iced", "plugins": ["screenshot"] },
-                    "gpui": { "outDir": "./src/generated/gpui", "plugins": ["global-hotkey"] },
-                    "web": { "outDir": "./src/generated/web", "devtools": false, "plugins": [] }
+                    "gpui": { "outDir": "./src/generated/gpui", "plugins": ["global-hotkey"] }
                 }
             }"#,
             Path::new("draki.json"),
@@ -1946,7 +1917,7 @@ mod tests {
         let empty = AmbientRustflags::default();
         let launches = plan_multi_engine_build_launches(&multi, false, false, &empty)
             .expect("multi-engine build plan should succeed");
-        assert_eq!(launches.len(), 3);
+        assert_eq!(launches.len(), 2);
 
         assert_eq!(launches[0].0.engine, Engine::Iced);
         assert_eq!(launches[0].0.out_dir, "./src/generated/iced");
@@ -1982,19 +1953,6 @@ mod tests {
             }
         );
 
-        assert_eq!(launches[2].0.engine, Engine::Web);
-        assert_eq!(launches[2].0.out_dir, "./src/generated/web");
-        assert!(launches[2].0.plugins.is_empty());
-        assert_eq!(
-            launches[2].1,
-            BuildLaunchPlan {
-                engine: Engine::Web,
-                effective_devtools: false,
-                cargo_args: vec!["build".to_string()],
-                env_vars: vec![build_engine_cfg_env(Engine::Web, &empty)],
-            }
-        );
-
         let release_launches = plan_multi_engine_build_launches(&multi, true, false, &empty)
             .expect("multi-engine release build plan should succeed");
         assert_eq!(
@@ -2006,14 +1964,13 @@ mod tests {
                 "draki-gpui-core/inspector"
             ]
         );
-        assert_eq!(release_launches[2].1.cargo_args, vec!["build", "--release"]);
 
         let colliding = DrakiConfig::parse_str(
             r#"{
                 "engine": "iced",
                 "targets": {
                     "iced": { "outDir": "./src/generated" },
-                    "web": { "outDir": "src/generated/" }
+                    "gpui": { "outDir": "src/generated/" }
                 }
             }"#,
             Path::new("draki.json"),
@@ -2025,7 +1982,7 @@ mod tests {
             err.downcast_ref::<crate::config::ConfigError>(),
             Some(crate::config::ConfigError::ConflictingOutputPath {
                 first: Engine::Iced,
-                second: Engine::Web,
+                second: Engine::Gpui,
                 ..
             })
         ));
@@ -2043,7 +2000,7 @@ mod tests {
 
         let ts_engine_err = cmd_build(&BuildOptions {
             config: Path::new("draki.config.ts"),
-            engine: Some(Engine::Web),
+            engine: Some(Engine::Gpui),
             all_engines: false,
             codegen_only: true,
             release: false,

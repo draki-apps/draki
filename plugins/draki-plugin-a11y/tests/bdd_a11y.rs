@@ -580,7 +580,7 @@ fn execute_step(world: &mut A11yWorld, step: &Step) {
             let mut web_host = AppLifecycle::with_target_and_capacity(
                 "A11yWebBdd",
                 "dev.draki.a11y.web",
-                EngineKind::Web,
+                EngineKind::Gpui,
                 TargetPlatform::Wasm,
                 32,
             );

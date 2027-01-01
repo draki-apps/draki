@@ -465,13 +465,13 @@ fn execute_step(world: &mut MenuWorld, step: &Step) {
                         events: Arc::clone(&listener_events),
                         notify_tx: None,
                     }));
-            assert!(plugin.metadata().supports_engine(EngineKind::Web));
+            assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
             assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
             let mut host = AppLifecycle::with_target_and_capacity(
                 "WebMenuBdd",
                 "dev.draki.webmenu.bdd",
-                EngineKind::Web,
+                EngineKind::Gpui,
                 TargetPlatform::Wasm,
                 16,
             );

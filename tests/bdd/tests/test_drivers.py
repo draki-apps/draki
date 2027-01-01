@@ -24,7 +24,6 @@ from draki_bdd.devtools_client import (
     LiveNodesResponse,
     LiveWindowInfo,
     LiveWindowsResponse,
-    WebDevToolsClient,
 )
 from draki_bdd.drivers import (
     BaseAppDriver,
@@ -396,85 +395,6 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
             client.close()
             srv.close()
 
-    def test_web_devtools_client_mirrors_native_protocol_and_404_semantics(self) -> None:
-        recorded_cmds: list[dict[str, Any]] = []
-
-        class _FakePage:
-            def evaluate(self, script: str, arg: Any = None) -> Any:
-                if "requestAnimationFrame" in script:
-                    return None
-                fn_name, fn_args = arg
-                if fn_name == "health":
-                    return json.dumps({"ok": True, "engine": "web", "port": 0})
-                if fn_name == "windows":
-                    return json.dumps(
-                        {
-                            "focused_window": "main",
-                            "windows": [
-                                {
-                                    "label": "main",
-                                    "title": "Draki Web Showcase",
-                                    "route": "/",
-                                    "visible": True,
-                                    "focused": True,
-                                    "viewport_width": 1280.0,
-                                    "viewport_height": 900.0,
-                                    "frame_seq": 2,
-                                }
-                            ],
-                        }
-                    )
-                if fn_name == "nodes":
-                    return json.dumps(
-                        {
-                            "frame_seq": 2,
-                            "viewport_width": 1280.0,
-                            "viewport_height": 900.0,
-                            "nodes": [
-                                {
-                                    "node_id": "page:Home#0",
-                                    "test_id": "engine-badge",
-                                    "tag": "div",
-                                    "text": "Engine: web",
-                                    "window_label": "main",
-                                    "x": 10.0,
-                                    "y": 10.0,
-                                    "width": 120.0,
-                                    "height": 24.0,
-                                }
-                            ],
-                        }
-                    )
-                if fn_name == "command":
-                    cmd = json.loads(fn_args[0])
-                    recorded_cmds.append(cmd)
-                    return json.dumps({"engine": "web", "theme": {"mode": "light"}})
-                return "{}"
-
-            def screenshot(self, *, type: str = "png") -> bytes:  # noqa: A002
-                assert type == "png"
-                return FAKE_PNG
-
-        client = WebDevToolsClient(lambda: _FakePage())
-        self.assertEqual(client.health(), {"ok": True, "engine": "web", "port": 0})
-        self.assertEqual(client.windows().labels, ["main"])
-        self.assertEqual(client.nodes().nodes[0].test_id, "engine-badge")
-        self.assertEqual(client.screenshot(), FAKE_PNG)
-        self.assertEqual(client.screenshot(window_label="main"), FAKE_PNG)
-        with self.assertRaises(DevToolsWindowNotFoundError):
-            client.screenshot(window_label="missing")
-
-        class _BrokenPage:
-            def evaluate(self, script: str, arg: Any = None) -> Any:
-                return 12345  # Invalid non-JSON bridge response
-
-        broken_client = WebDevToolsClient(lambda: _BrokenPage())
-        with self.assertRaises(DevToolsError):
-            broken_client.health()
-
-        snap = client.theme_set("light", await_frame=True)
-        self.assertEqual(snap["theme"]["mode"], "light")
-        self.assertEqual(recorded_cmds, [{"type": "theme_set", "mode": "light"}])
 
     def test_devtools_and_multi_window_screens_verify_isolation_and_assertions(self) -> None:
         client = _StubDevToolsClient("gpui")

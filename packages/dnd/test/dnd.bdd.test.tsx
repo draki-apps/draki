@@ -34,7 +34,6 @@ import {
 } from "@draki/core";
 import { generateGpuiAppRs } from "@draki/gpui-core";
 import { formatRustCode, generateAppRouterRs } from "@draki/iced-core";
-import { generateWebAppRs } from "@draki/web-core";
 import {
   DndContext,
   DragHandle,
@@ -478,25 +477,7 @@ async function executeStep(world: BddWorld, step: BddStep): Promise<void> {
     world.generatedRust = formatRustCode(
       generateGpuiAppRs(buildSinglePageTree(world.doc!, world.contract), DND_BDD_OUT_DIR),
     );
-  } else if (
-    text === "Web code generation runs on the Kanban page" ||
-    text === "Web code generation runs on the pure-TSX page"
-  ) {
-    world.generatedRust = withCompilerPlugins([dndCompilerPlugin], () =>
-      generateWebAppRs(buildSinglePageTree(world.doc!, world.contract), DND_BDD_OUT_DIR),
-    );
-  } else if (text === 'the "@draki/dnd" compiler plugin and package.json manifest are inspected') {
-    const pkgPath = join(__dirname, "..", "package.json");
-    world.manifest = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
-  } else if (
-    text === 'dndCompilerPlugin.supportedEngines should include "web" alongside "iced" and "gpui"'
-  ) {
-    assert.deepEqual(dndCompilerPlugin.supportedEngines, ["iced", "gpui", "web"]);
-  } else if (text === "dndCompilerPlugin.emitters.web should be an executable emitter function") {
-    assert.equal(typeof dndCompilerPlugin.emitters?.web, "function");
-  } else if (text === 'draki.engines should include "web" alongside "iced" and "gpui"') {
-    const draki = world.manifest!.draki as { engines: string[] };
-    assert.deepEqual(draki.engines, ["iced", "gpui", "web"]);
+
   } else if (text === "the generated Rust passes rustfmt syntax verification") {
     assert.ok(world.generatedRust && world.generatedRust.length > 0);
     assertValidRustSyntax(world.generatedRust);
@@ -604,13 +585,6 @@ defineFeatureSuite(
   cleanupWorld,
 );
 
-defineFeatureSuite(
-  join(__dirname, "features", "web_engine_codegen.feature"),
-  () => ({ savedPlugins: getCompilerPlugins() }),
-  executeStep,
-  cleanupWorld,
-  { tag: "ts" },
-);
 
 test("escapeRustString emits valid Rust escapes for control chars, lone surrogates, and all 9 BiDi overrides", () => {
   assert.equal(escapeRustString(""), '""');

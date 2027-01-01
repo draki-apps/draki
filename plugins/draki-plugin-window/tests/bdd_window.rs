@@ -80,7 +80,6 @@ fn parse_engine(raw: &str) -> EngineKind {
     match raw {
         "Iced" => EngineKind::Iced,
         "Gpui" => EngineKind::Gpui,
-        "Web" => EngineKind::Web,
         other => panic!("unknown engine `{other}`"),
     }
 }
@@ -860,7 +859,7 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
     }
 
     if text
-        == "window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Web and Wasm"
+        == "window plugin registration succeeds with GUI_ENGINES and file-backed WindowPlugin rejects Wasm"
     {
         let res = world
             .last_register_result
@@ -880,7 +879,7 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
         let mut wasm_host = AppLifecycle::with_target_and_capacity(
             "WasmRejectFileWindow",
             "dev.draki.wasmrejectfilewindow",
-            EngineKind::Web,
+            EngineKind::Gpui,
             TargetPlatform::Wasm,
             4,
         );
@@ -889,23 +888,6 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
             Err(PluginError::UnsupportedPlatform {
                 plugin: "window",
                 target: TargetPlatform::Wasm,
-            })
-        ));
-
-        let mut web_linux_host = AppLifecycle::with_target_and_capacity(
-            "WebLinuxRejectFileWindow",
-            "dev.draki.weblinuxrejectfilewindow",
-            EngineKind::Web,
-            TargetPlatform::Linux,
-            4,
-        );
-        assert!(matches!(
-            web_linux_host.register_plugin(WindowPlugin::with_file(
-                dir.path().join("window-state-linux.json")
-            )),
-            Err(PluginError::UnsupportedEngine {
-                plugin: "window",
-                engine: EngineKind::Web,
             })
         ));
         return;

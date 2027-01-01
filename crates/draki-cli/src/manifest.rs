@@ -1877,34 +1877,33 @@ rt = { package = "draki-runtime", version = "0.1" }
     }
 
     #[test]
-    fn syncs_web_engine_crates_and_rejects_incompatible_desktop_packages() {
+    fn syncs_engine_specific_crates_and_rejects_incompatible_engine_packages() {
         let dir = TempDir::new().expect("create temp dir");
         let dnd_manifest: DrakiPackageManifest = serde_json::from_str(
             r#"{
-                "engines": ["iced", "gpui", "web"],
+                "engines": ["iced", "gpui"],
                 "compilerPlugin": "./src/index.ts",
                 "crates": { "draki-plugin-dnd": "0.1" },
                 "engineCrates": {
                     "iced": { "draki-plugin-dnd": { "version": "0.1", "features": ["iced"] } },
-                    "gpui": { "draki-plugin-dnd": { "version": "0.1", "features": ["gpui"] } },
-                    "web": { "draki-plugin-dnd": { "version": "0.1", "features": ["web"] } }
+                    "gpui": { "draki-plugin-dnd": { "version": "0.1", "features": ["gpui"] } }
                 }
             }"#,
         )
         .unwrap();
         let motion_manifest: DrakiPackageManifest = serde_json::from_str(
             r#"{
-                "engines": ["iced", "gpui", "web"],
+                "engines": ["iced", "gpui"],
                 "crates": { "draki-motion": "0.1" },
                 "engineCrates": {
-                    "web": { "draki-web-core": { "version": "0.1", "features": ["motion"] } }
+                    "iced": { "draki-iced-core": { "version": "0.1", "features": ["motion"] } }
                 }
             }"#,
         )
         .unwrap();
 
         let actions = plan_crate_sync(
-            Engine::Web,
+            Engine::Iced,
             &[
                 PackageManifestEntry {
                     package_name: "@draki/dnd".to_string(),
@@ -1918,20 +1917,20 @@ rt = { package = "draki-runtime", version = "0.1" }
             &BTreeMap::new(),
             dir.path(),
         )
-        .expect("web engine crate sync should succeed");
+        .expect("iced engine crate sync should succeed");
 
         assert_eq!(actions.len(), 3);
         assert_eq!(
             actions[0].to_cargo_args(),
-            vec!["add", "--", "draki-motion@0.1"]
+            vec!["add", "--features", "motion", "--", "draki-iced-core@0.1",]
         );
         assert_eq!(
             actions[1].to_cargo_args(),
-            vec!["add", "--features", "web", "--", "draki-plugin-dnd@0.1",]
+            vec!["add", "--", "draki-motion@0.1"]
         );
         assert_eq!(
             actions[2].to_cargo_args(),
-            vec!["add", "--features", "motion", "--", "draki-web-core@0.1",]
+            vec!["add", "--features", "iced", "--", "draki-plugin-dnd@0.1",]
         );
 
         let gpui_kit: DrakiPackageManifest = serde_json::from_str(
@@ -1942,7 +1941,7 @@ rt = { package = "draki-runtime", version = "0.1" }
         )
         .unwrap();
         let err = plan_crate_sync(
-            Engine::Web,
+            Engine::Iced,
             &[PackageManifestEntry {
                 package_name: "@draki/gpui-kit".to_string(),
                 manifest: gpui_kit,
@@ -1950,11 +1949,11 @@ rt = { package = "draki-runtime", version = "0.1" }
             &BTreeMap::new(),
             dir.path(),
         )
-        .expect_err("gpui-only package must be rejected in web project");
+        .expect_err("gpui-only package must be rejected in iced project");
         assert!(matches!(
             err,
             ManifestError::IncompatibleEngine {
-                project_engine: Engine::Web,
+                project_engine: Engine::Iced,
                 ..
             }
         ));

@@ -58,7 +58,7 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
 
 ## Multi-Engine `targets` Configuration
 
-A single `draki.json` can target multiple rendering engines (`gpui`, `iced`, `web`) with shared defaults at the top level and per-engine overrides under `"targets"`:
+A single `draki.json` can target multiple rendering engines (`gpui`, `iced`) with shared defaults at the top level and per-engine overrides under `"targets"`:
 
 ```json
 {
@@ -73,15 +73,6 @@ A single `draki.json` can target multiple rendering engines (`gpui`, `iced`, `we
     "iced": {
       "outDir": "./src/generated/iced",
       "window": { "title": "Draki Studio (Iced)" }
-    },
-    "web": {
-      "outDir": "./src/generated/web",
-      "web": {
-        "mountSelector": "#draki-app",
-        "syncBrowserHistory": true,
-        "useHashRouting": false,
-        "syncSystemTheme": true
-      }
     }
   }
 }
@@ -90,7 +81,7 @@ A single `draki.json` can target multiple rendering engines (`gpui`, `iced`, `we
 Select an individual target with `--engine` (`-e`) or generate every configured target in one invocation with `--all-engines`:
 
 ```bash
-draki build --engine web --codegen-only
+draki build --engine iced --codegen-only
 draki build --all-engines --codegen-only
 draki sync --engine iced
 draki dev --engine gpui

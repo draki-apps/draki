@@ -14,30 +14,14 @@ categories = ["gui"]
 default = []
 iced = ["dep:iced"]
 gpui = ["dep:gpui"]
-web = ["dep:draki-web-core", "dep:wasm-bindgen", "dep:web-sys"]
 
 [dependencies]
 draki-runtime.workspace = true
-draki-web-core = { workspace = true, optional = true }
 gpui = { version = "=0.3.0", optional = true }
 iced = { version = "0.14", features = ["advanced"], optional = true }
 scopeguard = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = { version = "0.2", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
-    "Document",
-    "DomRect",
-    "Element",
-    "HtmlElement",
-    "Node",
-    "NodeList",
-    "Performance",
-    "Window",
-] }
-
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
-draki-plugin-dnd = { path = ".", features = ["web"] }

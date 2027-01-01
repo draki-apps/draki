@@ -60,8 +60,7 @@
   "draki": {
     "engines": [
       "iced",
-      "gpui",
-      "web"
+      "gpui"
     ],
     "crates": {
       "draki-contract": "0.2",

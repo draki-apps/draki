@@ -1800,7 +1800,7 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
 
     let plugin = A11yPlugin::web().with_tree(tree);
     assert_eq!(plugin.supported_engines(), ALL_ENGINES);
-    assert!(plugin.metadata().supports_engine(EngineKind::Web));
+    assert!(plugin.metadata().supports_engine(EngineKind::Gpui));
     assert!(plugin.metadata().supports_target(TargetPlatform::Wasm));
 
     let update = plugin.to_accesskit_update();
@@ -1904,12 +1904,12 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
     let mut host = AppLifecycle::with_target_and_capacity(
         "WebA11y",
         "dev.draki.weba11y",
-        EngineKind::Web,
+        EngineKind::Gpui,
         TargetPlatform::Wasm,
         16,
     );
     host.register_plugin(A11yPlugin::with_backend(Arc::clone(&bounded)))
-        .expect("a11y plugin must register on EngineKind::Web + TargetPlatform::Wasm");
+        .expect("a11y plugin must register on EngineKind::Gpui + TargetPlatform::Wasm");
     host.boot().unwrap();
     let root_attrs = bounded
         .author_aria_attributes("root")
@@ -2797,7 +2797,7 @@ fn web_aria_backend_removes_stale_attributes_alternates_repeated_announcements_a
     let mut host = AppLifecycle::with_target_and_capacity(
         "A11yShutdown",
         "dev.draki.a11yshutdown",
-        EngineKind::Web,
+        EngineKind::Gpui,
         TargetPlatform::Wasm,
         8,
     );

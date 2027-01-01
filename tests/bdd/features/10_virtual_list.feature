@@ -1,4 +1,4 @@
-@headless @iced @gpui @web
+@headless @iced @gpui
 Feature: TanStack-style Virtualizer Plugin
   As a Draki application developer
   I want an external virtualizer plugin with O(log N) range calculation, dynamic measurement, multi-lane masonry, sticky headers, and declarative TSX components

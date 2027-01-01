@@ -10,7 +10,7 @@ Both `draki` and `cargo draki` expose the exact same subcommand interface (`crat
 Scaffold a new flat Draki project without `build.rs`.
 
 ```bash
-draki init <DIR> [--engine iced|gpui|web] [--name <CRATE_NAME>]
+draki init <DIR> [--engine iced|gpui] [--name <CRATE_NAME>]
 ```
 
 ## `draki add`
@@ -18,7 +18,7 @@ draki init <DIR> [--engine iced|gpui|web] [--name <CRATE_NAME>]
 Install JS/TS packages using the detected package manager (`pnpm`, `npm`, `yarn`, or `bun`) and auto-sync required crates from Draki-prefixed packages into `Cargo.toml`.
 
 ```bash
-draki add <PACKAGES...> [-D|--dev] [--engine iced|gpui|web] [--dry-run] [--no-cargo] [--project-dir <DIR>]
+draki add <PACKAGES...> [-D|--dev] [--engine iced|gpui] [--dry-run] [--no-cargo] [--project-dir <DIR>]
 ```
 
 ## `draki sync` *(alias: `update`)*
@@ -26,7 +26,7 @@ draki add <PACKAGES...> [-D|--dev] [--engine iced|gpui|web] [--dry-run] [--no-ca
 Reconcile `Cargo.toml` dependencies against installed `@draki/*`, `draki-*`, and `@<scope>/draki-*` packages.
 
 ```bash
-draki sync [--engine iced|gpui|web] [--dry-run] [--project-dir <DIR>]
+draki sync [--engine iced|gpui] [--dry-run] [--project-dir <DIR>]
 ```
 
 ## `draki build`
@@ -34,7 +34,7 @@ draki sync [--engine iced|gpui|web] [--dry-run] [--project-dir <DIR>]
 Run TSX → Rust code generation (`src/generated/mod.rs`) and compile via `cargo build` with automatic `--cfg engine="<name>"` injection. Use `--engine` (`-e`) to select one target from `draki.json`'s `targets` map, or `--all-engines` to build every configured engine.
 
 ```bash
-draki build [--config draki.json] [--engine iced|gpui|web | --all-engines] \
+draki build [--config draki.json] [--engine iced|gpui | --all-engines] \
             [--codegen-only] [--release] [--devtools]
 ```
 
@@ -43,7 +43,7 @@ draki build [--config draki.json] [--engine iced|gpui|web | --all-engines] \
 Run codegen and launch the compiled binary via `cargo run`.
 
 ```bash
-draki run [--config draki.json] [--engine iced|gpui|web] [--release] [--debug] [--devtools] \
+draki run [--config draki.json] [--engine iced|gpui] [--release] [--debug] [--devtools] \
           [--devtools-port 9229] [--iced-debug] [--time-travel] \
           [--record] [--record-out <PATH>] [--record-fps <1..=60>] [--pointer-overlay]
 ```
@@ -53,7 +53,7 @@ draki run [--config draki.json] [--engine iced|gpui|web] [--release] [--debug] [
 Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live.
 
 ```bash
-draki dev [--config draki.json] [--engine iced|gpui|web] [--devtools-port 9229] [--codegen-only] \
+draki dev [--config draki.json] [--engine iced|gpui] [--devtools-port 9229] [--codegen-only] \
           [--iced-debug] [--time-travel] [--record] [--record-out <PATH>] \
           [--record-fps <1..=60>] [--pointer-overlay]
 ```
@@ -63,7 +63,7 @@ draki dev [--config draki.json] [--engine iced|gpui|web] [--devtools-port 9229] 
 Print supported target platforms, default triples, and bundle formats per rendering engine.
 
 ```bash
-draki targets [--engine iced|gpui|web] [--json]
+draki targets [--engine iced|gpui] [--json]
 ```
 
 ## `draki bundle`
@@ -71,7 +71,7 @@ draki targets [--engine iced|gpui|web] [--json]
 Compile and package native desktop installers or static WebAssembly web bundles.
 
 ```bash
-draki bundle [--config draki.json] [--engine iced|gpui|web] [--target <TRIPLE_OR_PLATFORM>] \
+draki bundle [--config draki.json] [--engine iced|gpui] [--target <TRIPLE_OR_PLATFORM>] \
              [--bundles app,dmg|deb,rpm,appimage|zip,nsis,msi|wasm] \
              [--runner auto|cargo|cross|cargo-xwin] [--out-dir <DIR>] \
              [--binary <PATH>] [--skip-codegen] [--debug] [--no-sign] \
@@ -83,5 +83,5 @@ draki bundle [--config draki.json] [--engine iced|gpui|web] [--target <TRIPLE_OR
 Evaluate a single TSX page or layout into Canonical H-Tree IR JSON or XML for compiler debugging. Pass `--engine` to test `useEngine()` / `useTarget()` and capability-specialized compiler plugins.
 
 ```bash
-draki eval --entry <PATH> [--kind page|layout] [--engine iced|gpui|web] [--xml]
+draki eval --entry <PATH> [--kind page|layout] [--engine iced|gpui] [--xml]
 ```

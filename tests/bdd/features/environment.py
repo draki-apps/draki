@@ -26,16 +26,13 @@ from draki_bdd.drivers import (  # noqa: E402
     MultiWindowAppDriver,
     MultiWindowScreen,
     NativeAppDriver,
-    WebAppDriver,
     cleanup_registered_drivers,
-    cleanup_registered_web_drivers,
 )
 from draki_bdd.status_tracker import update_status_file  # noqa: E402
 
 
 def _force_cleanup(*_args) -> None:
     cleanup_registered_drivers()
-    cleanup_registered_web_drivers()
 
 
 def before_all(context) -> None:
@@ -79,14 +76,7 @@ def before_scenario(context, scenario) -> None:
         context.app = mw_driver
         context.mw_screen = MultiWindowScreen(mw_driver)
         context.devtools_screen = DevToolsScreen(mw_driver)
-    elif context.engine == "web":
-        web_driver = WebAppDriver(
-            dist_dir=config.default_web_dist_dir(),
-            log_path=context.scenario_artifacts.log_path(),
-        )
-        context.app = web_driver
-        context.mw_screen = None
-        context.devtools_screen = DevToolsScreen(web_driver)
+
     else:
         native_driver = NativeAppDriver(
             engine=context.engine,

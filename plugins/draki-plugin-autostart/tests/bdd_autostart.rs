@@ -175,26 +175,7 @@ impl AutostartWorld {
                 ));
                 return;
             }
-            "AutostartPlugin rejects engine \"Web\" with UnsupportedEngine" => {
-                let cfg = AutostartConfig::new("Draki", cross_platform_abs_path("draki")).unwrap();
-                let plugin =
-                    AutostartPlugin::with_backend(cfg, Arc::new(InMemoryAutostartBackend::new()));
-                let mut host = AppLifecycle::with_target_and_capacity(
-                    "WebAuto",
-                    "dev.draki.webauto",
-                    EngineKind::Web,
-                    TargetPlatform::Linux,
-                    8,
-                );
-                assert!(matches!(
-                    host.register_plugin(plugin),
-                    Err(PluginError::UnsupportedEngine {
-                        plugin: PLUGIN_NAME,
-                        engine: EngineKind::Web,
-                    })
-                ));
-                return;
-            }
+
             _ => {}
         }
 

@@ -31,7 +31,7 @@ def build_summary(results_path: Path, platform_label: str) -> str:
         "| Engine | Passed | Failed | Videos | Total Frames | Total Duration |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    preferred_order = ("iced", "gpui", "web")
+    preferred_order = ("iced", "gpui")
     ordered_engines = [eng for eng in preferred_order if eng in by_engine] + sorted(
         eng for eng in by_engine if eng not in preferred_order
     )
