@@ -1,6 +1,9 @@
 import {
+  internSvgPoolIcon,
   resolveRegisteredFont,
   resolveRegisteredImage,
+  shouldExternalizeAsset,
+  sortSvgPoolEntries,
   type FontFileAsset,
   type ImageFileAsset,
   type IrNode,
@@ -59,6 +62,7 @@ export interface EmitViewContext {
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
+  inlineAssetMaxBytes?: number;
   lottiePool?: Map<string, string>;
   motionCurves?: Map<string, string>;
   motionTracks?: Map<string, string>;
@@ -310,17 +314,32 @@ function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {
 
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
-  for (const [xml, constName] of svgPool.entries()) {
+  for (const [xml, constName] of sortSvgPoolEntries(svgPool)) {
     lines.push(`const ${constName}: &[u8] = ${JSON.stringify(xml)}.as_bytes();`);
   }
   return lines;
 }
 
-export function emitImagePoolConstants(imagePool: Map<string, string>): string[] {
+function emitGpuiImageLoadExpr(fileName: string, externalize: boolean): string {
+  if (!externalize) {
+    return `draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice())`;
+  }
+  const relResPath = JSON.stringify(`draki-assets/images/${fileName}`);
+  return `{ #[cfg(not(target_arch = "wasm32"))] { let __p = draki_runtime::resource_path(${relResPath}); let __b = std::fs::read(&__p).unwrap_or_else(|e| panic!("failed to read bundled image {}: {e}", __p.display())); draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, &__b) } #[cfg(target_arch = "wasm32")] { draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${relResPath}).as_slice()) } }`;
+}
+
+export function emitImagePoolConstants(
+  imagePool: Map<string, string>,
+  options?: { inlineAssetMaxBytes?: number | undefined },
+): string[] {
   const lines: string[] = [];
   for (const [fileName, constName] of imagePool.entries()) {
+    const asset = resolveRegisteredImage(fileName);
+    const externalize = Boolean(
+      asset && shouldExternalizeAsset(asset.bytes.byteLength, options?.inlineAssetMaxBytes),
+    );
     lines.push(
-      `static ${constName}: std::sync::LazyLock<std::sync::Arc<gpui::Image>> = std::sync::LazyLock::new(|| draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice()));`,
+      `static ${constName}: std::sync::LazyLock<std::sync::Arc<gpui::Image>> = std::sync::LazyLock::new(|| ${emitGpuiImageLoadExpr(fileName, externalize)});`,
     );
   }
   return lines;
@@ -362,16 +381,16 @@ export function collectReferencedFontAssets(roots: readonly IrNode[]): FontFileA
 
 export function internSvg(xml: string, ctx: EmitViewContext): string {
   if (!ctx.svgPool) return `${JSON.stringify(xml)}.as_bytes()`;
-  const existing = ctx.svgPool.get(xml);
-  if (existing) return existing;
-  const name = `SVG_ICON_${ctx.svgPool.size}`;
-  ctx.svgPool.set(xml, name);
-  return name;
+  return internSvgPoolIcon(xml, ctx.svgPool);
 }
 
 export function internImage(fileName: string, ctx: EmitViewContext): string {
   if (!ctx.imagePool) {
-    return `draki_gpui_core::image_from_bytes(${JSON.stringify(fileName)}, include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice())`;
+    const asset = resolveRegisteredImage(fileName);
+    const externalize = Boolean(
+      asset && shouldExternalizeAsset(asset.bytes.byteLength, ctx.inlineAssetMaxBytes),
+    );
+    return emitGpuiImageLoadExpr(fileName, externalize);
   }
   const existing = ctx.imagePool.get(fileName);
   if (existing) return `${existing}.clone()`;

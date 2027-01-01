@@ -161,6 +161,7 @@ fn sample_bundle_config() -> BundleConfig {
         homepage: Some("https://draki.dev".to_string()),
         copyright: Some("Copyright 2026 Draki Labs".to_string()),
         icon: None,
+        inline_asset_max_bytes: None,
         resources: Vec::new(),
         url_schemes: vec!["drakibdd".to_string()],
         file_associations: vec![FileAssociation {
@@ -892,9 +893,9 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
             assert_eq!(
                 names,
                 vec![
-                    "Draki BDD/draki-bdd.exe",
                     "Draki BDD/notes.txt",
                     "Draki BDD/readme.txt",
+                    "Draki BDD/draki-bdd.exe",
                 ]
             );
         }

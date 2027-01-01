@@ -7,6 +7,7 @@ pub mod lifecycle;
 pub mod mock_io;
 pub mod plugin;
 pub mod plugin_util;
+pub mod resources;
 pub mod router;
 pub mod shortcut;
 pub mod stack;
@@ -44,6 +45,7 @@ pub use plugin_util::{
     extract_plugin_correlation_id, is_plugin_error_kind, is_plugin_result_kind, json_escape_string,
     parse_plugin_result_payload, plugin_event_matches_command, validate_app_id,
 };
+pub use resources::{DRAKI_RESOURCE_DIR_ENV, resolve_resource_path_with, resource_path};
 pub use router::{
     DEFAULT_MAX_REDIRECT_HOPS, DrakiRoute, GuardDecision, Location, NavigationResult, RouteEvent,
     RouteGuard, Router, RouterMessage,

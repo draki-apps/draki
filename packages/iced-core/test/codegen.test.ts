@@ -368,9 +368,9 @@ describe("@draki/iced-core codegen", () => {
     const code = emitSinglePageApp(doc);
     assert.match(
       code,
-      /static SVG_ICON_0: std::sync::LazyLock<iced::widget::svg::Handle>/,
+      /static SVG_ICON_[0-9A-F]{8}: std::sync::LazyLock<iced::widget::svg::Handle>/,
     );
-    assert.match(code, /iced::widget::svg\(SVG_ICON_0\.clone\(\)\)/);
+    assert.match(code, /iced::widget::svg\(SVG_ICON_[0-9A-F]{8}\.clone\(\)\)/);
     assert.match(code, /anim\.spin_radians\(\)/);
     assert.match(code, /anim\.bounce_offset\(\)/);
     assert.match(code, /anim\.pulse\(\)/);

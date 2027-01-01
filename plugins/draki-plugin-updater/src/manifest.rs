@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{Context as DigestContext, SHA256, digest};
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,38 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, Upd
         });
     }
     Ok(actual_hex)
+}
+
+/// Streams `reader` in 64 KiB chunks and verifies its SHA-256 digest in constant time.
+pub(crate) fn verify_sha256_reader(
+    reader: &mut impl Read,
+    expected_hex: &str,
+) -> Result<(String, u64), UpdaterError> {
+    let expected_bytes = decode_sha256_hex(expected_hex)?;
+    let expected_normalized = encode_hex_lower(&expected_bytes);
+
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| UpdaterError::DifferentialFailed(format!("failed reading artifact stream: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
+    }
+    let actual_digest = ctx.finish();
+    let actual_hex = encode_hex_lower(actual_digest.as_ref());
+    if verify_slices_are_equal(actual_digest.as_ref(), &expected_bytes).is_err() {
+        return Err(UpdaterError::IntegrityMismatch {
+            expected: expected_normalized,
+            actual: actual_hex,
+        });
+    }
+    Ok((actual_hex, total_bytes))
 }
 
 /// Domain-separated UTF-8 payload signed by `draki bundle` for one platform entry.

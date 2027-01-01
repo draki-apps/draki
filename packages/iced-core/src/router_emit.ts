@@ -2,6 +2,8 @@ import {
   assignDebugNodeIds,
   collectDevToolsCodeMap,
   formatRustBuildIdLiteral,
+  resolveInlineAssetMaxBytes,
+  shouldExternalizeAsset,
   type AppIrTree,
   type DevToolsRouteEntry,
   type DrakiWindowConfig,
@@ -43,6 +45,7 @@ export interface GenerateAppRouterOptions {
   devtools?: boolean;
   projectDir?: string;
   window?: DrakiWindowConfig;
+  inlineAssetMaxBytes?: number;
 }
 
 export function generateAppRouterRs(
@@ -67,6 +70,15 @@ export function generateAppRouterRs(
     typeof defaultThemeOrOptions === "string"
       ? extraOptions?.window
       : (defaultThemeOrOptions.window ?? extraOptions?.window);
+  const explicitInlineAssetMaxBytes =
+    typeof defaultThemeOrOptions === "string"
+      ? extraOptions?.inlineAssetMaxBytes
+      : (defaultThemeOrOptions.inlineAssetMaxBytes ?? extraOptions?.inlineAssetMaxBytes);
+  const inlineAssetMaxBytes = resolveInlineAssetMaxBytes({
+    explicit: explicitInlineAssetMaxBytes,
+    projectDir,
+    engine: "iced",
+  });
 
   let devtoolsBuildIdLiteral: string | undefined;
   let devtoolsRoutes: Map<string, DevToolsRouteEntry> | undefined;
@@ -203,14 +215,17 @@ export function generateAppRouterRs(
   const hasAnySlot = slotMeta.length > 0;
   const hasBoundaryState = col.boundaryStateFields.length > 0;
   const svgConsts = emitSvgPoolConstants(col.svgPool);
-  const imageConsts = emitImagePoolConstants(col.imagePool);
+  const imageConsts = emitImagePoolConstants(col.imagePool, { inlineAssetMaxBytes });
   const motionConsts = emitMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitMotionTrackConstants(col.motionTracks);
 
-  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
-    (asset) =>
-      `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
-  );
+  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map((asset) => {
+    if (shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)) {
+      const relResPath = JSON.stringify(`draki-assets/fonts/${asset.fileName}`);
+      return `            { #[cfg(not(target_arch = "wasm32"))] { let __p = draki_runtime::resource_path(${relResPath}); std::borrow::Cow::Owned(std::fs::read(&__p).unwrap_or_else(|e| panic!("failed to read bundled font {}: {e}", __p.display()))) } #[cfg(target_arch = "wasm32")] { std::borrow::Cow::Borrowed(include_bytes!(${relResPath}).as_slice()) } },`;
+    }
+    return `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`;
+  });
   const lottieConsts = emitLottiePoolConstants(col.lottiePool);
 
   const easingVariantMap: Record<string, string> = {

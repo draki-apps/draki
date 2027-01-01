@@ -4,6 +4,8 @@ import {
   collectAllTreeRoots,
   collectDevToolsCodeMap,
   resolveCodeMapOutputPath,
+  resolveInlineAssetMaxBytes,
+  shouldExternalizeAsset,
   stringifyDevToolsCodeMap,
   type AppIrTree,
   type DrakiTarget,
@@ -48,6 +50,8 @@ export interface IcedTargetOptions {
   projectDir?: string;
   /** Declarative initial window settings from `draki.json`. */
   window?: DrakiWindowConfig;
+  /** Optional byte threshold above which binary assets emit to `draki-assets/` + `draki_runtime::resource_path(...)`. */
+  inlineAssetMaxBytes?: number;
 }
 
 export function iced(options: IcedTargetOptions): DrakiTarget {
@@ -62,23 +66,34 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
       const fileName = options.fileName ?? "mod.rs";
       const devtools = options.devtools ?? Boolean(ctx.devtools);
       const effectiveProjectDir = options.projectDir ?? ctx.projectDir;
+      const inlineAssetMaxBytes = resolveInlineAssetMaxBytes({
+        explicit: options.inlineAssetMaxBytes,
+        contextValue: ctx.inlineAssetMaxBytes,
+        projectDir: effectiveProjectDir,
+        engine: "iced",
+      });
       const raw = generateAppRouterRs(tree, absOutDir, options.defaultTheme ?? "dark", {
         devtools,
         projectDir: effectiveProjectDir,
         ...(options.window ? { window: options.window } : {}),
+        ...(inlineAssetMaxBytes !== undefined ? { inlineAssetMaxBytes } : {}),
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 
       const allRoots = collectAllTreeRoots(tree);
       const fontFiles: GeneratedFile[] = collectReferencedFontAssets(allRoots).map(
         (asset) => ({
-          path: join(absOutDir, "fonts", asset.fileName),
+          path: shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)
+            ? join(absOutDir, "draki-assets", "fonts", asset.fileName)
+            : join(absOutDir, "fonts", asset.fileName),
           content: asset.bytes,
         }),
       );
       const imageFiles: GeneratedFile[] = collectReferencedImageAssets(allRoots).map(
         (asset) => ({
-          path: join(absOutDir, "images", asset.fileName),
+          path: shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)
+            ? join(absOutDir, "draki-assets", "images", asset.fileName)
+            : join(absOutDir, "images", asset.fileName),
           content: asset.bytes,
         }),
       );

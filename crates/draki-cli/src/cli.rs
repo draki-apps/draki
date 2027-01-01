@@ -269,6 +269,13 @@ pub enum Commands {
 pub enum CliBundleFormat {
     #[value(name = "app", alias = "macos")]
     App,
+    #[value(
+        name = "app-tar-gz",
+        alias = "app.tar.gz",
+        alias = "apptargz",
+        alias = "app_tar_gz"
+    )]
+    AppTarGz,
     #[value(name = "dmg")]
     Dmg,
     #[value(name = "deb")]
@@ -291,6 +298,7 @@ impl From<CliBundleFormat> for BundleFormat {
     fn from(value: CliBundleFormat) -> Self {
         match value {
             CliBundleFormat::App => Self::App,
+            CliBundleFormat::AppTarGz => Self::AppTarGz,
             CliBundleFormat::Dmg => Self::Dmg,
             CliBundleFormat::Deb => Self::Deb,
             CliBundleFormat::Rpm => Self::Rpm,

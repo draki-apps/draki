@@ -911,6 +911,7 @@ fn merge_bundle_config(
                 homepage: o.homepage.or(b.homepage),
                 copyright: o.copyright.or(b.copyright),
                 icon: o.icon.or(b.icon),
+                inline_asset_max_bytes: o.inline_asset_max_bytes.or(b.inline_asset_max_bytes),
                 resources: merge_non_empty_vec(b.resources, o.resources),
                 url_schemes: merge_non_empty_vec(b.url_schemes, o.url_schemes),
                 file_associations: merge_non_empty_vec(b.file_associations, o.file_associations),
@@ -1106,11 +1107,19 @@ mod tests {
 
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Macos),
-                &[BundleFormat::App, BundleFormat::Dmg]
+                &[
+                    BundleFormat::App,
+                    BundleFormat::AppTarGz,
+                    BundleFormat::Dmg,
+                ]
             );
             assert_eq!(
                 engine.default_bundles(TargetPlatform::Macos),
-                &[BundleFormat::App, BundleFormat::Dmg]
+                &[
+                    BundleFormat::App,
+                    BundleFormat::AppTarGz,
+                    BundleFormat::Dmg,
+                ]
             );
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Linux),

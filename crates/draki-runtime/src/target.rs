@@ -112,6 +112,13 @@ pub const ALL_TARGETS: &[TargetPlatform] = &[
 #[serde(rename_all = "lowercase")]
 pub enum BundleFormat {
     App,
+    #[serde(
+        rename = "app-tar-gz",
+        alias = "app.tar.gz",
+        alias = "apptargz",
+        alias = "app_tar_gz"
+    )]
+    AppTarGz,
     Dmg,
     Deb,
     Rpm,
@@ -127,7 +134,7 @@ impl BundleFormat {
     /// Returns the target platform that this bundle format targets.
     pub const fn platform(self) -> TargetPlatform {
         match self {
-            Self::App | Self::Dmg => TargetPlatform::Macos,
+            Self::App | Self::AppTarGz | Self::Dmg => TargetPlatform::Macos,
             Self::Deb | Self::Rpm | Self::AppImage => TargetPlatform::Linux,
             Self::Nsis | Self::Msi | Self::PortableZip => TargetPlatform::Windows,
             Self::Wasm => TargetPlatform::Wasm,
@@ -138,6 +145,9 @@ impl BundleFormat {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "app" | "macos" => Some(Self::App),
+            "app-tar-gz" | "app.tar.gz" | "apptargz" | "app_tar_gz" | "tar.gz" => {
+                Some(Self::AppTarGz)
+            }
             "dmg" => Some(Self::Dmg),
             "deb" => Some(Self::Deb),
             "rpm" => Some(Self::Rpm),
@@ -154,6 +164,7 @@ impl BundleFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::App => "app",
+            Self::AppTarGz => "app-tar-gz",
             Self::Dmg => "dmg",
             Self::Deb => "deb",
             Self::Rpm => "rpm",
@@ -265,7 +276,11 @@ impl EngineKind {
             return &[];
         }
         match target {
-            TargetPlatform::Macos => &[BundleFormat::App, BundleFormat::Dmg],
+            TargetPlatform::Macos => &[
+                BundleFormat::App,
+                BundleFormat::AppTarGz,
+                BundleFormat::Dmg,
+            ],
             TargetPlatform::Linux => {
                 &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage]
             }
@@ -284,7 +299,11 @@ impl EngineKind {
             return &[];
         }
         match target {
-            TargetPlatform::Macos => &[BundleFormat::App, BundleFormat::Dmg],
+            TargetPlatform::Macos => &[
+                BundleFormat::App,
+                BundleFormat::AppTarGz,
+                BundleFormat::Dmg,
+            ],
             TargetPlatform::Linux => &[BundleFormat::Deb, BundleFormat::AppImage],
             TargetPlatform::Windows => &[BundleFormat::PortableZip, BundleFormat::Nsis],
             TargetPlatform::Wasm => &[BundleFormat::Wasm],
@@ -489,11 +508,19 @@ mod tests {
             assert!(engine.supports_target(TargetPlatform::Windows));
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Macos),
-                &[BundleFormat::App, BundleFormat::Dmg]
+                &[
+                    BundleFormat::App,
+                    BundleFormat::AppTarGz,
+                    BundleFormat::Dmg,
+                ]
             );
             assert_eq!(
                 engine.default_bundles(TargetPlatform::Macos),
-                &[BundleFormat::App, BundleFormat::Dmg]
+                &[
+                    BundleFormat::App,
+                    BundleFormat::AppTarGz,
+                    BundleFormat::Dmg,
+                ]
             );
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Linux),
@@ -529,6 +556,23 @@ mod tests {
 
     #[test]
     fn bundle_format_parsing_and_platform_mapping() {
+        assert_eq!(
+            BundleFormat::parse("app-tar-gz"),
+            Some(BundleFormat::AppTarGz)
+        );
+        assert_eq!(
+            BundleFormat::parse("app.tar.gz"),
+            Some(BundleFormat::AppTarGz)
+        );
+        assert_eq!(
+            BundleFormat::parse("apptargz"),
+            Some(BundleFormat::AppTarGz)
+        );
+        assert_eq!(
+            BundleFormat::parse("app_tar_gz"),
+            Some(BundleFormat::AppTarGz)
+        );
+        assert_eq!(BundleFormat::AppTarGz.as_str(), "app-tar-gz");
         assert_eq!(BundleFormat::parse("dmg"), Some(BundleFormat::Dmg));
         assert_eq!(
             BundleFormat::parse("AppImage"),
@@ -538,6 +582,7 @@ mod tests {
         assert_eq!(BundleFormat::parse("web"), Some(BundleFormat::Wasm));
         assert_eq!(BundleFormat::parse("unknown"), None);
 
+        assert_eq!(BundleFormat::AppTarGz.platform(), TargetPlatform::Macos);
         assert_eq!(BundleFormat::Dmg.platform(), TargetPlatform::Macos);
         assert_eq!(BundleFormat::Rpm.platform(), TargetPlatform::Linux);
         assert_eq!(BundleFormat::Nsis.platform(), TargetPlatform::Windows);

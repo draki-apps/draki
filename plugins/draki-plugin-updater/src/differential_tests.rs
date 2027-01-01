@@ -1175,3 +1175,112 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         );
     }
 }
+
+#[test]
+fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_reconstruction() {
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("baseline-cache");
+    let chained_len = 2 * 1024 * 1024;
+
+    let v1 = deterministic_bytes(chained_len, 0xD4A1_CA5E_0000_0001);
+    let mut v2 = v1.clone();
+    for byte in &mut v2[128 * 1024..130 * 1024] {
+        *byte ^= 0x3c;
+    }
+    let mut v3 = v2.clone();
+    for byte in &mut v3[384 * 1024..386 * 1024] {
+        *byte ^= 0xa5;
+    }
+
+    // Seed v1 into the baseline cache via `store_baseline_package`.
+    let mut v1_file = tempfile::tempfile().unwrap();
+    v1_file.write_all(&v1).unwrap();
+    let v1_cached = crate::store_baseline_package(
+        &cache_dir,
+        &Version::new(1, 0, 0),
+        PLATFORM,
+        &mut v1_file,
+    )
+    .unwrap();
+    assert!(v1_cached.is_file());
+
+    let (key_pair, pub_key) = deterministic_keypair();
+
+    // Step 1: Upgrade 1.0.0 -> 2.0.0 via `download_and_install_differential(..., None)` —
+    // automatically loads cached 1.0.0 baseline, applies streaming differential patch, and promotes 2.0.0!
+    let v2_map = BlockMap::generate(Cursor::new(&v2), "file", ChunkerConfig::default()).unwrap();
+    let v2_bm_gz = v2_map.blockmap.to_gzip_bytes().unwrap();
+    let v2_bm_sha = compute_sha256_hex(&v2_bm_gz);
+    let update_v2 = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(v2_bm_sha), &key_pair);
+
+    let transport_v2 = Arc::new(DifferentialMockTransport::new(v2_bm_gz, v2.clone()));
+    let installer_v2 = Arc::new(RecordingInstaller::new());
+    let engine_v2 = UpdaterEngine::new(
+        UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
+            .with_verifying_key(pub_key)
+            .with_baseline_cache_dir(&cache_dir),
+        Arc::clone(&transport_v2) as Arc<dyn UpdateTransport>,
+        Arc::clone(&installer_v2) as Arc<dyn UpdateInstaller>,
+        Arc::new(DummyUpdateListener),
+    );
+
+    let summary_v2 = engine_v2
+        .download_and_install_differential(&update_v2, None)
+        .expect("1.0.0 -> 2.0.0 should automatically use cached v1 baseline");
+    assert!(summary_v2.used_differential);
+    assert!(summary_v2.reused_bytes > (chained_len as u64 * 85) / 100);
+    assert_eq!(transport_v2.full_download_count(), 0);
+    assert_eq!(
+        installer_v2.payloads(),
+        vec![(Version::new(2, 0, 0), v2.clone())]
+    );
+    assert!(
+        !v1_cached.exists(),
+        "stale 1.0.0 baseline should be pruned after 2.0.0 promotion"
+    );
+    assert!(
+        crate::load_baseline_package(&cache_dir, &Version::new(2, 0, 0), PLATFORM)
+            .unwrap()
+            .is_some(),
+        "2.0.0 baseline must now be cached"
+    );
+
+    // Step 2: Upgrade 2.0.0 -> 3.0.0 using the promoted 2.0.0 baseline automatically!
+    let v3_map = BlockMap::generate(Cursor::new(&v3), "file", ChunkerConfig::default()).unwrap();
+    let v3_bm_gz = v3_map.blockmap.to_gzip_bytes().unwrap();
+    let v3_bm_sha = compute_sha256_hex(&v3_bm_gz);
+    let mut update_v3 = build_signed_update(&v3, Some(BLOCKMAP_URL), Some(v3_bm_sha), &key_pair);
+    update_v3.current_version = Version::new(2, 0, 0);
+    update_v3.target_version = Version::new(3, 0, 0);
+
+    let transport_v3 = Arc::new(DifferentialMockTransport::new(v3_bm_gz, v3.clone()));
+    let installer_v3 = Arc::new(RecordingInstaller::new());
+    let engine_v3 = UpdaterEngine::new(
+        UpdaterConfig::new("2.0.0", "https://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key(PLATFORM)
+            .allow_legacy_unsigned_manifest(true)
+            .with_verifying_key(pub_key)
+            .with_baseline_cache_dir(&cache_dir),
+        Arc::clone(&transport_v3) as Arc<dyn UpdateTransport>,
+        Arc::clone(&installer_v3) as Arc<dyn UpdateInstaller>,
+        Arc::new(DummyUpdateListener),
+    );
+
+    let summary_v3 = engine_v3
+        .download_and_install_differential(&update_v3, None)
+        .expect("2.0.0 -> 3.0.0 should automatically use promoted v2 baseline");
+    assert!(summary_v3.used_differential);
+    assert!(summary_v3.reused_bytes > (chained_len as u64 * 85) / 100);
+    assert_eq!(transport_v3.full_download_count(), 0);
+    assert_eq!(
+        installer_v3.payloads(),
+        vec![(Version::new(3, 0, 0), v3)]
+    );
+}

@@ -295,6 +295,13 @@ fn resolve_bundle_execution_with_target_dir(
         append_cargo_feature(&mut build_cmd.args, devtools_feature);
     }
 
+    auto_include_externalized_assets(
+        &project_dir,
+        &config.out_dir,
+        plan.target_platform,
+        &mut bundle_config,
+    );
+
     let mut plugin_metadata = config.resolve_plugin_bundle_metadata(&binary_name);
     merge_installed_package_metadata(
         &project_dir,
@@ -501,11 +508,54 @@ pub fn cmd_bundle(args: &BundleCliArgs) -> Result<()> {
     cmd_bundle_with_tool_paths(args, None)
 }
 
+fn auto_include_externalized_assets(
+    project_dir: &Path,
+    out_dir_cfg: &str,
+    target_platform: TargetPlatform,
+    bundle_config: &mut BundleConfig,
+) {
+    if !target_platform.is_desktop() {
+        return;
+    }
+    let trimmed = out_dir_cfg.trim();
+    let base_out = if trimmed.is_empty() {
+        Path::new("src/generated")
+    } else {
+        Path::new(trimmed)
+    };
+    let rel = base_out.join("draki-assets");
+    let abs = if rel.is_absolute() {
+        rel.clone()
+    } else {
+        project_dir.join(&rel)
+    };
+    if !abs.is_dir() {
+        return;
+    }
+    let target_canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+    let already_listed = bundle_config.resources.iter().any(|existing| {
+        let cand = if existing.is_absolute() {
+            existing.clone()
+        } else {
+            project_dir.join(existing)
+        };
+        let cand_canon = fs::canonicalize(&cand).unwrap_or(cand);
+        cand_canon == target_canon
+    });
+    if !already_listed {
+        let entry = abs
+            .strip_prefix(project_dir)
+            .map(Path::to_path_buf)
+            .unwrap_or(rel);
+        bundle_config.resources.push(entry);
+    }
+}
+
 fn cmd_bundle_with_tool_paths(
     args: &BundleCliArgs,
     tool_search_paths: Option<Vec<PathBuf>>,
 ) -> Result<()> {
-    let resolved = resolve_bundle_execution(args)?;
+    let mut resolved = resolve_bundle_execution(args)?;
 
     if args.dry_run {
         print_dry_run_plan(&resolved, args);
@@ -523,6 +573,12 @@ fn cmd_bundle_with_tool_paths(
                 resolved.effective_devtools,
                 !args.debug,
             )?;
+            auto_include_externalized_assets(
+                &resolved.project_dir,
+                &resolved.config.out_dir,
+                resolved.plan.target_platform,
+                &mut resolved.bundle_config,
+            );
         }
         println!("Running: {}", build_spec.display_command());
         let ambient = AmbientRustflags::from_env();
@@ -2362,5 +2418,68 @@ edition = "2024"
             "symbols/studio-app-1.2.0-aarch64-apple-darwin-0123456789abcdef.draki-codemap.json",
         );
         assert!(fs::read_to_string(&kept_sym).unwrap().contains("absFile"));
+    }
+
+    #[test]
+    fn auto_includes_externalized_draki_assets_into_desktop_bundles() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("ext-assets-app");
+        fs::create_dir_all(project.join("src/generated/draki-assets/images")).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"ext-assets-app\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("src/generated/draki-assets/images/hero.png"),
+            vec![0x89; 20_000],
+        )
+        .unwrap();
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "gpui", "bundle": {"identifier": "dev.draki.extassets", "productName": "ExtAssets", "inlineAssetMaxBytes": 16384}}"#,
+        )
+        .unwrap();
+        let fake_bin = project.join("fake-ext-bin");
+        fs::write(&fake_bin, b"fake-macho").unwrap();
+
+        let resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            binary: Some(fake_bin.clone()),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("resolve_bundle_execution should succeed");
+        assert_eq!(resolved.bundle_config.inline_asset_max_bytes, Some(16_384));
+        assert!(
+            resolved
+                .bundle_config
+                .resources
+                .iter()
+                .any(|p| p.ends_with("draki-assets")),
+            "expected draki-assets to be auto-added to bundle resources, got {:?}",
+            resolved.bundle_config.resources
+        );
+
+        let out_dir = tmp.path().join("dist-ext");
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_dir.clone()),
+            binary: Some(fake_bin),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("cmd_bundle should copy externalized draki-assets into .app Resources");
+        assert!(
+            out_dir
+                .join("macos/ExtAssets.app/Contents/Resources/draki-assets/images/hero.png")
+                .is_file()
+        );
     }
 }

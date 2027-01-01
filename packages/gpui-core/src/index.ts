@@ -4,6 +4,8 @@ import {
   collectAllTreeRoots,
   collectDevToolsCodeMap,
   resolveCodeMapOutputPath,
+  resolveInlineAssetMaxBytes,
+  shouldExternalizeAsset,
   stringifyDevToolsCodeMap,
   type AppIrTree,
   type DrakiTarget,
@@ -66,6 +68,13 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
       const absOutDir = resolve(ctx.projectDir, options.outDir);
       const fileName = options.fileName ?? "mod.rs";
       const devtools = options.devtools ?? Boolean(ctx.devtools);
+      const effectiveProjectDir = options.projectDir ?? ctx.projectDir;
+      const inlineAssetMaxBytes = resolveInlineAssetMaxBytes({
+        explicit: options.inlineAssetMaxBytes,
+        contextValue: ctx.inlineAssetMaxBytes,
+        projectDir: effectiveProjectDir,
+        engine: "gpui",
+      });
       const raw = generateGpuiAppRs(tree, absOutDir, {
         defaultTheme: options.defaultTheme ?? "dark",
         window: options.window,
@@ -74,7 +83,8 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
         transparentTitlebar: options.transparentTitlebar,
         blurredBackground: options.blurredBackground,
         devtools,
-        projectDir: options.projectDir ?? ctx.projectDir,
+        projectDir: effectiveProjectDir,
+        ...(inlineAssetMaxBytes !== undefined ? { inlineAssetMaxBytes } : {}),
       });
       const content = shouldFormat ? formatRustCode(raw) : raw;
 
@@ -82,13 +92,17 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
 
       const fontFiles: GeneratedFile[] = collectReferencedFontAssets(allRoots).map(
         (asset) => ({
-          path: join(absOutDir, "fonts", asset.fileName),
+          path: shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)
+            ? join(absOutDir, "draki-assets", "fonts", asset.fileName)
+            : join(absOutDir, "fonts", asset.fileName),
           content: asset.bytes,
         }),
       );
       const imageFiles: GeneratedFile[] = collectReferencedImageAssets(allRoots).map(
         (asset) => ({
-          path: join(absOutDir, "images", asset.fileName),
+          path: shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)
+            ? join(absOutDir, "draki-assets", "images", asset.fileName)
+            : join(absOutDir, "images", asset.fileName),
           content: asset.bytes,
         }),
       );

@@ -119,6 +119,7 @@ export interface GeneratedFile {
 export interface EmitContext {
   projectDir: string;
   devtools?: boolean;
+  inlineAssetMaxBytes?: number;
 }
 
 export interface DrakiTarget {
@@ -165,6 +166,17 @@ export interface DrakiMdxConfig {
   };
 }
 
+export interface DrakiBundleConfig {
+  /**
+   * Optional byte threshold above which binary assets (images, fonts) are emitted under
+   * `<outDir>/draki-assets/` and loaded via `draki_runtime::resource_path(...)` on desktop
+   * targets instead of being inlined into `.rodata` with `include_bytes!`.
+   */
+  inlineAssetMaxBytes?: number;
+  targets?: string[];
+  [key: string]: unknown;
+}
+
 export interface DrakiConfig {
   appDir: string;
   target: DrakiTarget | DrakiTarget[];
@@ -175,6 +187,7 @@ export interface DrakiConfig {
   css?: string;
   /** Optional explicit style plugin package name when multiple style plugins are installed. */
   stylePlugin?: string;
+  bundle?: DrakiBundleConfig;
 }
 
 export interface BuildResult {

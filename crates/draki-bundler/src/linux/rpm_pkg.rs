@@ -1,15 +1,28 @@
-//! Pure-Rust RPM package builder using `rpm` with gzip payload compression.
+//! Pure-Rust RPM package builder using `rpm` with static-first CPIO ordering and rsyncable gzip payload compression.
 
 use std::fs;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rpm::{BuildConfig, CompressionType, Dependency, FileOptions, PackageBuilder};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use rpm::{
+    BuildConfig, CompressionType, Dependency, FileEntry, FileOptions, Header, HeaderEntry,
+    IndexData, IndexTag, Package, PackageBuilder, SignatureHeaderBuilder,
+};
 
 use crate::BundleOptions;
 use crate::error::{BundlerError, Result};
 use crate::linux::{LinuxPackageAssets, rpm_arch_from_triple, sanitize_linux_package_name};
+use crate::rsyncable::RsyncableGzipWriter;
+use crate::updater::sha256_bytes;
 
-/// Builds an `.rpm` package containing the binary, `.desktop` file, and PNG icons in pure Rust.
+const CPIO_NEWC_HEADER_LEN: usize = 110;
+const CPIO_STRIPPED_HEADER_LEN: usize = 14;
+const CPIO_TRAILER_NAME: &str = "TRAILER!!!";
+
+/// Builds an `.rpm` package containing static resources first and `/usr/bin/<bin>` last,
+/// compressed with [`RsyncableGzipWriter`] for differential update chunk reuse.
 pub fn build_rpm_package(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
@@ -26,7 +39,9 @@ pub fn build_rpm_package(
     let binary_bytes = fs::read(&options.binary_path)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
 
-    let build_config = BuildConfig::default().compression(CompressionType::Gzip);
+    let build_config = BuildConfig::default()
+        .compression(CompressionType::Gzip)
+        .source_date(0u32);
     let mut builder = PackageBuilder::new(&pkg_name, &version, license, arch, &summary);
     builder
         .using_config(build_config)
@@ -43,10 +58,6 @@ pub fn build_rpm_package(
 
     let bin = &options.binary_name;
     builder.with_file_contents(
-        binary_bytes,
-        FileOptions::new(format!("/usr/bin/{bin}")).permissions(0o755),
-    )?;
-    builder.with_file_contents(
         assets.desktop_entry.as_bytes(),
         FileOptions::new(format!("/usr/share/applications/{identifier}.desktop"))
             .permissions(0o644),
@@ -62,6 +73,8 @@ pub fn build_rpm_package(
             .permissions(0o644),
     )?;
 
+    let mut sorted_resources: Vec<(String, PathBuf)> =
+        Vec::with_capacity(options.config.resources.len());
     for res in &options.config.resources {
         let src = if res.is_absolute() {
             res.clone()
@@ -71,21 +84,246 @@ pub fn build_rpm_package(
         let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
             message: format!("resource path has no file name: {}", src.display()),
         })?;
-        add_resource_recursive(
-            &mut builder,
-            &src,
-            &format!("/usr/share/{bin}/{}", name.to_string_lossy()),
-        )?;
+        if crate::paths::is_macos_metadata_junk(name) {
+            continue;
+        }
+        sorted_resources.push((format!("/usr/share/{bin}/{}", name.to_string_lossy()), src));
     }
+    sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (dst_path, src) in sorted_resources {
+        add_resource_recursive(&mut builder, &src, &dst_path)?;
+    }
+
+    builder.with_file_contents(
+        binary_bytes,
+        FileOptions::new(format!("/usr/bin/{bin}")).permissions(0o755),
+    )?;
 
     let rpm_dir = options.out_dir.join("rpm");
     fs::create_dir_all(&rpm_dir).map_err(|err| BundlerError::io(&rpm_dir, err))?;
     let rpm_path = rpm_dir.join(format!("{pkg_name}-{version}-1.{arch}.rpm"));
 
-    let pkg = builder.build()?;
+    let mut pkg = builder.build()?;
+    repack_rpm_payload_static_first(&mut pkg, bin)?;
     pkg.write_file(&rpm_path)?;
 
     Ok(rpm_path)
+}
+
+/// Reorders CPIO payload entries so static `/usr/share/**` assets precede `/usr/bin/<bin>`,
+/// recompresses the payload with [`RsyncableGzipWriter`], and refreshes RPM header + signature digests.
+fn repack_rpm_payload_static_first(pkg: &mut Package, bin_name: &str) -> Result<()> {
+    let mut raw_cpio = Vec::new();
+    GzDecoder::new(Cursor::new(pkg.payload.as_slice()))
+        .read_to_end(&mut raw_cpio)
+        .map_err(|err| BundlerError::InvalidConfig {
+            message: format!("failed to decompress built RPM payload: {err}"),
+        })?;
+
+    let reordered_cpio = {
+        let file_entries = pkg.metadata.get_file_entries()?;
+        reorder_cpio_records_static_first(&raw_cpio, &file_entries, bin_name)?
+    };
+
+    let mut gz = RsyncableGzipWriter::new(Vec::new(), Compression::default());
+    gz.write_all(&reordered_cpio)
+        .map_err(|err| BundlerError::InvalidConfig {
+            message: format!("failed to rsyncable-compress RPM CPIO payload: {err}"),
+        })?;
+    let compressed_payload = gz.finish().map_err(|err| BundlerError::InvalidConfig {
+        message: format!("failed to finalize rsyncable RPM gzip stream: {err}"),
+    })?;
+
+    let payload_sha256 = sha256_bytes(&compressed_payload);
+    let raw_sha256 = sha256_bytes(&reordered_cpio);
+    let region_tag_u32 = IndexTag::RPMTAG_HEADERIMMUTABLE as u32;
+    let payload_sha256_tag = IndexTag::RPMTAG_PAYLOADSHA256 as u32;
+    let payload_sha256_alt_tag = IndexTag::RPMTAG_PAYLOADSHA256ALT as u32;
+    let payload_size_tag = IndexTag::RPMTAG_PAYLOADSIZE as u32;
+    let payload_size_alt_tag = IndexTag::RPMTAG_PAYLOADSIZEALT as u32;
+
+    let updated_entries: Vec<HeaderEntry> = pkg
+        .metadata
+        .header
+        .get_all_entries()?
+        .into_iter()
+        .filter(|(tag, _)| *tag != region_tag_u32)
+        .map(|(tag, data)| {
+            let new_data = if tag == payload_sha256_tag {
+                IndexData::StringArray(vec![payload_sha256.clone()])
+            } else if tag == payload_sha256_alt_tag {
+                IndexData::StringArray(vec![raw_sha256.clone()])
+            } else if tag == payload_size_tag {
+                IndexData::Int64(vec![compressed_payload.len() as u64])
+            } else if tag == payload_size_alt_tag {
+                IndexData::Int64(vec![reordered_cpio.len() as u64])
+            } else {
+                data
+            };
+            HeaderEntry::new(tag, new_data)
+        })
+        .collect();
+
+    pkg.metadata.header = Header::from_entries(updated_entries, IndexTag::RPMTAG_HEADERIMMUTABLE);
+    pkg.payload = compressed_payload;
+
+    let header_bytes = pkg.metadata.header_bytes()?;
+    let content_length = header_bytes.len() as u64 + pkg.payload.len() as u64;
+    pkg.metadata.signature = SignatureHeaderBuilder::from_existing(&pkg.metadata.signature)?
+        .set_content_length(content_length)
+        .calculate_digests(&header_bytes)
+        .build()?;
+
+    Ok(())
+}
+
+fn align4(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+fn parse_cpio_hex_u32(field: &[u8]) -> Result<u32> {
+    let text = std::str::from_utf8(field).map_err(|err| BundlerError::InvalidConfig {
+        message: format!("invalid UTF-8 in CPIO hex header field: {err}"),
+    })?;
+    u32::from_str_radix(text, 16).map_err(|err| BundlerError::InvalidConfig {
+        message: format!("invalid hex value '{text}' in CPIO header field: {err}"),
+    })
+}
+
+fn cpio_entry_rank(normalized_path: &str, app_share_prefix: &str) -> u8 {
+    if normalized_path.starts_with(app_share_prefix) {
+        0
+    } else if normalized_path.starts_with("/usr/share/") {
+        1
+    } else if normalized_path.starts_with("/usr/bin/") {
+        3
+    } else {
+        2
+    }
+}
+
+fn reorder_cpio_records_static_first(
+    raw_cpio: &[u8],
+    file_entries: &[FileEntry<'_>],
+    bin_name: &str,
+) -> Result<Vec<u8>> {
+    let app_share_prefix = format!("/usr/share/{bin_name}/");
+    let mut records: Vec<(u8, String, &[u8])> = Vec::new();
+    let mut trailer_record: Option<&[u8]> = None;
+    let mut offset = 0usize;
+
+    while offset < raw_cpio.len() {
+        let rem = &raw_cpio[offset..];
+        if rem.len() < 6 {
+            // Trailing zero block padding after TRAILER!!! if present.
+            if trailer_record.is_some() && rem.iter().all(|&b| b == 0) {
+                break;
+            }
+            return Err(BundlerError::InvalidConfig {
+                message: "truncated CPIO magic in RPM payload".to_string(),
+            });
+        }
+        let magic = &rem[..6];
+        if trailer_record.is_some() && rem.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        if magic == b"070701" || magic == b"070702" {
+            if rem.len() < CPIO_NEWC_HEADER_LEN {
+                return Err(BundlerError::InvalidConfig {
+                    message: "truncated SVR4 CPIO header in RPM payload".to_string(),
+                });
+            }
+            let file_size = parse_cpio_hex_u32(&rem[54..62])? as usize;
+            let name_len = parse_cpio_hex_u32(&rem[94..102])? as usize;
+            if name_len == 0 {
+                return Err(BundlerError::InvalidConfig {
+                    message: "zero-length CPIO entry name in RPM payload".to_string(),
+                });
+            }
+            let header_plus_name = align4(CPIO_NEWC_HEADER_LEN + name_len);
+            let record_len = header_plus_name + align4(file_size);
+            if rem.len() < record_len {
+                return Err(BundlerError::InvalidConfig {
+                    message: "truncated SVR4 CPIO entry payload in RPM archive".to_string(),
+                });
+            }
+            let mut name_bytes = &rem[CPIO_NEWC_HEADER_LEN..CPIO_NEWC_HEADER_LEN + name_len];
+            while name_bytes.last() == Some(&0) {
+                name_bytes = &name_bytes[..name_bytes.len() - 1];
+            }
+            let raw_name = String::from_utf8_lossy(name_bytes);
+            let slice = &rem[..record_len];
+            offset += record_len;
+
+            if raw_name == CPIO_TRAILER_NAME {
+                trailer_record = Some(slice);
+                break;
+            }
+            let normalized = if let Some(stripped) = raw_name.strip_prefix('.') {
+                stripped.to_string()
+            } else if raw_name.starts_with('/') {
+                raw_name.into_owned()
+            } else {
+                format!("/{raw_name}")
+            };
+            let rank = cpio_entry_rank(&normalized, &app_share_prefix);
+            records.push((rank, normalized, slice));
+        } else if magic == b"07070X" {
+            let header_padded = align4(CPIO_STRIPPED_HEADER_LEN);
+            if rem.len() < header_padded {
+                return Err(BundlerError::InvalidConfig {
+                    message: "truncated stripped 07070X CPIO header in RPM payload".to_string(),
+                });
+            }
+            let file_index = parse_cpio_hex_u32(&rem[6..14])? as usize;
+            let entry = file_entries
+                .get(file_index)
+                .ok_or_else(|| BundlerError::InvalidConfig {
+                    message: format!(
+                        "stripped CPIO file index {file_index} out of bounds ({})",
+                        file_entries.len()
+                    ),
+                })?;
+            let record_len = header_padded + align4(entry.size());
+            if rem.len() < record_len {
+                return Err(BundlerError::InvalidConfig {
+                    message: "truncated stripped CPIO entry data in RPM payload".to_string(),
+                });
+            }
+            let normalized = entry.path().to_string_lossy().replace('\\', "/");
+            let rank = cpio_entry_rank(&normalized, &app_share_prefix);
+            records.push((rank, normalized, &rem[..record_len]));
+            offset += record_len;
+        } else {
+            return Err(BundlerError::InvalidConfig {
+                message: format!(
+                    "unexpected CPIO magic {:?} in RPM payload",
+                    String::from_utf8_lossy(magic)
+                ),
+            });
+        }
+    }
+
+    let trailer = trailer_record.ok_or_else(|| BundlerError::InvalidConfig {
+        message: "missing CPIO TRAILER!!! record in RPM payload".to_string(),
+    })?;
+
+    records.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = Vec::with_capacity(raw_cpio.len());
+    for (_, _, record_bytes) in records {
+        out.write_all(record_bytes)
+            .expect("writing to Vec<u8> cannot fail");
+    }
+    out.write_all(trailer)
+        .expect("writing trailer to Vec<u8> cannot fail");
+    if offset < raw_cpio.len() {
+        out.write_all(&raw_cpio[offset..])
+            .expect("writing trailing CPIO padding cannot fail");
+    }
+    Ok(out)
 }
 
 fn add_resource_recursive(builder: &mut PackageBuilder, src: &Path, dst: &str) -> Result<()> {
@@ -114,8 +352,16 @@ fn add_resource_recursive_inner(
                 .map_err(|err| BundlerError::io(src, err))?
                 .collect::<std::io::Result<Vec<_>>>()
                 .map_err(|err| BundlerError::io(src, err))?;
-            entries.sort_by_key(|entry| entry.file_name());
+            entries.sort_by(|a, b| {
+                a.file_name()
+                    .to_string_lossy()
+                    .cmp(&b.file_name().to_string_lossy())
+                    .then_with(|| a.file_name().cmp(&b.file_name()))
+            });
             for entry in entries {
+                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                    continue;
+                }
                 let child_src = entry.path();
                 if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
                     continue;

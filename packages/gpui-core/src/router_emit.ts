@@ -10,6 +10,8 @@ import {
   formatRoutePattern,
   formatRustBuildIdLiteral,
   isCatchAllSegment,
+  resolveInlineAssetMaxBytes,
+  shouldExternalizeAsset,
   toPascalCase,
   isFsSegmentPrefix,
   isParamSegment,
@@ -1655,6 +1657,8 @@ export interface GpuiEmitConfig {
   devtools?: boolean;
   /** Project root directory used to normalize TSX source paths in the sidecar DevTools CodeMap. */
   projectDir?: string;
+  /** Optional byte threshold above which binary assets emit to `draki-assets/` + `draki_runtime::resource_path(...)`. */
+  inlineAssetMaxBytes?: number;
 }
 
 function formatGpuiF32(n: number): string {
@@ -1846,6 +1850,11 @@ export function generateGpuiAppRs(
   const accessory = win?.accessory ?? false;
   const excludeFromSwitcher = win?.excludeFromSwitcher ?? false;
   const devtools = config.devtools ?? false;
+  const inlineAssetMaxBytes = resolveInlineAssetMaxBytes({
+    explicit: config.inlineAssetMaxBytes,
+    projectDir: config.projectDir,
+    engine: "gpui",
+  });
 
   let devtoolsCodeMap: DevToolsCodeMap | undefined;
   if (devtools) {
@@ -2919,7 +2928,7 @@ export function generateGpuiAppRs(
       : `Route::${initialPage.variantName} { ${initialPage.params.map((p) => `${p}: String::new()`).join(", ")} }`;
 
   const svgConsts = emitSvgPoolConstants(col.svgPool);
-  const imageConsts = emitImagePoolConstants(col.imagePool);
+  const imageConsts = emitImagePoolConstants(col.imagePool, { inlineAssetMaxBytes });
   const lottieConsts = emitLottiePoolConstants(col.lottiePool);
   const motionConsts = emitGpuiMotionCurveConstants(col.motionCurves);
   const motionTrackConsts = emitGpuiMotionTrackConstants(col.motionTracks);
@@ -2937,10 +2946,13 @@ export function generateGpuiAppRs(
     ...errorEntries.map((b) => b.ir.root),
   ];
   const hasBoundaryState = col.boundaryStateFields.length > 0;
-  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map(
-    (asset) =>
-      `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`,
-  );
+  const fontIncludeLines = collectReferencedFontAssets(allIrRoots).map((asset) => {
+    if (shouldExternalizeAsset(asset.bytes.byteLength, inlineAssetMaxBytes)) {
+      const relResPath = JSON.stringify(`draki-assets/fonts/${asset.fileName}`);
+      return `            { #[cfg(not(target_arch = "wasm32"))] { let __p = draki_runtime::resource_path(${relResPath}); std::borrow::Cow::Owned(std::fs::read(&__p).unwrap_or_else(|e| panic!("failed to read bundled font {}: {e}", __p.display()))) } #[cfg(target_arch = "wasm32")] { std::borrow::Cow::Borrowed(include_bytes!(${relResPath}).as_slice()) } },`;
+    }
+    return `            std::borrow::Cow::Borrowed(include_bytes!(${JSON.stringify(`fonts/${asset.fileName}`)}).as_slice()),`;
+  });
 
   const initThemePref =
     defaultTheme === "light"

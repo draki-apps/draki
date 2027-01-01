@@ -96,6 +96,7 @@ export {
   type TextWrapping,
   type ThemeActionBinding,
   type TransitionKind,
+  type DrakiBundleConfig,
   type DrakiChild,
   type DrakiConfig,
   type DrakiElement,
@@ -549,3 +550,11 @@ export {
   type ChartLabelCollection,
 } from "./rust_codegen/media.ts";
 export { flattenChildList, isComponentOf } from "./jsx_children.ts";
+export {
+  internSvgPoolIcon,
+  parseInlineAssetMaxBytes,
+  resolveInlineAssetMaxBytes,
+  shouldExternalizeAsset,
+  sortSvgPoolEntries,
+  type ResolveInlineAssetMaxBytesOptions,
+} from "./svg_pool.ts";

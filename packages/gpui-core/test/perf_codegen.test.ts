@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -410,6 +411,8 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
 
   test("static <Svg> emits draki_gpui_core::static_svg while rotated/animated <Svg> keeps gpui::svg().data()", () => {
     const iconXml = '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
+    const h8 = createHash("sha256").update(iconXml, "utf8").digest("hex").slice(0, 8);
+    const constIdent = `SVG_ICON_${h8.toUpperCase()}`;
     const code = emitPage(() =>
       jsxs(Row, {
         children: [
@@ -421,10 +424,10 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
     assertValidRustSyntax(code);
     assert.ok(
       code.includes(
-        'draki_gpui_core::static_svg(gpui::SharedString::new_static("__draki_svg_0"), SVG_ICON_0)',
+        `draki_gpui_core::static_svg(gpui::SharedString::new_static("__draki_svg_${h8}"), ${constIdent})`,
       ),
     );
-    assert.ok(code.includes("gpui::svg().data(SVG_ICON_0)"));
+    assert.ok(code.includes(`gpui::svg().data(${constIdent})`));
   });
 
   test("<Select> and <ComboBox> borrow Vec<String> state options and LazyLock static options", () => {

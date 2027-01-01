@@ -730,8 +730,8 @@ function fnv1a64Hex(input: string): string {
  * `__draki_svg_N`; non-pooled inline bytes are keyed by a content digest.
  */
 function staticSvgCacheKey(constName: string, xml: string): string {
-  const pooled = /^SVG_ICON_(\d+)$/.exec(constName);
-  return pooled ? `__draki_svg_${pooled[1]!}` : `__draki_svg_x${fnv1a64Hex(xml)}`;
+  const pooled = /^SVG_ICON_([0-9A-Fa-f]+(?:_\d+)?)$/.exec(constName);
+  return pooled ? `__draki_svg_${pooled[1]!.toLowerCase()}` : `__draki_svg_x${fnv1a64Hex(xml)}`;
 }
 
 export function emitSvg(node: IrNode, ctx: EmitViewContext): string {

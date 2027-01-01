@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -951,6 +952,8 @@ fn main() {
   test("4. static <Svg> icons deduplicate identical XML and separate distinct XML as LazyLock<iced::widget::svg::Handle>", () => {
     const iconCircle = '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
     const iconRect = '<svg viewBox="0 0 16 16"><rect width="10" height="10"/></svg>';
+    const circleConst = `SVG_ICON_${createHash("sha256").update(iconCircle, "utf8").digest("hex").slice(0, 8).toUpperCase()}`;
+    const rectConst = `SVG_ICON_${createHash("sha256").update(iconRect, "utf8").digest("hex").slice(0, 8).toUpperCase()}`;
     const code = emitPage(() =>
       jsxs(Row, {
         children: [
@@ -961,16 +964,15 @@ fn main() {
       }),
     );
     assertValidRustSyntax(code);
-    assert.equal(
-      countMatches(
-        code,
-        /static SVG_ICON_\d+: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new\(\|\| iced::widget::svg::Handle::from_memory\(/g,
+    const declMatches = [
+      ...code.matchAll(
+        /static (SVG_ICON_[0-9A-F]{8}): std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new\(\|\| iced::widget::svg::Handle::from_memory\(/g,
       ),
-      2,
-    );
+    ].map((m) => m[1]!);
+    assert.deepEqual(declMatches, [circleConst, rectConst].sort());
     const view = sliceRustBlock(code, "fn view_page_home<'a>(");
-    assert.equal(countMatches(view, /iced::widget::svg\(SVG_ICON_0\.clone\(\)\)/g), 2);
-    assert.equal(countMatches(view, /iced::widget::svg\(SVG_ICON_1\.clone\(\)\)/g), 1);
+    assert.equal(countMatches(view, new RegExp(`iced::widget::svg\\(${circleConst}\\.clone\\(\\)\\)`, "g")), 2);
+    assert.equal(countMatches(view, new RegExp(`iced::widget::svg\\(${rectConst}\\.clone\\(\\)\\)`, "g")), 1);
     assert.ok(!view.includes("Handle::from_memory"));
   });
 

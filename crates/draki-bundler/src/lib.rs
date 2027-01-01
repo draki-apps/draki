@@ -307,3 +307,426 @@ fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::{Cursor, Read};
+
+    use flate2::read::GzDecoder;
+    use tempfile::TempDir;
+
+    fn pseudo_payload(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut state = seed;
+        let mut block = 0usize;
+        while out.len() < len {
+            if block.is_multiple_of(4) {
+                let tag = format!("DRAKI_ASSET_SEGMENT_{block:06}_PIPELINE\0");
+                out.extend_from_slice(tag.as_bytes());
+            } else {
+                for _ in 0..96 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    out.push((state >> 56) as u8);
+                }
+            }
+            block += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn static_first_changing_last_archive_ordering_across_macos_linux_and_windows() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project_dir = tmp.path().join("project");
+        let assets_dir = project_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::write(assets_dir.join("01-fonts.bin"), pseudo_payload(16 * 1024, 0x1111)).unwrap();
+        fs::write(assets_dir.join("02-icons.svg"), b"<svg viewBox=\"0 0 24 24\"/>").unwrap();
+
+        let bin_unix = project_dir.join("draki-order");
+        let bin_win = project_dir.join("draki-order.exe");
+        fs::write(&bin_unix, pseudo_payload(32 * 1024, 0x2222)).unwrap();
+        fs::write(&bin_win, pseudo_payload(32 * 1024, 0x3333)).unwrap();
+
+        let base_cfg = BundleConfig {
+            identifier: Some("dev.draki.order".to_string()),
+            product_name: Some("Draki Order".to_string()),
+            version: Some("1.0.0".to_string()),
+            resources: vec![PathBuf::from("assets")],
+            updater: UpdaterBundleConfig {
+                enabled: Some(true),
+                pub_date: Some("2027-01-01T00:00:00Z".to_string()),
+                ..UpdaterBundleConfig::default()
+            },
+            ..BundleConfig::default()
+        };
+
+        // 1. macOS: App + AppTarGz + Dmg via `bundle_project`, plus explicit `_CodeSignature` check.
+        let mac_out = tmp.path().join("out-macos");
+        let mac_res = bundle_project(&BundleOptions {
+            project_dir: project_dir.clone(),
+            binary_path: bin_unix.clone(),
+            binary_name: "draki-order".to_string(),
+            out_dir: mac_out.clone(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![
+                BundleFormat::App,
+                BundleFormat::AppTarGz,
+                BundleFormat::Dmg,
+            ],
+            config: base_cfg.clone(),
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            tool_search_paths: Some(Vec::new()),
+        })
+        .expect("macOS bundle with AppTarGz");
+
+        assert_eq!(
+            mac_res.artifacts.iter().map(|a| a.format).collect::<Vec<_>>(),
+            vec![
+                BundleFormat::App,
+                BundleFormat::AppTarGz,
+                BundleFormat::Dmg,
+            ]
+        );
+        let manifest: UpdateManifest = serde_json::from_str(
+            &fs::read_to_string(mac_res.updater_manifest.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let primary = &manifest.platforms["aarch64-apple-darwin"];
+        assert!(
+            primary.url.ends_with(".app.tar.gz"),
+            "AppTarGz must rank above Dmg in update-manifest.json: {}",
+            primary.url
+        );
+        assert!(
+            mac_out
+                .join("macos/Draki Order_1.0.0_aarch64.app.tar.gz.blockmap")
+                .is_file()
+        );
+        assert!(
+            mac_out
+                .join("dmg/Draki Order_1.0.0_aarch64.dmg.blockmap")
+                .is_file()
+        );
+
+        // Inject synthetic `_CodeSignature/CodeResources` so cross-platform runs also verify
+        // `_CodeSignature/**` is placed strictly last inside `.app.tar.gz`.
+        let app_dir = &mac_res.artifacts[0].path;
+        fs::create_dir_all(app_dir.join("Contents/_CodeSignature")).unwrap();
+        fs::write(
+            app_dir.join("Contents/_CodeSignature/CodeResources"),
+            b"<plist><dict/></plist>",
+        )
+        .unwrap();
+        let signed_tar = tmp.path().join("signed-order.app.tar.gz");
+        pack_app_tarball(app_dir, &signed_tar).expect("pack_app_tarball with _CodeSignature");
+        let mut mac_tar =
+            tar::Archive::new(GzDecoder::new(File::open(&signed_tar).expect("open tar")));
+        let mac_entries: Vec<String> = mac_tar
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        let last_res_idx = mac_entries
+            .iter()
+            .rposition(|p| p.contains("/Contents/Resources/"))
+            .expect("Resources entries present");
+        let plist_idx = mac_entries
+            .iter()
+            .position(|p| p.ends_with("/Contents/Info.plist"))
+            .expect("Info.plist entry present");
+        let macos_bin_idx = mac_entries
+            .iter()
+            .position(|p| p.ends_with("/Contents/MacOS/draki-order"))
+            .expect("Contents/MacOS/<bin> entry present");
+        let codesig_dir_idx = mac_entries
+            .iter()
+            .position(|p| p.contains("/Contents/_CodeSignature"))
+            .expect("Contents/_CodeSignature entry present");
+        assert!(
+            last_res_idx < plist_idx && plist_idx < macos_bin_idx && macos_bin_idx < codesig_dir_idx,
+            "expected Resources ({last_res_idx}) < Info.plist ({plist_idx}) < MacOS/<bin> ({macos_bin_idx}) < _CodeSignature ({codesig_dir_idx}) in {mac_entries:?}"
+        );
+
+        // 2. Linux `.deb` & `.rpm`: `/usr/share/{bin}/**` resources precede `/usr/bin/{bin}`.
+        let linux_out = tmp.path().join("out-linux");
+        let linux_res = bundle_project(&BundleOptions {
+            project_dir: project_dir.clone(),
+            binary_path: bin_unix,
+            binary_name: "draki-order".to_string(),
+            out_dir: linux_out,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_platform: TargetPlatform::Linux,
+            formats: vec![BundleFormat::Deb, BundleFormat::Rpm],
+            config: base_cfg.clone(),
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(Vec::new()),
+        })
+        .expect("Linux deb + rpm");
+
+        let deb_bytes = fs::read(&linux_res.artifacts[0].path).unwrap();
+        let mut ar_archive = ar::Archive::new(Cursor::new(&deb_bytes));
+        let mut deb_paths = Vec::new();
+        while let Some(entry_res) = ar_archive.next_entry() {
+            let mut entry = entry_res.unwrap();
+            if entry.header().identifier() == b"data.tar.gz" {
+                let mut gz = Vec::new();
+                entry.read_to_end(&mut gz).unwrap();
+                let mut data_tar = tar::Archive::new(GzDecoder::new(Cursor::new(gz)));
+                for t in data_tar.entries().unwrap() {
+                    deb_paths.push(
+                        t.unwrap()
+                            .path()
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        let deb_last_res = deb_paths
+            .iter()
+            .rposition(|p| p.contains("usr/share/draki-order/"))
+            .expect("deb resources present");
+        let deb_bin_idx = deb_paths
+            .iter()
+            .position(|p| p.ends_with("usr/bin/draki-order"))
+            .expect("deb binary present");
+        assert!(
+            deb_last_res < deb_bin_idx,
+            ".deb resources ({deb_last_res}) must precede ./usr/bin/draki-order ({deb_bin_idx}): {deb_paths:?}"
+        );
+
+        let parsed_rpm = rpm::Package::open(&linux_res.artifacts[1].path).expect("open rpm");
+        let mut cpio_bytes = Vec::new();
+        GzDecoder::new(Cursor::new(&parsed_rpm.payload))
+            .read_to_end(&mut cpio_bytes)
+            .expect("decompress rpm payload");
+        let cpio_lossy = String::from_utf8_lossy(&cpio_bytes);
+        let rpm_res_pos = cpio_lossy
+            .rfind("usr/share/draki-order/")
+            .expect("rpm cpio resource entry");
+        let rpm_bin_pos = cpio_lossy
+            .find("usr/bin/draki-order")
+            .expect("rpm cpio binary entry");
+        assert!(
+            rpm_res_pos < rpm_bin_pos,
+            ".rpm CPIO resources ({rpm_res_pos}) must precede /usr/bin/draki-order ({rpm_bin_pos})"
+        );
+
+        // 3. Windows portable `.zip` (rsyncable DEFLATE) & NSIS `.nsi`: resources precede `.exe`.
+        let win_out = tmp.path().join("out-win");
+        let win_opts = BundleOptions {
+            project_dir,
+            binary_path: bin_win,
+            binary_name: "draki-order".to_string(),
+            out_dir: win_out.clone(),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            target_platform: TargetPlatform::Windows,
+            formats: vec![BundleFormat::PortableZip],
+            config: base_cfg,
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            tool_search_paths: Some(Vec::new()),
+        };
+        let win_res = bundle_project(&win_opts).expect("Windows portable zip");
+        let mut zip_archive =
+            zip::ZipArchive::new(File::open(&win_res.artifacts[0].path).unwrap()).unwrap();
+        let mut zip_names = Vec::new();
+        for idx in 0..zip_archive.len() {
+            let entry = zip_archive.by_index(idx).unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            assert_eq!(entry.last_modified(), Some(zip::DateTime::default()));
+            zip_names.push(entry.name().unwrap().into_owned());
+        }
+        assert_eq!(
+            zip_names,
+            vec![
+                "Draki Order/assets/01-fonts.bin",
+                "Draki Order/assets/02-icons.svg",
+                "Draki Order/draki-order.exe",
+            ]
+        );
+
+        let nsi = windows::generate_nsis_script(&win_opts, &win_out.join("nsis/setup.exe"));
+        let nsi_res_pos = nsi.find("assets\"").expect("NSIS resource line");
+        let nsi_exe_pos = nsi
+            .find("File \"/oname=draki-order.exe\"")
+            .expect("NSIS main executable line");
+        assert!(
+            nsi_res_pos < nsi_exe_pos,
+            "NSIS resources ({nsi_res_pos}) must precede main executable ({nsi_exe_pos})"
+        );
+    }
+
+    #[test]
+    fn app_tar_gz_binary_only_update_exceeds_85_percent_fastcdc_chunk_reuse() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project_dir = tmp.path().join("project");
+        let assets_dir = project_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        // 2 MiB of static externalized resources + 128 KiB native binary.
+        fs::write(
+            assets_dir.join("hero-wallpaper.bin"),
+            pseudo_payload(1024 * 1024, 0xA11C_E001),
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("ui-font-pack.bin"),
+            pseudo_payload(1024 * 1024, 0xB22D_F002),
+        )
+        .unwrap();
+
+        let bin_v1 = project_dir.join("draki-app-v1");
+        let bin_v2 = project_dir.join("draki-app-v2");
+        fs::write(&bin_v1, pseudo_payload(128 * 1024, 0x1000_0001)).unwrap();
+        // Completely recompiled main binary (different size + different bytes).
+        fs::write(&bin_v2, pseudo_payload(132 * 1024, 0x2000_0002)).unwrap();
+
+        let build_version = |ver: &str, bin: &Path, out_name: &str| -> (PathBuf, BlockMap) {
+            let out_dir = tmp.path().join(out_name);
+            let output = bundle_project(&BundleOptions {
+                project_dir: project_dir.clone(),
+                binary_path: bin.to_path_buf(),
+                binary_name: "draki-app".to_string(),
+                out_dir: out_dir.clone(),
+                target_triple: "aarch64-apple-darwin".to_string(),
+                target_platform: TargetPlatform::Macos,
+                formats: vec![BundleFormat::App, BundleFormat::AppTarGz],
+                config: BundleConfig {
+                    identifier: Some("dev.draki.reuse".to_string()),
+                    product_name: Some("Draki Reuse".to_string()),
+                    version: Some(ver.to_string()),
+                    resources: vec![PathBuf::from("assets")],
+                    updater: UpdaterBundleConfig {
+                        enabled: Some(true),
+                        pub_date: Some("2027-01-01T00:00:00Z".to_string()),
+                        ..UpdaterBundleConfig::default()
+                    },
+                    ..BundleConfig::default()
+                },
+                plugin_metadata: PluginBundleMetadata::default(),
+                no_sign: true,
+                emit_updater_manifest: true,
+                tool_search_paths: Some(Vec::new()),
+            })
+            .expect("bundle macOS AppTarGz");
+
+            // Stamp a synthetic version-dependent `_CodeSignature/CodeResources` seal
+            // and repack so the test exercises changing Info.plist + MacOS/<bin> + _CodeSignature.
+            let app_dir = &output.artifacts[0].path;
+            fs::create_dir_all(app_dir.join("Contents/_CodeSignature")).unwrap();
+            fs::write(
+                app_dir.join("Contents/_CodeSignature/CodeResources"),
+                format!("<plist><string>seal-{ver}</string></plist>"),
+            )
+            .unwrap();
+            let tarball_path = output.artifacts[1].path.clone();
+            pack_app_tarball(app_dir, &tarball_path).expect("repack signed .app.tar.gz");
+            let bm = BlockMap::generate_from_path(&tarball_path, ChunkerConfig::default())
+                .expect("generate blockmap")
+                .blockmap;
+            (tarball_path, bm)
+        };
+
+        let (_tar_v1, bm_v1) = build_version("1.0.0", &bin_v1, "v1");
+        let (_tar_v2, bm_v2) = build_version("1.0.1", &bin_v2, "v2");
+
+        let plan = DownloadPlan::build(&bm_v1, &bm_v2, PlanOptions::default())
+            .expect("build differential DownloadPlan");
+        println!(
+            "APP_TAR_GZ_REUSE: saved={:.2}% reused_bytes={} download_bytes={} total_size={}",
+            plan.saved_percent(),
+            plan.reused_bytes,
+            plan.download_bytes,
+            plan.total_size
+        );
+        assert!(plan.download_bytes > 0, "v1 and v2 archives must differ");
+        assert!(
+            plan.saved_percent() > 85.0,
+            "expected >85% FastCDC chunk reuse on .app.tar.gz when only binary/plist/codesign change, got {:.2}% (reused={}/{})",
+            plan.saved_percent(),
+            plan.reused_bytes,
+            plan.total_size
+        );
+
+        // Also prove RsyncableDeflateWriter inside a single large Windows `.zip` entry
+        // resynchronizes DEFLATE streams after an early 137-byte edit!
+        let mut big_exe_v1 = pseudo_payload(1024 * 1024, 0x7777_8888);
+        let mut big_exe_v2 = Vec::with_capacity(big_exe_v1.len() + 137);
+        big_exe_v2.extend_from_slice(&big_exe_v1[..32 * 1024]);
+        big_exe_v2.extend_from_slice(&[0x5A; 137]);
+        big_exe_v2.extend_from_slice(&big_exe_v1[32 * 1024..]);
+        big_exe_v1[0] = b'M';
+        big_exe_v1[1] = b'Z';
+        big_exe_v2[0] = b'M';
+        big_exe_v2[1] = b'Z';
+
+        let win_exe_1 = project_dir.join("big-v1.exe");
+        let win_exe_2 = project_dir.join("big-v2.exe");
+        fs::write(&win_exe_1, &big_exe_v1).unwrap();
+        fs::write(&win_exe_2, &big_exe_v2).unwrap();
+
+        let build_win_zip = |ver: &str, exe: &Path, out_name: &str| -> BlockMap {
+            let out_dir = tmp.path().join(out_name);
+            let output = bundle_project(&BundleOptions {
+                project_dir: project_dir.clone(),
+                binary_path: exe.to_path_buf(),
+                binary_name: "draki-win".to_string(),
+                out_dir,
+                target_triple: "x86_64-pc-windows-msvc".to_string(),
+                target_platform: TargetPlatform::Windows,
+                formats: vec![BundleFormat::PortableZip],
+                config: BundleConfig {
+                    identifier: Some("dev.draki.winreuse".to_string()),
+                    product_name: Some("Draki Win Reuse".to_string()),
+                    version: Some(ver.to_string()),
+                    resources: vec![PathBuf::from("assets")],
+                    ..BundleConfig::default()
+                },
+                plugin_metadata: PluginBundleMetadata::default(),
+                no_sign: true,
+                emit_updater_manifest: false,
+                tool_search_paths: Some(Vec::new()),
+            })
+            .expect("bundle Windows rsyncable zip");
+            BlockMap::generate_from_path(&output.artifacts[0].path, ChunkerConfig::default())
+                .expect("generate zip blockmap")
+                .blockmap
+        };
+
+        let zip_bm_v1 = build_win_zip("1.0.0", &win_exe_1, "win-v1");
+        let zip_bm_v2 = build_win_zip("1.0.1", &win_exe_2, "win-v2");
+        let zip_plan = DownloadPlan::build(&zip_bm_v1, &zip_bm_v2, PlanOptions::default()).unwrap();
+        println!(
+            "WIN_ZIP_REUSE: saved={:.2}% reused_bytes={} download_bytes={} total_size={}",
+            zip_plan.saved_percent(),
+            zip_plan.reused_bytes,
+            zip_plan.download_bytes,
+            zip_plan.total_size
+        );
+        assert!(
+            zip_plan.saved_percent() > 80.0,
+            "expected >80% FastCDC reuse on rsyncable Windows .zip with static-first resources + intra-exe resync, got {:.2}%",
+            zip_plan.saved_percent()
+        );
+    }
+}

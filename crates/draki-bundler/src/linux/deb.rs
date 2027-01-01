@@ -92,10 +92,10 @@ fn build_data_tar_gz(
 
     let bin = &options.binary_name;
 
-    // Directory entries for standard Debian paths.
+    // Directory entries for static assets first (`./usr/share/**`), placing changing
+    // `./usr/bin/{bin}` at the tail of `data.tar.gz` to maximize FastCDC prefix reuse.
     for dir in [
         "./usr/",
-        "./usr/bin/",
         "./usr/share/",
         "./usr/share/applications/",
         "./usr/share/icons/",
@@ -107,9 +107,6 @@ fn build_data_tar_gz(
     ] {
         append_tar_dir(&mut tar, dir)?;
     }
-
-    append_tar_file(&mut tar, &format!("./usr/bin/{bin}"), binary_bytes, 0o755)?;
-    total_bytes += binary_bytes.len() as u64;
 
     let desktop_bytes = assets.desktop_entry.as_bytes();
     append_tar_file(
@@ -137,7 +134,6 @@ fn build_data_tar_gz(
     total_bytes += assets.icon_512.len() as u64;
 
     if !options.config.resources.is_empty() {
-        append_tar_dir(&mut tar, &format!("./usr/share/{bin}/"))?;
         let mut sorted_resources: Vec<(String, PathBuf)> =
             Vec::with_capacity(options.config.resources.len());
         for res in &options.config.resources {
@@ -149,14 +145,24 @@ fn build_data_tar_gz(
             let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
                 message: format!("resource path has no file name: {}", src.display()),
             })?;
+            if crate::paths::is_macos_metadata_junk(name) {
+                continue;
+            }
             sorted_resources.push((format!("./usr/share/{bin}/{}", name.to_string_lossy()), src));
         }
         sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (tar_path, src) in sorted_resources {
-            total_bytes += append_host_path_to_tar(&mut tar, &src, &tar_path)?;
+        if !sorted_resources.is_empty() {
+            append_tar_dir(&mut tar, &format!("./usr/share/{bin}/"))?;
+            for (tar_path, src) in sorted_resources {
+                total_bytes += append_host_path_to_tar(&mut tar, &src, &tar_path)?;
+            }
         }
     }
+
+    append_tar_dir(&mut tar, "./usr/bin/")?;
+    append_tar_file(&mut tar, &format!("./usr/bin/{bin}"), binary_bytes, 0o755)?;
+    total_bytes += binary_bytes.len() as u64;
 
     let encoder = tar
         .into_inner()

@@ -39,6 +39,7 @@ fn sample_bundle_config() -> BundleConfig {
         homepage: Some("https://draki.dev".to_string()),
         copyright: Some("Copyright 2026 Draki Labs".to_string()),
         icon: None,
+        inline_asset_max_bytes: None,
         resources: Vec::new(),
         url_schemes: vec!["drakisample".to_string()],
         file_associations: vec![FileAssociation {
@@ -1921,7 +1922,11 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
     assert_eq!(gpui_desktop_plan.target_platform, TargetPlatform::Macos);
     assert_eq!(
         gpui_desktop_plan.formats,
-        vec![BundleFormat::App, BundleFormat::Dmg]
+        vec![
+            BundleFormat::App,
+            BundleFormat::AppTarGz,
+            BundleFormat::Dmg,
+        ]
     );
 
     let gpui_wasm_plan = plan_bundle(&BundlePlanRequest {
@@ -2270,14 +2275,14 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
     assert_eq!(
         zip_entries,
         vec![
-            "Draki Sample/draki-det.exe",
             "Draki Sample/assets/alpha.txt",
             "Draki Sample/assets/nested/a.dat",
             "Draki Sample/assets/nested/b.dat",
             "Draki Sample/assets/zeta.txt",
             "Draki Sample/extra.txt",
+            "Draki Sample/draki-det.exe",
         ],
-        ".zip entries and nested directory files must be sorted deterministically"
+        ".zip entries and nested directory files must be sorted deterministically with static resources before main executable"
     );
 }
 

@@ -211,6 +211,12 @@ pub struct BundleConfig {
     pub copyright: Option<String>,
     #[serde(default)]
     pub icon: Option<PathBuf>,
+    /// Optional byte threshold above which binary file assets (images/fonts) are emitted into
+    /// external bundle resources (`draki-assets/**`) and loaded via `draki_runtime::resource_path`
+    /// on desktop targets instead of being inlined into `.rodata` with `include_bytes!`.
+    /// When `None` (default), all assets remain inlined for 100% backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_asset_max_bytes: Option<u64>,
     #[serde(default)]
     pub resources: Vec<PathBuf>,
     #[serde(default)]

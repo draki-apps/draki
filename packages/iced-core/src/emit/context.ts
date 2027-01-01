@@ -1,6 +1,9 @@
 import {
+  internSvgPoolIcon,
   resolveRegisteredFont,
   resolveRegisteredImage,
+  shouldExternalizeAsset,
+  sortSvgPoolEntries,
   type FontFileAsset,
   type ImageFileAsset,
   type IrExpr,
@@ -49,6 +52,7 @@ export interface EmitViewContext {
   mode: ViewMode;
   svgPool?: Map<string, string>;
   imagePool?: Map<string, string>;
+  inlineAssetMaxBytes?: number;
   motionCurves?: Map<string, string>;
   motionTracks?: Map<string, string>;
   lottiePool?: Map<string, string>;
@@ -362,7 +366,7 @@ export function emitCssTransformParserHelper(): string[] {
 
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
-  for (const [xml, constName] of svgPool.entries()) {
+  for (const [xml, constName] of sortSvgPoolEntries(svgPool)) {
     lines.push(
       `static ${constName}: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new(|| iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes()));`,
     );
@@ -370,11 +374,26 @@ export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   return lines;
 }
 
-export function emitImagePoolConstants(imagePool: Map<string, string>): string[] {
+function emitIcedImageLoadExpr(fileName: string, externalize: boolean): string {
+  if (!externalize) {
+    return `iced::widget::image::Handle::from_bytes(include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice())`;
+  }
+  const relResPath = JSON.stringify(`draki-assets/images/${fileName}`);
+  return `{ #[cfg(not(target_arch = "wasm32"))] { let __p = draki_runtime::resource_path(${relResPath}); let __b = std::fs::read(&__p).unwrap_or_else(|e| panic!("failed to read bundled image {}: {e}", __p.display())); iced::widget::image::Handle::from_bytes(__b) } #[cfg(target_arch = "wasm32")] { iced::widget::image::Handle::from_bytes(include_bytes!(${relResPath}).as_slice()) } }`;
+}
+
+export function emitImagePoolConstants(
+  imagePool: Map<string, string>,
+  options?: { inlineAssetMaxBytes?: number | undefined },
+): string[] {
   const lines: string[] = [];
   for (const [fileName, constName] of imagePool.entries()) {
+    const asset = resolveRegisteredImage(fileName);
+    const externalize = Boolean(
+      asset && shouldExternalizeAsset(asset.bytes.byteLength, options?.inlineAssetMaxBytes),
+    );
     lines.push(
-      `static ${constName}: std::sync::LazyLock<iced::widget::image::Handle> = std::sync::LazyLock::new(|| iced::widget::image::Handle::from_bytes(include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice()));`,
+      `static ${constName}: std::sync::LazyLock<iced::widget::image::Handle> = std::sync::LazyLock::new(|| ${emitIcedImageLoadExpr(fileName, externalize)});`,
     );
   }
   return lines;
@@ -400,7 +419,11 @@ export function collectReferencedImageAssets(
 
 export function internImage(fileName: string, ctx: EmitViewContext): string {
   if (!ctx.imagePool) {
-    return `iced::widget::image::Handle::from_bytes(include_bytes!(${JSON.stringify(`images/${fileName}`)}).as_slice())`;
+    const asset = resolveRegisteredImage(fileName);
+    const externalize = Boolean(
+      asset && shouldExternalizeAsset(asset.bytes.byteLength, ctx.inlineAssetMaxBytes),
+    );
+    return emitIcedImageLoadExpr(fileName, externalize);
   }
   const existing = ctx.imagePool.get(fileName);
   if (existing) return `${existing}.clone()`;
@@ -435,11 +458,7 @@ export function internSvg(xml: string, ctx: EmitViewContext): string {
   if (!ctx.svgPool) {
     return `iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes())`;
   }
-  const existing = ctx.svgPool.get(xml);
-  if (existing) return `${existing}.clone()`;
-  const name = `SVG_ICON_${ctx.svgPool.size}`;
-  ctx.svgPool.set(xml, name);
-  return `${name}.clone()`;
+  return `${internSvgPoolIcon(xml, ctx.svgPool)}.clone()`;
 }
 
 export function hasColorTransition(node: IrNode): boolean {

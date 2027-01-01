@@ -143,6 +143,16 @@ pub fn pack_app_tarball(app_dir: &Path, tarball_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn contents_entry_tier(name: &str) -> u8 {
+    match name {
+        "Resources" => 0,
+        "Info.plist" => 2,
+        "MacOS" => 3,
+        "_CodeSignature" => 4,
+        _ => 1,
+    }
+}
+
 fn append_app_path_sorted<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src: &Path,
@@ -191,15 +201,25 @@ fn append_app_path_sorted<W: io::Write>(
             tar.append_data(&mut header, &dir_path, io::empty())
                 .map_err(|err| BundlerError::io(tarball_path, err))?;
 
+            let is_contents_dir = src.parent() == Some(root)
+                && src.file_name().and_then(|s| s.to_str()) == Some("Contents");
             let mut entries: Vec<_> = fs::read_dir(src)
                 .map_err(|err| BundlerError::io(src, err))?
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|err| BundlerError::io(src, err))?;
             entries.sort_by(|a, b| {
-                a.file_name()
-                    .to_string_lossy()
-                    .cmp(&b.file_name().to_string_lossy())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
+                let a_name = a.file_name();
+                let b_name = b.file_name();
+                let a_lossy = a_name.to_string_lossy();
+                let b_lossy = b_name.to_string_lossy();
+                let tier_cmp = if is_contents_dir {
+                    contents_entry_tier(&a_lossy).cmp(&contents_entry_tier(&b_lossy))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                tier_cmp
+                    .then_with(|| a_lossy.cmp(&b_lossy))
+                    .then_with(|| a_name.cmp(&b_name))
             });
             for entry in entries {
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {

@@ -121,6 +121,9 @@ export async function buildProject(
         return target.emitAppRouter(tree, {
           projectDir: absProjectDir,
           ...(config.devtools ? { devtools: true } : {}),
+          ...(config.bundle?.inlineAssetMaxBytes !== undefined
+            ? { inlineAssetMaxBytes: config.bundle.inlineAssetMaxBytes }
+            : {}),
         });
       });
       for (const rawFile of files) {

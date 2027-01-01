@@ -8370,7 +8370,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // in-place DevTools styling, and outlined poll_devtools_tick
     assert.match(
       code,
-      /draki_gpui_core::render_svg_icon_devtools\("__draki_svg_\d+", SVG_ICON_\d+, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None, \d+u32, devtools_active, devtools_hub\)/,
+      /draki_gpui_core::render_svg_icon_devtools\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None, \d+u32, devtools_active, devtools_hub\)/,
     );
     assert.ok(!code.includes("gpui::svg().data("));
     assert.match(
@@ -8938,7 +8938,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // Compact Svg/Img (devtools: false) AND unsupported-prop inline fallback (`shrink` on Svg -> static_svg, `min-w-4` on Image -> gpui::img)
     assert.match(
       code,
-      /draki_gpui_core::render_svg_icon\("__draki_svg_\d+", SVG_ICON_\d+, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None\)/,
+      /draki_gpui_core::render_svg_icon\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None\)/,
     );
     assert.ok(!code.includes("render_svg_icon_devtools("));
     assert.ok(

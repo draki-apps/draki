@@ -328,9 +328,9 @@ fn select_primary_artifact(entries: &[UpdateArtifactEntry]) -> Option<&UpdateArt
 
 fn primary_artifact_rank(entry: &UpdateArtifactEntry) -> u8 {
     match entry.format {
-        BundleFormat::Dmg | BundleFormat::Nsis => 0,
+        BundleFormat::AppTarGz | BundleFormat::Nsis => 0,
         BundleFormat::AppImage if entry.file_name.ends_with(".AppImage") => 0,
-        BundleFormat::Msi | BundleFormat::Deb => 1,
+        BundleFormat::Dmg | BundleFormat::Msi | BundleFormat::Deb => 1,
         BundleFormat::PortableZip | BundleFormat::Rpm => 2,
         BundleFormat::AppImage => 3,
         _ => 4,
@@ -739,13 +739,27 @@ mod tests {
         let wasm_only = vec![sample_entry(BundleFormat::Wasm, "wasm", "directory")];
         assert_eq!(select_primary_artifact(&wasm_only), None);
 
-        let macos = vec![
+        let macos_dmg_only = vec![
             sample_entry(BundleFormat::App, "Sample.app", "directory"),
             sample_entry(BundleFormat::Dmg, "Sample_1.0.0_aarch64.dmg", "file"),
         ];
         assert_eq!(
-            select_primary_artifact(&macos).map(|e| e.format),
+            select_primary_artifact(&macos_dmg_only).map(|e| e.format),
             Some(BundleFormat::Dmg)
+        );
+
+        let macos_with_tarball = vec![
+            sample_entry(BundleFormat::App, "Sample.app", "directory"),
+            sample_entry(BundleFormat::Dmg, "Sample_1.0.0_aarch64.dmg", "file"),
+            sample_entry(
+                BundleFormat::AppTarGz,
+                "Sample_1.0.0_aarch64.app.tar.gz",
+                "file",
+            ),
+        ];
+        assert_eq!(
+            select_primary_artifact(&macos_with_tarball).map(|e| e.format),
+            Some(BundleFormat::AppTarGz)
         );
 
         let linux_real_appimage = vec![

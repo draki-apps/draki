@@ -1,7 +1,16 @@
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
+use semver::Version;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use updater_plus::{ByteRange, DownloadPlan, PlanOperation};
 
 use crate::UpdaterError;
+
+const STREAM_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Summary of a completed update download and installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +19,14 @@ pub struct InstallSummary {
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub reused_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BaselineCacheMeta {
+    version: String,
+    platform_key: String,
+    size: u64,
+    sha256: String,
 }
 
 /// Converts every [`PlanOperation::Download`] in `plan` into an inclusive [`ByteRange`].
@@ -27,64 +44,482 @@ pub fn plan_download_ranges(plan: &DownloadPlan) -> Result<Vec<ByteRange>, Updat
 
 /// Reassembles the target artifact bytes by combining unchanged local spans from `old_bytes`
 /// with freshly fetched byte slices in `downloaded_ranges` according to `plan`.
+///
+/// Internally delegates to streaming [`reconstruct_artifact_limited`] over temporary files.
 pub fn reconstruct_artifact(
     old_bytes: &[u8],
     plan: &DownloadPlan,
     downloaded_ranges: &[Vec<u8>],
 ) -> Result<Vec<u8>, UpdaterError> {
-    reconstruct_artifact_limited(
-        old_bytes,
+    let mut old_file = tempfile::tempfile().map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to create temporary baseline file: {err}"))
+    })?;
+    old_file.write_all(old_bytes).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to stage baseline bytes: {err}"))
+    })?;
+    old_file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to rewind temporary baseline file: {err}"))
+    })?;
+
+    let mut out_file = tempfile::tempfile().map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to create temporary output file: {err}"))
+    })?;
+    let total_len = reconstruct_artifact_limited(
+        &mut old_file,
         plan,
         downloaded_ranges,
+        &mut out_file,
         crate::DEFAULT_MAX_ARTIFACT_BYTES,
-    )
+    )?;
+
+    let cap = usize::try_from(total_len).map_err(|_| {
+        UpdaterError::DifferentialFailed(format!(
+            "reconstructed artifact size {total_len} exceeds addressable memory"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(cap);
+    out_file.read_to_end(&mut out).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to read reconstructed artifact: {err}"))
+    })?;
+    Ok(out)
 }
 
-/// Like [`reconstruct_artifact`], but rejects `plan.total_size` above `max_artifact_bytes`
-/// before allocating the output buffer.
+/// Streams differential artifact reconstruction directly from `old_file` and `downloaded_ranges`
+/// into `out_file` using a bounded 64 KiB copy buffer, avoiding `2×` full-artifact RAM spikes.
+///
+/// Rejects `plan.total_size` above `max_artifact_bytes` and validates all operation offsets and
+/// bounds before writing to `out_file`. On success, `out_file` is flushed, rewound to offset `0`,
+/// and its byte length (`plan.total_size`) is returned.
 pub fn reconstruct_artifact_limited(
-    old_bytes: &[u8],
+    old_file: &mut File,
     plan: &DownloadPlan,
     downloaded_ranges: &[Vec<u8>],
+    out_file: &mut File,
     max_artifact_bytes: u64,
-) -> Result<Vec<u8>, UpdaterError> {
+) -> Result<u64, UpdaterError> {
     if plan.total_size > max_artifact_bytes {
         return Err(UpdaterError::DifferentialFailed(format!(
             "refusing to reconstruct artifact of {} bytes; limit is {max_artifact_bytes}",
             plan.total_size
         )));
     }
-    validate_reconstruction_inputs(old_bytes, plan, downloaded_ranges)?;
+    let old_len = old_file
+        .metadata()
+        .map_err(|err| {
+            UpdaterError::DifferentialFailed(format!(
+                "failed to query local baseline file metadata: {err}"
+            ))
+        })?
+        .len();
+    validate_reconstruction_inputs(old_len, plan, downloaded_ranges)?;
 
-    let total_len = usize::try_from(plan.total_size).map_err(|_| {
-        UpdaterError::DifferentialFailed(format!(
-            "reconstructed artifact size {} exceeds addressable memory",
-            plan.total_size
-        ))
+    out_file.set_len(0).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to truncate output artifact file: {err}"))
+    })?;
+    out_file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to seek output artifact file: {err}"))
     })?;
 
-    let mut out = Vec::with_capacity(total_len);
+    let mut copy_buf = vec![0u8; STREAM_IO_CHUNK_BYTES];
     let mut range_idx = 0usize;
-    for op in &plan.operations {
+    for (op_idx, op) in plan.operations.iter().enumerate() {
         match *op {
             PlanOperation::Copy {
                 old_offset, length, ..
             } => {
-                let start = old_offset as usize;
-                let end = start + length as usize;
-                out.extend_from_slice(&old_bytes[start..end]);
+                old_file.seek(SeekFrom::Start(old_offset)).map_err(|err| {
+                    UpdaterError::DifferentialFailed(format!(
+                        "failed to seek baseline file to offset {old_offset} for copy operation {op_idx}: {err}"
+                    ))
+                })?;
+                let mut remaining = length;
+                while remaining > 0 {
+                    let to_read = (remaining.min(copy_buf.len() as u64)) as usize;
+                    let read_n = old_file.read(&mut copy_buf[..to_read]).map_err(|err| {
+                        UpdaterError::DifferentialFailed(format!(
+                            "failed reading baseline file during copy operation {op_idx}: {err}"
+                        ))
+                    })?;
+                    if read_n == 0 {
+                        return Err(UpdaterError::DifferentialFailed(format!(
+                            "unexpected EOF reading baseline file during copy operation {op_idx} ({remaining} bytes remaining)"
+                        )));
+                    }
+                    out_file.write_all(&copy_buf[..read_n]).map_err(|err| {
+                        UpdaterError::DifferentialFailed(format!(
+                            "failed writing reconstructed span during copy operation {op_idx}: {err}"
+                        ))
+                    })?;
+                    remaining -= read_n as u64;
+                }
             }
             PlanOperation::Download { .. } => {
-                out.extend_from_slice(&downloaded_ranges[range_idx]);
+                out_file
+                    .write_all(&downloaded_ranges[range_idx])
+                    .map_err(|err| {
+                        UpdaterError::DifferentialFailed(format!(
+                            "failed writing downloaded range {range_idx} for operation {op_idx}: {err}"
+                        ))
+                    })?;
                 range_idx += 1;
             }
         }
     }
-    Ok(out)
+
+    out_file.flush().map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed flushing reconstructed artifact: {err}"))
+    })?;
+    out_file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed rewinding reconstructed artifact: {err}"))
+    })?;
+    Ok(plan.total_size)
+}
+
+/// Atomically stores a verified package file inside `cache_dir` as the local FastCDC baseline
+/// for `(version, platform_key)` using streaming 64 KiB I/O, records its SHA-256 sidecar metadata,
+/// and prunes older cached versions for the same `platform_key`.
+pub fn store_baseline_package(
+    cache_dir: &Path,
+    version: &Version,
+    platform_key: &str,
+    artifact_file: &mut File,
+) -> Result<PathBuf, UpdaterError> {
+    let safe_platform = validate_cache_platform_key(platform_key)?;
+    ensure_secure_cache_dir(cache_dir)?;
+
+    artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to rewind artifact before caching: {err}"))
+    })?;
+
+    let mut staged_pkg = NamedTempFile::new_in(cache_dir).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed to create staged baseline file in {}: {err}",
+            cache_dir.display()
+        ))
+    })?;
+    restrict_temp_file_permissions(staged_pkg.as_file())?;
+
+    let mut digest_ctx = DigestContext::new(&SHA256);
+    let mut buf = vec![0u8; STREAM_IO_CHUNK_BYTES];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = artifact_file.read(&mut buf).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed reading artifact for cache: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        staged_pkg.write_all(&buf[..n]).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed writing staged baseline cache: {err}"))
+        })?;
+        digest_ctx.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
+    }
+    staged_pkg.flush().map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed flushing staged baseline cache: {err}"))
+    })?;
+
+    let sha256 = crate::manifest::encode_hex_lower(digest_ctx.finish().as_ref());
+    let meta = BaselineCacheMeta {
+        version: version.to_string(),
+        platform_key: safe_platform.to_string(),
+        size: total_bytes,
+        sha256,
+    };
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed to serialize baseline metadata: {err}"))
+    })?;
+
+    let (pkg_name, meta_name) = baseline_entry_names(safe_platform, version);
+    let pkg_path = cache_dir.join(&pkg_name);
+    let meta_path = cache_dir.join(&meta_name);
+
+    reject_if_symlink(&pkg_path)?;
+    reject_if_symlink(&meta_path)?;
+
+    staged_pkg.persist(&pkg_path).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed persisting baseline package to {}: {err}",
+            pkg_path.display()
+        ))
+    })?;
+
+    let mut staged_meta = NamedTempFile::new_in(cache_dir).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed to create staged baseline metadata in {}: {err}",
+            cache_dir.display()
+        ))
+    })?;
+    restrict_temp_file_permissions(staged_meta.as_file())?;
+    staged_meta.write_all(&meta_bytes).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed writing baseline metadata: {err}"))
+    })?;
+    staged_meta.flush().map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed flushing baseline metadata: {err}"))
+    })?;
+    staged_meta.persist(&meta_path).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed persisting baseline metadata to {}: {err}",
+            meta_path.display()
+        ))
+    })?;
+
+    prune_stale_baselines(cache_dir, safe_platform, &pkg_name, &meta_name);
+
+    artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed rewinding artifact after caching: {err}"))
+    })?;
+    Ok(pkg_path)
+}
+
+/// Loads and verifies a cached baseline package [`File`] for `(version, platform_key)` from
+/// `cache_dir` using streaming SHA-256 verification.
+///
+/// Returns `Ok(None)` if no cached baseline exists for `(version, platform_key)`. If a cached
+/// entry fails symlink, size, or SHA-256 checks, the corrupt cache files are removed and an error
+/// is returned.
+pub fn load_baseline_package(
+    cache_dir: &Path,
+    version: &Version,
+    platform_key: &str,
+) -> Result<Option<File>, UpdaterError> {
+    let safe_platform = validate_cache_platform_key(platform_key)?;
+    let dir_meta = match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(UpdaterError::DifferentialFailed(format!(
+                "failed to inspect baseline cache directory {}: {err}",
+                cache_dir.display()
+            )));
+        }
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(UpdaterError::DifferentialFailed(format!(
+            "refusing unsafe baseline cache directory {}",
+            cache_dir.display()
+        )));
+    }
+
+    let (pkg_name, meta_name) = baseline_entry_names(safe_platform, version);
+    let pkg_path = cache_dir.join(&pkg_name);
+    let meta_path = cache_dir.join(&meta_name);
+
+    let pkg_fs_meta = match fs::symlink_metadata(&pkg_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(UpdaterError::DifferentialFailed(format!(
+                "failed to inspect cached baseline {}: {err}",
+                pkg_path.display()
+            )));
+        }
+    };
+    let sidecar_fs_meta = match fs::symlink_metadata(&meta_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(UpdaterError::DifferentialFailed(format!(
+                "failed to inspect cached baseline metadata {}: {err}",
+                meta_path.display()
+            )));
+        }
+    };
+
+    if pkg_fs_meta.file_type().is_symlink()
+        || !pkg_fs_meta.is_file()
+        || sidecar_fs_meta.file_type().is_symlink()
+        || !sidecar_fs_meta.is_file()
+    {
+        return Err(UpdaterError::DifferentialFailed(format!(
+            "refusing non-regular or symlinked baseline cache entry in {}",
+            cache_dir.display()
+        )));
+    }
+
+    let raw_meta = fs::read_to_string(&meta_path).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed reading baseline metadata {}: {err}",
+            meta_path.display()
+        ))
+    })?;
+    let parsed_meta: BaselineCacheMeta = serde_json::from_str(&raw_meta).map_err(|err| {
+        let _ = fs::remove_file(&pkg_path);
+        let _ = fs::remove_file(&meta_path);
+        UpdaterError::DifferentialFailed(format!("corrupt baseline metadata JSON: {err}"))
+    })?;
+
+    if parsed_meta.version != version.to_string() || parsed_meta.platform_key != safe_platform {
+        let _ = fs::remove_file(&pkg_path);
+        let _ = fs::remove_file(&meta_path);
+        return Err(UpdaterError::DifferentialFailed(
+            "baseline metadata version/platform binding mismatch".to_string(),
+        ));
+    }
+
+    let mut file = File::open(&pkg_path).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!(
+            "failed opening cached baseline {}: {err}",
+            pkg_path.display()
+        ))
+    })?;
+    let actual_len = file
+        .metadata()
+        .map_err(|err| {
+            UpdaterError::DifferentialFailed(format!(
+                "failed querying cached baseline length {}: {err}",
+                pkg_path.display()
+            ))
+        })?
+        .len();
+    if actual_len != parsed_meta.size {
+        drop(file);
+        let _ = fs::remove_file(&pkg_path);
+        let _ = fs::remove_file(&meta_path);
+        return Err(UpdaterError::SizeMismatch {
+            expected: parsed_meta.size,
+            actual: actual_len,
+        });
+    }
+
+    if let Err(err) = crate::manifest::verify_sha256_reader(&mut file, &parsed_meta.sha256) {
+        drop(file);
+        let _ = fs::remove_file(&pkg_path);
+        let _ = fs::remove_file(&meta_path);
+        return Err(err);
+    }
+
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        UpdaterError::DifferentialFailed(format!("failed rewinding verified baseline file: {err}"))
+    })?;
+    Ok(Some(file))
+}
+
+fn baseline_entry_names(safe_platform: &str, version: &Version) -> (String, String) {
+    let stem = format!("baseline-{safe_platform}-{version}");
+    (format!("{stem}.pkg"), format!("{stem}.meta.json"))
+}
+
+fn validate_cache_platform_key(platform_key: &str) -> Result<&str, UpdaterError> {
+    let trimmed = platform_key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "invalid baseline cache platform key `{platform_key}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn ensure_secure_cache_dir(cache_dir: &Path) -> Result<(), UpdaterError> {
+    match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(UpdaterError::DifferentialFailed(format!(
+                    "refusing symlinked or non-directory baseline cache path {}",
+                    cache_dir.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(cache_dir).map_err(|create_err| {
+                    UpdaterError::DifferentialFailed(format!(
+                        "failed to create baseline cache directory {}: {create_err}",
+                        cache_dir.display()
+                    ))
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(cache_dir).map_err(|create_err| {
+                    UpdaterError::DifferentialFailed(format!(
+                        "failed to create baseline cache directory {}: {create_err}",
+                        cache_dir.display()
+                    ))
+                })
+            }
+        }
+        Err(err) => Err(UpdaterError::DifferentialFailed(format!(
+            "failed to inspect baseline cache directory {}: {err}",
+            cache_dir.display()
+        ))),
+    }
+}
+
+fn restrict_temp_file_permissions(file: &File) -> Result<(), UpdaterError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                UpdaterError::DifferentialFailed(format!(
+                    "failed to set 0600 permissions on staged baseline file: {err}"
+                ))
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), UpdaterError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(UpdaterError::DifferentialFailed(format!(
+            "refusing to overwrite symlinked cache entry {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn prune_stale_baselines(
+    cache_dir: &Path,
+    safe_platform: &str,
+    keep_pkg_name: &str,
+    keep_meta_name: &str,
+) {
+    let prefix = format!("baseline-{safe_platform}-");
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        if name_str == keep_pkg_name || name_str == keep_meta_name {
+            continue;
+        }
+        if name_str.ends_with(".pkg") || name_str.ends_with(".meta.json") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn validate_reconstruction_inputs(
-    old_bytes: &[u8],
+    old_len: u64,
     plan: &DownloadPlan,
     downloaded_ranges: &[Vec<u8>],
 ) -> Result<(), UpdaterError> {
@@ -96,7 +531,6 @@ fn validate_reconstruction_inputs(
         )));
     }
 
-    let old_len = old_bytes.len() as u64;
     let mut cursor = 0u64;
     let mut range_idx = 0usize;
 
@@ -163,6 +597,7 @@ fn validate_reconstruction_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn plan_download_ranges_converts_downloads_and_rejects_invalid_spans() {
@@ -476,5 +911,135 @@ mod tests {
             reconstruct_artifact(&old_bytes, &over_total_plan, &[]),
             Err(UpdaterError::DifferentialFailed(ref msg)) if msg.contains("expected total_size")
         ));
+    }
+
+    #[test]
+    fn streaming_file_to_file_reconstruction_handles_multi_chunk_spans_and_enforces_limit() {
+        // 320 KiB baseline spanning > 5 × 64 KiB streaming chunks.
+        let old_data: Vec<u8> = (0..(320 * 1024))
+            .map(|idx| ((idx * 31 + 17) & 0xff) as u8)
+            .collect();
+        let mut old_file = tempfile::tempfile().unwrap();
+        old_file.write_all(&old_data).unwrap();
+
+        let patch_mid = vec![0xAAu8; 70 * 1024];
+        let plan = DownloadPlan {
+            operations: vec![
+                PlanOperation::Copy {
+                    old_offset: 16 * 1024,
+                    new_offset: 0,
+                    length: 200 * 1024,
+                },
+                PlanOperation::Download {
+                    offset: 200 * 1024,
+                    length: patch_mid.len() as u64,
+                },
+                PlanOperation::Copy {
+                    old_offset: 0,
+                    new_offset: 270 * 1024,
+                    length: 96 * 1024,
+                },
+            ],
+            total_size: (200 + 70 + 96) * 1024,
+            reused_bytes: 296 * 1024,
+            download_bytes: 70 * 1024,
+        };
+
+        // Pre-populate dirty bytes in out_file to verify truncation & rewind semantics.
+        let mut out_file = tempfile::tempfile().unwrap();
+        out_file.write_all(&[0xFFu8; 1024]).unwrap();
+
+        // Limit rejection happens before mutating out_file past limit.
+        assert!(matches!(
+            reconstruct_artifact_limited(
+                &mut old_file,
+                &plan,
+                std::slice::from_ref(&patch_mid),
+                &mut out_file,
+                128 * 1024,
+            ),
+            Err(UpdaterError::DifferentialFailed(ref msg)) if msg.contains("limit is")
+        ));
+
+        let written = reconstruct_artifact_limited(
+            &mut old_file,
+            &plan,
+            std::slice::from_ref(&patch_mid),
+            &mut out_file,
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(written, plan.total_size);
+
+        let mut actual = Vec::new();
+        out_file.read_to_end(&mut actual).unwrap();
+
+        let mut expected = Vec::with_capacity(plan.total_size as usize);
+        expected.extend_from_slice(&old_data[(16 * 1024)..(216 * 1024)]);
+        expected.extend_from_slice(&patch_mid);
+        expected.extend_from_slice(&old_data[..(96 * 1024)]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn baseline_package_cache_stores_verifies_prunes_stale_versions_and_evicts_corrupt_entries() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("updater-cache");
+        let v1 = Version::new(1, 0, 0);
+        let v2 = Version::new(1, 1, 0);
+        let platform = "aarch64-apple-darwin";
+
+        // Missing cache directory / version returns Ok(None).
+        assert!(load_baseline_package(&cache_dir, &v1, platform).unwrap().is_none());
+
+        // Reject traversal in platform_key.
+        let mut dummy = tempfile::tempfile().unwrap();
+        assert!(matches!(
+            store_baseline_package(&cache_dir, &v1, "../evil", &mut dummy),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+
+        // Store v1 (180 KiB > 64 KiB streaming buffer).
+        let v1_bytes: Vec<u8> = (0..(180 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut v1_file = tempfile::tempfile().unwrap();
+        v1_file.write_all(&v1_bytes).unwrap();
+        let v1_path = store_baseline_package(&cache_dir, &v1, platform, &mut v1_file).unwrap();
+        assert!(v1_path.is_file());
+
+        // Load v1 and verify exact contents.
+        let mut loaded_v1 = load_baseline_package(&cache_dir, &v1, platform)
+            .unwrap()
+            .expect("v1 baseline must exist");
+        let mut loaded_v1_bytes = Vec::new();
+        loaded_v1.read_to_end(&mut loaded_v1_bytes).unwrap();
+        assert_eq!(loaded_v1_bytes, v1_bytes);
+
+        // Storing v2 for the same platform prunes v1 while keeping other platforms untouched.
+        let linux_platform = "x86_64-unknown-linux-gnu";
+        let mut linux_file = tempfile::tempfile().unwrap();
+        linux_file.write_all(b"linux-v1-payload").unwrap();
+        let linux_path =
+            store_baseline_package(&cache_dir, &v1, linux_platform, &mut linux_file).unwrap();
+
+        let v2_bytes = b"macos-v2-updated-payload".to_vec();
+        let mut v2_file = tempfile::tempfile().unwrap();
+        v2_file.write_all(&v2_bytes).unwrap();
+        let v2_path = store_baseline_package(&cache_dir, &v2, platform, &mut v2_file).unwrap();
+
+        assert!(!v1_path.exists(), "stale v1 macOS baseline should be pruned");
+        assert!(load_baseline_package(&cache_dir, &v1, platform).unwrap().is_none());
+        assert!(linux_path.is_file(), "other platform baseline must remain intact");
+        assert!(v2_path.is_file());
+
+        // Tampering with cached v2 bytes triggers SHA-256 IntegrityMismatch and self-heals by evicting.
+        let mut tampered = v2_bytes.clone();
+        tampered[0] ^= 0xff;
+        fs::write(&v2_path, &tampered).unwrap();
+        assert!(matches!(
+            load_baseline_package(&cache_dir, &v2, platform),
+            Err(UpdaterError::IntegrityMismatch { .. })
+        ));
+        assert!(!v2_path.exists(), "corrupt baseline must be evicted on mismatch");
+        assert!(load_baseline_package(&cache_dir, &v2, platform).unwrap().is_none());
     }
 }

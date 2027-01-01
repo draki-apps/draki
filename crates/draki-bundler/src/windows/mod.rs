@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aws_lc_rs::digest;
 use draki_runtime::BundleFormat;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use flate2::{Compression, Crc};
 
 use crate::error::{BundlerError, Result};
+use crate::rsyncable::RsyncableDeflateWriter;
 use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};
 
@@ -54,7 +54,166 @@ pub fn bundle_windows(
     Ok(artifacts)
 }
 
-/// Builds a pure-Rust portable `.zip` archive containing `<Product>/<bin>.exe` and resources.
+/// Deterministic MS-DOS date/time matching `zip::DateTime::default()` (`1980-01-01 00:00:00`).
+const DETERMINISTIC_DOS_TIME: u16 = 0x0000;
+const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
+const ZIP_VERSION_DEFLATE: u16 = 20;
+const ZIP_METHOD_DEFLATE: u16 = 8;
+const ZIP_FLAG_UTF8: u16 = 1 << 11;
+
+struct RsyncableZipCentralEntry {
+    name_bytes: Vec<u8>,
+    flags: u16,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    local_header_offset: u32,
+}
+
+/// Minimal deterministic PKZIP writer compressing every file entry with [`RsyncableDeflateWriter`].
+struct RsyncableZipWriter<W: Write> {
+    writer: W,
+    offset: u64,
+    entries: Vec<RsyncableZipCentralEntry>,
+}
+
+impl<W: Write> RsyncableZipWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            offset: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn write_file_entry(&mut self, entry_name: &str, raw_bytes: &[u8], zip_path: &Path) -> Result<()> {
+        let name_bytes = entry_name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| BundlerError::InvalidConfig {
+            message: format!("ZIP entry path exceeds 65535 bytes: {entry_name}"),
+        })?;
+        let uncompressed_size =
+            u32::try_from(raw_bytes.len()).map_err(|_| BundlerError::InvalidConfig {
+                message: format!("ZIP entry exceeds 4 GiB PKZIP32 limit: {entry_name}"),
+            })?;
+
+        let mut deflate = RsyncableDeflateWriter::new(Vec::new(), Compression::default());
+        deflate
+            .write_all(raw_bytes)
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        let compressed = deflate
+            .finish()
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        let compressed_size =
+            u32::try_from(compressed.len()).map_err(|_| BundlerError::InvalidConfig {
+                message: format!("compressed ZIP entry exceeds 4 GiB PKZIP32 limit: {entry_name}"),
+            })?;
+
+        let local_header_offset =
+            u32::try_from(self.offset).map_err(|_| BundlerError::InvalidConfig {
+                message: format!("ZIP archive offset exceeds 4 GiB PKZIP32 limit at {entry_name}"),
+            })?;
+
+        let mut crc = Crc::new();
+        crc.update(raw_bytes);
+        let crc32 = crc.sum();
+        let flags = if entry_name.is_ascii() {
+            0
+        } else {
+            ZIP_FLAG_UTF8
+        };
+
+        let mut lfh = [0u8; 30];
+        lfh[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+        lfh[4..6].copy_from_slice(&ZIP_VERSION_DEFLATE.to_le_bytes());
+        lfh[6..8].copy_from_slice(&flags.to_le_bytes());
+        lfh[8..10].copy_from_slice(&ZIP_METHOD_DEFLATE.to_le_bytes());
+        lfh[10..12].copy_from_slice(&DETERMINISTIC_DOS_TIME.to_le_bytes());
+        lfh[12..14].copy_from_slice(&DETERMINISTIC_DOS_DATE.to_le_bytes());
+        lfh[14..18].copy_from_slice(&crc32.to_le_bytes());
+        lfh[18..22].copy_from_slice(&compressed_size.to_le_bytes());
+        lfh[22..26].copy_from_slice(&uncompressed_size.to_le_bytes());
+        lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+        lfh[28..30].copy_from_slice(&0u16.to_le_bytes());
+
+        self.write_raw(&lfh, zip_path)?;
+        self.write_raw(name_bytes, zip_path)?;
+        self.write_raw(&compressed, zip_path)?;
+
+        self.entries.push(RsyncableZipCentralEntry {
+            name_bytes: name_bytes.to_vec(),
+            flags,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        Ok(())
+    }
+
+    fn finish(mut self, zip_path: &Path) -> Result<()> {
+        let entry_count =
+            u16::try_from(self.entries.len()).map_err(|_| BundlerError::InvalidConfig {
+                message: format!(
+                    "ZIP archive entry count ({}) exceeds 65535 PKZIP32 limit",
+                    self.entries.len()
+                ),
+            })?;
+        let cd_offset = u32::try_from(self.offset).map_err(|_| BundlerError::InvalidConfig {
+            message: "ZIP central directory offset exceeds 4 GiB PKZIP32 limit".to_string(),
+        })?;
+
+        let entries = std::mem::take(&mut self.entries);
+        for entry in &entries {
+            let name_len = entry.name_bytes.len() as u16;
+            let mut cdh = [0u8; 46];
+            cdh[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cdh[4..6].copy_from_slice(&ZIP_VERSION_DEFLATE.to_le_bytes());
+            cdh[6..8].copy_from_slice(&ZIP_VERSION_DEFLATE.to_le_bytes());
+            cdh[8..10].copy_from_slice(&entry.flags.to_le_bytes());
+            cdh[10..12].copy_from_slice(&ZIP_METHOD_DEFLATE.to_le_bytes());
+            cdh[12..14].copy_from_slice(&DETERMINISTIC_DOS_TIME.to_le_bytes());
+            cdh[14..16].copy_from_slice(&DETERMINISTIC_DOS_DATE.to_le_bytes());
+            cdh[16..20].copy_from_slice(&entry.crc32.to_le_bytes());
+            cdh[20..24].copy_from_slice(&entry.compressed_size.to_le_bytes());
+            cdh[24..28].copy_from_slice(&entry.uncompressed_size.to_le_bytes());
+            cdh[28..30].copy_from_slice(&name_len.to_le_bytes());
+            cdh[42..46].copy_from_slice(&entry.local_header_offset.to_le_bytes());
+
+            self.write_raw(&cdh, zip_path)?;
+            self.write_raw(&entry.name_bytes, zip_path)?;
+        }
+
+        let cd_size = u32::try_from(self.offset - u64::from(cd_offset)).map_err(|_| {
+            BundlerError::InvalidConfig {
+                message: "ZIP central directory size exceeds 4 GiB PKZIP32 limit".to_string(),
+            }
+        })?;
+
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd[8..10].copy_from_slice(&entry_count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&entry_count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+
+        self.write_raw(&eocd, zip_path)?;
+        self.writer
+            .flush()
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        Ok(())
+    }
+
+    fn write_raw(&mut self, bytes: &[u8], zip_path: &Path) -> Result<()> {
+        self.writer
+            .write_all(bytes)
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        self.offset += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+/// Builds a pure-Rust portable `.zip` archive containing external resources first and
+/// `<Product>/<bin>.exe` last, compressing every entry via [`RsyncableDeflateWriter`].
 pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let product_name = options.config.resolved_product_name(&options.binary_name);
@@ -67,16 +226,7 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
     let zip_path = zip_dir.join(format!("{product_name}_{version}_{arch}.zip"));
 
     let file = File::create(&zip_path).map_err(|err| BundlerError::io(&zip_path, err))?;
-    let mut zip = ZipWriter::new(file);
-    let file_opts = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default());
-
-    let bin_bytes = fs::read(&options.binary_path)
-        .map_err(|err| BundlerError::io(&options.binary_path, err))?;
-    zip.start_file(format!("{product_name}/{exe_name}"), file_opts)?;
-    zip.write_all(&bin_bytes)
-        .map_err(|err| BundlerError::io(&zip_path, err))?;
+    let mut zip = RsyncableZipWriter::new(BufWriter::new(file));
 
     let mut sorted_resources: Vec<(String, PathBuf)> =
         Vec::with_capacity(options.config.resources.len());
@@ -89,42 +239,39 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
         let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
             message: format!("resource path has no file name: {}", src.display()),
         })?;
+        if crate::paths::is_macos_metadata_junk(name) {
+            continue;
+        }
         sorted_resources.push((format!("{product_name}/{}", name.to_string_lossy()), src));
     }
     sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     for (entry_name, src) in sorted_resources {
-        add_path_to_zip(&mut zip, &src, &entry_name, file_opts, &zip_path)?;
+        add_path_to_zip(&mut zip, &src, &entry_name, &zip_path)?;
     }
 
-    zip.finish()?;
+    let bin_bytes = fs::read(&options.binary_path)
+        .map_err(|err| BundlerError::io(&options.binary_path, err))?;
+    zip.write_file_entry(&format!("{product_name}/{exe_name}"), &bin_bytes, &zip_path)?;
+
+    zip.finish(&zip_path)?;
     Ok(zip_path)
 }
 
-fn add_path_to_zip(
-    zip: &mut ZipWriter<File>,
+fn add_path_to_zip<W: Write>(
+    zip: &mut RsyncableZipWriter<W>,
     src: &Path,
     entry_name: &str,
-    file_opts: SimpleFileOptions,
     zip_path: &Path,
 ) -> Result<()> {
     let root = walk_root(src);
-    add_path_to_zip_inner(
-        zip,
-        src,
-        entry_name,
-        file_opts,
-        zip_path,
-        &root,
-        &mut Vec::new(),
-    )
+    add_path_to_zip_inner(zip, src, entry_name, zip_path, &root, &mut Vec::new())
 }
 
-fn add_path_to_zip_inner(
-    zip: &mut ZipWriter<File>,
+fn add_path_to_zip_inner<W: Write>(
+    zip: &mut RsyncableZipWriter<W>,
     src: &Path,
     entry_name: &str,
-    file_opts: SimpleFileOptions,
     zip_path: &Path,
     root: &Path,
     stack: &mut Vec<std::path::PathBuf>,
@@ -151,25 +298,21 @@ fn add_path_to_zip_inner(
                     continue;
                 }
                 let child = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
-                add_path_to_zip_inner(zip, &child_src, &child, file_opts, zip_path, root, stack)?;
+                add_path_to_zip_inner(zip, &child_src, &child, zip_path, root, stack)?;
             }
             stack.pop();
         }
         ClassifiedPath::File => {
             stack.pop();
             let bytes = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-            zip.start_file(entry_name, file_opts)?;
-            zip.write_all(&bytes)
-                .map_err(|err| BundlerError::io(zip_path, err))?;
+            zip.write_file_entry(entry_name, &bytes, zip_path)?;
         }
         ClassifiedPath::Symlink {
             link_target,
             resolved,
         } => {
             if !crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
-                add_path_to_zip_inner(
-                    zip, &resolved, entry_name, file_opts, zip_path, root, stack,
-                )?;
+                add_path_to_zip_inner(zip, &resolved, entry_name, zip_path, root, stack)?;
             }
         }
     }
@@ -268,7 +411,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         }
     }
 
-    let mut resource_lines = String::new();
+    let mut sorted_nsis_resources: Vec<(String, PathBuf)> = Vec::new();
     for res in &options.config.resources {
         let candidate = if res.is_absolute() {
             res.strip_prefix(&options.project_dir).unwrap_or(res)
@@ -283,12 +426,28 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         } else {
             options.project_dir.join(res)
         };
+        if src
+            .file_name()
+            .is_some_and(crate::paths::is_macos_metadata_junk)
+        {
+            continue;
+        }
         if fs::read_link(&src)
             .ok()
             .is_some_and(|target| crate::codemap::is_forbidden_bundle_resource(&target))
         {
             continue;
         }
+        let sort_key = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.to_string_lossy().into_owned());
+        sorted_nsis_resources.push((sort_key, src));
+    }
+    sorted_nsis_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut resource_lines = String::new();
+    for (_, src) in sorted_nsis_resources {
         let esc_src = nsis_host_path(&src);
         if src.is_dir() {
             resource_lines.push_str(&format!(
@@ -322,8 +481,8 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
          \n\
          Section \"Install\"\n\
            SetOutPath \"$INSTDIR\"\n\
-           File \"/oname={exe_name}\" \"{bin_path_str}\"\n\
          {resource_lines}\
+           File \"/oname={exe_name}\" \"{bin_path_str}\"\n\
            WriteUninstaller \"$INSTDIR\\Uninstall.exe\"\n\
            CreateDirectory \"$SMPROGRAMS\\{product_name}\"\n\
            CreateShortcut \"$SMPROGRAMS\\{product_name}\\{product_name}.lnk\" \"$INSTDIR\\{exe_name}\"\n\

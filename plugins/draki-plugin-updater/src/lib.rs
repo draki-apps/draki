@@ -4,7 +4,9 @@ mod differential;
 mod manifest;
 mod mock;
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::mock_io::MockIoHub;
@@ -16,7 +18,10 @@ use semver::Version;
 use thiserror::Error;
 use url::Url;
 
-pub use differential::{InstallSummary, plan_download_ranges, reconstruct_artifact};
+pub use differential::{
+    InstallSummary, load_baseline_package, plan_download_ranges, reconstruct_artifact,
+    reconstruct_artifact_limited, store_baseline_package,
+};
 pub use manifest::{
     AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdatePlatformEntry,
     UpdateProgress, canonical_manifest_signing_payload, compute_sha256_hex,
@@ -141,6 +146,25 @@ pub trait UpdateInstaller: Send + Sync {
         update: &AvailableUpdate,
         artifact_bytes: &[u8],
     ) -> Result<(), UpdaterError>;
+
+    /// File-backed install hook invoked with a rewound, verified package [`File`].
+    ///
+    /// Defaults to reading `artifact_file` and delegating to [`Self::install_package`];
+    /// native disk installers can override this to stream extraction without buffering.
+    fn install_package_file(
+        &self,
+        update: &AvailableUpdate,
+        artifact_file: &mut File,
+    ) -> Result<(), UpdaterError> {
+        artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+            UpdaterError::InstallFailed(format!("failed rewinding verified artifact file: {err}"))
+        })?;
+        let mut bytes = Vec::new();
+        artifact_file.read_to_end(&mut bytes).map_err(|err| {
+            UpdaterError::InstallFailed(format!("failed reading verified artifact file: {err}"))
+        })?;
+        self.install_package(update, &bytes)
+    }
 }
 
 /// Validated updater configuration.
@@ -156,6 +180,7 @@ pub struct UpdaterConfig {
     max_range_gap: u64,
     full_download_threshold: f64,
     max_artifact_bytes: u64,
+    baseline_cache_dir: Option<PathBuf>,
 }
 
 impl UpdaterConfig {
@@ -183,6 +208,7 @@ impl UpdaterConfig {
             max_range_gap: DEFAULT_MAX_RANGE_GAP,
             full_download_threshold: DEFAULT_FULL_DOWNLOAD_THRESHOLD,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            baseline_cache_dir: None,
         })
     }
 
@@ -240,6 +266,14 @@ impl UpdaterConfig {
         self
     }
 
+    /// Configures an on-disk directory where verified packages are cached via
+    /// [`store_baseline_package`] and automatically loaded via [`load_baseline_package`]
+    /// for subsequent FastCDC differential updates.
+    pub fn with_baseline_cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
+        self.baseline_cache_dir = Some(cache_dir.into());
+        self
+    }
+
     /// Validates that the manifest endpoint satisfies HTTPS policy and differential settings are
     /// within allowed bounds.
     pub fn validate(&self) -> Result<(), UpdaterError> {
@@ -291,6 +325,10 @@ impl UpdaterConfig {
     pub fn full_download_threshold(&self) -> f64 {
         self.full_download_threshold
     }
+
+    pub fn baseline_cache_dir(&self) -> Option<&Path> {
+        self.baseline_cache_dir.as_deref()
+    }
 }
 
 struct PreparedInstall {
@@ -300,7 +338,7 @@ struct PreparedInstall {
 }
 
 struct VerifiedArtifact {
-    bytes: Vec<u8>,
+    file: File,
     verified_sha: String,
     summary: InstallSummary,
 }
@@ -460,15 +498,16 @@ impl UpdaterEngine {
     }
 
     /// Downloads, verifies byte size, `aws-lc-rs` SHA-256 digest, and optional Ed25519 signature,
-    /// then installs `update`.
+    /// then installs `update` (using any cached baseline in [`UpdaterConfig::baseline_cache_dir`]).
     pub fn download_and_install(&self, update: &AvailableUpdate) -> Result<(), UpdaterError> {
-        self.download_and_install_differential(update, None)?;
+        self.download_and_install_differential_file(update, None)?;
         Ok(())
     }
 
     /// Downloads, verifies byte size, `aws-lc-rs` SHA-256 digest, and optional Ed25519 signature,
     /// then installs `update`, using FastCDC blockmap differential patching when `local_baseline`
-    /// and `update.release.blockmap_url` are both present.
+    /// (or a cached baseline in [`UpdaterConfig::baseline_cache_dir`]) and
+    /// `update.release.blockmap_url` are both present.
     ///
     /// Any failure on the differential path (unsupported transport, bad or mismatched blockmap,
     /// delta exceeding `full_download_threshold`, range mismatch, or reconstructed artifact
@@ -478,18 +517,56 @@ impl UpdaterEngine {
         update: &AvailableUpdate,
         local_baseline: Option<&[u8]>,
     ) -> Result<InstallSummary, UpdaterError> {
+        let mut staged_baseline = match local_baseline {
+            Some(bytes) => match tempfile::tempfile() {
+                Ok(mut f) => {
+                    if f.write_all(bytes).is_ok() && f.seek(SeekFrom::Start(0)).is_ok() {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        self.download_and_install_differential_file(update, staged_baseline.as_mut())
+    }
+
+    /// Streaming file-backed counterpart to [`Self::download_and_install_differential`] that
+    /// reconstructs directly from `local_baseline` (or [`UpdaterConfig::baseline_cache_dir`])
+    /// into an unlinked temporary [`File`] without `2×` artifact RAM spikes.
+    pub fn download_and_install_differential_file(
+        &self,
+        update: &AvailableUpdate,
+        local_baseline: Option<&mut File>,
+    ) -> Result<InstallSummary, UpdaterError> {
         let prepared = match self.prepare_install(update) {
             Ok(prepared) => prepared,
             Err(err) => return Err(self.report_error(err)),
         };
 
-        let diff_artifact = local_baseline.and_then(|baseline| {
+        let mut cached_baseline = if local_baseline.is_none() {
+            self.config.baseline_cache_dir.as_deref().and_then(|dir| {
+                load_baseline_package(dir, &self.config.current_version, &update.platform_key)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let effective_baseline = match local_baseline {
+            Some(file) => Some(file),
+            None => cached_baseline.as_mut(),
+        };
+
+        let diff_artifact = effective_baseline.and_then(|baseline_file| {
             let blockmap_url = prepared.blockmap_url.as_ref()?;
-            self.try_differential_download(update, &prepared, blockmap_url, baseline)
+            self.try_differential_download_file(update, &prepared, blockmap_url, baseline_file)
                 .ok()
         });
 
-        let artifact = match diff_artifact {
+        let mut artifact = match diff_artifact {
             Some(diff) => {
                 self.emit_progress(UpdateProgress {
                     downloaded_bytes: diff.summary.downloaded_bytes,
@@ -512,8 +589,17 @@ impl UpdaterEngine {
             }),
         );
 
-        if let Err(err) = self.installer.install_package(update, &artifact.bytes) {
+        if let Err(err) = self.installer.install_package_file(update, &mut artifact.file) {
             return Err(self.report_error(err));
+        }
+
+        if let Some(cache_dir) = self.config.baseline_cache_dir.as_deref() {
+            let _ = store_baseline_package(
+                cache_dir,
+                &update.target_version,
+                &update.platform_key,
+                &mut artifact.file,
+            );
         }
 
         self.listener.on_installed(update);
@@ -617,12 +703,12 @@ impl UpdaterEngine {
         })
     }
 
-    fn try_differential_download(
+    fn try_differential_download_file(
         &self,
         update: &AvailableUpdate,
         prepared: &PreparedInstall,
         blockmap_url: &Url,
-        baseline: &[u8],
+        baseline_file: &mut File,
     ) -> Result<VerifiedArtifact, UpdaterError> {
         let blockmap_bytes = self.transport.download_blockmap(blockmap_url)?;
         if blockmap_bytes.len() as u64 > self.config.max_artifact_bytes {
@@ -645,8 +731,11 @@ impl UpdaterEngine {
             });
         }
 
+        baseline_file.seek(SeekFrom::Start(0)).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed rewinding baseline file: {err}"))
+        })?;
         let chunker = remote_map.chunker.unwrap_or_default();
-        let local_artifact = BlockMap::generate(Cursor::new(baseline), "file", chunker)
+        let local_artifact = BlockMap::generate(&mut *baseline_file, "file", chunker)
             .map_err(|err| UpdaterError::DifferentialFailed(err.to_string()))?;
 
         let plan = DownloadPlan::build(
@@ -672,16 +761,23 @@ impl UpdaterEngine {
                 .download_ranges(&prepared.download_url, &ranges)?
         };
 
-        let bytes = differential::reconstruct_artifact_limited(
-            baseline,
+        let mut out_file = tempfile::tempfile().map_err(|err| {
+            UpdaterError::DifferentialFailed(format!(
+                "failed creating temporary reconstructed artifact file: {err}"
+            ))
+        })?;
+        differential::reconstruct_artifact_limited(
+            baseline_file,
             &plan,
             &downloaded_ranges,
+            &mut out_file,
             self.config.max_artifact_bytes,
         )?;
-        let verified_sha = self.verify_artifact(update, &bytes, prepared.expected_sig.as_ref())?;
+        let verified_sha =
+            self.verify_artifact_file(update, &mut out_file, prepared.expected_sig.as_ref())?;
 
         Ok(VerifiedArtifact {
-            bytes,
+            file: out_file,
             verified_sha,
             summary: InstallSummary {
                 used_differential: true,
@@ -702,9 +798,19 @@ impl UpdaterEngine {
             .download_artifact(&prepared.download_url, &|progress| {
                 self.emit_progress(progress)
             })?;
-        let verified_sha = self.verify_artifact(update, &bytes, prepared.expected_sig.as_ref())?;
+        let mut out_file = tempfile::tempfile().map_err(|err| {
+            UpdaterError::Transport(format!(
+                "failed creating temporary file for downloaded artifact: {err}"
+            ))
+        })?;
+        out_file.write_all(&bytes).map_err(|err| {
+            UpdaterError::Transport(format!("failed staging downloaded artifact to disk: {err}"))
+        })?;
+        drop(bytes);
+        let verified_sha =
+            self.verify_artifact_file(update, &mut out_file, prepared.expected_sig.as_ref())?;
         Ok(VerifiedArtifact {
-            bytes,
+            file: out_file,
             verified_sha,
             summary: InstallSummary {
                 used_differential: false,
@@ -715,13 +821,20 @@ impl UpdaterEngine {
         })
     }
 
-    fn verify_artifact(
+    fn verify_artifact_file(
         &self,
         update: &AvailableUpdate,
-        bytes: &[u8],
+        artifact_file: &mut File,
         expected_sig: Option<&[u8; 64]>,
     ) -> Result<String, UpdaterError> {
-        let actual_size = bytes.len() as u64;
+        let actual_size = artifact_file
+            .metadata()
+            .map_err(|err| {
+                UpdaterError::DifferentialFailed(format!(
+                    "failed querying artifact file metadata: {err}"
+                ))
+            })?
+            .len();
         if actual_size != update.release.size {
             return Err(UpdaterError::SizeMismatch {
                 expected: update.release.size,
@@ -729,14 +842,32 @@ impl UpdaterEngine {
             });
         }
 
-        let verified_sha = verify_sha256_hex(bytes, &update.release.sha256)?;
+        artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed rewinding artifact file: {err}"))
+        })?;
+        let (verified_sha, _) =
+            manifest::verify_sha256_reader(artifact_file, &update.release.sha256)?;
 
         if let (Some(verifying_key), Some(sig_bytes)) =
             (self.config.verifying_key.as_ref(), expected_sig)
         {
-            manifest::verify_ed25519_signature_bytes(bytes, sig_bytes, verifying_key)?;
+            artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+                UpdaterError::DifferentialFailed(format!(
+                    "failed rewinding artifact file for signature check: {err}"
+                ))
+            })?;
+            let mut bytes = Vec::with_capacity(actual_size as usize);
+            artifact_file.read_to_end(&mut bytes).map_err(|err| {
+                UpdaterError::DifferentialFailed(format!(
+                    "failed reading artifact file for signature check: {err}"
+                ))
+            })?;
+            manifest::verify_ed25519_signature_bytes(&bytes, sig_bytes, verifying_key)?;
         }
 
+        artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed rewinding verified artifact: {err}"))
+        })?;
         Ok(verified_sha)
     }
 

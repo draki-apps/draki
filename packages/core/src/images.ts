@@ -38,11 +38,17 @@ const SUPPORTED_IMAGE_EXTS = new Set([
 ]);
 
 export function isImageRef(value: unknown): value is ImageRef {
-  return (
+  const ok =
     typeof value === "object" &&
     value !== null &&
-    (value as Record<symbol, unknown>)[DRAKI_IMAGE_SYMBOL] === true
-  );
+    (value as Record<symbol, unknown>)[DRAKI_IMAGE_SYMBOL] === true;
+  if (ok) {
+    const ref = value as ImageRef;
+    if (ref.fileName && ref.asset && !IMAGE_REGISTRY.has(ref.fileName)) {
+      IMAGE_REGISTRY.set(ref.fileName, ref.asset);
+    }
+  }
+  return ok;
 }
 
 export function resolveRegisteredImage(fileName: string): ImageFileAsset | undefined {
