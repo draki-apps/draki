@@ -8,7 +8,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  id-token: write
 
 jobs:
   release-please:
@@ -17,28 +16,164 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr_branch: ${{ steps.pr-info.outputs.pr_branch }}
     steps:
       - name: Run release-please
         id: release
         uses: googleapis/release-please-action@v5
         with:
+          # RELEASE_PLEASE_TOKEN (PAT) ensures tag creation triggers
+          # tag-bound OIDC workflows (publish-crates.yml & publish-npm.yml)
+          # and Release PR updates trigger pull_request CI checks.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  publish-crates:
-    name: Publish Crates to crates.io
-    needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
-    uses: ./.github/workflows/publish-crates.yml
-    secrets: inherit
+      - name: Extract Release PR head branch
+        id: pr-info
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        env:
+          RP_PR: ${{ steps.release.outputs.pr }}
+          RP_PRS: ${{ steps.release.outputs.prs }}
+        shell: bash
+        run: |
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import json, os
 
-  publish-npm:
-    name: Publish npm Packages
-    needs: [release-please, publish-crates]
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
-    uses: ./.github/workflows/publish-npm.yml
-    secrets: inherit
+          branch = ""
+          for raw in (os.environ.get("RP_PR", ""), os.environ.get("RP_PRS", "")):
+              if not raw.strip():
+                  continue
+              data = json.loads(raw)
+              if isinstance(data, dict) and isinstance(data.get("headBranchName"), str):
+                  branch = data["headBranchName"].strip()
+                  if branch:
+                      break
+              elif isinstance(data, list):
+                  for item in data:
+                      if isinstance(item, dict) and isinstance(item.get("headBranchName"), str):
+                          candidate = item["headBranchName"].strip()
+                          if candidate:
+                              branch = candidate
+                              break
+                  if branch:
+                      break
+          print(f"pr_branch={branch}")
+          PY
+
+      - name: Warn if RELEASE_PLEASE_TOKEN is absent on release
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        env:
+          RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${RELEASE_PLEASE_TOKEN}" ]; then
+            echo "::warning::RELEASE_PLEASE_TOKEN is not configured; tags created with GITHUB_TOKEN will not auto-trigger publish-crates.yml or publish-npm.yml. Trigger them manually via workflow_dispatch if needed."
+          fi
+
+  sync-release-pr:
+    name: Sync Workspace Versions on Release PR
+    needs: release-please
+    if: >-
+      needs.release-please.outputs.prs_created == 'true' &&
+      needs.release-please.outputs.pr_branch != '' &&
+      startsWith(needs.release-please.outputs.pr_branch, 'release-please--')
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-please-sync-${{ needs.release-please.outputs.pr_branch }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Release PR branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.pr_branch }}
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+
+      - uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Sync draki crate version requirements across manifests
+        run: |
+          pnpm sync:versions
+          pnpm check:versions
+
+      - name: Check whether Cargo.lock is tracked
+        id: cargo-lock
+        shell: bash
+        run: |
+          if git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            echo "tracked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tracked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain for tracked Cargo.lock
+        if: ${{ steps.cargo-lock.outputs.tracked == 'true' }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Refresh tracked Cargo.lock workspace versions
+        if: ${{ steps.cargo-lock.outputs.tracked == 'true' }}
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo metadata --format-version 1 >/dev/null
+          else
+            cargo generate-lockfile
+          fi
+
+      - name: Commit and push synced manifests to Release PR
+        env:
+          PR_BRANCH: ${{ needs.release-please.outputs.pr_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${PR_BRANCH}" || "${PR_BRANCH}" != release-please--* ]]; then
+            echo "::error::Refusing to push version sync to non-release-please branch '${PR_BRANCH}'"
+            exit 1
+          fi
+
+          git add -u Cargo.toml .release-please-manifest.json packages
+          if git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            git add Cargo.lock
+          fi
+
+          if git diff --cached --quiet; then
+            echo "[release-please] Release PR branch '${PR_BRANCH}' is already synced; nothing to commit."
+            exit 0
+          fi
+
+          git status --short
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(release): sync workspace crate version requirements"
+
+          if ! git push origin "HEAD:refs/heads/${PR_BRANCH}"; then
+            if ! git fetch origin "${PR_BRANCH}" 2>/dev/null; then
+              echo "::notice::Branch '${PR_BRANCH}' no longer exists on origin (likely merged or closed); skipping push."
+              exit 0
+            fi
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$(git rev-parse HEAD~1)" ]]; then
+              echo "::notice::Branch '${PR_BRANCH}' was updated by a newer release-please run; skipping stale push."
+              exit 0
+            fi
+            exit 1
+          fi
+
+  # NOTE: crates.io (`publish-crates.yml`) and npm (`publish-npm.yml`) use OIDC
+  # Trusted Publishing bound to their respective top-level workflow filenames.
+  # Invoking them via `workflow_call` from `release-please.yml` sets the OIDC
+  # JWT `workflow_ref` claim to `release-please.yml` (causing OIDC rejection)
+  # and duplicates the `on: push: tags: ["v*"]` runs fired when `release-please`
+  # creates the `v*` tag using `RELEASE_PLEASE_TOKEN`.
 
   publish-release-artifacts:
     name: Build & Attach Release Artifacts

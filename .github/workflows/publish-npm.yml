@@ -4,8 +4,11 @@ on:
   push:
     tags:
       - "v*"
-  workflow_call:
   workflow_dispatch:
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
