@@ -1,5 +1,6 @@
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getEvalSession } from "./session.ts";
+import { getActiveEvalSourceBaseDir, getEvalSession } from "./session.ts";
 import {
   evaluateReactComponentWrapper,
   isReactComponentWrapper,
@@ -108,7 +109,9 @@ function normalizeJsxSource(devSource?: JsxDevSource): IrSourceLocation | undefi
       : undefined;
   if (line === undefined || line <= 0) return undefined;
 
-  const file = normalizeFilePath(devSource.fileName);
+  const rawFile = normalizeFilePath(devSource.fileName);
+  const baseDir = !isAbsolute(rawFile) ? getActiveEvalSourceBaseDir() : undefined;
+  const file = baseDir ? resolve(baseDir, rawFile) : rawFile;
   const col =
     typeof devSource.columnNumber === "number" &&
     Number.isFinite(devSource.columnNumber) &&

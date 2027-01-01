@@ -1,7 +1,7 @@
 import { dirname, resolve } from "node:path";
 import { withEvalEntryDir } from "./caller_dir.ts";
 import { runWithEvalContext } from "./context.ts";
-import { runInEvalSession } from "./session.ts";
+import { runInEvalSession, withEvalSourceBaseDir } from "./session.ts";
 import {
   bundleWithEsbuild,
   evaluateModuleWithEsbuild,
@@ -78,7 +78,7 @@ export async function evaluatePageFile(
       ...(options.define ?? {}),
     };
 
-    const { module: mod } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
+    const { module: mod, artifact } = await evaluateModuleWithEsbuild<{ default?: unknown }>({
       entry: absEntry,
       guardBranching: true,
       define: mergedDefine,
@@ -100,30 +100,32 @@ export async function evaluatePageFile(
         capabilities: resolvedTarget.capabilities,
       },
       ({ params, localStates: collector }) =>
-        withEvalEntryDir(entryDir, () => {
-          const props: Record<string, unknown> = { params };
-          if (kind === "layout") {
-            for (const slotName of slotNames) {
-              props[slotName] = createSlotNode(slotName);
+        withEvalSourceBaseDir(artifact.baseDir, () =>
+          withEvalEntryDir(entryDir, () => {
+            const props: Record<string, unknown> = { params };
+            if (kind === "layout") {
+              for (const slotName of slotNames) {
+                props[slotName] = createSlotNode(slotName);
+              }
             }
-          }
-          const componentFn = mod.default as ((p: Record<string, unknown>) => unknown) & {
-            displayName?: string;
-          };
-          const componentName =
-            componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
-          const rawTree = withComponentFrame(componentName, () => componentFn(props));
-          const lowered = validateAndLowerNode(rawTree, {
-            allowSlot: kind === "layout",
-            expectedSlots: slotNames,
-          });
-          return {
-            root: lowered,
-            localStates: collector.decls,
-            windowTitle: collector.windowTitle,
-            shortcuts: collector.shortcuts,
-          };
-        }),
+            const componentFn = mod.default as ((p: Record<string, unknown>) => unknown) & {
+              displayName?: string;
+            };
+            const componentName =
+              componentFn.displayName || componentFn.name || (kind === "layout" ? "Layout" : "Page");
+            const rawTree = withComponentFrame(componentName, () => componentFn(props));
+            const lowered = validateAndLowerNode(rawTree, {
+              allowSlot: kind === "layout",
+              expectedSlots: slotNames,
+            });
+            return {
+              root: lowered,
+              localStates: collector.decls,
+              windowTitle: collector.windowTitle,
+              shortcuts: collector.shortcuts,
+            };
+          }),
+        ),
     );
 
     return {

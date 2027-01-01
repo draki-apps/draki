@@ -67,3 +67,17 @@ def default_multi_window_binary_path(engine: str, *, platform_name: str | None =
     return target_dir / "debug" / bin_name
 
 
+def resolve_default_codemap_path(
+    engine: str,
+    binary_path: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> Path | None:
+    """Resolve the generated sidecar `.draki-codemap.json` matching `binary_path`, if present."""
+    stem = binary_path.stem
+    if not stem:
+        return None
+    candidate = repo_root / "examples" / stem / ".draki" / engine / f"{stem}.draki-codemap.json"
+    return candidate if candidate.is_file() else None
+
+

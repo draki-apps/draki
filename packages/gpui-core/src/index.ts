@@ -2,6 +2,9 @@ import { join, resolve } from "node:path";
 import {
   DEFAULT_ENGINE_CAPABILITIES,
   collectAllTreeRoots,
+  collectDevToolsCodeMap,
+  resolveCodeMapOutputPath,
+  stringifyDevToolsCodeMap,
   type AppIrTree,
   type DrakiTarget,
   type EmitContext,
@@ -89,8 +92,26 @@ export function gpui(options: GpuiTargetOptions): DrakiTarget {
           content: asset.bytes,
         }),
       );
+      const codeMapFiles: GeneratedFile[] = devtools
+        ? [
+            {
+              path: resolveCodeMapOutputPath(options.projectDir ?? ctx.projectDir, "gpui"),
+              content: stringifyDevToolsCodeMap(
+                collectDevToolsCodeMap(tree, {
+                  engine: "gpui",
+                  projectDir: options.projectDir ?? ctx.projectDir,
+                }),
+              ),
+            },
+          ]
+        : [];
 
-      return [{ path: join(absOutDir, fileName), content }, ...fontFiles, ...imageFiles];
+      return [
+        { path: join(absOutDir, fileName), content },
+        ...codeMapFiles,
+        ...fontFiles,
+        ...imageFiles,
+      ];
     },
   };
 }

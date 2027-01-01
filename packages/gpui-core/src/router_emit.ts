@@ -3,18 +3,19 @@ import {
   escapeFormatLiteral,
   StaticEvalError,
   assignDebugNodeIds,
-  collectDevToolsManifest,
+  collectDevToolsCodeMap,
   comparePrefixSpecificity,
   compareRouteSpecificity,
   escapeRustString,
   formatRoutePattern,
+  formatRustBuildIdLiteral,
   isCatchAllSegment,
   toPascalCase,
   isFsSegmentPrefix,
   isParamSegment,
   isSegmentPrefix,
   type AppIrTree,
-  type DevToolsManifest,
+  type DevToolsCodeMap,
   type DrakiWindowConfig,
   type IrChild,
   type IrDocument,
@@ -55,14 +56,6 @@ import { emitDynamicHexColorHelper, emitDynamicTransformHelper } from "./style_e
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/");
-}
-
-function emitRustRawString(content: string): string {
-  let hashes = "#";
-  while (content.includes(`"${hashes}`)) {
-    hashes += "#";
-  }
-  return `r${hashes}"${content}"${hashes}`;
 }
 
 function irValueHasLocalAction(val: IrValue): boolean {
@@ -782,7 +775,10 @@ function emitParallelSlot(
       "    window: &mut gpui::Window,",
       "    cx: &mut gpui::Context<App>,",
       ...(col.devtools
-        ? ["    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,"]
+        ? [
+            "    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+            "    devtools_active: bool,",
+          ]
         : []),
     );
     col.viewFns.push(
@@ -811,7 +807,7 @@ function emitParallelSlot(
       "inputs",
       "window",
       "cx",
-      ...(col.devtools ? ["devtools_hub"] : []),
+      ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
     );
 
     const patBindings = page.params.map((p) => `__param_${p}: __draki_param_${p}`).join(", ");
@@ -900,7 +896,10 @@ function emitParallelSlot(
       "    window: &mut gpui::Window,",
       "    cx: &mut gpui::Context<App>,",
       ...(col.devtools
-        ? ["    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,"]
+        ? [
+            "    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+            "    devtools_active: bool,",
+          ]
         : []),
     );
     col.viewFns.push(
@@ -923,7 +922,7 @@ function emitParallelSlot(
       "inputs",
       "window",
       "cx",
-      ...(col.devtools ? ["devtools_hub"] : []),
+      ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
     ].join(", ");
     viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
     if (unit.shortcutCheckLines.length > 0) {
@@ -986,7 +985,7 @@ function emitParallelSlot(
 
   const renderFnDef = [
     "#[allow(unused_variables, clippy::too_many_arguments)]",
-    `fn ${renderFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>${col.devtools ? ", devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub" : ""}) -> gpui::AnyElement {`,
+    `fn ${renderFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>${col.devtools ? ", devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub, devtools_active: bool" : ""}) -> gpui::AnyElement {`,
     "    match slot {",
     ...viewArms,
     "    }",
@@ -1266,7 +1265,7 @@ function wrapGpuiInLayouts(
       const sm = slotMeta[slotIdx]!;
       const sv = `__slot_${slotIdx}`;
       stmts.push(
-        `let ${sv} = ${sm.renderFnName}(&slots.${sm.fieldName}, router, theme_ctx, inputs, window, cx${col.devtools ? ", devtools_hub" : ""});`,
+        `let ${sv} = ${sm.renderFnName}(&slots.${sm.fieldName}, router, theme_ctx, inputs, window, cx${col.devtools ? ", devtools_hub, devtools_active" : ""});`,
       );
       slotVars.push(sv);
     }
@@ -1291,7 +1290,7 @@ function wrapGpuiInLayouts(
       "inputs",
       "window",
       "cx",
-      ...(col.devtools ? ["devtools_hub"] : []),
+      ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
       "__el",
       ...slotVars,
     );
@@ -1308,25 +1307,6 @@ function wrapGpuiInLayouts(
   return `{ ${stmts.join(" ")} }`;
 }
 
-function stringifyDevtoolsManifest(manifest: unknown): string {
-  const includeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1";
-  const payload = includeAbs ? manifest : stripDevtoolsAbsFile(manifest);
-  return JSON.stringify(payload);
-}
-
-function stripDevtoolsAbsFile(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripDevtoolsAbsFile);
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      if (key === "absFile") continue;
-      out[key] = stripDevtoolsAbsFile(child);
-    }
-    return out;
-  }
-  return value;
-}
-
 export interface GpuiEmitConfig {
   defaultTheme?: "light" | "dark" | "system";
   /** Declarative initial window settings from `draki.json`. */
@@ -1335,9 +1315,9 @@ export interface GpuiEmitConfig {
   windowHeight?: number;
   transparentTitlebar?: boolean;
   blurredBackground?: boolean;
-  /** Emit Draki DevTools manifest, inspector node IDs, style overrides, and live bridge. */
+  /** Emit Draki DevTools build ID, compact inspector node UIDs, style overrides, and live bridge. */
   devtools?: boolean;
-  /** Project root directory used to normalize TSX source paths in the DevTools manifest. */
+  /** Project root directory used to normalize TSX source paths in the sidecar DevTools CodeMap. */
   projectDir?: string;
 }
 
@@ -1515,10 +1495,10 @@ export function generateGpuiAppRs(
   const excludeFromSwitcher = win?.excludeFromSwitcher ?? false;
   const devtools = config.devtools ?? false;
 
-  let devtoolsManifest: DevToolsManifest | undefined;
+  let devtoolsCodeMap: DevToolsCodeMap | undefined;
   if (devtools) {
     assignDebugNodeIds(tree);
-    devtoolsManifest = collectDevToolsManifest(tree, {
+    devtoolsCodeMap = collectDevToolsCodeMap(tree, {
       engine: "gpui",
       projectDir: config.projectDir,
     });
@@ -1750,7 +1730,10 @@ export function generateGpuiAppRs(
       "    window: &mut gpui::Window,",
       "    cx: &mut gpui::Context<App>,",
       ...(col.devtools
-        ? ["    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,"]
+        ? [
+            "    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+            "    devtools_active: bool,",
+          ]
         : []),
       "    children: gpui::AnyElement,",
       ...layout.slotNames.map((slotName) => `    ${slotName}: gpui::AnyElement,`),
@@ -2087,7 +2070,10 @@ export function generateGpuiAppRs(
       "    window: &mut gpui::Window,",
       "    cx: &mut gpui::Context<App>,",
       ...(col.devtools
-        ? ["    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,"]
+        ? [
+            "    devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+            "    devtools_active: bool,",
+          ]
         : []),
     );
 
@@ -2117,7 +2103,7 @@ export function generateGpuiAppRs(
       "inputs",
       "window",
       "cx",
-      ...(col.devtools ? ["devtools_hub"] : []),
+      ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
     );
     let innerExpr = `${page.viewFnName}(${pageCallArgs.join(", ")})`;
 
@@ -2260,8 +2246,8 @@ export function generateGpuiAppRs(
       }
     }
 
-    if (devtoolsManifest) {
-      const routeEntry = devtoolsManifest.routes[pageIdx];
+    if (devtoolsCodeMap) {
+      const routeEntry = devtoolsCodeMap.routes[pageIdx];
       const pattern = routeEntry?.pattern ?? formatRoutePattern(page.segments);
       const layoutExpr =
         routeEntry && routeEntry.layoutIds.length > 0
@@ -2503,9 +2489,9 @@ export function generateGpuiAppRs(
   );
   const slotMountExprs = slotMeta.map((s) => `self.${s.fieldName}.on_mount(pathname)`);
   const slotSyncExprs = slotMeta.map((s) => `self.${s.fieldName}.sync_for_pathname(pathname)`);
-  const manifestConsts = devtoolsManifest
+  const manifestConsts = devtoolsCodeMap
     ? [
-        `const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = ${emitRustRawString(stringifyDevtoolsManifest(devtoolsManifest))};`,
+        `const DRAKI_DEVTOOLS_BUILD_ID: u64 = ${formatRustBuildIdLiteral(devtoolsCodeMap.buildId)};`,
         "",
       ]
     : [];
@@ -3732,9 +3718,9 @@ export function generateGpuiAppRs(
     ...(devtools
       ? [
           "        let devtools = if window_label == PRIMARY_WINDOW_LABEL {",
-          "            draki_gpui_core::devtools::GpuiDevTools::new(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+          "            draki_gpui_core::devtools::GpuiDevTools::with_build_id(&last_title, DRAKI_DEVTOOLS_BUILD_ID)",
           "        } else {",
-          "            draki_gpui_core::devtools::GpuiDevTools::attach_shared(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+          "            draki_gpui_core::devtools::GpuiDevTools::attach_shared_with_build_id(&last_title, DRAKI_DEVTOOLS_BUILD_ID)",
           "        };",
           "        let devtools_hub = std::sync::Arc::clone(devtools.hub());",
         ]
@@ -3864,6 +3850,9 @@ export function generateGpuiAppRs(
           "    }",
           "",
           "    fn sync_devtools_inner(&self, window_metrics: Option<(bool, f32, f32)>) {",
+          "        if !self.devtools_hub.is_active() {",
+          "            return;",
+          "        }",
           "        let page_debug = format!(\"{:#?}\", self.state.page);",
           "        let (focused, viewport_width, viewport_height) = window_metrics.unwrap_or_else(|| {",
           "            let focused = self",
@@ -4068,14 +4057,17 @@ export function generateGpuiAppRs(
     "    pub fn dispatch(&mut self, msg: AppMessage, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {",
     ...(devtools
       ? [
-          "        let __dt_start = std::time::Instant::now();",
-          "        let __dt_kind = match &msg {",
-          "            AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
-          "            AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
-          "            _ => \"action\",",
+          "        let __dt_active = self.devtools_hub.is_active();",
+          "        let __dt_trace = if __dt_active {",
+          "            let __dt_kind = match &msg {",
+          "                AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
+          "                AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
+          "                _ => \"action\",",
+          "            };",
+          "            Some((std::time::Instant::now(), __dt_kind, format!(\"{msg:?}\"), self.state.router.current().to_url()))",
+          "        } else {",
+          "            None",
           "        };",
-          "        let __dt_label = format!(\"{msg:?}\");",
-          "        let __dt_route_before = self.state.router.current().to_url();",
         ]
       : []),
     "        let prev_path = self.state.router.pathname().to_string();",
@@ -4098,10 +4090,12 @@ export function generateGpuiAppRs(
     "        }",
     ...(devtools
       ? [
-          "        let __dt_route_after = self.state.router.current().to_url();",
-          "        let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
-          "        self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
-          "        self.sync_devtools_window(window);",
+          "        if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
+          "            let __dt_route_after = self.state.router.current().to_url();",
+          "            let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
+          "            self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
+          "            self.sync_devtools_window(window);",
+          "        }",
         ]
       : []),
     "        self.run_effect(effect, Some(window), cx);",
@@ -4111,14 +4105,17 @@ export function generateGpuiAppRs(
     "    fn dispatch_async(&mut self, msg: AppMessage, cx: &mut gpui::Context<Self>) {",
     ...(devtools
       ? [
-          "        let __dt_start = std::time::Instant::now();",
-          "        let __dt_kind = match &msg {",
-          "            AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
-          "            AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
-          "            _ => \"action\",",
+          "        let __dt_active = self.devtools_hub.is_active();",
+          "        let __dt_trace = if __dt_active {",
+          "            let __dt_kind = match &msg {",
+          "                AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
+          "                AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
+          "                _ => \"action\",",
+          "            };",
+          "            Some((std::time::Instant::now(), __dt_kind, format!(\"{msg:?}\"), self.state.router.current().to_url()))",
+          "        } else {",
+          "            None",
           "        };",
-          "        let __dt_label = format!(\"{msg:?}\");",
-          "        let __dt_route_before = self.state.router.current().to_url();",
         ]
       : []),
     "        let prev_path = self.state.router.pathname().to_string();",
@@ -4141,10 +4138,12 @@ export function generateGpuiAppRs(
     "        }",
     ...(devtools
       ? [
-          "        let __dt_route_after = self.state.router.current().to_url();",
-          "        let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
-          "        self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
-          "        self.sync_devtools();",
+          "        if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
+          "            let __dt_route_after = self.state.router.current().to_url();",
+          "            let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
+          "            self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
+          "            self.sync_devtools();",
+          "        }",
         ]
       : []),
     "        self.run_effect(effect, None, cx);",
@@ -4252,12 +4251,17 @@ export function generateGpuiAppRs(
     ...(hasBoundaryState ? ["        let boundaries = &self.state.boundaries;"] : []),
     "        let slots = &self.state.slots;",
     "        let inputs = &mut self.inputs;",
-    ...(devtools ? ["        let devtools_hub = self.devtools_hub.as_ref();"] : []),
+    ...(devtools
+      ? [
+          "        let devtools_hub = self.devtools_hub.as_ref();",
+          "        let devtools_active = devtools_hub.is_active();",
+        ]
+      : []),
     ...(hasBoundaryState
       ? ["        let _ = (layouts, boundaries, slots);"]
       : ["        let _ = (layouts, slots);"]),
     "        let root_el = if router.current_route::<Route>().is_none() {",
-    `            render_not_found(router, theme_ctx, layouts, ${hasBoundaryState ? "boundaries, " : ""}slots, inputs, window, cx${devtools ? ", devtools_hub" : ""})`,
+    `            render_not_found(router, theme_ctx, layouts, ${hasBoundaryState ? "boundaries, " : ""}slots, inputs, window, cx${devtools ? ", devtools_hub, devtools_active" : ""})`,
     "        } else {",
     "            match &self.state.page {",
     ...col.viewArms,
@@ -4271,11 +4275,15 @@ export function generateGpuiAppRs(
       : []),
     ...(devtools && hasAnyShortcuts
       ? [
-          "        let root_el = draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-          "            root_el,",
-          "            std::sync::Arc::clone(&self.devtools_hub),",
-          "            &self.window_label,",
-          "        ).into_any_element();",
+          "        let root_el = if devtools_active {",
+          "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+          "                root_el,",
+          "                std::sync::Arc::clone(&self.devtools_hub),",
+          "                &self.window_label,",
+          "            ).into_any_element()",
+          "        } else {",
+          "            root_el",
+          "        };",
         ]
       : []),
     ...(hasAnyShortcuts
@@ -4315,11 +4323,15 @@ export function generateGpuiAppRs(
       : hasBlurFocus
         ? devtools
           ? [
-              "        draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-              "            root_el.into_any_element(),",
-              "            std::sync::Arc::clone(&self.devtools_hub),",
-              "            &self.window_label,",
-              "        ).into_any_element()",
+              "        if devtools_active {",
+              "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+              "                root_el.into_any_element(),",
+              "                std::sync::Arc::clone(&self.devtools_hub),",
+              "                &self.window_label,",
+              "            ).into_any_element()",
+              "        } else {",
+              "            root_el",
+              "        }",
             ]
           : [
               "        gpui::div()",
@@ -4330,18 +4342,22 @@ export function generateGpuiAppRs(
             ]
         : devtools
           ? [
-              "        draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-              "            root_el.into_any_element(),",
-              "            std::sync::Arc::clone(&self.devtools_hub),",
-              "            &self.window_label,",
-              "        ).into_any_element()",
+              "        if devtools_active {",
+              "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+              "                root_el.into_any_element(),",
+              "                std::sync::Arc::clone(&self.devtools_hub),",
+              "                &self.window_label,",
+              "            ).into_any_element()",
+              "        } else {",
+              "            root_el",
+              "        }",
             ]
           : ["        root_el"]),
     "    }",
     "}",
     "",
     "#[allow(unused_variables, clippy::too_many_arguments)]",
-    `fn render_not_found(router: &Router, theme_ctx: ThemeContext, layouts: &LayoutStates, ${hasBoundaryState ? "boundaries: &BoundaryStates, " : ""}slots: &ParallelSlotStates, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>${devtools ? ", devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub" : ""}) -> gpui::AnyElement {`,
+    `fn render_not_found(router: &Router, theme_ctx: ThemeContext, layouts: &LayoutStates, ${hasBoundaryState ? "boundaries: &BoundaryStates, " : ""}slots: &ParallelSlotStates, inputs: &mut draki_gpui_core::InputHost, window: &mut gpui::Window, cx: &mut gpui::Context<App>${devtools ? ", devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub, devtools_active: bool" : ""}) -> gpui::AnyElement {`,
     ...notFoundRenderBody,
     "}",
     "",

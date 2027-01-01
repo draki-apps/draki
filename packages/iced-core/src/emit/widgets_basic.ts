@@ -1,6 +1,7 @@
 import {
   StaticEvalError,
   type IrChild,
+  type IrExpr,
   type IrNode,
   type IrValue,
   type PrimitiveTag,
@@ -302,6 +303,16 @@ export function emitForIterExpr(
     iterPrefix = `${emitStateReadExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
   }
 
+  const keyVal = node.props.key_expr;
+  let keyIrExpr: IrExpr | undefined;
+  if (keyVal) {
+    if (keyVal.kind === "loop_item" || keyVal.kind === "loop_index") {
+      keyIrExpr = keyVal;
+    } else if (keyVal.kind === "expr") {
+      keyIrExpr = keyVal.expr;
+    }
+  }
+
   const nextLoopVars = new Map(ctx.loopVars);
   nextLoopVars.set(itemVar, { owned: itemOwned, localBorrow: itemLocalBorrow });
   const innerCtx: EmitViewContext = {
@@ -309,9 +320,22 @@ export function emitForIterExpr(
     loopItemOwned: itemOwned,
     loopItemLocalBorrow: itemLocalBorrow,
     loopVars: nextLoopVars,
+    loopIndexVars: [...(ctx.loopIndexVars ?? []), indexVar],
+    loopKeyExprs: [...(ctx.loopKeyExprs ?? []), keyIrExpr],
   };
   const bodyExpr = emitNode(bodyChild.node, innerCtx);
-  const { usesIndex, usesItem } = scanLoopUsage(bodyChild.node, itemVar, indexVar);
+  const scan = scanLoopUsage(bodyChild.node, itemVar, indexVar);
+  const keyUsesIndex = Boolean(
+    ctx.devtools && keyIrExpr && exprUsesLoopIndex(keyIrExpr, indexVar),
+  );
+  const keyUsesItem = Boolean(
+    ctx.devtools && keyIrExpr && exprUsesLoopItem(keyIrExpr, itemVar),
+  );
+  const usesIndex =
+    scan.usesIndex ||
+    keyUsesIndex ||
+    Boolean(ctx.devtools && !keyIrExpr && bodyExpr.includes(indexVar));
+  const usesItem = scan.usesItem || keyUsesItem;
   const itemPat = usesItem ? itemVar : `_${itemVar}`;
   if (usesIndex) {
     return `${iterPrefix}.enumerate().map(|(${indexVar}, ${itemPat})| iced::Element::from(${bodyExpr}))`;

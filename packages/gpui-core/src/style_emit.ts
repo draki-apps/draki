@@ -975,7 +975,7 @@ export function applyGpuiStyles(
     needsDarkVar = true;
   }
 
-  const debugNodeId = ctx.devtools ? node.debug?.id : undefined;
+  const debugNodeUid = ctx.devtools ? node.debug?.uid : undefined;
 
   // Fast path: no dark, data-styles, dynamic stmt blocks, pre-evaluated state lets, or disabled blocks needed.
   if (
@@ -989,8 +989,8 @@ export function applyGpuiStyles(
     let out = `${baseExpr}${layoutChain}${lightVisual}${dynamicNumericChain}`;
     if (hoverClosure) out += `.hover(${hoverClosure})`;
     if (activeClosure) out += `.active(${activeClosure})`;
-    if (debugNodeId) {
-      out = `draki_gpui_core::devtools::apply_devtools_style(${out}, ${escapeRustString(debugNodeId)}, devtools_hub)`;
+    if (debugNodeUid !== undefined) {
+      out = `draki_gpui_core::devtools::apply_devtools_style_uid(${out}, ${debugNodeUid}u32, devtools_active, devtools_hub)`;
     }
     return out;
   }
@@ -1011,7 +1011,7 @@ export function applyGpuiStyles(
     Boolean(hoverClosure) ||
     Boolean(activeClosure) ||
     hasDisabledStyles ||
-    Boolean(debugNodeId);
+    Boolean(debugNodeUid !== undefined);
 
   if (!mutatesEl) {
     stmts.push(`${baseExpr}${layoutChain}${lightVisual}`);
@@ -1061,9 +1061,9 @@ export function applyGpuiStyles(
       stmts.push(`if ${opts.disabledExpr} {\n${dParts.join("\n")}\n}`);
     }
   }
-  if (debugNodeId) {
+  if (debugNodeUid !== undefined) {
     stmts.push(
-      `__el = draki_gpui_core::devtools::apply_devtools_style(__el, ${escapeRustString(debugNodeId)}, devtools_hub);`,
+      `__el = draki_gpui_core::devtools::apply_devtools_style_uid(__el, ${debugNodeUid}u32, devtools_active, devtools_hub);`,
     );
   }
   stmts.push("__el");

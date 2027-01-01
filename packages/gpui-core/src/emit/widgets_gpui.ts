@@ -112,7 +112,7 @@ export function emitGpuiTab(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("tab", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("tab", undefined, ctx, node.debug?.uid);
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
 
@@ -170,7 +170,7 @@ export function emitGpuiButton(
   emitNode: NodeEmitter,
 ): string {
   const explicitId = readString(node.props, "id", "GpuiButton");
-  const idExpr = allocElementIdExpr("gbtn", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("gbtn", explicitId, ctx, node.debug?.uid);
   const variant = readString(node.props, "variant", "GpuiButton");
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;

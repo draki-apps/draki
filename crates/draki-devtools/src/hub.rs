@@ -1,6 +1,6 @@
 //! Thread-safe state store, action ring buffer, command queue, and live subscriber fan-out.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -13,11 +13,17 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::anim_debug;
 use draki_runtime::chart_debug;
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, Router, ThemeMode, ThemePreference};
+use thiserror::Error;
 
+use crate::codemap::{
+    CodeMap, CodeMapError, CodeMapStatus, WindowInspectInput, build_inspect_snapshot,
+    format_build_id_hex, format_fallback_node_id, parse_uid_from_node_id,
+};
 use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
 use crate::protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, LiveNodeBounds, LiveNodesSnapshot,
-    LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot, StyleOverride, ThemeSnapshot,
+    ActionLogEntry, DevToolsCommand, DevToolsSnapshot, InspectSnapshot, LiveNodeBounds,
+    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
+    StyleOverride, ThemeSnapshot,
 };
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
@@ -49,9 +55,12 @@ struct HubState {
     total_duration_us: u64,
     max_duration_us: u64,
     style_overrides: BTreeMap<String, StyleOverride>,
+    style_overrides_by_uid: HashMap<u32, StyleOverride>,
     style_override_order: VecDeque<String>,
     selected_node: Option<String>,
+    selected_uid: Option<u32>,
     hovered_node: Option<String>,
+    hovered_uid: Option<u32>,
     layout_explain: bool,
 }
 
@@ -95,6 +104,7 @@ impl HubState {
 struct WindowFrameNodes {
     staging_viewport: (f32, f32),
     staging_nodes: Vec<LiveNodeBounds>,
+    staging_parent_stack: Vec<usize>,
     committed_nodes: Vec<LiveNodeBounds>,
     viewport: (f32, f32),
     participating: bool,
@@ -152,6 +162,17 @@ impl ScreenshotRequestError {
     }
 }
 
+/// Error returned by [`DevToolsHub::inspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum InspectError {
+    #[error("{0}")]
+    WindowNotFound(String),
+    #[error("{0}")]
+    CodeMapError(String),
+    #[error("{0}")]
+    CodeMapMismatch(String),
+}
+
 /// RAII guard marking an active window DevTools poller attached to a [`DevToolsHub`].
 pub struct LivePollerGuard {
     hub: Arc<DevToolsHub>,
@@ -160,8 +181,43 @@ pub struct LivePollerGuard {
 impl Drop for LivePollerGuard {
     fn drop(&mut self) {
         self.hub.live_pollers.fetch_sub(1, Ordering::AcqRel);
+        self.hub.refresh_active_flag();
         self.hub.frame_sync.notify_all();
     }
+}
+
+/// RAII guard marking an active embedded JSON-RPC IPC server attached to a [`DevToolsHub`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ActiveServerGuard {
+    hub: Arc<DevToolsHub>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ActiveServerGuard {
+    fn drop(&mut self) {
+        self.hub.server_count.fetch_sub(1, Ordering::AcqRel);
+        self.hub.refresh_active_flag();
+    }
+}
+
+/// Panic-safe RAII guard popping the current node from the staging parent stack on drop.
+pub struct FrameNodeGuard<'a> {
+    hub: &'a DevToolsHub,
+    window_label: String,
+    pushed: bool,
+}
+
+impl Drop for FrameNodeGuard<'_> {
+    fn drop(&mut self) {
+        if self.pushed {
+            self.hub.pop_node_scope(&self.window_label);
+        }
+    }
+}
+
+struct CodeMapStore {
+    codemap: Option<Arc<CodeMap>>,
+    status: CodeMapStatus,
 }
 
 type ScreenshotHandler = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -172,15 +228,19 @@ struct Subscriber {
     tx: flume::Sender<()>,
 }
 
-/// Shared DevTools hub bridging the running native app with HTTP/WebSocket inspection clients.
+/// Shared DevTools hub bridging the running native app with JSON-RPC IPC inspection clients.
 pub struct DevToolsHub {
-    #[cfg(not(target_arch = "wasm32"))]
     self_ref: std::sync::Weak<DevToolsHub>,
+    build_id: u64,
+    codemap: RwLock<CodeMapStore>,
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
     live_nodes: Mutex<LiveNodesStore>,
     frame_sync: Condvar,
     allowed_export_dir: Mutex<Option<PathBuf>>,
+    active: AtomicBool,
+    server_count: AtomicUsize,
+    inspection_forced: AtomicBool,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     has_visual_state: AtomicBool,
@@ -201,6 +261,18 @@ pub struct DevToolsHub {
 }
 
 impl DevToolsHub {
+    /// Creates a lightweight DevTools hub identified by a deterministic 64-bit `build_id`
+    /// with zero embedded manifest JSON. Starts dormant (`is_active() == false`) until an IPC
+    /// server, poller, recorder, overlay, or visual override activates it.
+    pub fn with_build_id(
+        engine: impl Into<String>,
+        app_title: impl Into<String>,
+        build_id: u64,
+    ) -> Arc<Self> {
+        Self::new_inner(engine, app_title, build_id, serde_json::json!({}))
+    }
+
+    /// Creates a DevTools hub with an optional inline manifest JSON (used in unit/BDD tests).
     pub fn new(
         engine: impl Into<String>,
         app_title: impl Into<String>,
@@ -208,6 +280,15 @@ impl DevToolsHub {
     ) -> Arc<Self> {
         let manifest =
             serde_json::from_str(manifest_json).unwrap_or_else(|_| serde_json::json!({}));
+        Self::new_inner(engine, app_title, 0, manifest)
+    }
+
+    fn new_inner(
+        engine: impl Into<String>,
+        app_title: impl Into<String>,
+        build_id: u64,
+        manifest: serde_json::Value,
+    ) -> Arc<Self> {
         let (cmd_tx, cmd_rx) = flume::bounded(COMMAND_CHANNEL_CAPACITY);
         let initial_router = RouterSnapshot::from_router(
             &Router::new(Location::parse("/")),
@@ -217,55 +298,253 @@ impl DevToolsHub {
         );
         let initial_route = initial_router.current_url.clone();
 
-        Arc::new_cyclic(|weak| {
-            #[cfg(target_arch = "wasm32")]
-            let _ = &weak;
-            Self {
-                #[cfg(not(target_arch = "wasm32"))]
-                self_ref: weak.clone(),
-                state: RwLock::new(HubState {
-                    engine: engine.into(),
-                    app_title: app_title.into(),
-                    manifest,
-                    router: initial_router,
-                    theme: ThemeSnapshot::default(),
-                    page_state_debug: String::new(),
-                    layouts_state_debug: String::new(),
-                    slots_state_debug: String::new(),
-                    actions: VecDeque::with_capacity(MAX_ACTION_LOG_ENTRIES),
-                    next_action_seq: 1,
-                    total_actions: 0,
-                    total_duration_us: 0,
-                    max_duration_us: 0,
-                    style_overrides: BTreeMap::new(),
-                    style_override_order: VecDeque::new(),
-                    selected_node: None,
-                    hovered_node: None,
-                    layout_explain: false,
-                }),
-                recorder: Mutex::new(RecorderStore::new(initial_route)),
-                live_nodes: Mutex::new(LiveNodesStore::default()),
-                frame_sync: Condvar::new(),
-                allowed_export_dir: Mutex::new(None),
-                recording_active: AtomicBool::new(false),
-                overlay_active: AtomicBool::new(false),
-                has_visual_state: AtomicBool::new(false),
-                visual_generation: AtomicU64::new(0),
-                recording_session_id: AtomicU64::new(0),
-                next_cmd_id: AtomicU64::new(1),
-                cmd_tx,
-                cmd_rx,
-                pending_commands: Mutex::new(VecDeque::new()),
-                focused_window: Mutex::new(None),
-                live_pollers: AtomicUsize::new(0),
-                latest_window_pngs: Mutex::new(BTreeMap::new()),
-                screenshot_requests: Mutex::new(VecDeque::new()),
-                screenshot_handler: Mutex::new(None),
-                #[cfg(not(target_arch = "wasm32"))]
-                next_sub_id: AtomicU64::new(1),
-                subscribers: Mutex::new(Vec::new()),
-            }
+        Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
+            build_id,
+            codemap: RwLock::new(CodeMapStore {
+                codemap: None,
+                status: CodeMapStatus::None,
+            }),
+            state: RwLock::new(HubState {
+                engine: engine.into(),
+                app_title: app_title.into(),
+                manifest,
+                router: initial_router,
+                theme: ThemeSnapshot::default(),
+                page_state_debug: String::new(),
+                layouts_state_debug: String::new(),
+                slots_state_debug: String::new(),
+                actions: VecDeque::with_capacity(MAX_ACTION_LOG_ENTRIES),
+                next_action_seq: 1,
+                total_actions: 0,
+                total_duration_us: 0,
+                max_duration_us: 0,
+                style_overrides: BTreeMap::new(),
+                style_overrides_by_uid: HashMap::new(),
+                style_override_order: VecDeque::new(),
+                selected_node: None,
+                selected_uid: None,
+                hovered_node: None,
+                hovered_uid: None,
+                layout_explain: false,
+            }),
+            recorder: Mutex::new(RecorderStore::new(initial_route)),
+            live_nodes: Mutex::new(LiveNodesStore::default()),
+            frame_sync: Condvar::new(),
+            allowed_export_dir: Mutex::new(None),
+            active: AtomicBool::new(false),
+            server_count: AtomicUsize::new(0),
+            inspection_forced: AtomicBool::new(false),
+            recording_active: AtomicBool::new(false),
+            overlay_active: AtomicBool::new(false),
+            has_visual_state: AtomicBool::new(false),
+            visual_generation: AtomicU64::new(0),
+            recording_session_id: AtomicU64::new(0),
+            next_cmd_id: AtomicU64::new(1),
+            cmd_tx,
+            cmd_rx,
+            pending_commands: Mutex::new(VecDeque::new()),
+            focused_window: Mutex::new(None),
+            live_pollers: AtomicUsize::new(0),
+            latest_window_pngs: Mutex::new(BTreeMap::new()),
+            screenshot_requests: Mutex::new(VecDeque::new()),
+            screenshot_handler: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            next_sub_id: AtomicU64::new(1),
+            subscribers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns a cloned [`Arc<DevToolsHub>`] pointing to `self`.
+    pub fn upgrade_arc(&self) -> Option<Arc<Self>> {
+        self.self_ref.upgrade()
+    }
+
+    /// Returns the deterministic 64-bit build ID embedded in the application binary.
+    #[inline]
+    pub fn build_id(&self) -> u64 {
+        self.build_id
+    }
+
+    /// Returns the canonical 16-char lowercase hex string for [`Self::build_id`].
+    pub fn build_id_hex(&self) -> String {
+        format_build_id_hex(self.build_id)
+    }
+
+    /// Single-atomic-load frame-entry gate controlling dormant vs active UI instrumentation.
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Explicitly toggles active geometry/bounds inspection (useful in unit tests without an IPC server).
+    pub fn set_inspection_active(&self, enabled: bool) {
+        self.inspection_forced.store(enabled, Ordering::Release);
+        self.refresh_active_flag();
+    }
+
+    fn refresh_active_flag(&self) {
+        let active = self.server_count.load(Ordering::Acquire) > 0
+            || self.recording_active.load(Ordering::Acquire)
+            || self.overlay_active.load(Ordering::Acquire)
+            || self.has_visual_state.load(Ordering::Acquire)
+            || self.live_pollers.load(Ordering::Acquire) > 0
+            || self.inspection_forced.load(Ordering::Acquire);
+        self.active.store(active, Ordering::Release);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_active_server(self: &Arc<Self>) -> ActiveServerGuard {
+        self.server_count.fetch_add(1, Ordering::AcqRel);
+        self.refresh_active_flag();
+        ActiveServerGuard {
+            hub: Arc::clone(self),
+        }
+    }
+
+    fn read_codemap(&self) -> RwLockReadGuard<'_, CodeMapStore> {
+        self.codemap
+            .read()
+            .expect("devtools hub codemap lock poisoned")
+    }
+
+    fn write_codemap(&self) -> RwLockWriteGuard<'_, CodeMapStore> {
+        self.codemap
+            .write()
+            .expect("devtools hub codemap lock poisoned")
+    }
+
+    /// Returns the loaded sidecar [`CodeMap`], if verified and attached.
+    pub fn codemap(&self) -> Option<Arc<CodeMap>> {
+        self.read_codemap().codemap.clone()
+    }
+
+    /// Returns the current [`CodeMapStatus`].
+    pub fn codemap_status(&self) -> CodeMapStatus {
+        self.read_codemap().status.clone()
+    }
+
+    /// Attaches an already-parsed [`CodeMap`], verifying `build_id` matches when `self.build_id != 0`.
+    pub fn attach_codemap(&self, codemap: CodeMap) -> Result<Arc<CodeMap>, CodeMapError> {
+        if let Err(err) = codemap.verify_build_id(self.build_id) {
+            if let CodeMapError::BuildIdMismatch { expected, actual } = &err {
+                let mut store = self.write_codemap();
+                store.codemap = None;
+                store.status = CodeMapStatus::BuildIdMismatch {
+                    expected: *expected,
+                    actual: *actual,
+                };
+            }
+            return Err(err);
+        }
+        let arc = Arc::new(codemap);
+        {
+            let mut store = self.write_codemap();
+            store.codemap = Some(Arc::clone(&arc));
+            store.status = CodeMapStatus::Loaded;
+        }
+        self.rebuild_uid_visual_indexes();
+        self.bump_visual_generation();
+        self.notify_subscribers();
+        Ok(arc)
+    }
+
+    /// Validates, loads, and verifies a sidecar `<app>.draki-codemap.json` file from `path`.
+    ///
+    /// On failure (path error, I/O, JSON parse, or `build_id` mismatch), records the diagnostic
+    /// status on the hub so `StateApi.inspect()` can either degrade gracefully or fail in strict mode.
+    pub fn load_codemap_from_path(&self, path: &Path) -> Result<Arc<CodeMap>, CodeMapError> {
+        match CodeMap::load_from_path(path, Some(self.build_id)) {
+            Ok(cm) => {
+                let arc = Arc::new(cm);
+                {
+                    let mut store = self.write_codemap();
+                    store.codemap = Some(Arc::clone(&arc));
+                    store.status = CodeMapStatus::Loaded;
+                }
+                self.rebuild_uid_visual_indexes();
+                self.bump_visual_generation();
+                self.notify_subscribers();
+                Ok(arc)
+            }
+            Err(err) => {
+                {
+                    let mut store = self.write_codemap();
+                    store.codemap = None;
+                    store.status = match &err {
+                        CodeMapError::BuildIdMismatch { expected, actual } => {
+                            CodeMapStatus::BuildIdMismatch {
+                                expected: *expected,
+                                actual: *actual,
+                            }
+                        }
+                        other => CodeMapStatus::Error(other.to_string()),
+                    };
+                }
+                self.notify_subscribers();
+                Err(err)
+            }
+        }
+    }
+
+    /// Loads `DRAKI_CODEMAP` from the process environment if set and non-empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_codemap_from_env(&self) -> Option<Result<Arc<CodeMap>, CodeMapError>> {
+        self.load_codemap_from_lookup(|key| std::env::var(key).ok())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load_codemap_from_lookup(
+        &self,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Option<Result<Arc<CodeMap>, CodeMapError>> {
+        let raw = get("DRAKI_CODEMAP")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())?;
+        let path = PathBuf::from(&raw);
+        let res = self.load_codemap_from_path(&path);
+        match &res {
+            Ok(cm) => eprintln!(
+                "[draki-devtools] Loaded CodeMap {} (build_id={})",
+                path.display(),
+                cm.build_id_hex()
+            ),
+            Err(err) => eprintln!(
+                "[draki-devtools] Failed to load DRAKI_CODEMAP {}: {err}",
+                path.display()
+            ),
+        }
+        Some(res)
+    }
+
+    fn resolve_target_uid(&self, raw_id: &str) -> Option<u32> {
+        if let Some(uid) = parse_uid_from_node_id(raw_id) {
+            return Some(uid);
+        }
+        let cm = self.codemap()?;
+        cm.uid_for_id(raw_id).or_else(|| cm.uid_for_test_id(raw_id))
+    }
+
+    fn rebuild_uid_visual_indexes(&self) {
+        let cm = self.codemap();
+        let mut state = self.write_state();
+        state.style_overrides_by_uid.clear();
+        let resolve = |key: &str| -> Option<u32> {
+            parse_uid_from_node_id(key).or_else(|| {
+                cm.as_ref()
+                    .and_then(|map| map.uid_for_id(key).or_else(|| map.uid_for_test_id(key)))
+            })
+        };
+        let entries: Vec<(u32, StyleOverride)> = state
+            .style_overrides
+            .iter()
+            .filter_map(|(k, v)| resolve(k).map(|uid| (uid, v.clone())))
+            .collect();
+        for (uid, ov) in entries {
+            state.style_overrides_by_uid.insert(uid, ov);
+        }
+        state.selected_uid = state.selected_node.as_deref().and_then(resolve);
+        state.hovered_uid = state.hovered_node.as_deref().and_then(resolve);
     }
 
     /// Returns the default per-user directory used to confine trace/video exports.
@@ -350,6 +629,7 @@ impl DevToolsHub {
     /// Registers an active window poller loop; dropping the returned guard decrements the count.
     pub fn register_live_poller(self: &Arc<Self>) -> LivePollerGuard {
         self.live_pollers.fetch_add(1, Ordering::AcqRel);
+        self.refresh_active_flag();
         LivePollerGuard {
             hub: Arc::clone(self),
         }
@@ -383,6 +663,56 @@ impl DevToolsHub {
         let entry = store.windows.entry(label).or_default();
         entry.staging_viewport = sanitize_viewport(viewport_width, viewport_height);
         entry.staging_nodes.clear();
+        entry.staging_parent_stack.clear();
+    }
+
+    /// Records a rendered node in the current frame and pushes it onto the staging parent stack.
+    ///
+    /// Dropping the returned [`FrameNodeGuard`] pops this node from the parent stack (even on panic),
+    /// capturing the exact runtime parent-child hierarchy across both Iced and GPUI.
+    pub fn push_node_bounds(&self, mut node: LiveNodeBounds) -> FrameNodeGuard<'_> {
+        if !node.x.is_finite()
+            || !node.y.is_finite()
+            || !node.width.is_finite()
+            || !node.height.is_finite()
+        {
+            return FrameNodeGuard {
+                hub: self,
+                window_label: String::new(),
+                pushed: false,
+            };
+        }
+        let mut store = self.lock_live_nodes();
+        let staging_label = normalize_window_label(&store.staging_label);
+        let target_label = if node.window_label.trim().is_empty() {
+            staging_label
+        } else {
+            normalize_window_label(&node.window_label)
+        };
+        node.window_label = target_label.clone();
+        let entry = store.windows.entry(target_label.clone()).or_default();
+        if node.parent_idx.is_none() {
+            node.parent_idx = entry
+                .staging_parent_stack
+                .last()
+                .copied()
+                .and_then(|idx| u32::try_from(idx).ok());
+        }
+        let idx = entry.staging_nodes.len();
+        entry.staging_nodes.push(node);
+        entry.staging_parent_stack.push(idx);
+        FrameNodeGuard {
+            hub: self,
+            window_label: target_label,
+            pushed: true,
+        }
+    }
+
+    fn pop_node_scope(&self, window_label: &str) {
+        let mut store = self.lock_live_nodes();
+        if let Some(entry) = store.windows.get_mut(window_label) {
+            entry.staging_parent_stack.pop();
+        }
     }
 
     pub fn record_node_bounds(&self, mut node: LiveNodeBounds) {
@@ -401,12 +731,15 @@ impl DevToolsHub {
             normalize_window_label(&node.window_label)
         };
         node.window_label = target_label.clone();
-        store
-            .windows
-            .entry(target_label)
-            .or_default()
-            .staging_nodes
-            .push(node);
+        let entry = store.windows.entry(target_label).or_default();
+        if node.parent_idx.is_none() {
+            node.parent_idx = entry
+                .staging_parent_stack
+                .last()
+                .copied()
+                .and_then(|idx| u32::try_from(idx).ok());
+        }
+        entry.staging_nodes.push(node);
     }
 
     pub fn commit_frame_nodes(&self) {
@@ -528,7 +861,7 @@ impl DevToolsHub {
         }
     }
 
-    /// Looks up live committed node bounds by `test_id` (falling back to exact `node_id`).
+    /// Looks up live committed node bounds by `test_id` (falling back to exact `node_id` or `uid`).
     ///
     /// When `window_label` is provided, restricts the search to that window. Otherwise prefers
     /// the focused window, then the most recently committed window owning the node.
@@ -541,6 +874,8 @@ impl DevToolsHub {
         if needle.is_empty() {
             return None;
         }
+        let target_uid = self.resolve_target_uid(needle);
+        let codemap = self.codemap();
         let focused = self.focused_window_label();
         let store = self.lock_live_nodes();
 
@@ -548,16 +883,20 @@ impl DevToolsHub {
             let entry = store.windows.get(&explicit)?;
             return entry
                 .participating
-                .then(|| select_node_by_id(&entry.committed_nodes, needle).cloned())
+                .then(|| {
+                    select_node_by_id(&entry.committed_nodes, needle, target_uid)
+                        .cloned()
+                        .map(|n| enrich_live_node(n, codemap.as_deref()))
+                })
                 .flatten();
         }
 
         if let Some(ref focused_label) = focused
             && let Some(entry) = store.windows.get(focused_label)
             && entry.participating
-            && let Some(node) = select_node_by_id(&entry.committed_nodes, needle)
+            && let Some(node) = select_node_by_id(&entry.committed_nodes, needle, target_uid)
         {
-            return Some(node.clone());
+            return Some(enrich_live_node(node.clone(), codemap.as_deref()));
         }
 
         let mut best: Option<(u64, &LiveNodeBounds)> = None;
@@ -565,7 +904,7 @@ impl DevToolsHub {
             if !entry.participating {
                 continue;
             }
-            if let Some(node) = select_node_by_id(&entry.committed_nodes, needle) {
+            if let Some(node) = select_node_by_id(&entry.committed_nodes, needle, target_uid) {
                 let replace = best
                     .as_ref()
                     .is_none_or(|(seq, _)| entry.commit_seq >= *seq);
@@ -574,7 +913,7 @@ impl DevToolsHub {
                 }
             }
         }
-        best.map(|(_, node)| node.clone())
+        best.map(|(_, node)| enrich_live_node(node.clone(), codemap.as_deref()))
     }
 
     /// Resolves the owning window label and logical center `(x, y)` of `test_id` for clicking.
@@ -735,6 +1074,7 @@ impl DevToolsHub {
             let entry = store.windows.entry(window_label.to_string()).or_default();
             entry.viewport = entry.staging_viewport;
             entry.committed_nodes = std::mem::take(&mut entry.staging_nodes);
+            entry.staging_parent_stack.clear();
             entry.participating = true;
             entry.commit_seq = seq;
             entry.frame_seq = entry.frame_seq.saturating_add(1);
@@ -752,7 +1092,14 @@ impl DevToolsHub {
             }
             viewport_width = viewport_width.max(window.viewport.0);
             viewport_height = viewport_height.max(window.viewport.1);
-            nodes.extend(window.committed_nodes.iter().cloned());
+            let base = nodes.len() as u32;
+            for node in &window.committed_nodes {
+                let mut rebased = node.clone();
+                if let Some(parent) = rebased.parent_idx {
+                    rebased.parent_idx = Some(base.saturating_add(parent));
+                }
+                nodes.push(rebased);
+            }
         }
         store.committed.frame_seq = store.committed.frame_seq.saturating_add(1);
         store.committed.viewport_width = viewport_width;
@@ -761,7 +1108,125 @@ impl DevToolsHub {
     }
 
     pub fn live_nodes(&self) -> LiveNodesSnapshot {
-        self.lock_live_nodes().committed.clone()
+        let codemap = self.codemap();
+        let mut snap = self.lock_live_nodes().committed.clone();
+        snap.build_id = self.build_id;
+        snap.build_id_hex = format_build_id_hex(self.build_id);
+        for node in &mut snap.nodes {
+            *node = enrich_live_node(std::mem::replace(node, LiveNodeBounds {
+                uid: 0,
+                loop_key: None,
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: String::new(),
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                clip_children: false,
+            }), codemap.as_deref());
+        }
+        snap
+    }
+
+    /// Assembles a hierarchical [`InspectSnapshot`] (raw or CodeMap-symbolized) with cross-engine
+    /// layout anomaly flags (`clipped`, `overflow_x`, `overflow_y`, `zero_size`).
+    ///
+    /// When `strict` is `true`, surfaces CodeMap load errors or `build_id` mismatches as
+    /// [`InspectError`]; when `false`, degrades gracefully to raw nodes with `codemap_status` and
+    /// `codemap_error` populated.
+    pub fn inspect(
+        &self,
+        window_label: Option<&str>,
+        strict: bool,
+    ) -> Result<InspectSnapshot, InspectError> {
+        let (codemap, status) = {
+            let store = self.read_codemap();
+            (store.codemap.clone(), store.status.clone())
+        };
+        if strict {
+            match &status {
+                CodeMapStatus::BuildIdMismatch { .. } => {
+                    return Err(InspectError::CodeMapMismatch(
+                        status
+                            .error_message()
+                            .unwrap_or_else(|| "codemap build_id mismatch".to_string()),
+                    ));
+                }
+                CodeMapStatus::Error(msg) => {
+                    return Err(InspectError::CodeMapError(msg.clone()));
+                }
+                CodeMapStatus::None | CodeMapStatus::Loaded => {}
+            }
+        }
+
+        let engine = self.engine();
+        let explicit = nonempty_label(window_label);
+        let owned_windows: Vec<(f32, f32, u64, Vec<LiveNodeBounds>)> = {
+            let store = self.lock_live_nodes();
+            if let Some(ref label) = explicit {
+                let Some(entry) = store.windows.get(label) else {
+                    return Err(InspectError::WindowNotFound(format!(
+                        "window `{label}` is not registered"
+                    )));
+                };
+                if !entry.participating && !entry.meta_registered {
+                    return Err(InspectError::WindowNotFound(format!(
+                        "window `{label}` is not registered"
+                    )));
+                }
+                vec![(
+                    entry.viewport.0,
+                    entry.viewport.1,
+                    entry.frame_seq,
+                    entry.committed_nodes.clone(),
+                )]
+            } else {
+                let mut windows: Vec<(&str, &WindowFrameNodes)> = store
+                    .windows
+                    .iter()
+                    .filter(|(_, w)| w.participating)
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect();
+                windows.sort_by(|(a, _), (b, _)| {
+                    let a_primary = *a == PRIMARY_WINDOW_LABEL;
+                    let b_primary = *b == PRIMARY_WINDOW_LABEL;
+                    b_primary.cmp(&a_primary).then_with(|| a.cmp(b))
+                });
+                windows
+                    .into_iter()
+                    .map(|(_, entry)| {
+                        (
+                            entry.viewport.0,
+                            entry.viewport.1,
+                            entry.frame_seq,
+                            entry.committed_nodes.clone(),
+                        )
+                    })
+                    .collect()
+            }
+        };
+
+        let inputs: Vec<WindowInspectInput<'_>> = owned_windows
+            .iter()
+            .map(|(vw, vh, seq, nodes)| WindowInspectInput {
+                viewport_width: *vw,
+                viewport_height: *vh,
+                frame_seq: *seq,
+                nodes: nodes.as_slice(),
+            })
+            .collect();
+
+        Ok(build_inspect_snapshot(
+            &engine,
+            self.build_id,
+            &inputs,
+            codemap.as_deref(),
+            &status,
+        ))
     }
 
     fn lock_subscribers(&self) -> MutexGuard<'_, Vec<Subscriber>> {
@@ -984,32 +1449,49 @@ impl DevToolsHub {
                 }
             }
             DevToolsCommand::SetStyleOverride { node_id, patch } => {
+                let codemap = self.codemap();
+                let target_uid = resolve_uid_with_codemap(node_id, codemap.as_deref());
                 let mut state = self.write_state();
-                upsert_style_override(&mut state, node_id.clone(), patch.clone());
+                upsert_style_override(
+                    &mut state,
+                    node_id.clone(),
+                    target_uid,
+                    patch.clone(),
+                    codemap.as_deref(),
+                );
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ClearStyleOverride { node_id } => {
+                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 match node_id {
                     Some(id) => {
                         state.style_overrides.remove(id);
                         state.style_override_order.retain(|existing| existing != id);
+                        if let Some(uid) = target_uid {
+                            state.style_overrides_by_uid.remove(&uid);
+                        }
                     }
                     None => {
                         state.style_overrides.clear();
+                        state.style_overrides_by_uid.clear();
                         state.style_override_order.clear();
                     }
                 }
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::SelectElement { node_id } => {
+                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 state.selected_node = node_id.clone();
+                state.selected_uid = target_uid;
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::HoverElement { node_id } => {
+                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 state.hovered_node = node_id.clone();
+                state.hovered_uid = target_uid;
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ToggleLayoutExplain { enabled } => {
@@ -1329,10 +1811,50 @@ impl DevToolsHub {
         self.read_state().style_overrides.get(node_id).cloned()
     }
 
+    /// O(1) lookup of an active style override by compact binary `uid: u32`.
+    pub fn style_override_by_uid(&self, uid: u32) -> Option<StyleOverride> {
+        if !self.has_visual_state() || uid == 0 {
+            return None;
+        }
+        let state = self.read_state();
+        if let Some(ov) = state.style_overrides_by_uid.get(&uid) {
+            return Some(ov.clone());
+        }
+        drop(state);
+        let id = self.codemap()?.node(uid)?.id.clone();
+        self.read_state().style_overrides.get(&id).cloned()
+    }
+
     pub fn is_highlighted(&self, node_id: &str) -> bool {
         let state = self.read_state();
         state.selected_node.as_deref() == Some(node_id)
             || state.hovered_node.as_deref() == Some(node_id)
+    }
+
+    /// O(1) check indicating whether `uid: u32` is currently selected or hovered in DevTools.
+    pub fn is_highlighted_uid(&self, uid: u32) -> bool {
+        if !self.has_visual_state() || uid == 0 {
+            return false;
+        }
+        let state = self.read_state();
+        if state.selected_uid == Some(uid) || state.hovered_uid == Some(uid) {
+            return true;
+        }
+        let has_str_selection = state.selected_node.is_some() || state.hovered_node.is_some();
+        if !has_str_selection {
+            return false;
+        }
+        let selected = state.selected_node.clone();
+        let hovered = state.hovered_node.clone();
+        drop(state);
+        let Some(cm) = self.codemap() else {
+            return false;
+        };
+        let Some(node) = cm.node(uid) else {
+            return false;
+        };
+        selected.as_deref().is_some_and(|s| s == node.id)
+            || hovered.as_deref().is_some_and(|h| h == node.id)
     }
 
     pub fn selected_node(&self) -> Option<String> {
@@ -1362,6 +1884,7 @@ impl DevToolsHub {
             || state.hovered_node.is_some()
             || state.layout_explain;
         self.has_visual_state.store(active, Ordering::Release);
+        self.refresh_active_flag();
         self.bump_visual_generation();
     }
 
@@ -1391,6 +1914,7 @@ impl DevToolsHub {
         self.recording_session_id.fetch_add(1, Ordering::AcqRel);
         self.recording_active.store(true, Ordering::Release);
         self.overlay_active.store(show_overlay, Ordering::Release);
+        self.refresh_active_flag();
         self.bump_visual_generation();
     }
 
@@ -1405,6 +1929,7 @@ impl DevToolsHub {
         let mut rec = self.lock_recorder();
         rec.stop();
         self.recording_active.store(false, Ordering::Release);
+        self.refresh_active_flag();
         self.bump_visual_generation();
     }
 
@@ -1414,6 +1939,7 @@ impl DevToolsHub {
             rec.stop();
             rec.clear();
             self.recording_active.store(false, Ordering::Release);
+            self.refresh_active_flag();
             self.bump_visual_generation();
         }
         self.notify_subscribers();
@@ -1437,6 +1963,7 @@ impl DevToolsHub {
         let mut rec = self.lock_recorder();
         rec.set_overlay_enabled(enabled);
         self.overlay_active.store(enabled, Ordering::Release);
+        self.refresh_active_flag();
         self.bump_visual_generation();
     }
 
@@ -1711,9 +2238,14 @@ impl DevToolsHub {
             )
         };
 
+        let codemap_status = self.codemap_status().as_str().to_string();
+
         DevToolsSnapshot {
             engine,
             app_title,
+            build_id: self.build_id,
+            build_id_hex: format_build_id_hex(self.build_id),
+            codemap_status,
             manifest,
             router,
             theme,
@@ -1783,7 +2315,19 @@ fn cap_devtools_router_history(router: &mut RouterSnapshot) {
     router.can_go_forward = router.cursor + 1 < router.history.len();
 }
 
-fn upsert_style_override(state: &mut HubState, node_id: String, patch: StyleOverride) {
+fn resolve_uid_with_codemap(key: &str, codemap: Option<&CodeMap>) -> Option<u32> {
+    parse_uid_from_node_id(key).or_else(|| {
+        codemap.and_then(|cm| cm.uid_for_id(key).or_else(|| cm.uid_for_test_id(key)))
+    })
+}
+
+fn upsert_style_override(
+    state: &mut HubState,
+    node_id: String,
+    target_uid: Option<u32>,
+    patch: StyleOverride,
+    codemap: Option<&CodeMap>,
+) {
     let is_new = !state.style_overrides.contains_key(&node_id);
     if is_new {
         while state.style_overrides.len() >= MAX_STYLE_OVERRIDES {
@@ -1791,6 +2335,9 @@ fn upsert_style_override(state: &mut HubState, node_id: String, patch: StyleOver
                 break;
             };
             state.style_overrides.remove(&oldest);
+            if let Some(uid) = resolve_uid_with_codemap(&oldest, codemap) {
+                state.style_overrides_by_uid.remove(&uid);
+            }
         }
     }
     let entry = state.style_overrides.entry(node_id.clone()).or_default();
@@ -1800,7 +2347,13 @@ fn upsert_style_override(state: &mut HubState, node_id: String, patch: StyleOver
         state
             .style_override_order
             .retain(|existing| existing != &node_id);
+        if let Some(uid) = target_uid {
+            state.style_overrides_by_uid.remove(&uid);
+        }
         return;
+    }
+    if let Some(uid) = target_uid {
+        state.style_overrides_by_uid.insert(uid, entry.clone());
     }
     state
         .style_override_order
@@ -1858,7 +2411,35 @@ fn normalize_window_label(label: &str) -> String {
     }
 }
 
-fn select_node_by_id<'a>(nodes: &'a [LiveNodeBounds], needle: &str) -> Option<&'a LiveNodeBounds> {
+fn enrich_live_node(mut node: LiveNodeBounds, codemap: Option<&CodeMap>) -> LiveNodeBounds {
+    if let Some(cm) = codemap
+        && node.uid != 0
+        && let Some(meta) = cm.node(node.uid)
+    {
+        if node.node_id.is_empty() || parse_uid_from_node_id(&node.node_id) == Some(node.uid) {
+            node.node_id = match node.loop_key.as_deref().filter(|k| !k.is_empty()) {
+                Some(key) => format!("{}[{key}]", meta.id),
+                None => meta.id.clone(),
+            };
+        }
+        if node.test_id.is_none() {
+            node.test_id = meta.test_id.clone();
+        }
+        if node.tag.is_none() {
+            node.tag = Some(meta.tag.clone());
+        }
+        node.clip_children = node.clip_children || meta.clip_children;
+    } else if node.node_id.is_empty() && node.uid != 0 {
+        node.node_id = format_fallback_node_id(node.uid, node.loop_key.as_deref());
+    }
+    node
+}
+
+fn select_node_by_id<'a>(
+    nodes: &'a [LiveNodeBounds],
+    needle: &str,
+    target_uid: Option<u32>,
+) -> Option<&'a LiveNodeBounds> {
     let is_visible = |n: &&LiveNodeBounds| n.width > 0.0 && n.height > 0.0;
     nodes
         .iter()
@@ -1866,6 +2447,14 @@ fn select_node_by_id<'a>(nodes: &'a [LiveNodeBounds], needle: &str) -> Option<&'
         .or_else(|| nodes.iter().find(|n| n.test_id.as_deref() == Some(needle)))
         .or_else(|| nodes.iter().find(|n| n.node_id == needle && is_visible(n)))
         .or_else(|| nodes.iter().find(|n| n.node_id == needle))
+        .or_else(|| {
+            target_uid.and_then(|uid| {
+                nodes
+                    .iter()
+                    .find(|n| n.uid == uid && is_visible(n))
+                    .or_else(|| nodes.iter().find(|n| n.uid == uid))
+            })
+        })
 }
 
 fn nonempty_label(value: Option<&str>) -> Option<String> {
@@ -2082,6 +2671,9 @@ mod tests {
 
         hub.begin_frame_nodes(1280.0, 800.0);
         hub.record_node_bounds(LiveNodeBounds {
+            uid: 1,
+            loop_key: None,
+            parent_idx: None,
             node_id: "page:Home#1".into(),
             test_id: Some("save-btn".into()),
             tag: Some("Button".into()),
@@ -2091,9 +2683,13 @@ mod tests {
             y: 44.0,
             width: 96.0,
             height: 36.0,
+            clip_children: false,
         });
         // Non-finite coordinates are ignored.
         hub.record_node_bounds(LiveNodeBounds {
+            uid: 2,
+            loop_key: None,
+            parent_idx: None,
             node_id: "page:Home#2".into(),
             test_id: Some("bad".into()),
             tag: None,
@@ -2103,6 +2699,7 @@ mod tests {
             y: 0.0,
             width: 10.0,
             height: 10.0,
+            clip_children: false,
         });
         // Uncommitted frame does not overwrite previously committed snapshot.
         assert_eq!(hub.live_nodes().frame_seq, 0);
@@ -2130,6 +2727,9 @@ mod tests {
         // and negative / non-finite viewport dimensions clamp cleanly to 0.0.
         hub.begin_frame_nodes(-5.0, f32::NAN);
         hub.record_node_bounds(LiveNodeBounds {
+            uid: 3,
+            loop_key: None,
+            parent_idx: None,
             node_id: "page:Other#1".into(),
             test_id: Some("other".into()),
             tag: Some("Text".into()),
@@ -2139,6 +2739,7 @@ mod tests {
             y: 20.0,
             width: 30.0,
             height: 16.0,
+            clip_children: false,
         });
         assert_eq!(hub.live_nodes(), f1);
 
@@ -2159,6 +2760,9 @@ mod tests {
 
     fn sample_node(node_id: &str, test_id: &str, x: f32) -> LiveNodeBounds {
         LiveNodeBounds {
+            uid: 0,
+            loop_key: None,
+            parent_idx: None,
             node_id: node_id.to_string(),
             test_id: Some(test_id.to_string()),
             tag: Some("Button".to_string()),
@@ -2168,6 +2772,7 @@ mod tests {
             y: 10.0,
             width: 80.0,
             height: 24.0,
+            clip_children: false,
         }
     }
 
@@ -2609,5 +3214,194 @@ mod tests {
 
         let _ = hub.stop_recording();
         assert_eq!(hub.visual_generation(), 4);
+    }
+
+    #[test]
+    fn hub_dormant_gate_frame_guard_panic_safety_and_uid_visual_indexes() {
+        let hub = DevToolsHub::with_build_id("gpui", "Hub CodeMap", 0x1122_3344_5566_7788);
+        assert!(!hub.is_active());
+
+        // Overlapping activation sources keep hub active until all are cleared.
+        let poller = hub.register_live_poller();
+        hub.set_inspection_active(true);
+        assert!(hub.is_active());
+        drop(poller);
+        assert!(hub.is_active(), "still active while inspection_forced is true");
+        hub.set_inspection_active(false);
+        assert!(!hub.is_active());
+
+        // Style override & selection applied BEFORE attach_codemap must index by uid once loaded.
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#1".into(),
+            patch: StyleOverride {
+                bg: Some("#112233".into()),
+                ..Default::default()
+            },
+        });
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#1".into()),
+        });
+        assert!(hub.is_active());
+        assert!(hub.style_override_by_uid(2).is_none());
+
+        let cm = CodeMap::from_json_str(
+            r#"{
+                "version": 1,
+                "buildId": "1122334455667788",
+                "engine": "gpui",
+                "nodes": [
+                    { "uid": 1, "id": "page:Home#0", "tag": "Column", "clipChildren": false },
+                    { "uid": 2, "id": "page:Home#1", "parentUid": 1, "testId": "cta", "tag": "Button", "clipChildren": false }
+                ]
+            }"#,
+        )
+        .expect("parse codemap");
+        hub.attach_codemap(cm).expect("attach codemap");
+        assert_eq!(
+            hub.style_override_by_uid(2).and_then(|s| s.bg),
+            Some("#112233".to_string())
+        );
+        assert!(hub.is_highlighted_uid(2));
+
+        // FrameNodeGuard unwinds cleanly on panic, and non-finite bounds do not pop parent scope.
+        hub.begin_frame_nodes_for("main", 400.0, 300.0);
+        {
+            let _root = hub.push_node_bounds(LiveNodeBounds {
+                uid: 1,
+                loop_key: None,
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "main".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+                clip_children: false,
+            });
+            let _bad = hub.push_node_bounds(LiveNodeBounds {
+                uid: 99,
+                loop_key: None,
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "main".into(),
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                clip_children: false,
+            });
+            drop(_bad);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _panicking = hub.push_node_bounds(LiveNodeBounds {
+                    uid: 2,
+                    loop_key: Some("a".into()),
+                    parent_idx: None,
+                    node_id: String::new(),
+                    test_id: None,
+                    tag: None,
+                    text: None,
+                    window_label: "main".into(),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 50.0,
+                    height: 20.0,
+                    clip_children: false,
+                });
+                panic!("child draw panic");
+            }));
+            let _sibling = hub.push_node_bounds(LiveNodeBounds {
+                uid: 2,
+                loop_key: Some("b".into()),
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "main".into(),
+                x: 10.0,
+                y: 40.0,
+                width: 50.0,
+                height: 20.0,
+                clip_children: false,
+            });
+        }
+        hub.commit_frame_nodes_for("main");
+
+        // Secondary window builds its own rebased parent-child hierarchy under hub.inspect(None, true).
+        hub.begin_frame_nodes_for("inspector", 320.0, 240.0);
+        {
+            let _sec_root = hub.push_node_bounds(LiveNodeBounds {
+                uid: 1,
+                loop_key: None,
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "inspector".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+                clip_children: false,
+            });
+            let _sec_child = hub.push_node_bounds(LiveNodeBounds {
+                uid: 2,
+                loop_key: Some("sec".into()),
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "inspector".into(),
+                x: 8.0,
+                y: 8.0,
+                width: 80.0,
+                height: 24.0,
+                clip_children: false,
+            });
+        }
+        hub.commit_frame_nodes_for("inspector");
+
+        let main_inspect = hub.inspect(Some("main"), true).expect("main inspect");
+        assert_eq!(main_inspect.nodes.len(), 3);
+        assert_eq!(main_inspect.nodes[0].children, vec![1, 2]);
+        assert_eq!(main_inspect.nodes[2].parent_idx, Some(0));
+
+        let merged_inspect = hub.inspect(None, true).expect("multi-window inspect");
+        assert_eq!(merged_inspect.nodes.len(), 5);
+        let sec_child = merged_inspect
+            .nodes
+            .iter()
+            .find(|n| n.window_label == "inspector" && n.loop_key.as_deref() == Some("sec"))
+            .expect("secondary child present");
+        let sec_root = merged_inspect
+            .nodes
+            .iter()
+            .find(|n| n.window_label == "inspector" && n.parent_idx.is_none())
+            .expect("secondary root present");
+        assert_eq!(sec_child.parent_idx, Some(sec_root.index));
+        assert_eq!(sec_child.depth, 1);
+
+        // Evicting a readable-ID override at MAX_STYLE_OVERRIDES must also evict its uid entry.
+        for idx in 0..MAX_STYLE_OVERRIDES {
+            hub.apply_command(DevToolsCommand::SetStyleOverride {
+                node_id: format!("evict-{idx:04}"),
+                patch: StyleOverride {
+                    bg: Some("#000000".into()),
+                    ..Default::default()
+                },
+            });
+        }
+        assert!(
+            hub.style_override_by_uid(2).is_none(),
+            "evicted readable-ID style override must be removed from style_overrides_by_uid"
+        );
     }
 }

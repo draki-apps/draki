@@ -2,6 +2,9 @@ import { join, resolve } from "node:path";
 import {
   DEFAULT_ENGINE_CAPABILITIES,
   collectAllTreeRoots,
+  collectDevToolsCodeMap,
+  resolveCodeMapOutputPath,
+  stringifyDevToolsCodeMap,
   type AppIrTree,
   type DrakiTarget,
   type DrakiWindowConfig,
@@ -76,8 +79,26 @@ export function iced(options: IcedTargetOptions): DrakiTarget {
           content: asset.bytes,
         }),
       );
+      const codeMapFiles: GeneratedFile[] = devtools
+        ? [
+            {
+              path: resolveCodeMapOutputPath(ctx.projectDir, "iced"),
+              content: stringifyDevToolsCodeMap(
+                collectDevToolsCodeMap(tree, {
+                  engine: "iced",
+                  projectDir: ctx.projectDir,
+                }),
+              ),
+            },
+          ]
+        : [];
 
-      return [{ path: join(absOutDir, fileName), content }, ...fontFiles, ...imageFiles];
+      return [
+        { path: join(absOutDir, fileName), content },
+        ...codeMapFiles,
+        ...fontFiles,
+        ...imageFiles,
+      ];
     },
   };
 }

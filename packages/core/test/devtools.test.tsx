@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createSlotNode } from "../src/eval.ts";
+import { createSlotNode, evaluatePageFile } from "../src/eval.ts";
 import {
   Button,
   Chart,
@@ -15,6 +15,7 @@ import {
   Motion,
   PaneGrid,
   Row,
+  ScrollArea,
   Show,
   StaticEvalError,
   Svg,
@@ -22,14 +23,20 @@ import {
   Text,
   assignDebugNodeIds,
   clearCompilerPluginCache,
+  collectDevToolsCodeMap,
   collectDevToolsManifest,
+  computeCodeMapBuildId,
   createStateProxy,
+  formatRustBuildIdLiteral,
   localLottie,
+  nodeClipsChildren,
   pluginSupportsEngine,
   prepareCompilerPluginsForProject,
+  resolveCodeMapFileName,
   resolvePluginNodeEmitter,
   runWithEvalContext,
   setActiveStylePlugin,
+  stringifyDevToolsCodeMap,
   useUiState,
   validateAndLowerNode,
   withCompilerPlugins,
@@ -1196,6 +1203,190 @@ export default defineConfig({
       assert.equal(gpuiLoaded.length, 1);
       assert.equal(gpuiLoaded[0]?.name, "@acme/draki-gpui-only");
       clearCompilerPluginCache();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("esbuild jsxDev captures exact TSX file, line, and column and collectDevToolsCodeMap produces deterministic buildId and uids", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "draki-codemap-jsxdev-"));
+    try {
+      const appDir = join(dir, "app");
+      await mkdir(appDir, { recursive: true });
+      await writeFile(
+        join(dir, "Cargo.toml"),
+        '[package]\nname = "studio_app"\nversion = "0.1.0"\n',
+        "utf8",
+      );
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({ name: "@acme/ignored-by-cargo" }),
+        "utf8",
+      );
+
+      const pagePath = join(appDir, "page.tsx");
+      const pageSource = [
+        'import { Button, Column, Container, ScrollArea, Text } from "@draki/core";',
+        "",
+        "function ActionCard() {",
+        "  return (",
+        '    <Container style={{ overflow: "hidden" }} data-testid="card-box">',
+        '      <Button data-testid="save-btn">Save</Button>',
+        "    </Container>",
+        "  );",
+        "}",
+        "",
+        "export default function HomePage() {",
+        "  return (",
+        "    <Column style={{ padding: 16 }}>",
+        '      <Text data-testid="title-txt">Hello</Text>',
+        "      <ScrollArea>",
+        "        <ActionCard />",
+        "      </ScrollArea>",
+        "    </Column>",
+        "  );",
+        "}",
+        "",
+      ].join("\n");
+      await writeFile(pagePath, pageSource, "utf8");
+
+      const doc = await evaluatePageFile({ entry: pagePath, engine: "gpui" });
+      const tree: AppIrTree = {
+        appDir,
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: pagePath,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            ir: doc,
+          },
+        ],
+      };
+
+      const codeMap1 = collectDevToolsCodeMap(tree, { engine: "gpui", projectDir: dir });
+      const codeMap2 = collectDevToolsCodeMap(tree, { engine: "gpui", projectDir: dir });
+
+      assert.equal(codeMap1.version, 1);
+      assert.equal(codeMap1.engine, "gpui");
+      assert.match(codeMap1.buildId, /^[0-9a-f]{16}$/);
+      assert.equal(codeMap1.buildId, codeMap2.buildId);
+      assert.equal(formatRustBuildIdLiteral(codeMap1.buildId), `0x${codeMap1.buildId}_u64`);
+      assert.throws(() => formatRustBuildIdLiteral("not-hex!"), /Invalid CodeMap buildId/);
+
+      // Every node gets a unique 1-based contiguous u32 uid.
+      assert.deepEqual(
+        codeMap1.nodes.map((n) => n.uid),
+        codeMap1.nodes.map((_, idx) => idx + 1),
+      );
+
+      const titleNode = codeMap1.nodes.find((n) => n.testId === "title-txt");
+      assert.ok(titleNode, "expected title-txt node in CodeMap");
+      assert.equal(titleNode.source?.file, "app/page.tsx");
+      assert.equal(titleNode.source?.line, 14);
+      assert.equal(titleNode.source?.col, 7);
+      assert.deepEqual(titleNode.componentStack, ["HomePage"]);
+
+      const cardNode = codeMap1.nodes.find((n) => n.testId === "card-box");
+      assert.ok(cardNode, "expected card-box node in CodeMap");
+      assert.equal(cardNode.source?.file, "app/page.tsx");
+      assert.equal(cardNode.source?.line, 5);
+      assert.equal(cardNode.source?.col, 5);
+      assert.deepEqual(cardNode.componentStack, ["HomePage", "ActionCard"]);
+      assert.equal(cardNode.clipChildren, true);
+
+      const scrollNode = codeMap1.nodes.find((n) => n.tag === "ScrollArea");
+      assert.ok(scrollNode, "expected ScrollArea node in CodeMap");
+      assert.equal(scrollNode.clipChildren, true);
+      assert.equal(cardNode.parentUid, scrollNode.uid);
+
+      const saveNode = codeMap1.nodes.find((n) => n.testId === "save-btn");
+      assert.ok(saveNode, "expected save-btn node in CodeMap");
+      assert.equal(saveNode.source?.line, 6);
+      assert.equal(saveNode.source?.col, 7);
+      assert.equal(saveNode.parentUid, cardNode.uid);
+      assert.equal(saveNode.clipChildren, false);
+
+      // Default serialization strips local absFile paths so sidecar JSON never leaks host paths.
+      const prevIncludeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      try {
+        const serialized = stringifyDevToolsCodeMap(codeMap1);
+        assert.ok(!serialized.includes('"absFile"'));
+        assert.ok(!serialized.includes(dir));
+        assert.equal(JSON.parse(serialized).buildId, codeMap1.buildId);
+
+        const withAbs = stringifyDevToolsCodeMap(codeMap1, {
+          includeAbsPaths: true,
+          pretty: false,
+        });
+        assert.ok(withAbs.includes('"absFile"'));
+        assert.ok(!withAbs.includes("\n"));
+      } finally {
+        if (prevIncludeAbs !== undefined) {
+          process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbs;
+        }
+      }
+
+      // Machine-independence: different host absFile paths produce the exact same buildId.
+      const { buildId: _b1, ...body1 } = codeMap1;
+      const bodyOtherHost = {
+        ...body1,
+        nodes: body1.nodes.map((n) =>
+          n.source ? { ...n, source: { ...n.source, absFile: `/ci/runner/${n.source.file}` } } : n,
+        ),
+      };
+      assert.equal(computeCodeMapBuildId(bodyOtherHost), codeMap1.buildId);
+
+      // Changing any node metadata produces a different deterministic buildId.
+      const mutated = {
+        ...codeMap1,
+        nodes: codeMap1.nodes.map((n, idx) => (idx === 0 ? { ...n, tag: "Mutated" } : n)),
+      };
+      const { buildId: _ignored, ...mutatedBody } = mutated;
+      assert.notEqual(computeCodeMapBuildId(mutatedBody), codeMap1.buildId);
+
+      // Sidecar filename resolution: Cargo.toml > package.json (scope stripped) > dir basename.
+      assert.equal(resolveCodeMapFileName(dir), "studio_app.draki-codemap.json");
+      await rm(join(dir, "Cargo.toml"));
+      assert.equal(resolveCodeMapFileName(dir), "ignored-by-cargo.draki-codemap.json");
+      await rm(join(dir, "package.json"));
+      const namedSubdir = join(dir, "My Cool.App!");
+      await mkdir(namedSubdir, { recursive: true });
+      assert.equal(resolveCodeMapFileName(namedSubdir), "My-Cool-App.draki-codemap.json");
+      assert.equal(resolveCodeMapFileName(undefined), "app.draki-codemap.json");
+
+      // Direct nodeClipsChildren checks (positive & negative controls).
+      const clipMotion = validateAndLowerNode(
+        <Motion initial={{ x: 0 }} animate={{ x: 10 }} clip={true}>
+          <Text>Clipped</Text>
+        </Motion>,
+      );
+      assert.equal(nodeClipsChildren(clipMotion), true);
+      const unclippedMotion = validateAndLowerNode(
+        <Motion initial={{ x: 0 }} animate={{ x: 10 }} clip={false}>
+          <Text>NotClipped</Text>
+        </Motion>,
+      );
+      assert.equal(nodeClipsChildren(unclippedMotion), false);
+      const plainScroll = validateAndLowerNode(
+        <ScrollArea>
+          <Text>Scroll</Text>
+        </ScrollArea>,
+      );
+      assert.equal(nodeClipsChildren(plainScroll), true);
+      const plainContainer = validateAndLowerNode(
+        <Container>
+          <Text>Open</Text>
+        </Container>,
+      );
+      assert.equal(nodeClipsChildren(plainContainer), false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

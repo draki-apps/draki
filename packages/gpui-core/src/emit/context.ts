@@ -119,6 +119,36 @@ function resolveLoopDisambiguators(ctx: EmitViewContext): {
   return { vars, hasKeyVar };
 }
 
+/** Formats a compact Draki `uid: u32` into a zero-alloc loop-safe `Into<gpui::ElementId>` expression. */
+export function emitDebugUidElementIdExpr(uid: number, ctx: EmitViewContext): string {
+  const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
+  if (vars.length === 0) {
+    return `draki_gpui_core::devtools::debug_element_id(${uid}u32)`;
+  }
+  if (vars.length === 1 && !hasKeyVar) {
+    return `draki_gpui_core::devtools::debug_loop_element_id(${uid}u32, ${vars[0]!})`;
+  }
+  const fmt = `uid:${uid}[${vars.map(() => "{}").join(",")}]`;
+  const expr = `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${vars.join(", ")}))`;
+  if (ctx.tooltipCaptures && hasKeyVar) {
+    const name = `__draki_tt_${ctx.tooltipCaptures.length}`;
+    ctx.tooltipCaptures.push({ name, init: expr });
+    return `${name}.clone()`;
+  }
+  return expr;
+}
+
+/** Emits a lazy closure returning the active `<For>` loop instance key when inside loops. */
+export function emitTrackedLoopKeyClosure(ctx: EmitViewContext): string {
+  const { vars } = resolveLoopDisambiguators(ctx);
+  if (vars.length === 0) return "|| None";
+  if (vars.length === 1) {
+    return `|| Some(format!("{}", ${vars[0]!}))`;
+  }
+  const fmt = vars.map(() => "{}").join(",");
+  return `|| Some(format!(${JSON.stringify(fmt)}, ${vars.join(", ")}))`;
+}
+
 /** Formats a Draki debug node ID into a loop-safe `Into<gpui::ElementId>` expression. */
 export function emitDebugElementIdExpr(nodeId: string, ctx: EmitViewContext): string {
   const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
@@ -138,22 +168,22 @@ export function emitDebugElementIdExpr(nodeId: string, ctx: EmitViewContext): st
   return expr;
 }
 
-/** Emits a `gpui::div()` with a unique debug `ElementId` attached when `ctx.devtools` is enabled. */
+/** Emits a `gpui::div()` with a compact debug `ElementId` attached when `ctx.devtools` is enabled. */
 export function emitDevToolsDivExpr(node: IrNode, ctx: EmitViewContext): string {
-  if (ctx.devtools && node.debug?.id) {
-    return `gpui::div().id(${emitDebugElementIdExpr(node.debug.id, ctx)})`;
+  if (ctx.devtools && node.debug?.uid !== undefined) {
+    return `gpui::div().id(${emitDebugUidElementIdExpr(node.debug.uid, ctx)})`;
   }
   return "gpui::div()";
 }
 
-/** Wraps a GPUI `Styled` element expression with `apply_devtools_style` when `ctx.devtools` is enabled. */
+/** Wraps a GPUI `Styled` element expression with zero-cost dormant `apply_devtools_style_uid` when `ctx.devtools` is enabled. */
 export function wrapDevToolsStyleExpr(
   expr: string,
   node: IrNode,
   ctx: EmitViewContext,
 ): string {
-  if (ctx.devtools && node.debug?.id) {
-    return `draki_gpui_core::devtools::apply_devtools_style(${expr}, ${JSON.stringify(node.debug.id)}, devtools_hub)`;
+  if (ctx.devtools && node.debug?.uid !== undefined) {
+    return `draki_gpui_core::devtools::apply_devtools_style_uid(${expr}, ${node.debug.uid}u32, devtools_active, devtools_hub)`;
   }
   return expr;
 }
@@ -163,13 +193,16 @@ export function allocElementIdExpr(
   prefix: string,
   explicitId: string | undefined,
   ctx: EmitViewContext,
-  debugNodeId?: string,
+  debugNodeId?: string | number,
 ): string {
-  const useDebugId = !explicitId && Boolean(ctx.devtools && debugNodeId);
+  if (!explicitId && ctx.devtools && typeof debugNodeId === "number") {
+    return emitDebugUidElementIdExpr(debugNodeId, ctx);
+  }
+  const useDebugId = !explicitId && Boolean(ctx.devtools && typeof debugNodeId === "string");
   const base =
     explicitId ??
     (useDebugId
-      ? debugNodeId!
+      ? (debugNodeId as string)
       : ctx.idCounter
         ? ctx.idCounter.next(prefix)
         : `draki_${prefix}`);

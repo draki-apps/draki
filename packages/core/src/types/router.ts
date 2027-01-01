@@ -160,6 +160,9 @@ export interface DrakiMdxConfig {
     light?: string;
     dark?: string;
   };
+  compile?: {
+    development?: boolean;
+  };
 }
 
 export interface DrakiConfig {

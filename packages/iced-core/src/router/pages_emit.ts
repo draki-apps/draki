@@ -200,7 +200,10 @@ export function emitPagesCode(
     if (pageParamsType) fnParams.push(`    params: ${pageParamsType}<'a>,`);
     fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
     if (col.devtools) {
-      fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+      fnParams.push(
+        "    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+        "    devtools_active: bool,",
+      );
     }
 
     col.viewFns.push(
@@ -228,7 +231,7 @@ export function emitPagesCode(
       pageCallArgs.push(`${pageParamsType} { ${formatOwnedParamFields(page.params)} }`);
     }
     pageCallArgs.push("router", "theme_ctx", "anim");
-    if (col.devtools) pageCallArgs.push("devtools_hub");
+    if (col.devtools) pageCallArgs.push("devtools_hub", "devtools_active");
 
     let wrapExpr = `${page.viewFnName}(${pageCallArgs.join(", ")}).map(${mapClosure})`;
 
@@ -262,12 +265,12 @@ export function emitPagesCode(
         );
       }
       callArgs.push("router", "theme_ctx", "anim");
-      if (col.devtools) callArgs.push("devtools_hub");
+      if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
       callArgs.push(wrapExpr);
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
         const slotRenderArgs = col.devtools
-          ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub`
+          ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub, devtools_active`
           : `&slots.${sm.fieldName}, router, theme_ctx, anim`;
         callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
       }

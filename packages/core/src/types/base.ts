@@ -241,6 +241,7 @@ export interface IrSourceLocation {
 }
 
 export interface IrDebugMeta {
+  uid?: number;
   id?: string;
   testId?: string;
   componentStack?: string[];

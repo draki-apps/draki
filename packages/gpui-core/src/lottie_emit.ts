@@ -63,7 +63,7 @@ export function emitLottie(node: IrNode, ctx: EmitViewContext): string {
   const speed = readNumber(node.props, "speed", "Lottie") ?? 1.0;
   const playingExpr = node.props.playing ? emitBoolExpr(node.props.playing, ctx, "playing") : "true";
   const explicitId = node.props.id?.kind === "string" ? readString(node.props, "id", "Lottie") : undefined;
-  const idExpr = allocElementIdExpr("lottie", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("lottie", explicitId, ctx, node.debug?.uid);
 
   const base = `draki_gpui_core::DrakiLottie::new(${idExpr}, ${specRef}).speed(${formatFloat(speed)}).looping(${looping}).playing(${playingExpr})`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none" })}.into_any_element()`;

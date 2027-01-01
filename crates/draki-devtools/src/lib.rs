@@ -1,5 +1,6 @@
 //! Embedded JSON-RPC 2.0 DevTools IPC server and runtime hub for Draki applications.
 
+pub mod codemap;
 pub mod compositor;
 pub mod hub;
 pub mod macos_input;
@@ -18,19 +19,26 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use codemap::{
+    CODEMAP_SCHEMA_VERSION, CodeMap, CodeMapError, CodeMapNode, CodeMapRoute,
+    CodeMapSourceLocation, CodeMapStatus, LAYOUT_ANOMALY_EPSILON, MAX_CODEMAP_BYTES,
+    WindowInspectInput, build_inspect_snapshot, format_build_id_hex, format_fallback_node_id,
+    parse_build_id_hex, parse_uid_from_node_id, read_safe_codemap_file,
+};
 pub use compositor::{
     VideoFormat, cached_ffmpeg_available, composite_pointer_overlay, decode_png_to_rgba,
     downsample_rgba, encode_rgba_to_png, export_video_with_ffmpeg, is_ffmpeg_available,
     warm_ffmpeg_availability_async,
 };
 pub use hub::{
-    COMMAND_CHANNEL_CAPACITY, DevToolsHub, LivePollerGuard, MAX_ACTION_LOG_ENTRIES,
-    PendingScreenshotRequest, ScreenshotRequestError,
+    COMMAND_CHANNEL_CAPACITY, DevToolsHub, FrameNodeGuard, InspectError, LivePollerGuard,
+    MAX_ACTION_LOG_ENTRIES, PendingScreenshotRequest, ScreenshotRequestError,
 };
 pub use protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, LiveNodeBounds,
-    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
-    StyleOverride, ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, InspectNode,
+    InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
+    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride,
+    ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,
@@ -43,7 +51,8 @@ pub use security::{CapabilityMode, default_export_dir};
 pub use security::{default_ipc_dir, default_ipc_endpoint};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    DevToolsServer, ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND,
+    DevToolsServer, ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH, ERR_EXPORT_FAILED,
+    ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND,
 };
 
 /// Active DevTools server session owned by the running Draki application shell.
@@ -65,12 +74,33 @@ impl DevToolsSession {
         None
     }
 
+    pub fn start_from_env_with_build_id(
+        _engine: &str,
+        _app_title: &str,
+        _build_id: u64,
+    ) -> Option<Self> {
+        None
+    }
+
     pub fn start_on_endpoint(
         _endpoint: &str,
         _mode: CapabilityMode,
         _engine: &str,
         _app_title: &str,
         _manifest_json: &str,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "embedded DevTools IPC server is unavailable on wasm32",
+        ))
+    }
+
+    pub fn start_on_endpoint_with_build_id(
+        _endpoint: &str,
+        _mode: CapabilityMode,
+        _engine: &str,
+        _app_title: &str,
+        _build_id: u64,
     ) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -93,6 +123,23 @@ impl DevToolsSession {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DevToolsSession {
+    /// Starts a DevTools JSON-RPC IPC session identified by a compact deterministic `build_id`
+    /// (zero embedded manifest JSON) and optionally loads `DRAKI_CODEMAP` when configured.
+    pub fn start_from_env_with_build_id(
+        engine: &str,
+        app_title: &str,
+        build_id: u64,
+    ) -> Option<Self> {
+        Self::start_from_lookup_inner(
+            cfg!(debug_assertions),
+            engine,
+            app_title,
+            build_id,
+            None,
+            |key| std::env::var(key).ok(),
+        )
+    }
+
     /// Starts a DevTools JSON-RPC IPC session when `DRAKI_DEVTOOLS` is truthy (`1`/`true`/`yes`),
     /// `DRAKI_DEVTOOLS_ENDPOINT` is set, or any recording/overlay toggle (`DRAKI_DEVTOOLS_RECORD`,
     /// `DRAKI_DEVTOOLS_RECORD_OUT`, `DRAKI_DEVTOOLS_OVERLAY`) is active.
@@ -100,20 +147,51 @@ impl DevToolsSession {
     /// Release builds are supported out of the box over per-user IPC sockets and default to
     /// [`CapabilityMode::ReadOnly`] unless `DRAKI_DEVTOOLS_CONTROL` is explicitly truthy.
     pub fn start_from_env(engine: &str, app_title: &str, manifest_json: &str) -> Option<Self> {
-        Self::start_from_lookup(
+        Self::start_from_lookup_inner(
             cfg!(debug_assertions),
             engine,
             app_title,
-            manifest_json,
+            0,
+            Some(manifest_json),
             |key| std::env::var(key).ok(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn start_from_lookup(
         is_debug_build: bool,
         engine: &str,
         app_title: &str,
         manifest_json: &str,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        Self::start_from_lookup_inner(
+            is_debug_build,
+            engine,
+            app_title,
+            0,
+            Some(manifest_json),
+            get,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_from_lookup_with_build_id(
+        is_debug_build: bool,
+        engine: &str,
+        app_title: &str,
+        build_id: u64,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        Self::start_from_lookup_inner(is_debug_build, engine, app_title, build_id, None, get)
+    }
+
+    fn start_from_lookup_inner(
+        is_debug_build: bool,
+        engine: &str,
+        app_title: &str,
+        build_id: u64,
+        manifest_json: Option<&str>,
         get: impl Fn(&str) -> Option<String>,
     ) -> Option<Self> {
         let endpoint_env = get("DRAKI_DEVTOOLS_ENDPOINT")
@@ -141,7 +219,11 @@ impl DevToolsSession {
             },
         };
 
-        let hub = DevToolsHub::new(engine, app_title, manifest_json);
+        let hub = match manifest_json {
+            Some(json) => DevToolsHub::new(engine, app_title, json),
+            None => DevToolsHub::with_build_id(engine, app_title, build_id),
+        };
+        let _ = hub.load_codemap_from_lookup(&get);
         if let Some(export_dir) = get("DRAKI_DEVTOOLS_EXPORT_DIR")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -173,6 +255,23 @@ impl DevToolsSession {
         Some(Self {
             server,
             auto_export_path: env_record.output_path,
+        })
+    }
+
+    /// Explicitly starts a DevTools JSON-RPC server on `endpoint` with `mode` and compact `build_id`.
+    pub fn start_on_endpoint_with_build_id(
+        endpoint: &str,
+        mode: CapabilityMode,
+        engine: &str,
+        app_title: &str,
+        build_id: u64,
+    ) -> io::Result<Self> {
+        let hub = DevToolsHub::with_build_id(engine, app_title, build_id);
+        let _ = hub.load_codemap_from_env();
+        let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
+        Ok(Self {
+            server,
+            auto_export_path: None,
         })
     }
 
@@ -464,5 +563,74 @@ mod tests {
             assert!(session.hub().is_recording());
         }
         assert!(!empty_out.exists());
+    }
+
+    #[test]
+    fn start_from_lookup_with_build_id_loads_matching_codemap_and_flags_mismatch() {
+        use std::collections::HashMap;
+
+        let dir = test_support::TempDirGuard::new("session-codemap");
+        let cm_path = dir.path().join("app.draki-codemap.json");
+        std::fs::write(
+            &cm_path,
+            serde_json::json!({
+                "version": 1,
+                "buildId": "0011223344556677",
+                "engine": "iced",
+                "nodes": [
+                    {
+                        "uid": 1,
+                        "id": "page:Home#0",
+                        "scope": "page:Home",
+                        "tag": "Column",
+                        "componentStack": ["HomePage"],
+                        "clipChildren": false,
+                        "props": {},
+                        "hasDark": false,
+                        "hasHover": false,
+                        "dataAttrs": []
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write codemap");
+
+        let env = HashMap::from([
+            ("DRAKI_DEVTOOLS", "1".to_string()),
+            (
+                "DRAKI_CODEMAP",
+                cm_path.to_str().expect("utf8 path").to_string(),
+            ),
+        ]);
+        let ok_session = DevToolsSession::start_from_lookup_with_build_id(
+            false,
+            "iced",
+            "CodeMap OK",
+            0x0011_2233_4455_6677,
+            |k| env.get(k).cloned(),
+        )
+        .expect("session starts with matching codemap");
+        assert_eq!(ok_session.mode(), CapabilityMode::ReadOnly);
+        assert_eq!(ok_session.hub().codemap_status(), CodeMapStatus::Loaded);
+        assert!(ok_session.hub().codemap().is_some());
+        drop(ok_session);
+
+        let mismatch_session = DevToolsSession::start_from_lookup_with_build_id(
+            false,
+            "iced",
+            "CodeMap Stale",
+            0x7766_5544_3322_1100,
+            |k| env.get(k).cloned(),
+        )
+        .expect("session still starts on mismatch while recording status");
+        assert_eq!(
+            mismatch_session.hub().codemap_status(),
+            CodeMapStatus::BuildIdMismatch {
+                expected: 0x7766_5544_3322_1100,
+                actual: 0x0011_2233_4455_6677,
+            }
+        );
+        assert!(mismatch_session.hub().codemap().is_none());
     }
 }

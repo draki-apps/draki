@@ -1,6 +1,7 @@
 import {
   StaticEvalError,
   matchHrefToRoute,
+  nodeClipsChildren,
   type IrChild,
   type IrExpr,
   type IrNode,
@@ -24,6 +25,7 @@ import {
   allocElementIdExpr,
   allocInputKeyExpr,
   emitDevToolsDivExpr,
+  emitTrackedLoopKeyClosure,
   isLoopItemOwned,
   type EmitViewContext,
   type NodeEmitter,
@@ -522,7 +524,7 @@ export function emitScrollArea(
   emitNode: NodeEmitter,
 ): string {
   const explicitId = readString(node.props, "id", "ScrollArea");
-  const idExpr = allocElementIdExpr("scroll", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("scroll", explicitId, ctx, node.debug?.uid);
   const keyExpr = allocInputKeyExpr("scroll", explicitId, ctx);
   const rawIdExpr = explicitId ? `Some(${escapeRustString(explicitId)})` : "None";
 
@@ -697,7 +699,7 @@ export function emitButton(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("btn", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("btn", undefined, ctx, node.debug?.uid);
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
   const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
@@ -758,7 +760,7 @@ export function emitLink(
     throw new StaticEvalError(`<Link> requires href, back, or forward.`);
   }
 
-  const idExpr = allocElementIdExpr("link", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("link", undefined, ctx, node.debug?.uid);
   let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center().cursor_pointer()`;
   base += emitButtonContent(node.children, "Link", ctx, emitNode);
   const styled = applyGpuiStyles(base, node, ctx, { interactive: true, axisMode: "row" });
@@ -785,7 +787,7 @@ export function emitOpaque(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("opaque", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("opaque", undefined, ctx, node.debug?.uid);
   const inner = emitSingleOrColElement(node.children, "Opaque", ctx, emitNode);
   return `gpui::div().id(${idExpr}).on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(${inner}).into_any_element()`;
 }
@@ -835,7 +837,7 @@ function buildMotionExprParts(
   fillSuffix: string;
 } {
   const inner = emitSingleOrColElement(node.children, "Motion", ctx, emitNode);
-  const idExpr = allocElementIdExpr("motion", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("motion", undefined, ctx, node.debug?.uid);
   const keyframesExpr = spec.keyframes
     ? `Some(${internGpuiMotionTrack(spec.keyframes, ctx)})`
     : "None";
@@ -881,8 +883,11 @@ function buildMotionExprParts(
 }
 
 function wrapOptionalMotionDevtools(expr: string, node: IrNode, ctx: EmitViewContext): string {
-  if (ctx.devtools && node.debug?.id && node.debug?.testId) {
-    return `draki_gpui_core::devtools::track_node_bounds(${expr}, ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), "Motion", None)`;
+  if (ctx.devtools && node.debug?.uid !== undefined) {
+    const testIdOpt = node.debug.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
+    const clip = nodeClipsChildren(node);
+    const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
+    return `draki_gpui_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_gpui_core::devtools::TrackedNodeSpec { uid: ${node.debug.uid}u32, test_id: ${testIdOpt}, tag: ${JSON.stringify(node.tag)}, clip_children: ${clip} }, ${loopKeyClosure}, || None, devtools_hub)`;
   }
   return expr;
 }
@@ -915,7 +920,10 @@ function emitMotionOptionExpr(
     node,
     ctx,
   );
-  return `{ let __draki_motion_id = gpui::ElementId::from(${idExpr}); let __draki_motion_when: bool = ${activeWhenExpr}; if draki_gpui_core::motion::should_mount_unmount_on_exit(&__draki_motion_id, __draki_motion_when, window) { Some(${motionEl}) } else { None } }`;
+  const motionIdExpr = idExpr.startsWith("draki_gpui_core::devtools::debug_")
+    ? idExpr
+    : `gpui::ElementId::from(${idExpr})`;
+  return `{ let __draki_motion_id = ${motionIdExpr}; let __draki_motion_when: bool = ${activeWhenExpr}; if draki_gpui_core::motion::should_mount_unmount_on_exit(&__draki_motion_id, __draki_motion_when, window) { Some(${motionEl}) } else { None } }`;
 }
 
 export function emitMotion(

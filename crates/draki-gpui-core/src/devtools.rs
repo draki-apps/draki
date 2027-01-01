@@ -6,8 +6,9 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draki_devtools::{
-    CapabilityMode, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
-    LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
+    CapabilityMode, CodeMap, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
+    DevToolsSnapshot, LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
+    parse_uid_from_node_id,
 };
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 use gpui::{
@@ -16,6 +17,57 @@ use gpui::{
 };
 
 use crate::color::{rgb_u8, rgba_f32};
+
+/// High-bit tag identifying a static compact `uid: u32` GPUI [`ElementId::Integer`].
+const DRAKI_UID_ELEMENT_TAG: u64 = 0xD8A1_0000_0000_0000;
+/// High-bit tag identifying a single-loop compact `(uid, index)` GPUI [`ElementId::Integer`].
+const DRAKI_LOOP_UID_ELEMENT_TAG: u64 = 0xD8A2_0000_0000_0000;
+const DRAKI_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+
+/// Compact zero-allocation GPUI [`ElementId`] for a static IR node `uid: u32`.
+#[inline(always)]
+pub fn debug_element_id(uid: u32) -> ElementId {
+    ElementId::Integer(DRAKI_UID_ELEMENT_TAG | u64::from(uid))
+}
+
+/// Compact zero-allocation GPUI [`ElementId`] for a single-loop `(uid, index)` node.
+#[inline(always)]
+pub fn debug_loop_element_id(uid: u32, index: usize) -> ElementId {
+    let encoded_uid = u64::from(uid) & 0x00FF_FFFF;
+    let encoded_idx = (index as u64) & 0x00FF_FFFF;
+    ElementId::Integer(DRAKI_LOOP_UID_ELEMENT_TAG | (encoded_uid << 24) | encoded_idx)
+}
+
+/// Decodes a compact Draki `uid: u32` from a GPUI [`ElementId`], if it carries one.
+pub fn decode_debug_element_uid(element_id: &ElementId) -> Option<u32> {
+    match element_id {
+        ElementId::Integer(raw) => match raw & DRAKI_TAG_MASK {
+            DRAKI_UID_ELEMENT_TAG => u32::try_from(raw & 0xFFFF_FFFF).ok().filter(|&u| u != 0),
+            DRAKI_LOOP_UID_ELEMENT_TAG => u32::try_from((raw >> 24) & 0x00FF_FFFF)
+                .ok()
+                .filter(|&u| u != 0),
+            _ => None,
+        },
+        ElementId::Name(name) | ElementId::NamedInteger(name, _) => {
+            parse_uid_from_node_id(name.as_ref())
+        }
+        ElementId::NamedChild(parent, child_name) => {
+            parse_uid_from_node_id(child_name.as_ref())
+                .or_else(|| decode_debug_element_uid(parent))
+        }
+        _ => None,
+    }
+}
+
+/// Compact compile-time descriptor for a tracked GPUI UI node (zero source-path strings in binary;
+/// retains interned static `tag` and optional `test_id` so raw mode works without `DRAKI_CODEMAP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedNodeSpec {
+    pub uid: u32,
+    pub test_id: Option<&'static str>,
+    pub tag: &'static str,
+    pub clip_children: bool,
+}
 
 /// Highlight border color (`#38bdf8` sky-400) applied when a node is selected or hovered in DevTools.
 const HIGHLIGHT_BORDER_RGB: (u8, u8, u8) = (56, 189, 248);
@@ -194,7 +246,7 @@ fn active_slots() -> &'static RwLock<Vec<ActiveDevToolsSlot>> {
 /// Multiple windows can coexist safely: dropping a secondary window's [`GpuiDevTools`] removes only
 /// its own entry and automatically exposes the remaining active hub.
 pub fn register_active_hub(hub: Arc<DevToolsHub>) {
-    let node_index = Arc::new(parse_node_debug_index(&hub.manifest()));
+    let node_index = Arc::new(build_node_debug_index(&hub));
     register_active_hub_with_index(hub, node_index);
 }
 
@@ -229,6 +281,61 @@ pub fn active_node_index() -> Option<Arc<HashMap<String, NodeDebugMeta>>> {
     let slots = ACTIVE_DEVTOOLS.get()?;
     let guard = slots.read().expect("ACTIVE_DEVTOOLS lock poisoned");
     guard.last().map(|entry| Arc::clone(&entry.node_index))
+}
+
+/// Builds an O(1) [`NodeDebugMeta`] lookup index from a loaded sidecar [`CodeMap`], falling back
+/// to an inline manifest JSON when no CodeMap is attached.
+pub fn build_node_debug_index(hub: &DevToolsHub) -> HashMap<String, NodeDebugMeta> {
+    if let Some(codemap) = hub.codemap() {
+        return node_debug_index_from_codemap(&codemap);
+    }
+    parse_node_debug_index(&hub.manifest())
+}
+
+/// Builds an O(1) [`NodeDebugMeta`] index keyed by both readable `id` (`"page:Home#0"`) and
+/// compact `uid:{uid}` from a parsed sidecar [`CodeMap`].
+pub fn node_debug_index_from_codemap(codemap: &CodeMap) -> HashMap<String, NodeDebugMeta> {
+    let mut out = HashMap::with_capacity(codemap.nodes.len() * 2);
+    for node in &codemap.nodes {
+        let meta = NodeDebugMeta {
+            id: node.id.clone(),
+            scope: node.scope.clone(),
+            tag: node.tag.clone(),
+            component_stack: node.component_stack.clone(),
+            source_file: node.source.as_ref().map(|s| s.file.clone()),
+            source_abs_file: node.source.as_ref().and_then(|s| s.abs_file.clone()),
+            source_line: node.source.as_ref().map(|s| s.line),
+            source_col: node.source.as_ref().and_then(|s| s.col),
+            class_name: node.class_name.clone(),
+        };
+        if node.uid != 0 {
+            out.insert(format!("uid:{}", node.uid), meta.clone());
+        }
+        if !node.id.is_empty() {
+            out.insert(node.id.clone(), meta);
+        }
+    }
+    out
+}
+
+/// Extracts inspector routes from a loaded sidecar [`CodeMap`] first, falling back to inline manifest JSON.
+pub fn extract_inspector_routes(
+    hub: &DevToolsHub,
+    snap: &DevToolsSnapshot,
+) -> Vec<ManifestRouteInfo> {
+    if let Some(codemap) = hub.codemap() {
+        return codemap
+            .routes
+            .iter()
+            .map(|r| ManifestRouteInfo {
+                variant: r.variant.clone(),
+                pattern: r.pattern.clone(),
+                params: r.params.clone(),
+                source: r.source.clone(),
+            })
+            .collect();
+    }
+    extract_manifest_routes(&snap.manifest)
 }
 
 /// Recursively parses the `elements` tree of a Draki DevTools manifest JSON into an O(1) map
@@ -377,6 +484,11 @@ fn lookup_element_id<'a>(
     element_id: &ElementId,
     index: &'a HashMap<String, NodeDebugMeta>,
 ) -> Option<&'a NodeDebugMeta> {
+    if let Some(uid) = decode_debug_element_uid(element_id)
+        && let Some(meta) = index.get(&format!("uid:{uid}"))
+    {
+        return Some(meta);
+    }
     match element_id {
         ElementId::Name(name) | ElementId::NamedInteger(name, _) => {
             let raw = name.as_ref();
@@ -435,16 +547,12 @@ pub struct GpuiDevTools {
 }
 
 impl GpuiDevTools {
-    fn from_session(
+    fn from_hub_and_session(
         session: Option<DevToolsSession>,
+        active_hub: Arc<DevToolsHub>,
         app_title: &str,
-        manifest_json: &str,
     ) -> Self {
-        let active_hub = match &session {
-            Some(sess) => Arc::clone(sess.hub()),
-            None => DevToolsHub::new("gpui", app_title, manifest_json),
-        };
-        let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
+        let node_index = Arc::new(build_node_debug_index(&active_hub));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
         register_shared_http_hub(&active_hub);
         let capturer = Arc::new(crate::recorder::GpuiFrameCapturer::new(
@@ -462,6 +570,79 @@ impl GpuiDevTools {
             lease,
             node_index,
             owns_hub: true,
+        }
+    }
+
+    fn from_session(
+        session: Option<DevToolsSession>,
+        app_title: &str,
+        manifest_json: &str,
+    ) -> Self {
+        let active_hub = match &session {
+            Some(sess) => Arc::clone(sess.hub()),
+            None => DevToolsHub::new("gpui", app_title, manifest_json),
+        };
+        Self::from_hub_and_session(session, active_hub, app_title)
+    }
+
+    /// Initializes GPUI DevTools with a compact deterministic `build_id` (zero embedded manifest).
+    /// Starts dormant (`hub().is_active() == false`) unless `DRAKI_DEVTOOLS` / `DRAKI_DEVTOOLS_ENDPOINT`
+    /// or recording/overlay toggles are active, and loads `DRAKI_CODEMAP` when set.
+    pub fn with_build_id(app_title: &str, build_id: u64) -> Self {
+        let session = DevToolsSession::start_from_env_with_build_id("gpui", app_title, build_id);
+        let active_hub = match &session {
+            Some(sess) => Arc::clone(sess.hub()),
+            None => {
+                let hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = hub.load_codemap_from_env();
+                hub
+            }
+        };
+        Self::from_hub_and_session(session, active_hub, app_title)
+    }
+
+    /// Explicitly starts GPUI DevTools on `endpoint` with a compact deterministic `build_id`.
+    pub fn start_on_endpoint_with_build_id(
+        endpoint: &str,
+        mode: CapabilityMode,
+        app_title: &str,
+        build_id: u64,
+    ) -> io::Result<Self> {
+        let session = DevToolsSession::start_on_endpoint_with_build_id(
+            endpoint, mode, "gpui", app_title, build_id,
+        )?;
+        let active_hub = Arc::clone(session.hub());
+        Ok(Self::from_hub_and_session(Some(session), active_hub, app_title))
+    }
+
+    /// Attaches a secondary window to the process-wide shared DevTools lease using `build_id`.
+    pub fn attach_shared_with_build_id(app_title: &str, build_id: u64) -> Self {
+        let lease = shared_lease().unwrap_or_else(|| {
+            let active_hub = shared_http_hub().unwrap_or_else(|| {
+                let hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = hub.load_codemap_from_env();
+                hub
+            });
+            let capturer = shared_capturer().unwrap_or_else(|| {
+                Arc::new(crate::recorder::GpuiFrameCapturer::new(
+                    Arc::clone(&active_hub),
+                    app_title,
+                ))
+            });
+            Arc::new(SharedDevToolsLease {
+                session: None,
+                active_hub,
+                capturer,
+            })
+        });
+        let node_index = active_node_index()
+            .unwrap_or_else(|| Arc::new(build_node_debug_index(&lease.active_hub)));
+        Self {
+            lease,
+            node_index,
+            owns_hub: false,
         }
     }
 
@@ -509,7 +690,7 @@ impl GpuiDevTools {
             })
         });
         let node_index = active_node_index()
-            .unwrap_or_else(|| Arc::new(parse_node_debug_index(&lease.active_hub.manifest())));
+            .unwrap_or_else(|| Arc::new(build_node_debug_index(&lease.active_hub)));
         Self {
             lease,
             node_index,
@@ -654,11 +835,44 @@ impl GpuiDevTools {
 
 /// Applies live DevTools style overrides, selection/hover highlight ring, and layout-explain
 /// outline to any GPUI [`Styled`] element (`Div`, `Stateful<Div>`, `Img`, `Svg`, `Button`, etc.).
-pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsHub) -> E {
+pub fn apply_devtools_style<E: Styled>(el: E, node_id: &str, hub: &DevToolsHub) -> E {
     if !hub.has_visual_state() {
         return el;
     }
-    if let Some(ov) = hub.style_override(node_id) {
+    apply_devtools_style_parts(
+        el,
+        hub.style_override(node_id),
+        hub.is_highlighted(node_id),
+        hub.layout_explain(),
+    )
+}
+
+/// Zero-cost dormant-path style override hook keyed by compact binary `uid: u32`.
+#[inline(always)]
+pub fn apply_devtools_style_uid<E: Styled>(
+    el: E,
+    uid: u32,
+    active: bool,
+    hub: &DevToolsHub,
+) -> E {
+    if !active || !hub.has_visual_state() || uid == 0 {
+        return el;
+    }
+    apply_devtools_style_parts(
+        el,
+        hub.style_override_by_uid(uid),
+        hub.is_highlighted_uid(uid),
+        hub.layout_explain(),
+    )
+}
+
+fn apply_devtools_style_parts<E: Styled>(
+    mut el: E,
+    ov: Option<draki_devtools::StyleOverride>,
+    highlighted: bool,
+    layout_explain: bool,
+) -> E {
+    if let Some(ov) = ov {
         if let Some(hex) = ov.bg.as_deref()
             && let Some((r, g, b, a)) = parse_hex_rgba(hex)
         {
@@ -699,12 +913,12 @@ pub fn apply_devtools_style<E: Styled>(mut el: E, node_id: &str, hub: &DevToolsH
         }
     }
 
-    if hub.is_highlighted(node_id) {
+    if highlighted {
         let (r, g, b) = HIGHLIGHT_BORDER_RGB;
         el = el
             .border(px(HIGHLIGHT_BORDER_WIDTH))
             .border_color(rgb_u8(r, g, b));
-    } else if hub.layout_explain() {
+    } else if layout_explain {
         let (r, g, b) = HIGHLIGHT_BORDER_RGB;
         el = el
             .border(px(1.0))
@@ -749,6 +963,51 @@ pub fn wrap_frame_bounds_scope_for_window(
     .into_any_element()
 }
 
+/// Zero-cost dormant-path element tracker for generated GPUI views.
+///
+/// When `active` is `false`, returns `child` untouched without evaluating `loop_key`/`text`
+/// closures, cloning `Arc<DevToolsHub>`, locking any global registry, or allocating a wrapper.
+#[inline(always)]
+pub fn track_node_if_active(
+    active: bool,
+    child: AnyElement,
+    spec: TrackedNodeSpec,
+    loop_key: impl FnOnce() -> Option<String>,
+    text: impl FnOnce() -> Option<String>,
+    hub: &DevToolsHub,
+) -> AnyElement {
+    if !active {
+        return child;
+    }
+    track_node_slow(child, spec, loop_key(), text(), hub)
+}
+
+#[cold]
+#[inline(never)]
+fn track_node_slow(
+    child: AnyElement,
+    spec: TrackedNodeSpec,
+    loop_key: Option<String>,
+    text: Option<String>,
+    hub: &DevToolsHub,
+) -> AnyElement {
+    let Some(arc_hub) = hub.upgrade_arc() else {
+        return child;
+    };
+    TrackedBoundsElement {
+        child: Some(child),
+        uid: spec.uid,
+        loop_key,
+        node_id: None,
+        test_id: spec.test_id,
+        tag: Some(spec.tag),
+        text,
+        clip_children: spec.clip_children,
+        hub: arc_hub,
+    }
+    .into_any_element()
+}
+
 /// Wraps an emitted GPUI element with transparent per-frame bounding-box + optional rendered-text
 /// reporting to the active [`DevToolsHub`], preserving the child's exact `LayoutId` and hit-testing.
 pub fn track_node_bounds(
@@ -775,10 +1034,13 @@ pub fn track_node_bounds_with_hub(
 ) -> AnyElement {
     TrackedBoundsElement {
         child: Some(child),
-        node_id,
+        uid: 0,
+        loop_key: None,
+        node_id: Some(node_id),
         test_id,
-        tag,
+        tag: Some(tag),
         text,
+        clip_children: false,
         hub,
     }
     .into_any_element()
@@ -851,10 +1113,13 @@ impl Element for FrameBoundsScopeElement {
 
 struct TrackedBoundsElement {
     child: Option<AnyElement>,
-    node_id: &'static str,
+    uid: u32,
+    loop_key: Option<String>,
+    node_id: Option<&'static str>,
     test_id: Option<&'static str>,
-    tag: &'static str,
+    tag: Option<&'static str>,
     text: Option<String>,
+    clip_children: bool,
     hub: Arc<DevToolsHub>,
 }
 
@@ -907,16 +1172,20 @@ impl Element for TrackedBoundsElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.hub.record_node_bounds(LiveNodeBounds {
-            node_id: self.node_id.to_string(),
+        let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
+            uid: self.uid,
+            loop_key: self.loop_key.clone(),
+            parent_idx: None,
+            node_id: self.node_id.map(str::to_string).unwrap_or_default(),
             test_id: self.test_id.map(str::to_string),
-            tag: Some(self.tag.to_string()),
+            tag: self.tag.map(str::to_string),
             text: self.text.clone(),
             window_label: String::new(),
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
             height: f32::from(bounds.size.height),
+            clip_children: self.clip_children,
         });
         child.paint(window, cx);
     }
@@ -1483,6 +1752,9 @@ mod tests {
 
     fn routed_node(node_id: &str, test_id: &str) -> LiveNodeBounds {
         LiveNodeBounds {
+            uid: 0,
+            loop_key: None,
+            parent_idx: None,
             node_id: node_id.to_string(),
             test_id: Some(test_id.to_string()),
             tag: Some("Button".to_string()),
@@ -1492,6 +1764,7 @@ mod tests {
             y: 8.0,
             width: 40.0,
             height: 16.0,
+            clip_children: false,
         }
     }
 
@@ -1602,5 +1875,160 @@ mod tests {
         assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, surviving_secondary.hub())));
         drop(surviving_secondary);
         assert!(active_hub().is_none());
+    }
+
+    #[test]
+    fn gpui_compact_uid_ids_dormant_tracking_and_codemap_inspector_resolution() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use draki_devtools::{CodeMap, StyleOverride};
+
+        assert_eq!(decode_debug_element_uid(&debug_element_id(42)), Some(42));
+        assert_eq!(decode_debug_element_uid(&debug_loop_element_id(42, 7)), Some(42));
+        assert_eq!(decode_debug_element_uid(&debug_element_id(0)), None);
+        assert_eq!(decode_debug_element_uid(&debug_loop_element_id(0, 7)), None);
+        assert_eq!(decode_debug_element_uid(&ElementId::Integer(42)), None);
+        assert_eq!(
+            decode_debug_element_uid(&ElementId::Name("uid:19[row-1]".into())),
+            Some(19)
+        );
+        assert_eq!(
+            decode_debug_element_uid(&ElementId::NamedInteger("uid:9".into(), 2)),
+            Some(9)
+        );
+
+        let build_id = 0x5566_7788_99aa_bbcc_u64;
+        let hub = DevToolsHub::with_build_id("gpui", "Dormant GPUI", build_id);
+        assert!(!hub.is_active());
+
+        // Dormant fast path must skip closure evaluation and wrapper allocation.
+        let loop_ran = AtomicBool::new(false);
+        let text_ran = AtomicBool::new(false);
+        let _el = track_node_if_active(
+            hub.is_active(),
+            div().into_any_element(),
+            TrackedNodeSpec {
+                uid: 7,
+                test_id: Some("idle-btn"),
+                tag: "Button",
+                clip_children: false,
+            },
+            || {
+                loop_ran.store(true, Ordering::SeqCst);
+                Some("0".into())
+            },
+            || {
+                text_ran.store(true, Ordering::SeqCst);
+                Some("Idle".into())
+            },
+            &hub,
+        );
+        assert!(!loop_ran.load(Ordering::SeqCst));
+        assert!(!text_ran.load(Ordering::SeqCst));
+
+        // CodeMap attachment populates Inspector node index, routes, and uid style overrides.
+        let cm = CodeMap::from_json_str(
+            &serde_json::json!({
+                "version": 1,
+                "buildId": "5566778899aabbcc",
+                "engine": "gpui",
+                "routes": [
+                    {
+                        "variant": "Docs",
+                        "pattern": "/docs/[slug]",
+                        "params": ["slug"],
+                        "source": "app/docs/[slug]/page.tsx",
+                        "layoutIds": ["Root"],
+                        "slots": []
+                    }
+                ],
+                "nodes": [
+                    {
+                        "uid": 7,
+                        "id": "page:Home#7",
+                        "testId": "idle-btn",
+                        "scope": "page:Home",
+                        "tag": "Button",
+                        "componentStack": ["HomePage", "ActionBtn"],
+                        "source": { "file": "app/page.tsx", "line": 12, "col": 9 },
+                        "className": "px-4",
+                        "clipChildren": false,
+                        "props": {},
+                        "hasDark": false,
+                        "hasHover": false,
+                        "dataAttrs": []
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("parse codemap");
+        hub.attach_codemap(cm).expect("attach codemap");
+
+        let idx = build_node_debug_index(&hub);
+        assert_eq!(
+            lookup_element_id(&debug_element_id(7), &idx).map(|m| m.id.as_str()),
+            Some("page:Home#7")
+        );
+        assert_eq!(
+            lookup_element_id(&debug_loop_element_id(7, 3), &idx)
+                .and_then(|m| m.source_display()),
+            Some("app/page.tsx:12:9".to_string())
+        );
+
+        let routes = extract_inspector_routes(&hub, &hub.snapshot());
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].navigable_url(), "/docs/default");
+
+        // Active path invokes lazy loop_key and text closures to build TrackedBoundsElement.
+        hub.set_inspection_active(true);
+        let active_loop_ran = AtomicBool::new(false);
+        let active_text_ran = AtomicBool::new(false);
+        let _active_el = track_node_if_active(
+            hub.is_active(),
+            div().into_any_element(),
+            TrackedNodeSpec {
+                uid: 7,
+                test_id: Some("idle-btn"),
+                tag: "GpuiInput",
+                clip_children: true,
+            },
+            || {
+                active_loop_ran.store(true, Ordering::SeqCst);
+                Some("row-0".into())
+            },
+            || {
+                active_text_ran.store(true, Ordering::SeqCst);
+                Some("Active".into())
+            },
+            &hub,
+        );
+        assert!(active_loop_ran.load(Ordering::SeqCst));
+        assert!(active_text_ran.load(Ordering::SeqCst));
+        hub.set_inspection_active(false);
+
+        // Style override set via readable node ID resolves via compact uid fast path.
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#7".into(),
+            patch: StyleOverride {
+                bg: Some("#10b981".into()),
+                ..Default::default()
+            },
+        });
+        assert!(hub.is_active());
+        let mut dormant_styled = apply_devtools_style_uid(div(), 7, false, &hub);
+        assert!(dormant_styled.style().background.is_none());
+        let mut zero_uid_styled = apply_devtools_style_uid(div(), 0, true, &hub);
+        assert!(zero_uid_styled.style().background.is_none());
+        let mut active_styled = apply_devtools_style_uid(div(), 7, true, &hub);
+        let bg = Rgba::from(
+            active_styled
+                .style()
+                .background
+                .as_ref()
+                .and_then(|fill| fill.color())
+                .and_then(|color| color.as_solid())
+                .expect("solid bg override via uid"),
+        );
+        assert_rgba_eq(bg, 0x10, 0xb9, 0x81, 1.0);
     }
 }

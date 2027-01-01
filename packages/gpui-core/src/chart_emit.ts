@@ -42,7 +42,7 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
   }
 
   const chartSpecRust = emitChartSpecRust(NS, spec, ctx, emitIrExpr, "clone");
-  const idExpr = allocElementIdExpr("chart", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("chart", undefined, ctx, node.debug?.uid);
   let expr = `${NS}::DrakiChart::new(${idExpr}, ${chartSpecRust}, theme_mode.is_dark())`;
 
   const width = readLength(node.props, "width", "Chart");

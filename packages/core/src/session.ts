@@ -11,6 +11,7 @@ export interface EvalSession {
   readonly contextValueStacks: Map<object, unknown[]>;
   readonly componentEvalStack: string[];
   readonly evalEntryDirStack: string[];
+  readonly evalSourceBaseDirStack: string[];
   lambdaVarCounter: number;
 }
 
@@ -25,6 +26,7 @@ function createEvalSession(): EvalSession {
     contextValueStacks: new Map(),
     componentEvalStack: [],
     evalEntryDirStack: [],
+    evalSourceBaseDirStack: [],
     lambdaVarCounter: 0,
   };
 }
@@ -64,4 +66,35 @@ export function getEvalSession(): EvalSession {
 export function runInEvalSession<T>(fn: (session: EvalSession) => T): T {
   const session = createEvalSession();
   return getSessionStorage().run(session, () => fn(session));
+}
+
+/** Pushes `baseDir` as the active esbuild `absWorkingDir` for resolving relative `jsxDEV` paths. */
+export function withEvalSourceBaseDir<T>(baseDir: string, fn: () => T): T {
+  const stack = getEvalSession().evalSourceBaseDirStack;
+  stack.push(baseDir);
+  try {
+    return fn();
+  } finally {
+    stack.pop();
+  }
+}
+
+/** Async variant of {@link withEvalSourceBaseDir}. */
+export async function withEvalSourceBaseDirAsync<T>(
+  baseDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const stack = getEvalSession().evalSourceBaseDirStack;
+  stack.push(baseDir);
+  try {
+    return await fn();
+  } finally {
+    stack.pop();
+  }
+}
+
+/** Returns the active esbuild source base directory when evaluating a bundled TSX module. */
+export function getActiveEvalSourceBaseDir(): string | undefined {
+  const stack = getEvalSession().evalSourceBaseDirStack;
+  return stack.length > 0 ? stack[stack.length - 1] : undefined;
 }

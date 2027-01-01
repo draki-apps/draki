@@ -9,6 +9,7 @@ import * as esbuild from "esbuild";
 import { generateContractTs, parseRustContract } from "./contract.ts";
 import { assertNoDynamicStateBranching } from "./guard.ts";
 import { readCompiledMdxSourceIfLoaded } from "./mdx_hook.ts";
+import { withEvalSourceBaseDirAsync } from "./session.ts";
 import { StaticEvalError } from "./types.ts";
 
 const THIS_FILE = fileURLToPath(import.meta.url);
@@ -221,6 +222,8 @@ export interface BundledPageArtifact {
   code: string;
   /** Ephemeral output filename in the entry directory matching the inline source map origin. */
   virtualOutfile: string;
+  /** Working directory passed to esbuild (`absWorkingDir`) used to resolve relative `jsxDEV` paths. */
+  baseDir: string;
   /** Sorted absolute filesystem paths of all input modules included in the bundle graph. */
   dependencies: string[];
   /** UTF-8 byte length of the bundled output. */
@@ -475,6 +478,7 @@ export async function bundleWithEsbuild(
       sourcemap: "inline",
       sourcesContent: false,
       jsx: "automatic",
+      jsxDev: true,
       jsxImportSource: "@draki/core",
       absWorkingDir: projectRoot ?? entryDir,
       logLevel: "silent",
@@ -508,6 +512,7 @@ export async function bundleWithEsbuild(
   return {
     code: outFile.text,
     virtualOutfile,
+    baseDir,
     dependencies,
     bytes: outFile.contents.byteLength,
   };
@@ -534,7 +539,10 @@ export async function evaluateModuleWithEsbuild<T = Record<string, unknown>>(
       await writeFile(filePath, artifact.code, "utf8");
       wrote = true;
     }
-    const mod = (await import(pathToFileURL(filePath).href)) as T;
+    const mod = (await withEvalSourceBaseDirAsync(
+      artifact.baseDir,
+      () => import(pathToFileURL(filePath).href),
+    )) as T;
     rememberEvalBundle(hash, filePath);
     wrote = false;
     return {

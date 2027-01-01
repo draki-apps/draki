@@ -20,22 +20,32 @@ from PIL import Image
 
 from draki_bdd import config
 from draki_bdd.devtools_client import (
+    ERR_CODEMAP_ERROR,
+    ERR_CODEMAP_MISMATCH,
     ERR_WINDOW_NOT_FOUND,
     BaseDevToolsClient,
     DevToolsClient,
+    DevToolsCodeMapError,
+    DevToolsCodeMapMismatchError,
     DevToolsError,
     DevToolsWindowNotFoundError,
+    InspectNode,
+    InspectResponse,
+    LayoutAnomaly,
     LiveNode,
     LiveNodesResponse,
     LiveWindowInfo,
     LiveWindowsResponse,
+    SourceLocation,
     normalize_windows_pipe_name,
+    symbolize_inspect_response,
 )
 from draki_bdd.drivers import (
     BaseAppDriver,
     DevToolsScreen,
     MultiWindowAppDriver,
     MultiWindowScreen,
+    NativeAppDriver,
     RecordingMetrics,
 )
 
@@ -133,6 +143,80 @@ class _MockDevToolsServer:
             "live_charts": [],
         }
 
+        self.inspect_payload: dict[str, Any] = {
+            "engine": "iced",
+            "build_id": 0x1122334455667788,
+            "build_id_hex": "1122334455667788",
+            "codemap_status": "none",
+            "codemap_error": None,
+            "symbolized": False,
+            "anomaly_count": 1,
+            "frame_seq": 4,
+            "viewport_width": 1280.0,
+            "viewport_height": 820.0,
+            "nodes": [
+                {
+                    "index": 0,
+                    "uid": 1,
+                    "loop_key": None,
+                    "parent_idx": None,
+                    "children": [1],
+                    "depth": 0,
+                    "node_id": "uid:1",
+                    "test_id": "panel",
+                    "scope": None,
+                    "tag": None,
+                    "text": None,
+                    "window_label": "main",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 100.0,
+                    "height": 60.0,
+                    "clip_children": True,
+                    "source": None,
+                    "component_stack": [],
+                    "class_name": None,
+                    "props": {},
+                    "anomalies": {
+                        "clipped": False,
+                        "overflow_x": 0.0,
+                        "overflow_y": 0.0,
+                        "zero_size": False,
+                    },
+                },
+                {
+                    "index": 1,
+                    "uid": 2,
+                    "loop_key": "0",
+                    "parent_idx": 0,
+                    "children": [],
+                    "depth": 1,
+                    "node_id": "uid:2[0]",
+                    "test_id": "badge",
+                    "scope": None,
+                    "tag": None,
+                    "text": "Overflowing",
+                    "window_label": "main",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 160.0,
+                    "height": 24.0,
+                    "clip_children": False,
+                    "source": None,
+                    "component_stack": [],
+                    "class_name": None,
+                    "props": {},
+                    "anomalies": {
+                        "clipped": True,
+                        "overflow_x": 60.0,
+                        "overflow_y": 0.0,
+                        "zero_size": False,
+                    },
+                },
+            ],
+        }
+        self.inspect_strict_error: tuple[int, str] | None = None
+
         self._stop = threading.Event()
         self._sock_path: Path | None = None
         use_tcp = transport == "tcp" or sys.platform == "win32"
@@ -221,6 +305,27 @@ class _MockDevToolsServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.snapshot_payload}}
         if method == "StateApi.nodes":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.nodes_payload}}
+        if method == "StateApi.inspect":
+            target = params.get("window_label")
+            if target is not None:
+                known = {w["label"] for w in self.windows_payload["windows"]}
+                if target not in known:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": ERR_WINDOW_NOT_FOUND, "message": f"window `{target}` not found"},
+                    }
+            if params.get("strict") and self.inspect_strict_error is not None:
+                code, msg = self.inspect_strict_error
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": code, "message": msg},
+                }
+            payload = dict(self.inspect_payload)
+            if target is not None:
+                payload["nodes"] = [n for n in payload["nodes"] if n.get("window_label") == target]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"return": payload}}
         if method == "StateApi.windows":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"return": self.windows_payload}}
         if method == "StateApi.trace":
@@ -376,6 +481,50 @@ class _StubDevToolsClient(BaseDevToolsClient):
 
     def nodes(self) -> LiveNodesResponse:
         return self._nodes
+
+    def inspect(
+        self,
+        *,
+        window_label: str | None = None,
+        strict: bool = False,
+    ) -> InspectResponse:
+        del strict
+        if window_label is not None and self._windows.get(window_label) is None:
+            raise DevToolsWindowNotFoundError(f"missing window {window_label}")
+        nodes = [
+            InspectNode(
+                index=i,
+                uid=i + 1,
+                loop_key=n.loop_key,
+                parent_idx=n.parent_idx,
+                children=[],
+                depth=0,
+                node_id=n.node_id,
+                test_id=n.test_id,
+                scope=None,
+                tag=n.tag,
+                text=n.text,
+                window_label=n.window_label,
+                x=n.x,
+                y=n.y,
+                width=n.width,
+                height=n.height,
+            )
+            for i, n in enumerate(self._nodes.for_window(window_label))
+        ]
+        return InspectResponse(
+            engine=self.engine,
+            build_id=self._nodes.build_id,
+            build_id_hex=self._nodes.build_id_hex,
+            codemap_status="none",
+            codemap_error=None,
+            symbolized=False,
+            anomaly_count=0,
+            frame_seq=self._nodes.frame_seq,
+            viewport_width=self._nodes.viewport_width,
+            viewport_height=self._nodes.viewport_height,
+            nodes=nodes,
+        )
 
     def windows(self) -> LiveWindowsResponse:
         return self._windows
@@ -674,6 +823,181 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DRAKI_BDD_MW_BIN": "/opt/mw-custom"}, clear=False):
             custom_driver = MultiWindowAppDriver(engine="iced")
             self.assertEqual(custom_driver.binary_path, Path("/opt/mw-custom"))
+
+    def test_inspect_rpc_and_offline_codemap_symbolization(self) -> None:
+        srv = _MockDevToolsServer()
+        client = DevToolsClient(srv.endpoint)
+        try:
+            raw = client.inspect()
+            self.assertFalse(raw.symbolized)
+            self.assertEqual(raw.build_id_hex, "1122334455667788")
+            self.assertEqual(raw.codemap_status, "none")
+            self.assertEqual(len(raw.nodes), 2)
+            self.assertEqual(raw.nodes[0].children, [1])
+            self.assertEqual(raw.nodes[1].parent_idx, 0)
+            self.assertEqual(raw.nodes[1].loop_key, "0")
+            self.assertEqual(raw.nodes[1].node_id, "uid:2[0]")
+            self.assertEqual(len(raw.anomalous_nodes()), 1)
+            self.assertEqual(
+                raw.anomalous_nodes()[0].anomalies,
+                LayoutAnomaly(clipped=True, overflow_x=60.0, overflow_y=0.0, zero_size=False),
+            )
+
+            # Window filtering + unknown window raises DevToolsWindowNotFoundError.
+            self.assertEqual(len(client.inspect(window_label="inspector").nodes), 0)
+            with self.assertRaisesRegex(DevToolsWindowNotFoundError, "ghost"):
+                client.inspect(window_label="ghost")
+
+            # Strict CodeMap RPC error codes map to typed exceptions.
+            srv.inspect_strict_error = (ERR_CODEMAP_MISMATCH, "build_id mismatch")
+            with self.assertRaisesRegex(DevToolsCodeMapMismatchError, "build_id mismatch"):
+                client.inspect(strict=True)
+            srv.inspect_strict_error = (ERR_CODEMAP_ERROR, "codemap unreadable")
+            with self.assertRaisesRegex(DevToolsCodeMapError, "codemap unreadable") as cm_err:
+                client.inspect(strict=True)
+            self.assertNotIsInstance(cm_err.exception, DevToolsCodeMapMismatchError)
+
+            # Offline symbolization joins by uid after validating buildId (using real @draki/core schema).
+            codemap = {
+                "version": 1,
+                "engine": "iced",
+                "buildId": "1122334455667788",
+                "nodes": [
+                    {
+                        "uid": 1,
+                        "id": "page:Home#0",
+                        "scope": "page:Home",
+                        "tag": "ScrollArea",
+                        "source": {"file": "app/page.tsx", "line": 12, "col": 5},
+                        "componentStack": ["HomePage"],
+                        "className": "overflow-hidden w-[100px]",
+                        "props": {"width": "100"},
+                        "clipChildren": True,
+                    },
+                    {
+                        "uid": 2,
+                        "id": "page:Home#1",
+                        "scope": "page:Home",
+                        "tag": "Text",
+                        "testId": "badge",
+                        "source": {"file": "app/page.tsx", "line": 14, "col": 9},
+                        "componentStack": ["HomePage", "Badge"],
+                        "props": {},
+                    },
+                ],
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                cm_path = Path(tmp) / "demo.draki-codemap.json"
+                cm_path.write_text(json.dumps(codemap), encoding="utf-8")
+                sym = symbolize_inspect_response(raw, cm_path)
+
+            self.assertTrue(sym.symbolized)
+            self.assertEqual(sym.engine, "iced")
+            self.assertEqual(sym.anomaly_count, 1)
+            self.assertEqual(sym.codemap_status, "loaded")
+            badge = sym.find_by_test_id("badge")
+            self.assertIsNotNone(badge)
+            assert badge is not None
+            self.assertEqual(badge.index, 1)
+            self.assertEqual(badge.node_id, "page:Home#1[0]")
+            self.assertEqual(badge.scope, "page:Home")
+            self.assertEqual(badge.tag, "Text")
+            self.assertEqual(badge.source, SourceLocation(file="app/page.tsx", line=14, col=9))
+            self.assertEqual(badge.component_stack, ("HomePage", "Badge"))
+            self.assertTrue(badge.anomalies.clipped)
+
+            # Offline mismatch degrades gracefully by default and raises under strict=True.
+            wrong_cm = dict(codemap, buildId="deadbeefcafebabe")
+            degraded = symbolize_inspect_response(raw, wrong_cm)
+            self.assertFalse(degraded.symbolized)
+            self.assertEqual(degraded.codemap_status, "build_id_mismatch")
+            self.assertIn("deadbeefcafebabe", degraded.codemap_error or "")
+            with self.assertRaisesRegex(
+                DevToolsCodeMapMismatchError,
+                r"1122334455667788.*deadbeefcafebabe",
+            ):
+                symbolize_inspect_response(raw, wrong_cm, strict=True)
+
+            # Non-object CodeMap root degrades to "error" or raises DevToolsCodeMapError in strict mode.
+            bad_root = symbolize_inspect_response(raw, [])  # type: ignore[arg-type]
+            self.assertFalse(bad_root.symbolized)
+            self.assertEqual(bad_root.codemap_status, "error")
+            with self.assertRaisesRegex(DevToolsCodeMapError, "must be an object"):
+                symbolize_inspect_response(raw, [], strict=True)  # type: ignore[arg-type]
+        finally:
+            client.close()
+            srv.close()
+
+    def test_default_codemap_resolution_and_native_driver_launch_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "target" / "debug" / "showcase-gpui"
+            fake_bin.parent.mkdir(parents=True, exist_ok=True)
+            fake_bin.write_bytes(b"")
+
+            # Missing sidecar returns None.
+            self.assertIsNone(config.resolve_default_codemap_path("gpui", fake_bin, repo_root=root))
+
+            # Once sidecar exists, resolver finds it deterministically (and handles .exe stems).
+            sidecar = root / "examples" / "showcase-gpui" / ".draki" / "gpui" / "showcase-gpui.draki-codemap.json"
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text('{"version":1,"buildId":"0000000000000001","nodes":[]}', encoding="utf-8")
+            self.assertEqual(
+                config.resolve_default_codemap_path("gpui", fake_bin, repo_root=root),
+                sidecar,
+            )
+            self.assertEqual(
+                config.resolve_default_codemap_path("gpui", Path("showcase-gpui.exe"), repo_root=root),
+                sidecar,
+            )
+
+            # NativeAppDriver.launch() auto-injects DRAKI_CODEMAP when unset and respects ambient overrides.
+            captured_envs: list[dict[str, str]] = []
+
+            class _FakeProc:
+                pid = 4242
+
+                def poll(self) -> int | None:
+                    return None
+
+            def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+                del cmd
+                captured_envs.append(dict(kwargs["env"]))
+                return _FakeProc()
+
+            fake_platform = mock.MagicMock()
+            fake_platform.uses_notification_log_env = False
+            fake_platform.wait_for_window.return_value = mock.MagicMock()
+
+            driver = NativeAppDriver(
+                engine="gpui",
+                binary_path=fake_bin,
+                platform_backend=fake_platform,
+                record=False,
+            )
+            try:
+                with (
+                    mock.patch.object(config, "resolve_default_codemap_path", return_value=sidecar),
+                    mock.patch("subprocess.Popen", side_effect=_fake_popen),
+                    mock.patch.object(driver, "_wait_for_health"),
+                    mock.patch.object(driver, "_wait_for_first_frame"),
+                    mock.patch.object(driver, "wait_until_layout_stable"),
+                ):
+                    clean_env = {k: v for k, v in os.environ.items() if k != "DRAKI_CODEMAP"}
+                    with mock.patch.dict(os.environ, clean_env, clear=True):
+                        driver.launch(title_hint="Test", timeout=1.0)
+                    driver._proc = None
+                    driver.stop()
+                    with mock.patch.dict(
+                        os.environ, {"DRAKI_CODEMAP": "/custom/override.json"}, clear=False
+                    ):
+                        driver.launch(title_hint="Test", timeout=1.0)
+            finally:
+                driver._proc = None
+                driver.stop()
+
+            self.assertEqual(captured_envs[0].get("DRAKI_CODEMAP"), str(sidecar))
+            self.assertEqual(captured_envs[1].get("DRAKI_CODEMAP"), "/custom/override.json")
 
 
 if __name__ == "__main__":

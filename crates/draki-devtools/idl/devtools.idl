@@ -6,6 +6,9 @@ struct HealthInfo {
     string engine;
     string endpoint;
     string mode;
+    unsigned long long build_id;
+    string build_id_hex;
+    string codemap_status;
 };
 
 struct SyncOptions {
@@ -78,6 +81,9 @@ struct RecorderStatusDto {
 struct SnapshotDto {
     string engine;
     string app_title;
+    unsigned long long build_id;
+    string build_id_hex;
+    string codemap_status;
     any manifest;
     RouterSnapshotDto router;
     ThemeSnapshotDto theme;
@@ -97,6 +103,9 @@ struct SnapshotDto {
 };
 
 struct LiveNodeBoundsDto {
+    unsigned long uid;
+    @optional string loop_key;
+    @optional unsigned long parent_idx;
     string node_id;
     @optional string test_id;
     @optional string tag;
@@ -106,13 +115,68 @@ struct LiveNodeBoundsDto {
     double y;
     double width;
     double height;
+    boolean clip_children;
 };
 
 struct LiveNodesSnapshotDto {
+    unsigned long long build_id;
+    string build_id_hex;
     unsigned long long frame_seq;
     double viewport_width;
     double viewport_height;
     sequence<LiveNodeBoundsDto> nodes;
+};
+
+struct SourceLocationDto {
+    string file;
+    unsigned long line;
+    @optional unsigned long col;
+};
+
+struct LayoutAnomalyDto {
+    boolean clipped;
+    double overflow_x;
+    double overflow_y;
+    boolean zero_size;
+};
+
+struct InspectNodeDto {
+    unsigned long index;
+    @optional unsigned long parent_idx;
+    sequence<unsigned long> children;
+    unsigned long depth;
+    unsigned long uid;
+    @optional string loop_key;
+    string node_id;
+    @optional string test_id;
+    @optional string scope;
+    @optional string tag;
+    @optional string text;
+    string window_label;
+    double x;
+    double y;
+    double width;
+    double height;
+    boolean clip_children;
+    @optional SourceLocationDto source;
+    sequence<string> component_stack;
+    @optional string class_name;
+    map<string, string> props;
+    LayoutAnomalyDto anomalies;
+};
+
+struct InspectSnapshotDto {
+    string engine;
+    unsigned long long build_id;
+    string build_id_hex;
+    unsigned long long frame_seq;
+    double viewport_width;
+    double viewport_height;
+    boolean symbolized;
+    string codemap_status;
+    @optional string codemap_error;
+    unsigned long anomaly_count;
+    sequence<InspectNodeDto> nodes;
 };
 
 struct LiveWindowInfoDto {
@@ -149,6 +213,10 @@ interface StateApi {
     HealthInfo health();
     SnapshotDto snapshot();
     LiveNodesSnapshotDto nodes();
+    InspectSnapshotDto inspect(
+        @optional in string window_label,
+        @optional in boolean strict
+    );
     LiveWindowsSnapshotDto windows();
     ScreenshotResult screenshot(
         @optional in string window_label,

@@ -14,7 +14,7 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `defaultTheme` | `"light" \| "dark" \| "system"` | `"dark"` | Initial theme mode emitted into `AppBuilder` |
 | `fileName` | `string` | `"mod.rs"` | Generated Rust module filename inside `outDir` |
 | `format` | `boolean` | `true` | Format generated Rust output with `rustfmt` |
-| `devtools` | `boolean` | `false` | Emit DevTools manifest & instrumentation into generated code |
+| `devtools` | `boolean` | `false` | Emit dormant-zero-cost DevTools instrumentation, `build_id`, and sidecar `.draki-codemap.json` |
 | `window` | `WindowConfig` | `null` | Declarative initial window size, title, and chrome |
 | `plugins` | `string[]` | `[]` | Enabled plugins (supports inline `"deep-link:scheme"` shorthand) |
 | `mdx` | `MdxConfig` | `null` | Compile-time `@draki/mdx` prose and Shiki theme settings |

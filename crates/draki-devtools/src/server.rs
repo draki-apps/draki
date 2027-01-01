@@ -14,17 +14,19 @@ use draki_runtime::ChartOverride;
 use tokio::sync::oneshot;
 use xidl_jsonrpc::{Error as RpcError, ErrorCode, Server as RpcServer};
 
-use crate::hub::{DevToolsHub, ScreenshotRequestError};
+use crate::hub::{ActiveServerGuard, DevToolsHub, InspectError, ScreenshotRequestError};
 use crate::protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, LiveNodeBounds,
-    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
-    StyleOverride, ThemeSnapshot,
+    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, InspectNode,
+    InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
+    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride,
+    ThemeSnapshot,
 };
 use crate::recorder::RecorderStatusSnapshot;
 use crate::rpc::{
-    ActionLogEntryDto, ControlApi, ControlApiServer, ExportResult, HealthInfo, LiveNodeBoundsDto,
-    LiveNodesSnapshotDto, LiveWindowInfoDto, LiveWindowsSnapshotDto, PerfSummaryDto,
-    RecorderStatusDto, RouterSnapshotDto, ScreenshotResult, SnapshotDto, StateApi, StateApiServer,
+    ActionLogEntryDto, ControlApi, ControlApiServer, ExportResult, HealthInfo, InspectNodeDto,
+    InspectSnapshotDto, LayoutAnomalyDto, LiveNodeBoundsDto, LiveNodesSnapshotDto,
+    LiveWindowInfoDto, LiveWindowsSnapshotDto, PerfSummaryDto, RecorderStatusDto,
+    RouterSnapshotDto, ScreenshotResult, SnapshotDto, SourceLocationDto, StateApi, StateApiServer,
     StateApiwatchSnapshotsResult, StyleOverrideDto, SyncOptions, ThemeSnapshotDto,
 };
 use crate::security::{self, CapabilityMode};
@@ -35,6 +37,10 @@ pub const ERR_WINDOW_NOT_FOUND: i64 = -32001;
 pub const ERR_SCREENSHOT_UNAVAILABLE: i64 = -32002;
 /// JSON-RPC error code when exporting a recording/trace fails validation or I/O.
 pub const ERR_EXPORT_FAILED: i64 = -32003;
+/// JSON-RPC error code when strict `StateApi.inspect` fails due to a CodeMap path/parse error.
+pub const ERR_CODEMAP_ERROR: i64 = -32004;
+/// JSON-RPC error code when strict `StateApi.inspect` fails due to a CodeMap `build_id` mismatch.
+pub const ERR_CODEMAP_MISMATCH: i64 = -32005;
 
 const DEFAULT_AWAIT_FRAME_TIMEOUT_MS: u64 = 2_000;
 const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
@@ -52,6 +58,7 @@ pub struct DevToolsServer {
     endpoint: String,
     mode: CapabilityMode,
     hub: Arc<DevToolsHub>,
+    _active_guard: ActiveServerGuard,
     shutdown_tx: Option<oneshot::Sender<()>>,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -80,13 +87,17 @@ impl DevToolsServer {
             })?;
 
         match ready_rx.recv() {
-            Ok(Ok(bound_endpoint)) => Ok(Self {
-                endpoint: bound_endpoint,
-                mode,
-                hub,
-                shutdown_tx: Some(shutdown_tx),
-                worker_thread: Some(worker_thread),
-            }),
+            Ok(Ok(bound_endpoint)) => {
+                let active_guard = hub.register_active_server();
+                Ok(Self {
+                    endpoint: bound_endpoint,
+                    mode,
+                    hub,
+                    _active_guard: active_guard,
+                    shutdown_tx: Some(shutdown_tx),
+                    worker_thread: Some(worker_thread),
+                })
+            }
             Ok(Err(err)) => {
                 let _ = worker_thread.join();
                 Err(err)
@@ -252,6 +263,9 @@ impl StateApi for StateService {
             engine: self.hub.engine(),
             endpoint,
             mode: self.mode.as_str().to_string(),
+            build_id: self.hub.build_id(),
+            build_id_hex: self.hub.build_id_hex(),
+            codemap_status: self.hub.codemap_status().as_str().to_string(),
         })
     }
 
@@ -261,6 +275,22 @@ impl StateApi for StateService {
 
     async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, RpcError> {
         Ok(nodes_to_dto(self.hub.live_nodes()))
+    }
+
+    async fn inspect<'a>(
+        &'a self,
+        window_label: Option<String>,
+        strict: Option<bool>,
+    ) -> Result<InspectSnapshotDto, RpcError> {
+        let snap = self
+            .hub
+            .inspect(window_label.as_deref(), strict.unwrap_or(false))
+            .map_err(|err| match err {
+                InspectError::WindowNotFound(msg) => domain_rpc_error(ERR_WINDOW_NOT_FOUND, msg),
+                InspectError::CodeMapError(msg) => domain_rpc_error(ERR_CODEMAP_ERROR, msg),
+                InspectError::CodeMapMismatch(msg) => domain_rpc_error(ERR_CODEMAP_MISMATCH, msg),
+            })?;
+        Ok(inspect_to_dto(snap))
     }
 
     async fn windows<'a>(&'a self) -> Result<LiveWindowsSnapshotDto, RpcError> {
@@ -821,6 +851,9 @@ fn snapshot_to_dto(snap: DevToolsSnapshot) -> SnapshotDto {
     SnapshotDto {
         engine: snap.engine,
         app_title: snap.app_title,
+        build_id: snap.build_id,
+        build_id_hex: snap.build_id_hex,
+        codemap_status: snap.codemap_status,
         manifest: snap.manifest,
         router: router_to_dto(snap.router),
         theme: theme_to_dto(snap.theme),
@@ -843,6 +876,9 @@ fn snapshot_to_dto(snap: DevToolsSnapshot) -> SnapshotDto {
 
 fn node_to_dto(n: LiveNodeBounds) -> LiveNodeBoundsDto {
     LiveNodeBoundsDto {
+        uid: n.uid,
+        loop_key: n.loop_key,
+        parent_idx: n.parent_idx,
         node_id: n.node_id,
         test_id: n.test_id,
         tag: n.tag,
@@ -852,15 +888,78 @@ fn node_to_dto(n: LiveNodeBounds) -> LiveNodeBoundsDto {
         y: f64::from(n.y),
         width: f64::from(n.width),
         height: f64::from(n.height),
+        clip_children: n.clip_children,
     }
 }
 
 fn nodes_to_dto(n: LiveNodesSnapshot) -> LiveNodesSnapshotDto {
     LiveNodesSnapshotDto {
+        build_id: n.build_id,
+        build_id_hex: n.build_id_hex,
         frame_seq: n.frame_seq,
         viewport_width: f64::from(n.viewport_width),
         viewport_height: f64::from(n.viewport_height),
         nodes: n.nodes.into_iter().map(node_to_dto).collect(),
+    }
+}
+
+fn source_to_dto(s: SourceLocation) -> SourceLocationDto {
+    SourceLocationDto {
+        file: s.file,
+        line: s.line,
+        col: s.col,
+    }
+}
+
+fn anomaly_to_dto(a: LayoutAnomaly) -> LayoutAnomalyDto {
+    LayoutAnomalyDto {
+        clipped: a.clipped,
+        overflow_x: f64::from(a.overflow_x),
+        overflow_y: f64::from(a.overflow_y),
+        zero_size: a.zero_size,
+    }
+}
+
+fn inspect_node_to_dto(n: InspectNode) -> InspectNodeDto {
+    InspectNodeDto {
+        index: n.index,
+        parent_idx: n.parent_idx,
+        children: n.children,
+        depth: n.depth,
+        uid: n.uid,
+        loop_key: n.loop_key,
+        node_id: n.node_id,
+        test_id: n.test_id,
+        scope: n.scope,
+        tag: n.tag,
+        text: n.text,
+        window_label: n.window_label,
+        x: f64::from(n.x),
+        y: f64::from(n.y),
+        width: f64::from(n.width),
+        height: f64::from(n.height),
+        clip_children: n.clip_children,
+        source: n.source.map(source_to_dto),
+        component_stack: n.component_stack,
+        class_name: n.class_name,
+        props: n.props,
+        anomalies: anomaly_to_dto(n.anomalies),
+    }
+}
+
+fn inspect_to_dto(s: InspectSnapshot) -> InspectSnapshotDto {
+    InspectSnapshotDto {
+        engine: s.engine,
+        build_id: s.build_id,
+        build_id_hex: s.build_id_hex,
+        frame_seq: s.frame_seq,
+        viewport_width: f64::from(s.viewport_width),
+        viewport_height: f64::from(s.viewport_height),
+        symbolized: s.symbolized,
+        codemap_status: s.codemap_status,
+        codemap_error: s.codemap_error,
+        anomaly_count: s.anomaly_count,
+        nodes: s.nodes.into_iter().map(inspect_node_to_dto).collect(),
     }
 }
 
@@ -931,6 +1030,9 @@ mod tests {
             .with_allowed_export_dir(export_dir.path());
         hub.begin_frame_nodes(800.0, 600.0);
         hub.record_node_bounds(LiveNodeBounds {
+            uid: 1,
+            loop_key: None,
+            parent_idx: None,
             node_id: "page:Home#0".into(),
             test_id: Some("hero".into()),
             tag: Some("Column".into()),
@@ -940,6 +1042,7 @@ mod tests {
             y: 20.0,
             width: 200.0,
             height: 40.0,
+            clip_children: false,
         });
         hub.commit_frame_nodes();
         hub.begin_frame_nodes_for("no-shot", 100.0, 100.0);
@@ -1235,5 +1338,255 @@ mod tests {
                 "expected watch_snapshots stream to terminate on server drop, got {closed:?}"
             );
         });
+    }
+
+    #[test]
+    fn ipc_inspect_supports_unsymbolized_symbolized_mismatch_degradation_and_strict_errors() {
+        let dir = TempDirGuard::new("rpc-inspect");
+        let build_id: u64 = 0x1122_3344_5566_7788;
+        let hub = DevToolsHub::with_build_id("gpui", "Inspect RPC", build_id);
+        assert!(!hub.is_active(), "fresh hub starts dormant");
+
+        // Record a 2-level hierarchy using panic-safe FrameNodeGuard scopes.
+        hub.begin_frame_nodes_for("main", 320.0, 200.0);
+        {
+            let _parent_guard = hub.push_node_bounds(LiveNodeBounds {
+                uid: 1,
+                loop_key: None,
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: None,
+                tag: None,
+                text: None,
+                window_label: "main".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 200.0,
+                clip_children: true,
+            });
+            let _child_guard = hub.push_node_bounds(LiveNodeBounds {
+                uid: 2,
+                loop_key: Some("0".into()),
+                parent_idx: None,
+                node_id: String::new(),
+                test_id: Some("wide-btn".into()),
+                tag: None,
+                text: Some("Wide".into()),
+                window_label: "main".into(),
+                x: 10.0,
+                y: 10.0,
+                width: 140.0,
+                height: 30.0,
+                clip_children: false,
+            });
+        }
+        hub.commit_frame_nodes_for("main");
+
+        let ep = TestEndpointGuard::new("inspect");
+        let server =
+            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
+                .expect("start read_only rpc server");
+        assert!(hub.is_active(), "running server activates hub");
+
+        let matching_path = dir.path().join("app.draki-codemap.json");
+        let matching_json = serde_json::json!({
+            "version": 1,
+            "buildId": "1122334455667788",
+            "engine": "gpui",
+            "routes": [],
+            "nodes": [
+                {
+                    "uid": 1,
+                    "id": "page:Home#0",
+                    "scope": "page:Home",
+                    "tag": "Container",
+                    "componentStack": ["HomePage"],
+                    "source": { "file": "app/page.tsx", "line": 4, "col": 5 },
+                    "clipChildren": true,
+                    "props": { "clip": "true" },
+                    "hasDark": false,
+                    "hasHover": false,
+                    "dataAttrs": []
+                },
+                {
+                    "uid": 2,
+                    "id": "page:Home#1",
+                    "parentUid": 1,
+                    "testId": "wide-btn",
+                    "scope": "page:Home",
+                    "tag": "Button",
+                    "componentStack": ["HomePage", "ActionBtn"],
+                    "source": { "file": "app/page.tsx", "line": 5, "col": 7 },
+                    "className": "w-36",
+                    "clipChildren": false,
+                    "props": { "on_press": "action:Run" },
+                    "hasDark": false,
+                    "hasHover": true,
+                    "dataAttrs": []
+                }
+            ]
+        })
+        .to_string();
+        std::fs::write(&matching_path, &matching_json).expect("write matching codemap");
+
+        let mismatch_path = dir.path().join("stale.draki-codemap.json");
+        std::fs::write(
+            &mismatch_path,
+            matching_json.replace("1122334455667788", "9988776655443322"),
+        )
+        .expect("write mismatched codemap");
+
+        let bound = server.endpoint().to_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("inspect test rt");
+        rt.block_on(async {
+            let client = StateApiClient::builder()
+                .with_endpoint(&bound)
+                .build()
+                .await
+                .expect("connect state client");
+
+            // Verify HealthInfo & LiveNodesSnapshotDto carry build_id / codemap_status / uid over RPC.
+            let health = client.health().await.expect("health");
+            assert_eq!(health.build_id, build_id);
+            assert_eq!(health.build_id_hex, "1122334455667788");
+            assert_eq!(health.codemap_status, "none");
+
+            let rpc_nodes = client.nodes().await.expect("nodes");
+            assert_eq!(rpc_nodes.build_id, build_id);
+            assert_eq!(rpc_nodes.build_id_hex, "1122334455667788");
+            assert_eq!(rpc_nodes.nodes[1].uid, 2);
+            assert_eq!(rpc_nodes.nodes[1].parent_idx, Some(0));
+            assert_eq!(rpc_nodes.nodes[1].loop_key.as_deref(), Some("0"));
+            assert!(rpc_nodes.nodes[0].clip_children);
+
+            // 1. Unsymbolized mode (no DRAKI_CODEMAP): raw tree + build_id + anomalies.
+            let raw = client.inspect(None, None).await.expect("raw inspect");
+            assert!(!raw.symbolized);
+            assert_eq!(raw.codemap_status, "none");
+            assert_eq!(raw.build_id, build_id);
+            assert_eq!(raw.build_id_hex, "1122334455667788");
+            assert_eq!(raw.anomaly_count, 1);
+            assert_eq!(raw.nodes.len(), 2);
+            assert_eq!(raw.nodes[0].node_id, "uid:1");
+            assert_eq!(raw.nodes[0].children, vec![1]);
+            assert_eq!(raw.nodes[1].node_id, "uid:2[0]");
+            assert_eq!(raw.nodes[1].parent_idx, Some(0));
+            assert!(raw.nodes[1].anomalies.clipped);
+            assert!((raw.nodes[1].anomalies.overflow_x - 50.0).abs() < 1e-3);
+
+            // Offline symbolization using live_nodes() + sidecar CodeMap matches build_id.
+            let cm = crate::codemap::CodeMap::load_from_path(&matching_path, Some(raw.build_id))
+                .expect("load offline codemap");
+            let offline = cm
+                .symbolize_live_nodes("gpui", &hub.live_nodes(), Some("main"))
+                .expect("offline symbolize");
+            assert!(offline.symbolized);
+            assert_eq!(offline.nodes[1].node_id, "page:Home#1[0]");
+
+            // 2. Loaded matching CodeMap: in-process StateApi.inspect returns symbolized tree.
+            hub.load_codemap_from_path(&matching_path)
+                .expect("load matching codemap on hub");
+            let sym = client
+                .inspect(Some("main".into()), Some(true))
+                .await
+                .expect("symbolized strict inspect");
+            assert!(sym.symbolized);
+            assert_eq!(sym.codemap_status, "loaded");
+            assert_eq!(sym.nodes[1].node_id, "page:Home#1[0]");
+            assert_eq!(sym.nodes[1].tag.as_deref(), Some("Button"));
+            assert_eq!(sym.nodes[1].source.as_ref().map(|s| s.line), Some(5));
+            assert_eq!(sym.nodes[1].component_stack, vec!["HomePage", "ActionBtn"]);
+
+            // 3. Mismatched CodeMap: default degrades gracefully, strict returns ERR_CODEMAP_MISMATCH.
+            assert!(matches!(
+                hub.load_codemap_from_path(&mismatch_path),
+                Err(crate::CodeMapError::BuildIdMismatch {
+                    expected: 0x1122_3344_5566_7788,
+                    actual: 0x9988_7766_5544_3322,
+                })
+            ));
+            let degraded = client
+                .inspect(None, Some(false))
+                .await
+                .expect("degraded inspect on mismatch");
+            assert!(!degraded.symbolized);
+            assert_eq!(degraded.codemap_status, "build_id_mismatch");
+            assert!(
+                degraded
+                    .codemap_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("1122334455667788") && m.contains("9988776655443322"))
+            );
+
+            let strict_err = client
+                .inspect(None, Some(true))
+                .await
+                .expect_err("strict inspect must error on mismatch");
+            match strict_err {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code, ErrorCode::Custom(ERR_CODEMAP_MISMATCH));
+                    assert!(
+                        message.contains("1122334455667788") && message.contains("9988776655443322"),
+                        "mismatch RPC error should include expected and actual build_ids, got: {message}"
+                    );
+                }
+                other => panic!("expected ERR_CODEMAP_MISMATCH, got {other:?}"),
+            }
+
+            // 4. Corrupt CodeMap: default degrades with status="error", strict returns ERR_CODEMAP_ERROR.
+            let corrupt_path = dir.path().join("corrupt.draki-codemap.json");
+            std::fs::write(&corrupt_path, "{ not-json").expect("write corrupt codemap");
+            assert!(matches!(
+                hub.load_codemap_from_path(&corrupt_path),
+                Err(crate::CodeMapError::Parse(_))
+            ));
+            let err_degraded = client
+                .inspect(None, Some(false))
+                .await
+                .expect("degraded inspect on corrupt codemap");
+            assert!(!err_degraded.symbolized);
+            assert_eq!(err_degraded.codemap_status, "error");
+            assert!(
+                err_degraded
+                    .codemap_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("parse codemap JSON"))
+            );
+
+            match client
+                .inspect(None, Some(true))
+                .await
+                .expect_err("strict inspect must error on corrupt codemap")
+            {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code, ErrorCode::Custom(ERR_CODEMAP_ERROR));
+                    assert!(
+                        message.contains("parse codemap JSON"),
+                        "expected parse diagnostic in ERR_CODEMAP_ERROR, got: {message}"
+                    );
+                }
+                other => panic!("expected ERR_CODEMAP_ERROR, got {other:?}"),
+            }
+
+            // 5. Missing window_label returns ERR_WINDOW_NOT_FOUND.
+            let win_err = client
+                .inspect(Some("missing-win".into()), Some(false))
+                .await
+                .expect_err("missing window must error");
+            match win_err {
+                RpcError::Rpc { code, message, .. } => {
+                    assert_eq!(code, ErrorCode::Custom(ERR_WINDOW_NOT_FOUND));
+                    assert!(message.contains("missing-win"));
+                }
+                other => panic!("expected ERR_WINDOW_NOT_FOUND, got {other:?}"),
+            }
+        });
+
+        drop(server);
+        assert!(!hub.is_active(), "dropping server returns hub to dormant");
     }
 }

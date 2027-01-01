@@ -15,6 +15,7 @@ import {
   type BuildResult,
   type GeneratedFile,
   type DrakiConfig,
+  type DrakiMdxConfig,
   type DrakiTarget,
 } from "./types.ts";
 
@@ -72,7 +73,16 @@ export async function buildProject(
         return norm === "mdx" || norm === "@draki/mdx" || norm === "draki-plugin-mdx";
       }),
     );
-  await tryPrepareMdxProject(absProjectDir, config.mdx, explicitMdx);
+  const effectiveMdxConfig: DrakiMdxConfig | undefined = config.devtools
+    ? {
+        ...config.mdx,
+        compile: {
+          development: true,
+          ...config.mdx?.compile,
+        },
+      }
+    : config.mdx;
+  await tryPrepareMdxProject(absProjectDir, effectiveMdxConfig, explicitMdx);
   await prepareStylePluginForProject(absProjectDir, {
     ...(config.css ? { cssPath: config.css } : {}),
     ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),

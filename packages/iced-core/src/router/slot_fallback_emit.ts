@@ -101,7 +101,10 @@ export function emitSlotFallback(
   if (unit.hasState) fnParams.push(`    state: &'a ${unit.stateModName}::${unit.stateType},`);
   fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
   if (col.devtools) {
-    fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+    fnParams.push(
+      "    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+      "    devtools_active: bool,",
+    );
   }
   col.viewFns.push(
     [
@@ -123,7 +126,7 @@ export function emitSlotFallback(
     : "|event| event.into_app_message(|()| unreachable!())";
 
   const fbCallTail = col.devtools
-    ? "router, theme_mode, anim, devtools_hub"
+    ? "router, theme_mode, anim, devtools_hub, devtools_active"
     : "router, theme_mode, anim";
   viewArms.push(
     unit.hasState

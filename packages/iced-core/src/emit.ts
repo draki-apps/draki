@@ -1,4 +1,9 @@
-import { StaticEvalError, resolvePluginNodeEmitter, type IrNode } from "@draki/core";
+import {
+  StaticEvalError,
+  nodeClipsChildren,
+  resolvePluginNodeEmitter,
+  type IrNode,
+} from "@draki/core";
 import { emitChart } from "./chart_emit.ts";
 import { emitButton, emitLink } from "./emit/button.ts";
 import { emitContainer } from "./emit/container.ts";
@@ -19,6 +24,7 @@ import {
 } from "./emit/context.ts";
 import { wrapWithDynamicTransform } from "./emit/dynamic_style.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
+import { emitIrExpr } from "./emit/expr.ts";
 import { emitAsStrExpr, emitTextChildren } from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
 import { assertIdent, readString } from "./emit/primitives.ts";
@@ -156,19 +162,37 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
 
   if (
     ctx.devtools &&
-    node.debug?.id &&
+    node.debug?.uid !== undefined &&
     node.tag !== "Slot" &&
     node.tag !== "Show" &&
     node.tag !== "For"
   ) {
-    if (node.debug.testId) {
-      const textOpt = emitTrackedNodeTextExpr(node, ctx);
-      return `draki_iced_core::devtools::wrap_tracked_element(iced::Element::from(${expr}), ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), ${JSON.stringify(node.tag)}, ${textOpt}, devtools_hub)`;
-    }
-    return `draki_iced_core::devtools::wrap_element(iced::Element::from(${expr}), ${JSON.stringify(node.debug.id)}, devtools_hub)`;
+    const testIdOpt = node.debug.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
+    const clip = nodeClipsChildren(node);
+    const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
+    const textClosure = emitTrackedNodeTextClosure(node, ctx);
+    return `draki_iced_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_iced_core::devtools::TrackedNodeSpec { uid: ${node.debug.uid}u32, test_id: ${testIdOpt}, tag: ${JSON.stringify(node.tag)}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
   }
 
   return expr;
+}
+
+function emitTrackedLoopKeyClosure(ctx: EmitViewContext): string {
+  const indices = ctx.loopIndexVars ?? [];
+  const keyExprs = ctx.loopKeyExprs ?? [];
+  if (indices.length === 0) return "|| None";
+  const parts = indices.map((idxVar, i) => {
+    const keyExpr = keyExprs[i];
+    if (keyExpr) {
+      return emitIrExpr(keyExpr, { ...ctx, hoistPool: undefined });
+    }
+    return idxVar;
+  });
+  if (parts.length === 1) {
+    return `|| Some(format!("{}", ${parts[0]!}))`;
+  }
+  const fmt = parts.map(() => "{}").join(",");
+  return `|| Some(format!(${JSON.stringify(fmt)}, ${parts.join(", ")}))`;
 }
 
 function toTrackedTextStringExpr(inner: string): string {
@@ -179,17 +203,17 @@ function toTrackedTextStringExpr(inner: string): string {
   return `(${trimmed}).to_string()`;
 }
 
-function emitTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
+function emitTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
   if (
     (node.tag === "Text" || node.tag === "Button" || node.tag === "Link") &&
     node.children.length > 0 &&
     !node.children.some((c) => c.kind === "node")
   ) {
     const inner = emitTextChildren(node.children, node.tag, ctx);
-    return `Some(${toTrackedTextStringExpr(inner)})`;
+    return `|| Some(${toTrackedTextStringExpr(inner)})`;
   }
   if (node.tag === "Input" && node.props.value) {
-    return `Some(${toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx))})`;
+    return `|| Some(${toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx))})`;
   }
-  return "None";
+  return "|| None";
 }

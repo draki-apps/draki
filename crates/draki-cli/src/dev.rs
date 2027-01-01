@@ -70,6 +70,7 @@ pub struct DevOptions {
     pub config: PathBuf,
     pub engine: Option<Engine>,
     pub devtools_endpoint: Option<String>,
+    pub codemap: Option<PathBuf>,
     pub iced_debug: bool,
     pub time_travel: bool,
     pub codegen_only: bool,
@@ -86,6 +87,13 @@ pub fn is_watched_source_path(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "tsx" | "ts" | "mdx" | "rs" | "css" | "json"
     ) {
+        return false;
+    }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".draki-codemap.json"))
+    {
         return false;
     }
 
@@ -336,6 +344,135 @@ pub fn build_dev_cargo_env(
     env
 }
 
+fn sanitize_codemap_slug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unscoped = if let Some(rest) = trimmed.strip_prefix('@') {
+        rest.split_once('/').map_or(trimmed, |(_, name)| name)
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(unscoped.len());
+    let mut prev_dash = false;
+    for ch in unscoped.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let cleaned = out.trim_matches('-');
+    if cleaned.is_empty() {
+        "app".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn read_cargo_package_name(cargo_toml: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(cargo_toml).ok()?;
+    let mut in_package = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let val = rest.trim_start();
+                if let Some(quoted) = val.strip_prefix('"')
+                    && let Some(end) = quoted.find('"')
+                    && !quoted[..end].is_empty()
+                {
+                    return Some(quoted[..end].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_package_json_name(pkg_json: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(pkg_json).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
+    parsed
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Resolves the deterministic sidecar filename `<app>.draki-codemap.json` matching `@draki/core`.
+pub fn resolve_codemap_file_name(project_dir: &Path) -> String {
+    let raw_name = read_cargo_package_name(&project_dir.join("Cargo.toml"))
+        .or_else(|| read_package_json_name(&project_dir.join("package.json")))
+        .or_else(|| {
+            project_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    format!("{}.draki-codemap.json", sanitize_codemap_slug(&raw_name))
+}
+
+/// Resolves the sidecar CodeMap output path `.draki/<engine>/<app>.draki-codemap.json`.
+pub fn resolve_codemap_path(project_dir: &Path, engine: Engine) -> PathBuf {
+    project_dir
+        .join(".draki")
+        .join(engine.as_str())
+        .join(resolve_codemap_file_name(project_dir))
+}
+
+/// Returns `true` if `DRAKI_CODEMAP` is already configured to a non-empty value in the ambient env.
+pub fn ambient_codemap_env_is_set() -> bool {
+    std::env::var_os("DRAKI_CODEMAP")
+        .is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+}
+
+/// Resolves the effective `DRAKI_CODEMAP` path to pass to a launched Draki binary.
+///
+/// Explicit `--codemap` always wins; otherwise auto-detects `.draki/<engine>/<app>.draki-codemap.json`
+/// when it exists on disk and `DRAKI_CODEMAP` is not already set in the ambient environment.
+pub fn resolve_effective_codemap_path(
+    project_dir: &Path,
+    engine: Engine,
+    explicit: Option<&Path>,
+    ambient_codemap_set: bool,
+) -> Option<PathBuf> {
+    if let Some(explicit_path) = explicit {
+        return Some(
+            resolve_abs_path(explicit_path).unwrap_or_else(|_| explicit_path.to_path_buf()),
+        );
+    }
+    if ambient_codemap_set {
+        return None;
+    }
+    let candidate = resolve_codemap_path(project_dir, engine);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Sets or clears `DRAKI_CODEMAP` in an environment pair vector without duplicating entries.
+pub fn set_or_clear_codemap_env(env: &mut Vec<(String, String)>, codemap: Option<&Path>) {
+    env.retain(|(k, _)| k != "DRAKI_CODEMAP");
+    if let Some(path) = codemap {
+        env.push((
+            "DRAKI_CODEMAP".to_string(),
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+}
+
 /// Runs the interactive `draki dev` loop: initial DevTools codegen, optional native app launch,
 /// debounced file watching, automatic regeneration, and clean child-process restarts.
 pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
@@ -405,6 +542,15 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
     if shutdown_signal::requested() {
         return Ok(());
     }
+
+    let ambient_codemap_set = ambient_codemap_env_is_set();
+    let effective_codemap = resolve_effective_codemap_path(
+        &project_dir,
+        engine,
+        opts.codemap.as_deref(),
+        ambient_codemap_set,
+    );
+    set_or_clear_codemap_env(&mut env_vars, effective_codemap.as_deref());
 
     // Resolve both uncanonicalized and canonicalized forms of all configured `out_dir`s after initial codegen.
     let mut ignored_out_dirs = resolve_ignored_out_dirs(&project_dir.join(out_rel));
@@ -523,6 +669,14 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         if shutdown_signal::requested() {
             break;
         }
+
+        let effective_codemap = resolve_effective_codemap_path(
+            &project_dir,
+            engine,
+            opts.codemap.as_deref(),
+            ambient_codemap_set,
+        );
+        set_or_clear_codemap_env(&mut env_vars, effective_codemap.as_deref());
 
         if !opts.codegen_only {
             println!("[draki dev] Restarting application...");
@@ -1212,6 +1366,11 @@ mod tests {
             "/workspace/project/app/settings/.draki/page.gen.ts",
             ".draki.resolved.gpui.1234.1.json",
             "/workspace/project/.draki.resolved.iced.99.2.json",
+            "app.draki-codemap.json",
+            "app/demo.draki-codemap.json",
+            ".draki/iced/showcase-iced.draki-codemap.json",
+            "/workspace/project/.draki/gpui/showcase-gpui.draki-codemap.json",
+            "/workspace/project/DEMO.DRAKI-CODEMAP.JSON",
             "target/debug/build/demo/out.rs",
             "node_modules/@draki/core/src/index.ts",
             ".git/config.json",
@@ -2531,5 +2690,94 @@ mod tests {
                 "cfg(gpui)",
             ]
         );
+    }
+
+    #[test]
+    fn resolve_codemap_path_matches_core_slug_precedence_and_env_handling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Directory basename fallback sanitizes punctuation deterministically.
+        let named_dir = dir.path().join("My Studio.App!");
+        std::fs::create_dir_all(&named_dir).expect("mkdir named_dir");
+        assert_eq!(
+            resolve_codemap_file_name(&named_dir),
+            "My-Studio-App.draki-codemap.json"
+        );
+        assert_eq!(
+            resolve_codemap_path(&named_dir, Engine::Iced),
+            named_dir
+                .join(".draki")
+                .join("iced")
+                .join("My-Studio-App.draki-codemap.json")
+        );
+
+        // 2. package.json scoped name strips @scope/ and sanitizes punctuation.
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "@acme/my cool.app"}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            resolve_codemap_file_name(dir.path()),
+            "my-cool-app.draki-codemap.json"
+        );
+
+        // 3. Cargo.toml [package].name wins over package.json AND ignores earlier section `name` keys.
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[[bin]]\nname = \"wrong-bin\"\n\n[dependencies]\nname = \"wrong-dep\"\n\n[package]\nname = \"showcase-iced\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(
+            resolve_codemap_file_name(dir.path()),
+            "showcase-iced.draki-codemap.json"
+        );
+
+        let expected_codemap = dir
+            .path()
+            .join(".draki/iced/showcase-iced.draki-codemap.json");
+        assert_eq!(
+            resolve_codemap_path(dir.path(), Engine::Iced),
+            expected_codemap
+        );
+
+        // Auto-detection returns None before file exists, Some(path) once generated,
+        // None when ambient DRAKI_CODEMAP is set, and explicit --codemap always wins.
+        assert_eq!(
+            resolve_effective_codemap_path(dir.path(), Engine::Iced, None, false),
+            None
+        );
+        std::fs::create_dir_all(expected_codemap.parent().unwrap()).expect("mkdir .draki/iced");
+        std::fs::write(&expected_codemap, "{}").expect("write sidecar");
+        assert_eq!(
+            resolve_effective_codemap_path(dir.path(), Engine::Iced, None, false),
+            Some(expected_codemap.clone())
+        );
+        assert_eq!(
+            resolve_effective_codemap_path(dir.path(), Engine::Iced, None, true),
+            None
+        );
+        let explicit = dir.path().join("custom.draki-codemap.json");
+        assert_eq!(
+            resolve_effective_codemap_path(dir.path(), Engine::Iced, Some(&explicit), true),
+            Some(explicit.clone())
+        );
+
+        // set_or_clear_codemap_env replaces without duplicating DRAKI_CODEMAP.
+        let mut env = vec![("DRAKI_DEVTOOLS".to_string(), "1".to_string())];
+        set_or_clear_codemap_env(&mut env, Some(&expected_codemap));
+        set_or_clear_codemap_env(&mut env, Some(&explicit));
+        assert_eq!(
+            env.iter().filter(|(k, _)| k == "DRAKI_CODEMAP").count(),
+            1
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(k, _)| k == "DRAKI_CODEMAP")
+                .map(|(_, v)| v.as_str()),
+            Some(explicit.to_string_lossy().as_ref())
+        );
+        set_or_clear_codemap_env(&mut env, None);
+        assert!(!env.iter().any(|(k, _)| k == "DRAKI_CODEMAP"));
     }
 }

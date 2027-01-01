@@ -44,7 +44,7 @@ mod detail {
 
     use crate::color::{rgb_u8, rgba_f32};
     use crate::devtools::{
-        ManifestRouteInfo, NodeDebugMeta, active_hub, active_node_index, extract_manifest_routes,
+        ManifestRouteInfo, NodeDebugMeta, active_hub, active_node_index, extract_inspector_routes,
         resolve_node_meta_from_global_id,
     };
     use crate::theme::{apply_theme, from_gpui_theme_mode};
@@ -357,7 +357,7 @@ mod detail {
         snap: &DevToolsSnapshot,
         cx: &Context<Inspector>,
     ) -> AnyElement {
-        let routes: Vec<ManifestRouteInfo> = extract_manifest_routes(&snap.manifest);
+        let routes: Vec<ManifestRouteInfo> = extract_inspector_routes(hub, snap);
         let matched = snap
             .router
             .matched_route

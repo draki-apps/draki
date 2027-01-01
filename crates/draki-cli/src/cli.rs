@@ -7,8 +7,9 @@ use draki_runtime::BundleFormat;
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
 use crate::dev::{
-    CargoDebugArgs, DevOptions, RecordEnvConfig, build_cargo_debug_args,
-    build_devtools_env_with_recording, print_debug_banner_with_recording, run_dev_loop,
+    CargoDebugArgs, DevOptions, RecordEnvConfig, ambient_codemap_env_is_set,
+    build_cargo_debug_args, build_devtools_env_with_recording, print_debug_banner_with_recording,
+    resolve_effective_codemap_path, run_dev_loop, set_or_clear_codemap_env,
 };
 use crate::manifest::{
     extract_package_name, is_draki_package_name, plan_packages_sync_with, plan_project_sync_with,
@@ -98,7 +99,7 @@ pub enum Commands {
         /// Build Cargo artifacts in release mode.
         #[arg(long)]
         release: bool,
-        /// Emit DevTools instrumentation & manifest JSON into generated Rust code.
+        /// Emit DevTools instrumentation and sidecar `.draki-codemap.json` metadata.
         #[arg(long)]
         devtools: bool,
     },
@@ -123,6 +124,9 @@ pub enum Commands {
         /// Explicit JSON-RPC IPC endpoint URI (defaults to an auto-allocated per-user IPC socket).
         #[arg(long)]
         devtools_endpoint: Option<String>,
+        /// Explicit sidecar CodeMap JSON path forwarded via `DRAKI_CODEMAP` (auto-detected when omitted).
+        #[arg(long)]
+        codemap: Option<PathBuf>,
         /// Enable Iced built-in F12 Comet DevTools (`--features iced/debug`).
         #[arg(long)]
         iced_debug: bool,
@@ -154,6 +158,9 @@ pub enum Commands {
         /// Explicit JSON-RPC IPC endpoint URI (defaults to an auto-allocated per-user IPC socket).
         #[arg(long)]
         devtools_endpoint: Option<String>,
+        /// Explicit sidecar CodeMap JSON path forwarded via `DRAKI_CODEMAP` (auto-detected when omitted).
+        #[arg(long)]
+        codemap: Option<PathBuf>,
         /// Enable Iced built-in F12 Comet DevTools (`iced/debug`).
         #[arg(long)]
         iced_debug: bool,
@@ -343,6 +350,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             debug,
             devtools,
             devtools_endpoint,
+            codemap,
             iced_debug,
             time_travel,
             record,
@@ -356,6 +364,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             debug,
             devtools,
             devtools_endpoint,
+            codemap,
             iced_debug,
             time_travel,
             record: RecordEnvConfig {
@@ -369,6 +378,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             config,
             engine,
             devtools_endpoint,
+            codemap,
             iced_debug,
             time_travel,
             codegen_only,
@@ -380,6 +390,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             config,
             engine,
             devtools_endpoint,
+            codemap,
             iced_debug,
             time_travel,
             codegen_only,
@@ -563,6 +574,7 @@ struct RunOptions {
     debug: bool,
     devtools: bool,
     devtools_endpoint: Option<String>,
+    codemap: Option<PathBuf>,
     iced_debug: bool,
     time_travel: bool,
     record: RecordEnvConfig,
@@ -698,6 +710,9 @@ fn plan_run_launch(
         opts.devtools_endpoint.as_deref(),
         &opts.record,
     );
+    if let Some(codemap_path) = opts.codemap.as_deref() {
+        set_or_clear_codemap_env(&mut env_vars, Some(codemap_path));
+    }
     env_vars.push(build_engine_cfg_env(engine, ambient));
     let show_banner = effective_devtools || opts.debug || opts.iced_debug || opts.time_travel;
     let banner_endpoint = effective_devtools.then(|| {
@@ -728,7 +743,7 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
     let ambient = AmbientRustflags::from_env();
-    let plan = plan_run_launch(opts, resolved_cfg.as_ref(), &ambient);
+    let mut plan = plan_run_launch(opts, resolved_cfg.as_ref(), &ambient);
 
     run_codegen_for_config(
         &project_dir,
@@ -737,6 +752,15 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
         resolved_cfg.as_ref(),
         plan.effective_devtools,
     )?;
+    if plan.effective_devtools || opts.codemap.is_some() {
+        let effective_codemap = resolve_effective_codemap_path(
+            &project_dir,
+            plan.engine,
+            opts.codemap.as_deref(),
+            ambient_codemap_env_is_set(),
+        );
+        set_or_clear_codemap_env(&mut plan.env_vars, effective_codemap.as_deref());
+    }
     if plan.show_banner {
         print_debug_banner_with_recording(
             plan.engine,
@@ -856,6 +880,7 @@ mod tests {
                 debug,
                 devtools,
                 devtools_endpoint,
+                codemap,
                 iced_debug,
                 time_travel,
                 record,
@@ -869,6 +894,7 @@ mod tests {
                 assert!(debug);
                 assert!(!devtools);
                 assert_eq!(devtools_endpoint.as_deref(), Some("ipc:///tmp/draki.sock"));
+                assert_eq!(codemap, None);
                 assert!(!iced_debug);
                 assert!(!time_travel);
                 assert!(!record);
@@ -922,6 +948,7 @@ mod tests {
                 config,
                 engine,
                 devtools_endpoint,
+                codemap,
                 iced_debug,
                 time_travel,
                 codegen_only,
@@ -933,6 +960,7 @@ mod tests {
                 assert_eq!(config, PathBuf::from("examples/demo/draki.json"));
                 assert_eq!(engine, None);
                 assert_eq!(devtools_endpoint.as_deref(), Some("ipc:///tmp/demo.sock"));
+                assert_eq!(codemap, None);
                 assert!(!iced_debug);
                 assert!(!time_travel);
                 assert!(codegen_only);
@@ -955,6 +983,7 @@ mod tests {
                 config,
                 engine,
                 devtools_endpoint,
+                codemap,
                 iced_debug,
                 time_travel,
                 codegen_only,
@@ -966,6 +995,7 @@ mod tests {
                 assert_eq!(config, PathBuf::from("draki.json"));
                 assert_eq!(engine, None);
                 assert_eq!(devtools_endpoint, None);
+                assert_eq!(codemap, None);
                 assert!(iced_debug);
                 assert!(time_travel);
                 assert!(!codegen_only);
@@ -1110,6 +1140,7 @@ mod tests {
             debug: false,
             devtools: false,
             devtools_endpoint: None,
+            codemap: None,
             iced_debug: false,
             time_travel: false,
             record: RecordEnvConfig::default(),
@@ -1991,5 +2022,76 @@ mod tests {
                 .to_string()
                 .contains("--engine is only supported")
         );
+    }
+
+    #[test]
+    fn parses_codemap_flag_and_forwards_in_run_plan() {
+        let run_cli = Cli::try_parse_from([
+            "draki",
+            "run",
+            "--devtools",
+            "--codemap",
+            ".draki/iced/app.draki-codemap.json",
+        ])
+        .expect("`draki run --codemap` should parse");
+        match run_cli.command {
+            Commands::Run {
+                devtools, codemap, ..
+            } => {
+                assert!(devtools);
+                assert_eq!(
+                    codemap,
+                    Some(PathBuf::from(".draki/iced/app.draki-codemap.json"))
+                );
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
+
+        let dev_cli = Cli::try_parse_from([
+            "draki",
+            "dev",
+            "--codemap",
+            ".draki/gpui/app.draki-codemap.json",
+        ])
+        .expect("`draki dev --codemap` should parse");
+        match dev_cli.command {
+            Commands::Dev { codemap, .. } => {
+                assert_eq!(
+                    codemap,
+                    Some(PathBuf::from(".draki/gpui/app.draki-codemap.json"))
+                );
+            }
+            other => panic!("expected Dev subcommand, got {other:?}"),
+        }
+
+        let empty = AmbientRustflags::default();
+        let iced_cfg = DrakiConfig::for_engine(Engine::Iced);
+        let opts = RunOptions {
+            devtools: true,
+            codemap: Some(PathBuf::from("/tmp/app.draki-codemap.json")),
+            ..base_run_options()
+        };
+        let plan = plan_run_launch(&opts, Some(&iced_cfg), &empty);
+        assert!(plan.env_vars.contains(&(
+            "DRAKI_CODEMAP".to_string(),
+            "/tmp/app.draki-codemap.json".to_string(),
+        )));
+
+        // `--codemap` alone forwards DRAKI_CODEMAP without auto-enabling `--devtools`.
+        let codemap_only = RunOptions {
+            devtools: false,
+            codemap: Some(PathBuf::from("/tmp/app.draki-codemap.json")),
+            ..base_run_options()
+        };
+        let codemap_only_plan = plan_run_launch(&codemap_only, Some(&iced_cfg), &empty);
+        assert!(!codemap_only_plan.effective_devtools);
+        assert!(codemap_only_plan.env_vars.contains(&(
+            "DRAKI_CODEMAP".to_string(),
+            "/tmp/app.draki-codemap.json".to_string(),
+        )));
+
+        let missing_cm = Cli::try_parse_from(["draki", "run", "--codemap"])
+            .expect_err("missing --codemap value must be rejected");
+        assert_eq!(missing_cm.kind(), clap::error::ErrorKind::InvalidValue);
     }
 }

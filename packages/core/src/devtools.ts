@@ -1,4 +1,6 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveRegisteredLottie } from "./lottie/bake.ts";
 import {
   formatRoutePattern,
@@ -58,6 +60,7 @@ export interface DevToolsParallelSlotEntry {
 }
 
 export interface DevToolsElementNode {
+  uid?: number;
   id: string;
   testId?: string;
   scope: string;
@@ -66,10 +69,42 @@ export interface DevToolsElementNode {
   source?: DevToolsSourceLocation;
   className?: string;
   props: Record<string, string>;
+  clipChildren?: boolean;
   hasDark: boolean;
   hasHover: boolean;
   dataAttrs: string[];
   children: DevToolsElementNode[];
+}
+
+export interface DevToolsCodeMapNode {
+  uid: number;
+  id: string;
+  parentUid?: number;
+  testId?: string;
+  scope: string;
+  tag: string;
+  componentStack: string[];
+  source?: DevToolsSourceLocation;
+  className?: string;
+  props: Record<string, string>;
+  clipChildren: boolean;
+  hasDark: boolean;
+  hasHover: boolean;
+  dataAttrs: string[];
+}
+
+export interface DevToolsCodeMap {
+  version: 1;
+  buildId: string;
+  engine: DevToolsEngine;
+  routes: DevToolsRouteEntry[];
+  layouts: DevToolsLayoutEntry[];
+  parallelSlots: DevToolsParallelSlotEntry[];
+  nodes: DevToolsCodeMapNode[];
+  motions: DevToolsMotionSpec[];
+  lotties: DevToolsLottieSpec[];
+  charts: DevToolsChartSpec[];
+  cssAnimations: DevToolsCssAnimationSpec[];
 }
 
 export interface DevToolsMotionSpec {
@@ -187,7 +222,8 @@ function getChildIrNodes(node: IrNode): IrNode[] {
   for (const child of node.children) {
     if (child.kind === "node") out.push(child.node);
   }
-  for (const val of Object.values(node.props)) {
+  for (const key of Object.keys(node.props).sort()) {
+    const val = node.props[key]!;
     if (val.kind === "node") {
       out.push(val.node);
     } else if (val.kind === "table_spec") {
@@ -208,45 +244,50 @@ function getChildIrNodes(node: IrNode): IrNode[] {
 function assignScopeNodeIds(
   root: IrNode,
   scope: string,
-  counter: { next: number },
+  scopeCounter: { next: number },
+  uidCounter: { next: number },
 ): void {
-  const id = `${scope}#${counter.next++}`;
+  const id = `${scope}#${scopeCounter.next++}`;
+  const uid = uidCounter.next++;
   if (root.debug) {
     root.debug.id = id;
+    root.debug.uid = uid;
   } else {
-    root.debug = { id };
+    root.debug = { id, uid };
   }
   for (const child of getChildIrNodes(root)) {
-    assignScopeNodeIds(child, scope, counter);
+    assignScopeNodeIds(child, scope, scopeCounter, uidCounter);
   }
 }
 
 /**
- * Deterministically walks all layouts, pages, and parallel slots in an `AppIrTree`
- * and assigns stable `node.debug.id` values (e.g. `"layout:Root#0"`, `"page:Home#0"`,
- * `"slot:inspector#0"`).
+ * Deterministically walks all layouts, pages, parallel slots, and boundaries in an
+ * `AppIrTree` and assigns both stable `node.debug.id` strings (e.g. `"page:Home#0"`)
+ * and compact 1-based `u32` `node.debug.uid` identifiers across the full tree.
  */
 export function assignDebugNodeIds(tree: AppIrTree): void {
+  const uidCounter = { next: 1 };
+
   for (const layout of tree.layouts) {
     const scope = `layout:${layoutIdFor(layout)}`;
-    assignScopeNodeIds(layout.ir.root, scope, { next: 0 });
+    assignScopeNodeIds(layout.ir.root, scope, { next: 0 }, uidCounter);
   }
 
   for (const page of tree.pages) {
     const scope = `page:${page.variantName}`;
-    assignScopeNodeIds(page.ir.root, scope, { next: 0 });
+    assignScopeNodeIds(page.ir.root, scope, { next: 0 }, uidCounter);
   }
 
   const slotScopes = resolveSlotScopes(tree.parallelSlots);
   for (let i = 0; i < tree.parallelSlots.length; i++) {
     const slot = tree.parallelSlots[i]!;
     const scope = slotScopes[i]!;
-    const counter = { next: 0 };
+    const scopeCounter = { next: 0 };
     for (const page of slot.pages) {
-      assignScopeNodeIds(page.ir.root, scope, counter);
+      assignScopeNodeIds(page.ir.root, scope, scopeCounter, uidCounter);
     }
     if (slot.fallback) {
-      assignScopeNodeIds(slot.fallback.ir.root, scope, counter);
+      assignScopeNodeIds(slot.fallback.ir.root, scope, scopeCounter, uidCounter);
     }
   }
 
@@ -256,19 +297,73 @@ export function assignDebugNodeIds(tree: AppIrTree): void {
     ...(tree.errorEntries ?? []),
   ]) {
     const scope = `boundary:${boundary.fieldName}`;
-    assignScopeNodeIds(boundary.ir.root, scope, { next: 0 });
+    assignScopeNodeIds(boundary.ir.root, scope, { next: 0 }, uidCounter);
   }
+}
+
+/** Returns `true` when `node` clips descendant overflow at runtime. */
+export function nodeClipsChildren(node: IrNode): boolean {
+  if (node.tag === "ScrollArea") return true;
+  if (node.tag === "Motion" && node.props.motion?.kind === "motion" && node.props.motion.clip) {
+    return true;
+  }
+  if (node.props.clip?.kind === "boolean" && node.props.clip.value) {
+    return true;
+  }
+  for (const key of ["overflow", "overflow_x", "overflow_y"] as const) {
+    const val = node.props[key];
+    if (val?.kind === "string" && (val.value === "hidden" || val.value === "clip")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function toPosixPath(filePath: string): string {
   return filePath.split(sep).join("/");
 }
 
+function canonicalIfExists(filePath: string): string {
+  const abs = resolve(filePath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function sanitizeExternalPath(filePath: string): string {
+  const posix = toPosixPath(filePath);
+  const nmIdx = posix.lastIndexOf("/node_modules/");
+  if (nmIdx !== -1) {
+    return posix.slice(nmIdx + 1);
+  }
+  if (isAbsolute(filePath) || /^[A-Za-z]:[\\/]/.test(filePath)) {
+    return `<external>/${basename(filePath)}`;
+  }
+  return posix;
+}
+
+function relativeToProject(absTarget: string, projectDir: string): string {
+  const absProject = resolve(projectDir);
+  const direct = toPosixPath(relative(absProject, absTarget));
+  if (!direct.startsWith("../") && direct !== ".." && !isAbsolute(direct)) {
+    return direct;
+  }
+  const canonProject = canonicalIfExists(absProject);
+  const canonTarget = canonicalIfExists(absTarget);
+  const viaCanon = toPosixPath(relative(canonProject, canonTarget));
+  if (!viaCanon.startsWith("../") && viaCanon !== ".." && !isAbsolute(viaCanon)) {
+    return viaCanon;
+  }
+  return sanitizeExternalPath(canonTarget);
+}
+
 function normalizePath(filePath: string, projectDir?: string): string {
   if (!projectDir) return filePath;
   const absProject = resolve(projectDir);
   const absTarget = isAbsolute(filePath) ? filePath : resolve(absProject, filePath);
-  return toPosixPath(relative(absProject, absTarget));
+  return relativeToProject(absTarget, projectDir);
 }
 
 function normalizeSourceLocation(
@@ -282,7 +377,7 @@ function normalizeSourceLocation(
       ? resolve(projectDir, source.file)
       : undefined;
   const file = projectDir && absFile
-    ? toPosixPath(relative(resolve(projectDir), absFile))
+    ? relativeToProject(absFile, projectDir)
     : source.file;
 
   return {
@@ -702,14 +797,17 @@ interface CollectAccumulator {
   lotties: DevToolsLottieSpec[];
   charts: DevToolsChartSpec[];
   cssAnimations: DevToolsCssAnimationSpec[];
+  codeMapNodes: DevToolsCodeMapNode[];
 }
 
 function walkElementTree(
   node: IrNode,
   scope: string,
   acc: CollectAccumulator,
+  parentUid?: number,
 ): DevToolsElementNode {
   const nodeId = node.debug?.id ?? `${scope}#0`;
+  const uid = node.debug?.uid ?? 0;
   const componentStack = node.debug?.componentStack ? [...node.debug.componentStack] : [];
   const source = normalizeSourceLocation(node.debug?.source, acc.projectDir);
   const meta: NodeVisitMeta = { nodeId, scope, source, componentStack };
@@ -726,9 +824,37 @@ function walkElementTree(
   const cssAnim = collectCssAnimationSpec(node, meta);
   if (cssAnim) acc.cssAnimations.push(cssAnim);
 
-  const children = getChildIrNodes(node).map((child) => walkElementTree(child, scope, acc));
+  const props = summarizeProps(node.props);
+  const clipChildren = nodeClipsChildren(node);
+  const hasDark = nodeHasDarkStyles(node);
+  const hasHover = nodeHasHoverStyles(node);
+  const dataAttrs = collectNodeDataAttrs(node);
+
+  if (uid > 0) {
+    acc.codeMapNodes.push({
+      uid,
+      id: nodeId,
+      ...(parentUid !== undefined && parentUid > 0 ? { parentUid } : {}),
+      ...(node.debug?.testId ? { testId: node.debug.testId } : {}),
+      scope,
+      tag: node.tag,
+      componentStack,
+      ...(source ? { source } : {}),
+      ...(node.debug?.className ? { className: node.debug.className } : {}),
+      props,
+      clipChildren,
+      hasDark,
+      hasHover,
+      dataAttrs,
+    });
+  }
+
+  const children = getChildIrNodes(node).map((child) =>
+    walkElementTree(child, scope, acc, uid > 0 ? uid : parentUid),
+  );
 
   return {
+    ...(uid > 0 ? { uid } : {}),
     id: nodeId,
     ...(node.debug?.testId ? { testId: node.debug.testId } : {}),
     scope,
@@ -736,23 +862,148 @@ function walkElementTree(
     componentStack,
     ...(source ? { source } : {}),
     ...(node.debug?.className ? { className: node.debug.className } : {}),
-    props: summarizeProps(node.props),
-    hasDark: nodeHasDarkStyles(node),
-    hasHover: nodeHasHoverStyles(node),
-    dataAttrs: collectNodeDataAttrs(node),
+    props,
+    clipChildren,
+    hasDark,
+    hasHover,
+    dataAttrs,
     children,
   };
 }
 
+function stripAbsFileForCodeMap(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripAbsFileForCodeMap);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "absFile") continue;
+      out[key] = stripAbsFileForCodeMap(child);
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const child = (value as Record<string, unknown>)[key];
+      if (child !== undefined) {
+        sorted[key] = canonicalJsonValue(child);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 /**
- * Assigns deterministic debug node IDs across `tree` and collects a complete,
- * JSON-serializable DevTools manifest covering routes, layouts, parallel slots,
- * element trees, `<Motion>`, `<Lottie>`, `<Chart>`, and CSS animation specs.
+ * Computes a deterministic 64-bit `build_id` (returned as 16 lowercase hex characters)
+ * from the machine-independent canonical CodeMap contents (excluding `absFile` and `buildId`).
  */
-export function collectDevToolsManifest(
+export function computeCodeMapBuildId(payload: Omit<DevToolsCodeMap, "buildId">): string {
+  const canonical = canonicalJsonValue(stripAbsFileForCodeMap(payload));
+  const digest = createHash("sha256").update(JSON.stringify(canonical), "utf8").digest();
+  const hex = digest.subarray(0, 8).toString("hex");
+  return hex === "0000000000000000" ? "0000000000000001" : hex;
+}
+
+/** Formats a 16-char hex `buildId` into a Rust `u64` constant literal (e.g. `0x0123456789abcdef_u64`). */
+export function formatRustBuildIdLiteral(buildIdHex: string): string {
+  const normalized = buildIdHex.trim().replace(/^0x/i, "").toLowerCase();
+  if (!/^[0-9a-f]{1,16}$/.test(normalized)) {
+    throw new Error(`Invalid CodeMap buildId hex string: "${buildIdHex}"`);
+  }
+  return `0x${normalized.padStart(16, "0")}_u64`;
+}
+
+/**
+ * Serializes a {@link DevToolsCodeMap} to JSON for sidecar `<app>.draki-codemap.json` output,
+ * stripping local `absFile` paths unless `DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS=1`.
+ */
+export function stringifyDevToolsCodeMap(
+  codeMap: DevToolsCodeMap,
+  options?: { includeAbsPaths?: boolean; pretty?: boolean },
+): string {
+  const includeAbs =
+    options?.includeAbsPaths ?? process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS === "1";
+  const payload = includeAbs ? codeMap : stripAbsFileForCodeMap(codeMap);
+  return options?.pretty === false
+    ? JSON.stringify(payload)
+    : `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function sanitizeCodeMapSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^@[^/]+\//, "")
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned.length > 0 ? cleaned : "app";
+}
+
+function readCargoPackageName(cargoTomlPath: string): string | undefined {
+  if (!existsSync(cargoTomlPath)) return undefined;
+  try {
+    const text = readFileSync(cargoTomlPath, "utf8");
+    let inPackage = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (line.startsWith("[")) {
+        inPackage = line === "[package]";
+        continue;
+      }
+      if (!inPackage) continue;
+      const match = /^name\s*=\s*"([^"]+)"/.exec(line);
+      if (match?.[1]) return match[1];
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function readPackageJsonName(pkgJsonPath: string): string | undefined {
+  if (!existsSync(pkgJsonPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as { name?: unknown };
+    return typeof parsed.name === "string" && parsed.name.trim().length > 0
+      ? parsed.name
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves the deterministic sidecar filename `<app>.draki-codemap.json` for `projectDir`,
+ * preferring `Cargo.toml [package].name`, then `package.json` `name`, then directory basename.
+ */
+export function resolveCodeMapFileName(projectDir?: string): string {
+  if (!projectDir) return "app.draki-codemap.json";
+  const absDir = resolve(projectDir);
+  const rawName =
+    readCargoPackageName(join(absDir, "Cargo.toml")) ??
+    readPackageJsonName(join(absDir, "package.json")) ??
+    basename(absDir);
+  return `${sanitizeCodeMapSlug(rawName)}.draki-codemap.json`;
+}
+
+/**
+ * Resolves the sidecar output path `.draki/<engine>/<app>.draki-codemap.json` inside `projectDir`
+ * so multi-engine builds never overwrite one another and `draki dev` never watch-loops on it.
+ */
+export function resolveCodeMapOutputPath(projectDir: string, engine: DevToolsEngine): string {
+  return join(resolve(projectDir), ".draki", engine, resolveCodeMapFileName(projectDir));
+}
+
+function collectDevToolsInternal(
   tree: AppIrTree,
   options: CollectDevToolsManifestOptions,
-): DevToolsManifest {
+): { manifest: DevToolsManifest; codeMap: DevToolsCodeMap } {
   assignDebugNodeIds(tree);
 
   const projectDir = options.projectDir;
@@ -806,6 +1057,7 @@ export function collectDevToolsManifest(
     lotties: [],
     charts: [],
     cssAnimations: [],
+    codeMapNodes: [],
   };
 
   const elements: DevToolsElementNode[] = [];
@@ -842,16 +1094,61 @@ export function collectDevToolsManifest(
     elements.push(walkElementTree(boundary.ir.root, scope, acc));
   }
 
-  return {
+  acc.codeMapNodes.sort((a, b) => a.uid - b.uid);
+
+  const codeMapBody: Omit<DevToolsCodeMap, "buildId"> = {
     version: 1,
     engine: options.engine,
     routes,
     layouts,
     parallelSlots,
-    elements,
+    nodes: acc.codeMapNodes,
     motions: acc.motions,
     lotties: acc.lotties,
     charts: acc.charts,
     cssAnimations: acc.cssAnimations,
   };
+  const buildId = computeCodeMapBuildId(codeMapBody);
+
+  return {
+    manifest: {
+      version: 1,
+      engine: options.engine,
+      routes,
+      layouts,
+      parallelSlots,
+      elements,
+      motions: acc.motions,
+      lotties: acc.lotties,
+      charts: acc.charts,
+      cssAnimations: acc.cssAnimations,
+    },
+    codeMap: {
+      ...codeMapBody,
+      buildId,
+    },
+  };
+}
+
+/**
+ * Assigns deterministic debug node IDs & compact `uid`s across `tree` and collects a
+ * sidecar {@link DevToolsCodeMap} with a deterministic 64-bit `buildId`.
+ */
+export function collectDevToolsCodeMap(
+  tree: AppIrTree,
+  options: CollectDevToolsManifestOptions,
+): DevToolsCodeMap {
+  return collectDevToolsInternal(tree, options).codeMap;
+}
+
+/**
+ * Assigns deterministic debug node IDs across `tree` and collects a complete,
+ * JSON-serializable DevTools manifest covering routes, layouts, parallel slots,
+ * element trees, `<Motion>`, `<Lottie>`, `<Chart>`, and CSS animation specs.
+ */
+export function collectDevToolsManifest(
+  tree: AppIrTree,
+  options: CollectDevToolsManifestOptions,
+): DevToolsManifest {
+  return collectDevToolsInternal(tree, options).manifest;
 }

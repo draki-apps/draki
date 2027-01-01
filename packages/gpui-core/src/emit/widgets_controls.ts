@@ -152,7 +152,7 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
-  const idExpr = allocElementIdExpr("switch", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("switch", explicitId, ctx, node.debug?.uid);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
@@ -184,7 +184,7 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
 }
 
 export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
-  const idExpr = allocElementIdExpr("checkbox", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("checkbox", undefined, ctx, node.debug?.uid);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
@@ -216,7 +216,7 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
 }
 
 export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
-  const idExpr = allocElementIdExpr("progress", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("progress", undefined, ctx, node.debug?.uid);
   const min = readNumber(node.props, "min", "Progress") ?? 0;
   const max = readNumber(node.props, "max", "Progress") ?? 100;
   const span = Math.max(0.0001, max - min);
@@ -278,7 +278,7 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", "Radio");
-  const idExpr = allocElementIdExpr("radio", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("radio", explicitId, ctx, node.debug?.uid);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : node.props.selected
@@ -366,12 +366,12 @@ function emitSelectControl(
   );
 
   let selectChain = "gpui_component::select::Select::new(&__draki_select_state)";
-  if (explicitId || (ctx.devtools && node.debug?.id)) {
+  if (explicitId || (ctx.devtools && node.debug?.uid !== undefined)) {
     const elId = allocElementIdExpr(
       searchable ? "combobox" : "select",
       explicitId,
       ctx,
-      node.debug?.id,
+      node.debug?.uid,
     );
     selectChain += `.id(${elId})`;
   }
@@ -404,7 +404,7 @@ export function emitTooltip(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("tooltip", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("tooltip", undefined, ctx, node.debug?.uid);
   const content = node.props.content;
   const child = emitSingleOrColElement(node.children, "Tooltip", ctx, emitNode);
   if (!content) {
@@ -486,7 +486,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
 
 export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
-  const idExpr = allocElementIdExpr("md", explicitId, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("md", explicitId, ctx, node.debug?.uid);
   let sourceExpr: string;
   if (node.props.source) {
     sourceExpr = emitOwnedStringExpr(node.props.source, ctx);
@@ -533,7 +533,7 @@ export function emitMouseArea(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const idExpr = allocElementIdExpr("mouse", undefined, ctx, node.debug?.id);
+  const idExpr = allocElementIdExpr("mouse", undefined, ctx, node.debug?.uid);
   let base = `gpui::div().id(${idExpr}).flex().flex_col()`;
 
   const cursor = readString(node.props, "cursor", "MouseArea");

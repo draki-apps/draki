@@ -36,9 +36,10 @@ tests/bdd/
 
 All three backends (`iced`, `gpui`) implement the same `draki-devtools` wire types:
 
-- **Health**: `health()` -> `{"ok": true, "engine": "iced"|"gpui", "endpoint": "<uri>", "mode": "read_only"|"control"}`
-- **Snapshot**: `snapshot()` -> `DevToolsSnapshot` (`router`, `theme`, `page_state_debug`, `layouts_state_debug`, `slots_state_debug`, `style_overrides`, `selected_node`, `hovered_node`, `layout_explain`, `anim_debug`, `live_charts`, `chart_overrides`, `recorder`)
-- **Live Nodes**: `nodes()` -> `LiveNodesSnapshot` (`frame_seq`, `viewport_width`, `viewport_height`, per-window `window_label` bounds & text)
+- **Health**: `health()` -> `{"ok": true, "engine": "iced"|"gpui", "endpoint": "<uri>", "mode": "read_only"|"control", "build_id": <u64>, "build_id_hex": "<16-hex>", "codemap_status": "..."}`
+- **Snapshot**: `snapshot()` -> `DevToolsSnapshot` (`build_id`, `build_id_hex`, `codemap_status`, `router`, `theme`, `page_state_debug`, `layouts_state_debug`, `slots_state_debug`, `style_overrides`, `selected_node`, `hovered_node`, `layout_explain`, `anim_debug`, `live_charts`, `chart_overrides`, `recorder`)
+- **Live Nodes**: `nodes()` -> `LiveNodesSnapshot` (`build_id`, `build_id_hex`, `frame_seq`, `viewport_width`, `viewport_height`, per-window `window_label` bounds, `uid`, `loop_key`, `parent_idx`, `clip_children`, & text)
+- **Full-Tree Inspect**: `inspect(window_label=None, strict=False)` -> `InspectSnapshot` (parent-child hierarchy, `depth`, `children`, layout anomalies `clipped`/`overflow_x`/`overflow_y`/`zero_size`, plus TSX `source`/`component_stack`/`props` when `DRAKI_CODEMAP` is loaded or offline via `symbolize_inspect_response`)
 - **Live Windows**: `windows()` -> `LiveWindowsSnapshot` (`focused_window`, `windows[]` with `label`, `title`, `route`, `visible`, `focused`, `viewport_width/height`, `frame_seq`, `page_state_debug`)
 - **On-Demand Screenshot**: `screenshot(window_label=...)` -> valid PNG bytes (JSON-RPC `-32001` / `DevToolsWindowNotFoundError` for unknown window)
 - **Commands (`await_frame=True`)**: `ControlApi.*` JSON-RPC methods (`router_push`, `theme_set`, `set_style_override`, `clear_style_override`, `select_element`, `hover_element`, `toggle_layout_explain`, `clear_logs`, `anim_*`, `chart_*`, `record_*`, `inject_input`, `focus_window`, `close_window`, `focus_input`, `click_node`, `type_into`)

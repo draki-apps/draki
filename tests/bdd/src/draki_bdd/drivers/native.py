@@ -106,6 +106,10 @@ class NativeAppDriver(BaseAppDriver):
         env["DRAKI_DEVTOOLS_CONTROL"] = "1"
         env["DRAKI_DEVTOOLS_ENDPOINT"] = self.endpoint
         env["DRAKI_DEVTOOLS_EXPORT_DIR"] = str(export_dir)
+        if not env.get("DRAKI_CODEMAP", "").strip():
+            default_codemap = config.resolve_default_codemap_path(self.engine, self.binary_path)
+            if default_codemap is not None:
+                env["DRAKI_CODEMAP"] = str(default_codemap)
         if enable_record:
             env["DRAKI_DEVTOOLS_RECORD"] = "1"
             env["DRAKI_DEVTOOLS_RECORD_FPS"] = str(self.fps)

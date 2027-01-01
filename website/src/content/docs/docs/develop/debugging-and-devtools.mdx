@@ -22,14 +22,24 @@ draki run --iced-debug --time-travel
 
 When enabled, `draki-devtools` binds a private per-user Unix domain socket (`0600` + peer UID check on macOS/Linux) or local Windows named pipe and prints its `ipc://...` endpoint URI. Release builds are supported safely in `read_only` mode (`StateApi` only) by default and can opt into `control` mode (`ControlApi`) via `DRAKI_DEVTOOLS_CONTROL=1`.
 
+When DevTools is dormant (no IPC server, recorder, overlay, or visual override active), view instrumentation stays behind a single frame-entry atomic check (`hub.is_active()`) with zero per-node heap allocations.
+
+## Sidecar CodeMap & `StateApi.inspect`
+
+Draki keeps compiled binaries lean by embedding only a deterministic 64-bit `DRAKI_DEVTOOLS_BUILD_ID` and compact per-node `uid: u32` IDs (plus runtime `<For>` loop indices), while writing full TSX source metadata (`file:line:col`, `componentStack`, `className`, `props`, routes, charts, motions) to a sidecar file at `.draki/<engine>/<app>.draki-codemap.json` (with host absolute paths stripped by default).
+
+- **In-process symbolization**: `draki dev` and `draki run --devtools` automatically pass `DRAKI_CODEMAP` when the sidecar exists (override with `--codemap <PATH>` or `DRAKI_CODEMAP=/path/to/app.draki-codemap.json`). `StateApi.inspect(window_label?, strict?)` validates path safety (regular `.json` file, no symlinks or `..`, max 32 MiB) and checks `build_id`, returning a symbolized parent-child tree with TSX `source`, `component_stack`, `props`, and layout anomaly flags (`clipped`, `overflow_x`, `overflow_y`, `zero_size`).
+- **Offline symbolization & graceful mismatch handling**: When `DRAKI_CODEMAP` is unset, `StateApi.inspect()` returns the compact raw geometry tree + `build_id` + layout anomalies so external CLIs or BDD clients can join the sidecar CodeMap offline. If `DRAKI_CODEMAP` has a mismatched `build_id` or cannot be read, `StateApi.inspect()` degrades safely to the unsymbolized tree with `codemap_status` / `codemap_error` by default, or returns JSON-RPC `-32005` (`build_id_mismatch`) / `-32004` (`codemap_error`) when `strict: true`.
+
 ## Capabilities
 
-- **TSX Source & Component Stack Mapping**: Maps every native widget back to its exact `app/page.tsx:line:col` location and component breadcrumb (`HomePage > GlassSidebar > KitButton`).
+- **Full-Tree Geometry & Layout Anomalies**: Tracks every rendered widget (not only `data-testid` nodes), captures exact runtime parent-child hierarchy, and detects `clipped`, `overflow_x` / `overflow_y`, and `zero_size` layout anomalies.
+- **TSX Source & Component Stack Mapping**: Maps every native widget back to its exact `app/page.tsx:line:col` location and component breadcrumb (`HomePage > GlassSidebar > KitButton`) via the sidecar CodeMap.
 - **Live Style Overrides & Layout Explain**: Override background, border, padding, radius, and opacity live or toggle bounding outlines.
 - **Router & Theme Controls**: Push/replace/jump route history and switch Light/Dark/System themes remotely.
 - **Action & Performance Timeline**: Records every dispatched `AppMessage` with microsecond latency and p95 summary.
 - **Animation & Chart Overrides**: Pause, scrub, scale time (`0.25x`–`2x`), or replay `draki-motion` and `draki-chart` timelines.
-- **OpenRPC Contract & Streaming**: Generated offline from `crates/draki-devtools/idl/devtools.idl` via `scripts/gen-devtools-rpc.sh`, exposing `StateApi` (including `StateApi.watch_snapshots` server streaming) and `ControlApi`.
+- **OpenRPC Contract & Streaming**: Generated offline from `crates/draki-devtools/idl/devtools.idl` via `scripts/gen-devtools-rpc.sh`, exposing `StateApi` (including `StateApi.inspect` and `StateApi.watch_snapshots` server streaming) and `ControlApi`.
 
 ## Trace & Video Recording
 

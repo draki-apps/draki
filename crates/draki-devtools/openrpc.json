@@ -59,6 +59,17 @@
       },
       "HealthInfo": {
         "properties": {
+          "build_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id_hex": {
+            "type": "string"
+          },
+          "codemap_status": {
+            "type": "string"
+          },
           "endpoint": {
             "type": "string"
           },
@@ -76,18 +87,74 @@
           "ok",
           "engine",
           "endpoint",
-          "mode"
+          "mode",
+          "build_id",
+          "build_id_hex",
+          "codemap_status"
         ],
         "type": "object"
       },
-      "LiveNodeBoundsDto": {
+      "InspectNodeDto": {
         "properties": {
+          "anomalies": {
+            "$ref": "#/components/schemas/LayoutAnomalyDto"
+          },
+          "children": {
+            "items": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "class_name": {
+            "type": "string"
+          },
+          "clip_children": {
+            "type": "boolean"
+          },
+          "component_stack": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "depth": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "height": {
             "format": "double",
             "type": "number"
           },
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "loop_key": {
+            "type": "string"
+          },
           "node_id": {
             "type": "string"
+          },
+          "parent_idx": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "props": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceLocationDto"
           },
           "tag": {
             "type": "string"
@@ -97,6 +164,11 @@
           },
           "text": {
             "type": "string"
+          },
+          "uid": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "width": {
             "format": "double",
@@ -115,17 +187,181 @@
           }
         },
         "required": [
+          "index",
+          "children",
+          "depth",
+          "uid",
           "node_id",
           "window_label",
           "x",
           "y",
           "width",
-          "height"
+          "height",
+          "clip_children",
+          "component_stack",
+          "props",
+          "anomalies"
+        ],
+        "type": "object"
+      },
+      "InspectSnapshotDto": {
+        "properties": {
+          "anomaly_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id_hex": {
+            "type": "string"
+          },
+          "codemap_error": {
+            "type": "string"
+          },
+          "codemap_status": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "frame_seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/InspectNodeDto"
+            },
+            "type": "array"
+          },
+          "symbolized": {
+            "type": "boolean"
+          },
+          "viewport_height": {
+            "format": "double",
+            "type": "number"
+          },
+          "viewport_width": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "engine",
+          "build_id",
+          "build_id_hex",
+          "frame_seq",
+          "viewport_width",
+          "viewport_height",
+          "symbolized",
+          "codemap_status",
+          "anomaly_count",
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "LayoutAnomalyDto": {
+        "properties": {
+          "clipped": {
+            "type": "boolean"
+          },
+          "overflow_x": {
+            "format": "double",
+            "type": "number"
+          },
+          "overflow_y": {
+            "format": "double",
+            "type": "number"
+          },
+          "zero_size": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "clipped",
+          "overflow_x",
+          "overflow_y",
+          "zero_size"
+        ],
+        "type": "object"
+      },
+      "LiveNodeBoundsDto": {
+        "properties": {
+          "clip_children": {
+            "type": "boolean"
+          },
+          "height": {
+            "format": "double",
+            "type": "number"
+          },
+          "loop_key": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "parent_idx": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "test_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "uid": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "width": {
+            "format": "double",
+            "type": "number"
+          },
+          "window_label": {
+            "type": "string"
+          },
+          "x": {
+            "format": "double",
+            "type": "number"
+          },
+          "y": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "uid",
+          "node_id",
+          "window_label",
+          "x",
+          "y",
+          "width",
+          "height",
+          "clip_children"
         ],
         "type": "object"
       },
       "LiveNodesSnapshotDto": {
         "properties": {
+          "build_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id_hex": {
+            "type": "string"
+          },
           "frame_seq": {
             "format": "int64",
             "minimum": 0,
@@ -147,6 +383,8 @@
           }
         },
         "required": [
+          "build_id",
+          "build_id_hex",
           "frame_seq",
           "viewport_width",
           "viewport_height",
@@ -423,7 +661,18 @@
           "app_title": {
             "type": "string"
           },
+          "build_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id_hex": {
+            "type": "string"
+          },
           "chart_overrides": {},
+          "codemap_status": {
+            "type": "string"
+          },
           "engine": {
             "type": "string"
           },
@@ -469,6 +718,9 @@
         "required": [
           "engine",
           "app_title",
+          "build_id",
+          "build_id_hex",
+          "codemap_status",
           "manifest",
           "router",
           "theme",
@@ -483,6 +735,28 @@
           "live_charts",
           "chart_overrides",
           "recorder"
+        ],
+        "type": "object"
+      },
+      "SourceLocationDto": {
+        "properties": {
+          "col": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file",
+          "line"
         ],
         "type": "object"
       },
@@ -1590,6 +1864,39 @@
           "properties": {
             "return": {
               "$ref": "#/components/schemas/HealthInfo"
+            }
+          },
+          "required": [
+            "return"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "StateApi.inspect",
+      "params": [
+        {
+          "name": "window_label",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "strict",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "return": {
+              "$ref": "#/components/schemas/InspectSnapshotDto"
             }
           },
           "required": [

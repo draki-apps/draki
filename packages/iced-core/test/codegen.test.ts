@@ -33,6 +33,7 @@ import {
   dialog,
   localLottie,
   navigate,
+  resolveCodeMapOutputPath,
   runWithEvalContext,
   setActiveStylePlugin,
   structSchema,
@@ -2698,6 +2699,7 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /draki_runtime::anim_debug::is_anim_paused\(\)/);
 
     // Zero DevTools overhead when disabled
+    assert.doesNotMatch(code, /DRAKI_DEVTOOLS_BUILD_ID/);
     assert.doesNotMatch(code, /DRAKI_DEVTOOLS_MANIFEST_JSON/);
     assert.doesNotMatch(code, /IcedDevTools/);
     assert.doesNotMatch(code, /DevToolsPoll/);
@@ -2707,11 +2709,12 @@ describe("@draki/iced-core codegen", () => {
     assert.doesNotMatch(code, /record_iced_event/);
     assert.doesNotMatch(code, /capture_(?:checked_)?frame_task/);
     assert.doesNotMatch(code, /with_debug_id/);
+    assert.doesNotMatch(code, /track_node_if_active/);
     assert.doesNotMatch(code, /wrap_element/);
     assert.doesNotMatch(code, /maybe_explain/);
   });
 
-  test("devtools: true emits manifest, IcedDevTools bridge, DrakiDebugChartProgram, wrap_element, maybe_explain, and DevToolsPoll across layouts and slots", () => {
+  test("devtools: true emits build_id, sidecar CodeMap, dormant gates, IcedDevTools bridge, DrakiDebugChartProgram, track_node_if_active, maybe_explain, and DevToolsPoll across layouts and slots", () => {
     const linearCurve = Array.from({ length: 65 }, (_, i) => i / 64);
     const makeTree = (): AppIrTree => ({
       appDir: "/tmp/demo/app",
@@ -2808,6 +2811,13 @@ describe("@draki/iced-core codegen", () => {
             root: {
               tag: "Column",
               props: {},
+              debug: {
+                source: {
+                  file: "/tmp/demo/app/page.tsx",
+                  line: 12,
+                  col: 5,
+                },
+              },
               children: [
                 {
                   kind: "node",
@@ -2889,16 +2899,33 @@ describe("@draki/iced-core codegen", () => {
       ],
     });
 
-    const code = formatRustCode(
-      generateAppRouterRs(makeTree(), "/tmp/demo/src/generated", "dark", {
-        devtools: true,
+    const prevIncludeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    let viaCtx: ReturnType<ReturnType<typeof iced>["emitAppRouter"]>;
+    try {
+      viaCtx = iced({ outDir: "./src/generated", format: false }).emitAppRouter(makeTree(), {
         projectDir: "/tmp/demo",
-      }),
-    );
+        devtools: true,
+      });
+    } finally {
+      if (prevIncludeAbs !== undefined) {
+        process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbs;
+      }
+    }
+    assert.equal(viaCtx.length, 2);
+    const code = formatRustCode(String(viaCtx[0]!.content));
+    const codemapFile = viaCtx[1]!;
+    assert.equal(codemapFile.path, resolveCodeMapOutputPath("/tmp/demo", "iced"));
 
-    assert.match(code, /const DRAKI_DEVTOOLS_MANIFEST_JSON: &str =/);
+    // Compact build_id constant embedded; full manifest JSON moved to sidecar CodeMap.
+    assert.doesNotMatch(code, /DRAKI_DEVTOOLS_MANIFEST_JSON/);
+    const buildIdMatch = code.match(/const DRAKI_DEVTOOLS_BUILD_ID: u64 = 0x([0-9a-f]{16})_u64;/);
+    assert.ok(buildIdMatch, "DRAKI_DEVTOOLS_BUILD_ID hex literal must exist");
     assert.match(code, /devtools: draki_iced_core::devtools::IcedDevTools/);
-    assert.match(code, /draki_iced_core::devtools::IcedDevTools::new\(\s*&initial_title,\s*DRAKI_DEVTOOLS_MANIFEST_JSON,?\s*\)/);
+    assert.match(
+      code,
+      /draki_iced_core::devtools::IcedDevTools::with_build_id\(\s*&initial_title,\s*DRAKI_DEVTOOLS_BUILD_ID,?\s*\)/,
+    );
     assert.match(code, /AppMessage::DevToolsPoll/);
     assert.match(code, /DevToolsInput\(iced::Event\)/);
     assert.match(code, /DevToolsFrame\(iced::window::Screenshot\)/);
@@ -2915,44 +2942,73 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /draki_iced_core::devtools::map_command\(cmd\)/);
     assert.match(code, /self\.devtools\.hub\(\)\.record_action\(/);
     assert.match(code, /self\.sync_devtools\(\)/);
+    assert.match(code, /if !self\.devtools\.hub\(\)\.is_active\(\)/);
+    assert.match(code, /let devtools_active = devtools_hub\.is_active\(\);/);
     assert.match(code, /draki_iced_core::devtools::maybe_explain\(root_el,\s*devtools_hub\)/);
     assertValidRustSyntax(code);
     assert.match(code, /\.with_debug_id\(\s*"page:Home#3"\s*\)/);
-    assert.match(code, /draki_iced_core::devtools::wrap_element\(/);
+    assert.match(code, /draki_iced_core::devtools::track_node_if_active\(/);
+    assert.match(code, /\|\| Some\(format!\("\{\}", index\)\)/);
     assert.match(code, /devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub/);
 
-    // Verify Slot / Show / For structural wrappers are NOT passed to wrap_element.
-    assert.doesNotMatch(code, /wrap_element\(\s*iced::Element::from\(children\)/);
-    assert.doesNotMatch(code, /wrap_element\(\s*iced::Element::from\(inspector\)/);
-    assert.doesNotMatch(code, /wrap_element\([^)]*"page:Home#1"/); // Show node
-    assert.doesNotMatch(code, /wrap_element\([^)]*"page:Home#4"/); // For node
-
-    // Verify manifest JSON embedded in constant is valid and reflects engine/routes/charts/motions.
-    const manifestMatch = code.match(/const DRAKI_DEVTOOLS_MANIFEST_JSON: &str =\s*("[\s\S]*?");/);
-    assert.ok(manifestMatch, "DRAKI_DEVTOOLS_MANIFEST_JSON string literal must exist");
-    const manifest = JSON.parse(JSON.parse(manifestMatch[1]!)) as {
+    // Verify sidecar CodeMap JSON reflects engine/routes/charts/motions/nodes, matches buildId,
+    // preserves relative source.file, and strips host absFile paths by default.
+    const codemapJson = String(codemapFile.content);
+    assert.ok(!codemapJson.includes('"absFile"'), "sidecar CodeMap must strip absFile by default");
+    assert.ok(!codemapJson.includes("/tmp/demo"), "sidecar CodeMap must not leak host projectDir");
+    const codemap = JSON.parse(codemapJson) as {
       version: number;
       engine: string;
+      buildId: string;
       routes: Array<{ pattern: string; layoutIds: string[]; slots: string[] }>;
       motions: Array<{ nodeId: string }>;
       charts: Array<{ nodeId: string; chartType: string }>;
+      nodes: Array<{
+        uid: number;
+        id: string;
+        tag: string;
+        source?: { file: string; line: number; col?: number; absFile?: string };
+      }>;
     };
-    assert.equal(manifest.version, 1);
-    assert.equal(manifest.engine, "iced");
-    assert.equal(manifest.routes[0]?.pattern, "/");
-    assert.deepEqual(manifest.routes[0]?.layoutIds, ["Root"]);
-    assert.deepEqual(manifest.routes[0]?.slots, ["inspector"]);
-    assert.equal(manifest.motions[0]?.nodeId, "page:Home#2");
-    assert.equal(manifest.charts[0]?.nodeId, "page:Home#3");
-    assert.equal(manifest.charts[0]?.chartType, "bar");
+    assert.equal(codemap.version, 1);
+    assert.equal(codemap.engine, "iced");
+    assert.equal(codemap.buildId, buildIdMatch[1]);
+    assert.equal(codemap.routes[0]?.pattern, "/");
+    assert.deepEqual(codemap.routes[0]?.layoutIds, ["Root"]);
+    assert.deepEqual(codemap.routes[0]?.slots, ["inspector"]);
+    assert.equal(codemap.motions[0]?.nodeId, "page:Home#2");
+    assert.equal(codemap.charts[0]?.nodeId, "page:Home#3");
+    assert.equal(codemap.charts[0]?.chartType, "bar");
+    assert.ok(
+      codemap.nodes.some(
+        (n) => n.id === "page:Home#0" && n.source?.file === "app/page.tsx" && n.source.line === 12,
+      ),
+      "expected relative source location in CodeMap",
+    );
+    assert.ok(codemap.nodes.every((n) => n.source?.absFile === undefined));
 
-    // Verify `iced()` target respects both `ctx.devtools` and `options.devtools`.
-    const viaCtx = iced({ outDir: "./src/generated", format: false }).emitAppRouter(makeTree(), {
-      projectDir: "/tmp/demo",
-      devtools: true,
-    });
-    assert.match(String(viaCtx[0]!.content), /DRAKI_DEVTOOLS_MANIFEST_JSON/);
+    // Positive control: rendered widgets emit matching compact u32 UIDs from the sidecar CodeMap.
+    const columnUid = codemap.nodes.find((n) => n.id === "page:Home#0")?.uid;
+    const chartUid = codemap.nodes.find((n) => n.id === "page:Home#3")?.uid;
+    assert.ok(columnUid && chartUid);
+    assert.match(code, new RegExp(`uid:\\s*${columnUid}u32\\b`));
+    assert.match(code, new RegExp(`uid:\\s*${chartUid}u32\\b`));
 
+    // Negative control: Slot / Show / For structural wrappers are NEVER passed to track_node_if_active.
+    const slotChildrenUid = codemap.nodes.find((n) => n.id === "layout:Root#1")?.uid;
+    const slotInspectorUid = codemap.nodes.find((n) => n.id === "layout:Root#2")?.uid;
+    const showUid = codemap.nodes.find((n) => n.id === "page:Home#1")?.uid;
+    const forUid = codemap.nodes.find((n) => n.id === "page:Home#4")?.uid;
+    assert.ok(slotChildrenUid && slotInspectorUid && showUid && forUid);
+    assert.doesNotMatch(
+      code,
+      /track_node_if_active\(\s*devtools_active,\s*(?:iced::Element::from\()?(?:children|inspector)\b/,
+    );
+    for (const excludedUid of [slotChildrenUid, slotInspectorUid, showUid, forUid]) {
+      assert.doesNotMatch(code, new RegExp(`uid:\\s*${excludedUid}u32\\b`));
+    }
+
+    // Verify `iced()` target respects options.devtools override (emits only mod.rs, no CodeMap).
     const viaOptOverride = iced({
       outDir: "./src/generated",
       format: false,
@@ -2961,6 +3017,8 @@ describe("@draki/iced-core codegen", () => {
       projectDir: "/tmp/demo",
       devtools: true,
     });
+    assert.equal(viaOptOverride.length, 1);
+    assert.doesNotMatch(String(viaOptOverride[0]!.content), /DRAKI_DEVTOOLS_BUILD_ID/);
     assert.doesNotMatch(String(viaOptOverride[0]!.content), /DRAKI_DEVTOOLS_MANIFEST_JSON/);
   });
 
@@ -6189,7 +6247,7 @@ describe("@draki/iced-core codegen", () => {
     );
   });
 
-  test("emits wrap_tracked_element with live text when data-testid is present under devtools", () => {
+  test("emits full-tree track_node_if_active with lazy live text under devtools (tagged & untagged)", () => {
     const evalRes = runWithEvalContext({}, (ctx) => {
       const [name, setName] = useUiState("", "name");
       const root = validateAndLowerNode(
@@ -6231,25 +6289,34 @@ describe("@draki/iced-core codegen", () => {
     const code = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: true });
     assertValidRustSyntax(code);
     assert.doesNotMatch(code, /\bfn undefined\b/);
+    assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
     assert.match(
       code,
-      /wrap_tracked_element\([\s\S]*?Some\("submit-btn"\),\s*"Button",\s*Some\(\("Save"\)\.to_string\(\)\),\s*devtools_hub\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("submit-btn"\),\s*tag:\s*"Button",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Save"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
     );
     assert.match(
       code,
-      /wrap_tracked_element\([\s\S]*?Some\("status-label"\),\s*"Text",\s*Some\(\("Ready"\)\.to_string\(\)\),\s*devtools_hub\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("status-label"\),\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Ready"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
     );
     assert.match(
       code,
-      /wrap_tracked_element\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\),\s*devtools_hub\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
     );
     assert.match(
       code,
-      /wrap_tracked_element\([\s\S]*?Some\("panel-box"\),\s*"Container",\s*None,\s*devtools_hub\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("panel-box"\),\s*tag:\s*"Container",\s*clip_children:\s*false[\s\S]*?\|\|\s*None,\s*devtools_hub\)/,
     );
+    // Untagged nodes (Column + inner untagged Text) are also instrumented for full-tree inspection.
+    assert.match(
+      code,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*None,\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Untagged"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
+    );
+    const trackedCount = (code.match(/track_node_if_active\(/g) ?? []).length;
+    assert.ok(trackedCount >= 6, `expected full-tree tracking (>=6 widgets), got ${trackedCount}`);
 
     const prodCode = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: false });
     assertValidRustSyntax(prodCode);
+    assert.doesNotMatch(prodCode, /track_node_if_active\(/);
     assert.doesNotMatch(prodCode, /wrap_tracked_element\(/);
   });
 
@@ -6667,22 +6734,23 @@ describe("@draki/iced-core codegen", () => {
     for (const devtools of [false, true]) {
       const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out", { devtools }));
       assertValidRustSyntax(code);
-      assert.match(code, /pub enum RouteEvent<M>[\s\S]*?Batch\(Vec<RouteEvent<M>>\)/);
-      assert.match(code, /pub enum AppMessage[\s\S]*?Batch\(Vec<AppMessage>\)/);
-      assert.match(code, /AppMessage::Batch\(msgs\)\s*=>/);
+      const compact = code.replace(/\s+/g, " ");
+      assert.match(compact, /pub enum RouteEvent<M>[^}]*Batch\(Vec<RouteEvent<M>>\)/);
+      assert.match(compact, /pub enum AppMessage[^}]*Batch\(Vec<AppMessage>\)/);
+      assert.match(compact, /AppMessage::Batch\(msgs\) =>/);
       assert.match(
-        code,
-        /RouteEvent::Batch\(vec!\[[\s\S]*?RouteEvent::Local\(page_home_combined::Message::Ui\([\s\S]*?RouteEvent::Local\(page_home_combined::Message::Data\([\s\S]*?RouteEvent::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?RouteEvent::Router\(RouterMessage::ClearError\)[\s\S]*?RouteEvent::Theme\(ThemeMessage::Toggle\)/,
+        compact,
+        /RouteEvent::Batch\(\s*vec!\[[^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Ui\([^\]]*RouteEvent::Local\(\s*page_home_combined::Message::Data\([^\]]*RouteEvent::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*RouteEvent::Router\(\s*RouterMessage::ClearError,?\s*\)[^\]]*RouteEvent::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
       assert.match(
-        code,
-        /AppMessage::Batch\(vec!\[[\s\S]*?AppMessage::LayoutRoot\([\s\S]*?AppMessage::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?AppMessage::Theme\(ThemeMessage::Toggle\)/,
+        compact,
+        /AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::LayoutRoot\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
       assert.match(
-        code,
-        /KeyCode::KeyS[\s\S]*?RouteEvent::Batch\(vec!\[[\s\S]*?RouteEvent::Local\(page_home_combined::Message::Ui\([\s\S]*?RouteEvent::Local\(page_home_combined::Message::Data\([\s\S]*?RouteEvent::Router\(RouterMessage::Push\(Location::parse\("\/docs"\)\)\)[\s\S]*?RouteEvent::Theme\(ThemeMessage::Toggle\)/,
+        compact,
+        /KeyCode::KeyS, false, false,?\s*\)\s*\.matches_event\(event, input_focused\)\s*\{\s*return Some\(\s*AppMessage::Batch\(\s*vec!\[[^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Ui\([^\]]*AppMessage::PageHome\(\s*page_home_combined::Message::Data\([^\]]*AppMessage::Router\(\s*RouterMessage::Push\(\s*Location::parse\("\/docs"\),?\s*\),?\s*\)[^\]]*AppMessage::Theme\(\s*ThemeMessage::Toggle,?\s*\)/,
       );
-      assert.match(code, /\.into_app_message\(AppMessage::PageHome\)/);
+      assert.match(compact, /\.into_app_message\(AppMessage::PageHome\)/);
     }
   });
 
@@ -8409,7 +8477,10 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(updateStart > 0);
     const updateBody = extractBraceBlock(code, code.indexOf("{", updateStart)).body;
     assert.match(updateBody, /AppMessage::Noop\s*=>\s*iced::Task::none\(\),/);
-    assert.match(updateBody, /other\s*=>\s*\{\s*self\.devtools\.surface_sync\(\)\.mark_dirty\(\);/);
+    assert.match(
+      updateBody,
+      /other\s*=>\s*\{\s*if !self\.devtools\.hub\(\)\.is_active\(\)\s*\{\s*return self\.apply_message\(other\);\s*\}\s*self\.devtools\.surface_sync\(\)\.mark_dirty\(\);/,
+    );
 
     const frameStart = updateBody.indexOf("AppMessage::DevToolsFrame(shot) =>");
     assert.ok(frameStart > 0);

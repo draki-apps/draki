@@ -417,7 +417,10 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       "    theme_mode: ThemeContext,",
       "    anim: AnimClock,",
       ...(col.devtools
-        ? ["    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,"]
+        ? [
+            "    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+            "    devtools_active: bool,",
+          ]
         : []),
       "    children: iced::Element<'a, AppMessage>,",
       ...layout.slotNames.map((slotName) => `    ${slotName}: iced::Element<'a, AppMessage>,`),
@@ -425,7 +428,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
 
     col.viewFns.push(
       [
-        "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args)]",
+        "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
         col.devtools
           ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]"
           : "#[allow(clippy::unnecessary_cast)]",

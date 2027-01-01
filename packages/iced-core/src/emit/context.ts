@@ -3,6 +3,7 @@ import {
   resolveRegisteredImage,
   type FontFileAsset,
   type ImageFileAsset,
+  type IrExpr,
   type IrNode,
   type PageIrEntry,
 } from "@draki/core";
@@ -52,6 +53,10 @@ export interface EmitViewContext {
   loopItemLocalBorrow?: boolean;
   /** Per-variable borrow/ownership tracking for nested `<For>` loops (`item`, `item_1`, ...). */
   loopVars?: ReadonlyMap<string, LoopVarInfo>;
+  /** Active enclosing `<For>` loop index identifiers for runtime DevTools loop-key disambiguation. */
+  loopIndexVars?: string[];
+  /** Parallel to `loopIndexVars`: key expression when the enclosing `<For>` declares `key={...}`. */
+  loopKeyExprs?: Array<IrExpr | undefined>;
   /** Enable embedded DevTools element wrappers and live chart instrumentation. */
   devtools?: boolean;
   /** True when the app declares any in-app keyboard shortcuts (wires TextEditor Escape capture). */

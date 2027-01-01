@@ -184,7 +184,10 @@ export function emitParallelSlotCode(
     if (paramsType) fnParams.push(`    params: ${paramsType}<'a>,`);
     fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
     if (col.devtools) {
-      fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+      fnParams.push(
+        "    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+        "    devtools_active: bool,",
+      );
     }
 
     col.viewFns.push(
@@ -215,7 +218,7 @@ export function emitParallelSlotCode(
       callArgs.push(`${paramsType} { ${ownedParamFields} }`);
     }
     callArgs.push("router", "theme_mode", "anim");
-    if (col.devtools) callArgs.push("devtools_hub");
+    if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
 
     const patParamBindings = page.params
       .map((p) => `${stateVariantParamField(p, unit.hasState)}: ${paramLocalIdent(p)}`)
@@ -305,7 +308,7 @@ export function emitParallelSlotCode(
   ].join("\n");
 
   const renderFnSig = col.devtools
-    ? `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock, devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub) -> iced::Element<'a, AppMessage> {`
+    ? `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock, devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub, devtools_active: bool) -> iced::Element<'a, AppMessage> {`
     : `fn ${renderFnName}<'a>(slot: &'a ${enumName}, router: &'a Router, theme_mode: ThemeContext, anim: AnimClock) -> iced::Element<'a, AppMessage> {`;
   const renderFnDef = [
     "#[allow(unused_variables)]",

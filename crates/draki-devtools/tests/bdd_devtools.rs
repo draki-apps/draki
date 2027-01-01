@@ -125,6 +125,9 @@ impl DevToolsWorld {
 
                 hub.begin_frame_nodes(1280.0, 800.0);
                 hub.record_node_bounds(LiveNodeBounds {
+                    uid: 1,
+                    loop_key: None,
+                    parent_idx: None,
                     node_id: "page:Settings#1".into(),
                     test_id: Some("save-btn".into()),
                     tag: Some("Button".into()),
@@ -134,9 +137,13 @@ impl DevToolsWorld {
                     y: 40.0,
                     width: 120.0,
                     height: 36.0,
+                    clip_children: false,
                 });
                 // Non-finite bounds are safely ignored.
                 hub.record_node_bounds(LiveNodeBounds {
+                    uid: 2,
+                    loop_key: None,
+                    parent_idx: None,
                     node_id: "bad#nan".into(),
                     test_id: None,
                     tag: None,
@@ -146,6 +153,7 @@ impl DevToolsWorld {
                     y: 0.0,
                     width: 10.0,
                     height: 10.0,
+                    clip_children: false,
                 });
                 hub.commit_frame_nodes();
             }
@@ -576,6 +584,9 @@ impl DevToolsWorld {
                 let hub = DevToolsHub::new("iced", "Live Server BDD", r#"{"version":1}"#);
                 hub.begin_frame_nodes(800.0, 600.0);
                 hub.record_node_bounds(LiveNodeBounds {
+                    uid: 1,
+                    loop_key: None,
+                    parent_idx: None,
                     node_id: "page:Home#0".into(),
                     test_id: Some("hero".into()),
                     tag: Some("Column".into()),
@@ -585,6 +596,7 @@ impl DevToolsWorld {
                     y: 0.0,
                     width: 800.0,
                     height: 600.0,
+                    clip_children: false,
                 });
                 hub.commit_frame_nodes();
                 let endpoint = default_ipc_endpoint("iced-bdd");

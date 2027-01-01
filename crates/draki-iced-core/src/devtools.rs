@@ -125,6 +125,50 @@ impl std::fmt::Debug for IcedDevTools {
 }
 
 impl IcedDevTools {
+    /// Starts a live DevTools JSON-RPC IPC session identified by a compact deterministic `build_id`
+    /// (zero embedded manifest JSON). Loads `DRAKI_CODEMAP` when set; otherwise stays dormant with
+    /// zero sockets, zero background threads, and `hub().is_active() == false`.
+    pub fn with_build_id(app_title: &str, build_id: u64) -> Self {
+        let surface_sync = Arc::new(IcedSurfaceSync::new());
+        if let Some(session) =
+            DevToolsSession::start_from_env_with_build_id("iced", app_title, build_id)
+        {
+            let hub = Arc::clone(session.hub());
+            Self {
+                session: Some(session),
+                hub,
+                surface_sync,
+            }
+        } else {
+            let hub = DevToolsHub::with_build_id("iced", app_title, build_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = hub.load_codemap_from_env();
+            Self {
+                session: None,
+                hub,
+                surface_sync,
+            }
+        }
+    }
+
+    /// Explicitly starts a live DevTools JSON-RPC server on `endpoint` with compact `build_id`.
+    pub fn start_on_endpoint_with_build_id(
+        endpoint: &str,
+        mode: CapabilityMode,
+        app_title: &str,
+        build_id: u64,
+    ) -> io::Result<Self> {
+        let session = DevToolsSession::start_on_endpoint_with_build_id(
+            endpoint, mode, "iced", app_title, build_id,
+        )?;
+        let hub = Arc::clone(session.hub());
+        Ok(Self {
+            session: Some(session),
+            hub,
+            surface_sync: Arc::new(IcedSurfaceSync::new()),
+        })
+    }
+
     /// Starts a live DevTools JSON-RPC IPC session when `DRAKI_DEVTOOLS` or
     /// `DRAKI_DEVTOOLS_ENDPOINT` is set in the environment; otherwise keeps a lightweight
     /// in-process [`DevToolsHub`] with zero sockets or background threads.
@@ -464,9 +508,20 @@ pub(crate) fn resolve_wrap_style(node_id: &str, hub: &DevToolsHub) -> ResolvedWr
     if !hub.has_visual_state() {
         return ResolvedWrapAction::Passthrough;
     }
-    let ov = hub.style_override(node_id);
-    let highlighted = hub.is_highlighted(node_id);
+    resolve_wrap_style_from_parts(hub.style_override(node_id), hub.is_highlighted(node_id))
+}
 
+pub(crate) fn resolve_wrap_style_uid(uid: u32, hub: &DevToolsHub) -> ResolvedWrapAction {
+    if !hub.has_visual_state() || uid == 0 {
+        return ResolvedWrapAction::Passthrough;
+    }
+    resolve_wrap_style_from_parts(hub.style_override_by_uid(uid), hub.is_highlighted_uid(uid))
+}
+
+fn resolve_wrap_style_from_parts(
+    ov: Option<draki_devtools::StyleOverride>,
+    highlighted: bool,
+) -> ResolvedWrapAction {
     if let Some(ref style_ov) = ov
         && style_ov.hidden == Some(true)
     {
@@ -538,15 +593,21 @@ pub(crate) fn resolve_wrap_style(node_id: &str, hub: &DevToolsHub) -> ResolvedWr
     })
 }
 
-/// Wraps `element` with live DevTools style overrides, hiding (`hidden: true`), or a crisp 2px
-/// cyan (`#38bdf8`) selection/hover highlight border. Returns `element` untouched when no
-/// override or highlight is active for `node_id`.
-pub fn wrap_element<'a, M: 'a>(
+/// Compact compile-time descriptor for a tracked Iced UI node (zero source-path strings in binary;
+/// retains interned static `tag` and optional `test_id` so raw mode works without `DRAKI_CODEMAP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedNodeSpec {
+    pub uid: u32,
+    pub test_id: Option<&'static str>,
+    pub tag: &'static str,
+    pub clip_children: bool,
+}
+
+fn apply_resolved_wrap_action<'a, M: 'a>(
     element: iced::Element<'a, M>,
-    node_id: &str,
-    hub: &DevToolsHub,
+    action: ResolvedWrapAction,
 ) -> iced::Element<'a, M> {
-    match resolve_wrap_style(node_id, hub) {
+    match action {
         ResolvedWrapAction::Passthrough => element,
         ResolvedWrapAction::Hidden => iced::widget::Space::new().width(0).height(0).into(),
         ResolvedWrapAction::Wrap(resolved) => {
@@ -566,8 +627,62 @@ pub fn wrap_element<'a, M: 'a>(
     }
 }
 
+/// Zero-cost dormant-path element wrapper for generated Iced views.
+///
+/// When `active` is `false` (the default dormant state), immediately converts and returns
+/// `element` without evaluating `loop_key` / `text` closures or allocating a [`BoundsTracker`].
+#[inline(always)]
+pub fn track_node_if_active<'a, M: 'a>(
+    active: bool,
+    element: impl Into<iced::Element<'a, M>>,
+    spec: TrackedNodeSpec,
+    loop_key: impl FnOnce() -> Option<String>,
+    text: impl FnOnce() -> Option<String>,
+    hub: &'a DevToolsHub,
+) -> iced::Element<'a, M> {
+    let el = element.into();
+    if !active {
+        return el;
+    }
+    track_node_slow(el, spec, loop_key(), text(), hub)
+}
+
+#[cold]
+#[inline(never)]
+fn track_node_slow<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    spec: TrackedNodeSpec,
+    loop_key: Option<String>,
+    text: Option<String>,
+    hub: &'a DevToolsHub,
+) -> iced::Element<'a, M> {
+    let wrapped = apply_resolved_wrap_action(element, resolve_wrap_style_uid(spec.uid, hub));
+    iced::Element::new(BoundsTracker {
+        content: wrapped,
+        uid: spec.uid,
+        loop_key,
+        node_id: None,
+        test_id: spec.test_id,
+        tag: Some(spec.tag),
+        text,
+        clip_children: spec.clip_children,
+        hub,
+    })
+}
+
+/// Wraps `element` with live DevTools style overrides, hiding (`hidden: true`), or a crisp 2px
+/// cyan (`#38bdf8`) selection/hover highlight border. Returns `element` untouched when no
+/// override or highlight is active for `node_id`.
+pub fn wrap_element<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    node_id: &str,
+    hub: &DevToolsHub,
+) -> iced::Element<'a, M> {
+    apply_resolved_wrap_action(element, resolve_wrap_style(node_id, hub))
+}
+
 /// Wraps `element` with live DevTools style overrides, hiding, highlight border, AND transparent
-/// per-frame bounding-box + optional rendered-text reporting into `hub` for `GET /api/nodes`.
+/// per-frame bounding-box + optional rendered-text reporting into `hub` for `StateApi.nodes`.
 pub fn wrap_tracked_element<'a, M: 'a>(
     element: iced::Element<'a, M>,
     node_id: &'static str,
@@ -579,10 +694,13 @@ pub fn wrap_tracked_element<'a, M: 'a>(
     let wrapped = wrap_element(element, node_id, hub);
     iced::Element::new(BoundsTracker {
         content: wrapped,
-        node_id,
+        uid: 0,
+        loop_key: None,
+        node_id: Some(node_id),
         test_id,
-        tag,
+        tag: Some(tag),
         text,
+        clip_children: false,
         hub,
     })
 }
@@ -867,10 +985,13 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
 
 struct BoundsTracker<'a, M> {
     content: iced::Element<'a, M>,
-    node_id: &'static str,
+    uid: u32,
+    loop_key: Option<String>,
+    node_id: Option<&'static str>,
     test_id: Option<&'static str>,
-    tag: &'static str,
+    tag: Option<&'static str>,
     text: Option<String>,
+    clip_children: bool,
     hub: &'a DevToolsHub,
 }
 
@@ -965,16 +1086,20 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
         viewport: &iced::Rectangle,
     ) {
         let bounds = layout.bounds();
-        self.hub.record_node_bounds(LiveNodeBounds {
-            node_id: self.node_id.to_string(),
+        let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
+            uid: self.uid,
+            loop_key: self.loop_key.clone(),
+            parent_idx: None,
+            node_id: self.node_id.map(str::to_string).unwrap_or_default(),
             test_id: self.test_id.map(str::to_string),
-            tag: Some(self.tag.to_string()),
+            tag: self.tag.map(str::to_string),
             text: self.text.clone(),
             window_label: String::new(),
             x: bounds.x,
             y: bounds.y,
             width: bounds.width,
             height: bounds.height,
+            clip_children: self.clip_children,
         });
         self.content.as_widget().draw(
             &tree.children[0],
@@ -1861,5 +1986,195 @@ mod tests {
         tree.diff(root_settled.as_widget());
         let _ = root_settled.as_widget_mut().layout(&mut tree, &renderer, &limits);
         assert!(sync.is_clean_at(&hub, tok2));
+    }
+
+    #[test]
+    fn track_node_if_active_is_zero_cost_when_dormant_and_records_parent_hierarchy_when_active() {
+        use std::sync::atomic::AtomicBool;
+        use draki_devtools::CodeMap;
+
+        let build_id = 0xa1b2_c3d4_e5f6_0718_u64;
+        let hub = DevToolsHub::with_build_id("iced", "Dormant & Tree", build_id);
+        assert!(!hub.is_active());
+
+        // Dormant fast path must skip closure evaluation and return the exact widget without
+        // allocating a BoundsTracker wrapper (proved via widget pointer identity).
+        let loop_called = AtomicBool::new(false);
+        let text_called = AtomicBool::new(false);
+        let raw_el: iced::Element<'_, ()> = iced::widget::Space::new().width(100).height(40).into();
+        let raw_ptr = raw_el.as_widget() as *const _ as *const ();
+        let dormant: iced::Element<'_, ()> = track_node_if_active(
+            hub.is_active(),
+            raw_el,
+            TrackedNodeSpec {
+                uid: 1,
+                test_id: Some("dormant-box"),
+                tag: "Container",
+                clip_children: false,
+            },
+            || {
+                loop_called.store(true, Ordering::SeqCst);
+                Some("0".into())
+            },
+            || {
+                text_called.store(true, Ordering::SeqCst);
+                Some("ShouldNotRun".into())
+            },
+            &hub,
+        );
+        assert!(!loop_called.load(Ordering::SeqCst));
+        assert!(!text_called.load(Ordering::SeqCst));
+        assert_eq!(dormant.as_widget() as *const _ as *const (), raw_ptr);
+
+        // Verify raw mode (WITHOUT CodeMap attached yet) still populates `test_id`, `tag`,
+        // `window_label_for_test_id`, parent-child hierarchy, and clipping anomaly.
+        hub.set_inspection_active(true);
+
+        let child = track_node_if_active(
+            hub.is_active(),
+            iced::widget::Space::new().width(160).height(24),
+            TrackedNodeSpec {
+                uid: 2,
+                test_id: Some("overflow-child"),
+                tag: "Input",
+                clip_children: false,
+            },
+            || Some("item-0".into()),
+            || Some("Wide Label".into()),
+            &hub,
+        );
+        let parent = track_node_if_active(
+            hub.is_active(),
+            iced::widget::scrollable(child)
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    iced::widget::scrollable::Scrollbar::default(),
+                ))
+                .width(80)
+                .height(60),
+            TrackedNodeSpec {
+                uid: 1,
+                test_id: None,
+                tag: "ScrollArea",
+                clip_children: true,
+            },
+            || None,
+            || None,
+            &hub,
+        );
+        let mut root: iced::Element<'_, ()> = wrap_frame_bounds_scope(parent, &hub);
+
+        use iced::advanced::renderer::Headless;
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let mut tree = iced::advanced::widget::Tree::new(root.as_widget());
+        let limits = iced::advanced::layout::Limits::new(
+            iced::Size::ZERO,
+            iced::Size::new(400.0, 300.0),
+        );
+        let node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 300.0));
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+
+        // Raw mode (no CodeMap): test_id, tag, window lookup, and anomalies all work out of the box.
+        assert_eq!(
+            hub.window_label_for_test_id("overflow-child").as_deref(),
+            Some("main")
+        );
+        let raw_live = hub.live_nodes();
+        assert_eq!(raw_live.nodes[0].tag.as_deref(), Some("ScrollArea"));
+        assert_eq!(raw_live.nodes[1].tag.as_deref(), Some("Input"));
+        assert_eq!(raw_live.nodes[1].test_id.as_deref(), Some("overflow-child"));
+        let raw_inspect = hub.inspect(None, false).expect("raw iced inspect");
+        assert!(!raw_inspect.symbolized);
+        assert_eq!(raw_inspect.nodes[1].tag.as_deref(), Some("Input"));
+        assert!(raw_inspect.nodes[1].anomalies.clipped);
+
+        // Now attach sidecar CodeMap and verify symbolized inspect enriches TSX source & stack.
+        let cm = CodeMap::from_json_str(
+            r#"{
+                "version": 1,
+                "buildId": "a1b2c3d4e5f60718",
+                "engine": "iced",
+                "nodes": [
+                    {
+                        "uid": 1,
+                        "id": "page:Home#0",
+                        "scope": "page:Home",
+                        "tag": "ScrollArea",
+                        "componentStack": ["HomePage"],
+                        "source": { "file": "app/page.tsx", "line": 4, "col": 5 },
+                        "clipChildren": true,
+                        "props": { "clip": "true" },
+                        "hasDark": false,
+                        "hasHover": false,
+                        "dataAttrs": []
+                    },
+                    {
+                        "uid": 2,
+                        "id": "page:Home#1",
+                        "parentUid": 1,
+                        "testId": "overflow-child",
+                        "scope": "page:Home",
+                        "tag": "Input",
+                        "componentStack": ["HomePage"],
+                        "source": { "file": "app/page.tsx", "line": 5, "col": 7 },
+                        "clipChildren": false,
+                        "props": {},
+                        "hasDark": false,
+                        "hasHover": false,
+                        "dataAttrs": []
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse codemap");
+        hub.attach_codemap(cm).expect("attach codemap");
+
+        let inspect = hub.inspect(None, true).expect("symbolized iced inspect");
+        assert!(inspect.symbolized);
+        assert_eq!(inspect.nodes.len(), 2);
+        assert_eq!(inspect.nodes[0].node_id, "page:Home#0");
+        assert_eq!(inspect.nodes[0].children, vec![1]);
+        assert_eq!(inspect.nodes[1].parent_idx, Some(0));
+        assert_eq!(inspect.nodes[1].depth, 1);
+        assert_eq!(inspect.nodes[1].node_id, "page:Home#1[item-0]");
+        assert_eq!(inspect.nodes[1].text.as_deref(), Some("Wide Label"));
+        assert_eq!(inspect.nodes[1].source.as_ref().map(|s| s.line), Some(5));
+        assert!(inspect.nodes[1].anomalies.clipped);
+        assert!((inspect.nodes[1].anomalies.overflow_x - 80.0).abs() < 1e-2);
+
+        // Compact uid style & highlight resolution routes readable-ID overrides through CodeMap.
+        assert_eq!(resolve_wrap_style_uid(0, &hub), ResolvedWrapAction::Passthrough);
+        assert_eq!(resolve_wrap_style_uid(2, &hub), ResolvedWrapAction::Passthrough);
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#1".into(),
+            patch: StyleOverride {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        });
+        assert_eq!(resolve_wrap_style_uid(2, &hub), ResolvedWrapAction::Hidden);
+        hub.apply_command(DevToolsCommand::ClearStyleOverride {
+            node_id: Some("page:Home#1".into()),
+        });
+        hub.apply_command(DevToolsCommand::SelectElement {
+            node_id: Some("page:Home#1".into()),
+        });
+        assert!(matches!(
+            resolve_wrap_style_uid(2, &hub),
+            ResolvedWrapAction::Wrap(_)
+        ));
     }
 }

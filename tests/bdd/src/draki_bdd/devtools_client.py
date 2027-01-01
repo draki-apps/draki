@@ -16,6 +16,8 @@ from typing import Any
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ERR_WINDOW_NOT_FOUND = -32001
+ERR_CODEMAP_ERROR = -32004
+ERR_CODEMAP_MISMATCH = -32005
 
 
 class DevToolsError(RuntimeError):
@@ -24,6 +26,14 @@ class DevToolsError(RuntimeError):
 
 class DevToolsWindowNotFoundError(DevToolsError):
     """Raised when a requested window label does not exist (JSON-RPC -32001)."""
+
+
+class DevToolsCodeMapError(DevToolsError):
+    """Raised when strict CodeMap loading or validation fails (JSON-RPC -32004)."""
+
+
+class DevToolsCodeMapMismatchError(DevToolsCodeMapError):
+    """Raised when a CodeMap build_id does not match the running binary (JSON-RPC -32005)."""
 
 
 @dataclass(frozen=True)
@@ -37,6 +47,10 @@ class LiveNode:
     width: float
     height: float
     window_label: str = "main"
+    uid: int = 0
+    loop_key: str | None = None
+    parent_idx: int | None = None
+    clip_children: bool = False
 
     @property
     def center(self) -> tuple[float, float]:
@@ -53,11 +67,87 @@ class LiveNodesResponse:
     viewport_width: float
     viewport_height: float
     nodes: list[LiveNode]
+    build_id: int = 0
+    build_id_hex: str = "0000000000000000"
 
     def for_window(self, window_label: str | None) -> list[LiveNode]:
         if window_label is None:
             return list(self.nodes)
         return [n for n in self.nodes if n.window_label == window_label]
+
+
+@dataclass(frozen=True)
+class SourceLocation:
+    file: str
+    line: int
+    col: int | None = None
+
+
+@dataclass(frozen=True)
+class LayoutAnomaly:
+    clipped: bool = False
+    overflow_x: float = 0.0
+    overflow_y: float = 0.0
+    zero_size: bool = False
+
+    @property
+    def has_any(self) -> bool:
+        return self.clipped or self.zero_size or self.overflow_x > 0.0 or self.overflow_y > 0.0
+
+
+@dataclass(frozen=True)
+class InspectNode:
+    index: int
+    uid: int
+    loop_key: str | None
+    parent_idx: int | None
+    children: list[int]
+    depth: int
+    node_id: str
+    test_id: str | None
+    scope: str | None
+    tag: str | None
+    text: str | None
+    window_label: str
+    x: float
+    y: float
+    width: float
+    height: float
+    clip_children: bool = False
+    source: SourceLocation | None = None
+    component_stack: tuple[str, ...] = ()
+    class_name: str | None = None
+    props: dict[str, str] | None = None
+    anomalies: LayoutAnomaly = LayoutAnomaly()
+
+
+@dataclass(frozen=True)
+class InspectResponse:
+    engine: str
+    build_id: int
+    build_id_hex: str
+    codemap_status: str
+    codemap_error: str | None
+    symbolized: bool
+    anomaly_count: int
+    frame_seq: int
+    viewport_width: float
+    viewport_height: float
+    nodes: list[InspectNode]
+
+    def for_window(self, window_label: str | None) -> list[InspectNode]:
+        if window_label is None:
+            return list(self.nodes)
+        return [n for n in self.nodes if n.window_label == window_label]
+
+    def find_by_test_id(self, test_id: str, *, window_label: str | None = None) -> InspectNode | None:
+        for node in self.for_window(window_label):
+            if node.test_id == test_id:
+                return node
+        return None
+
+    def anomalous_nodes(self) -> list[InspectNode]:
+        return [n for n in self.nodes if n.anomalies.has_any]
 
 
 @dataclass(frozen=True)
@@ -101,14 +191,236 @@ def parse_live_nodes_response(data: dict[str, Any]) -> LiveNodesResponse:
             width=float(item["width"]),
             height=float(item["height"]),
             window_label=str(item.get("window_label") or "main"),
+            uid=int(item.get("uid", 0)),
+            loop_key=item.get("loop_key"),
+            parent_idx=int(item["parent_idx"]) if item.get("parent_idx") is not None else None,
+            clip_children=bool(item.get("clip_children", False)),
         )
         for item in data.get("nodes", [])
     ]
+    build_id = int(data.get("build_id", 0))
+    build_id_hex = str(data.get("build_id_hex") or f"{build_id:016x}")
     return LiveNodesResponse(
         frame_seq=int(data.get("frame_seq", 0)),
         viewport_width=float(data.get("viewport_width", 0.0)),
         viewport_height=float(data.get("viewport_height", 0.0)),
         nodes=parsed,
+        build_id=build_id,
+        build_id_hex=build_id_hex,
+    )
+
+
+def _parse_source_location(raw: Any) -> SourceLocation | None:
+    if not isinstance(raw, dict) or not raw.get("file"):
+        return None
+    line = raw.get("line")
+    if line is None:
+        return None
+    col = raw.get("col")
+    return SourceLocation(
+        file=str(raw["file"]),
+        line=int(line),
+        col=int(col) if col is not None else None,
+    )
+
+
+def _parse_layout_anomaly(raw: Any) -> LayoutAnomaly:
+    if not isinstance(raw, dict):
+        return LayoutAnomaly()
+    return LayoutAnomaly(
+        clipped=bool(raw.get("clipped", False)),
+        overflow_x=float(raw.get("overflow_x", 0.0)),
+        overflow_y=float(raw.get("overflow_y", 0.0)),
+        zero_size=bool(raw.get("zero_size", False)),
+    )
+
+
+def parse_inspect_response(data: dict[str, Any]) -> InspectResponse:
+    parsed_nodes: list[InspectNode] = []
+    for item in data.get("nodes", []):
+        props_raw = item.get("props")
+        parsed_nodes.append(
+            InspectNode(
+                index=int(item.get("index", len(parsed_nodes))),
+                uid=int(item.get("uid", 0)),
+                loop_key=item.get("loop_key"),
+                parent_idx=int(item["parent_idx"]) if item.get("parent_idx") is not None else None,
+                children=[int(c) for c in item.get("children", [])],
+                depth=int(item.get("depth", 0)),
+                node_id=str(item.get("node_id", "")),
+                test_id=item.get("test_id"),
+                scope=item.get("scope"),
+                tag=item.get("tag"),
+                text=item.get("text"),
+                window_label=str(item.get("window_label") or "main"),
+                x=float(item.get("x", 0.0)),
+                y=float(item.get("y", 0.0)),
+                width=float(item.get("width", 0.0)),
+                height=float(item.get("height", 0.0)),
+                clip_children=bool(item.get("clip_children", False)),
+                source=_parse_source_location(item.get("source")),
+                component_stack=tuple(str(s) for s in item.get("component_stack", [])),
+                class_name=item.get("class_name"),
+                props={str(k): str(v) for k, v in props_raw.items()}
+                if isinstance(props_raw, dict)
+                else None,
+                anomalies=_parse_layout_anomaly(item.get("anomalies")),
+            )
+        )
+    build_id = int(data.get("build_id", 0))
+    build_id_hex = str(data.get("build_id_hex") or f"{build_id:016x}")
+    anomaly_count = int(
+        data.get("anomaly_count", sum(1 for n in parsed_nodes if n.anomalies.has_any))
+    )
+    return InspectResponse(
+        engine=str(data.get("engine") or ""),
+        build_id=build_id,
+        build_id_hex=build_id_hex,
+        codemap_status=str(data.get("codemap_status") or "none"),
+        codemap_error=data.get("codemap_error"),
+        symbolized=bool(data.get("symbolized", False)),
+        anomaly_count=anomaly_count,
+        frame_seq=int(data.get("frame_seq", 0)),
+        viewport_width=float(data.get("viewport_width", 0.0)),
+        viewport_height=float(data.get("viewport_height", 0.0)),
+        nodes=parsed_nodes,
+    )
+
+
+def _normalize_build_id_hex(raw: Any) -> str:
+    if isinstance(raw, int):
+        return f"{raw:016x}"
+    text = str(raw or "").strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    return text.zfill(16) if text else ""
+
+
+def symbolize_inspect_response(
+    inspect: InspectResponse,
+    codemap: dict[str, Any] | Path | str,
+    *,
+    strict: bool = False,
+) -> InspectResponse:
+    """Symbolizes a raw `StateApi.inspect` response offline using a sidecar `.draki-codemap.json`.
+
+    Verifies `buildId` against `inspect.build_id_hex` before joining nodes by `uid`.
+    On mismatch, raises `DevToolsCodeMapMismatchError` when `strict=True`, or returns a
+    safe unsymbolized response with `codemap_status="build_id_mismatch"`.
+    """
+    if isinstance(codemap, (str, Path)):
+        raw_text = Path(codemap).read_text(encoding="utf-8")
+        cm_data = json.loads(raw_text)
+    else:
+        cm_data = codemap
+
+    if not isinstance(cm_data, dict):
+        msg = "CodeMap JSON root must be an object"
+        if strict:
+            raise DevToolsCodeMapError(msg)
+        return InspectResponse(
+            engine=inspect.engine,
+            build_id=inspect.build_id,
+            build_id_hex=inspect.build_id_hex,
+            codemap_status="error",
+            codemap_error=msg,
+            symbolized=False,
+            anomaly_count=inspect.anomaly_count,
+            frame_seq=inspect.frame_seq,
+            viewport_width=inspect.viewport_width,
+            viewport_height=inspect.viewport_height,
+            nodes=list(inspect.nodes),
+        )
+
+    cm_build_hex = _normalize_build_id_hex(cm_data.get("buildId"))
+    expected_hex = _normalize_build_id_hex(inspect.build_id_hex)
+    if expected_hex and inspect.build_id != 0 and cm_build_hex != expected_hex:
+        actual = cm_build_hex or "missing"
+        msg = (
+            f"CodeMap build_id mismatch: binary expects 0x{expected_hex}, "
+            f"sidecar has 0x{actual}"
+        )
+        if strict:
+            raise DevToolsCodeMapMismatchError(msg)
+        return InspectResponse(
+            engine=inspect.engine,
+            build_id=inspect.build_id,
+            build_id_hex=inspect.build_id_hex,
+            codemap_status="build_id_mismatch",
+            codemap_error=msg,
+            symbolized=False,
+            anomaly_count=inspect.anomaly_count,
+            frame_seq=inspect.frame_seq,
+            viewport_width=inspect.viewport_width,
+            viewport_height=inspect.viewport_height,
+            nodes=list(inspect.nodes),
+        )
+
+    by_uid: dict[int, dict[str, Any]] = {}
+    for entry in cm_data.get("nodes", []):
+        if isinstance(entry, dict) and entry.get("uid") is not None:
+            by_uid[int(entry["uid"])] = entry
+
+    enriched: list[InspectNode] = []
+    for node in inspect.nodes:
+        meta = by_uid.get(node.uid)
+        if meta is None:
+            enriched.append(node)
+            continue
+        src = _parse_source_location(meta.get("source")) or node.source
+        stack = (
+            tuple(str(s) for s in meta["componentStack"])
+            if isinstance(meta.get("componentStack"), list)
+            else node.component_stack
+        )
+        meta_props = meta.get("props")
+        base_id = str(meta.get("id") or "")
+        loop_key = (node.loop_key or "").strip()
+        if base_id:
+            resolved_node_id = f"{base_id}[{loop_key}]" if loop_key else base_id
+        else:
+            resolved_node_id = node.node_id
+        enriched.append(
+            InspectNode(
+                index=node.index,
+                uid=node.uid,
+                loop_key=node.loop_key,
+                parent_idx=node.parent_idx,
+                children=list(node.children),
+                depth=node.depth,
+                node_id=resolved_node_id,
+                test_id=node.test_id if node.test_id is not None else meta.get("testId"),
+                scope=str(meta["scope"]) if meta.get("scope") else node.scope,
+                tag=str(meta["tag"]) if meta.get("tag") is not None else node.tag,
+                text=node.text,
+                window_label=node.window_label,
+                x=node.x,
+                y=node.y,
+                width=node.width,
+                height=node.height,
+                clip_children=bool(node.clip_children or meta.get("clipChildren", False)),
+                source=src,
+                component_stack=stack,
+                class_name=meta.get("className") if meta.get("className") is not None else node.class_name,
+                props={str(k): str(v) for k, v in meta_props.items()}
+                if isinstance(meta_props, dict)
+                else node.props,
+                anomalies=node.anomalies,
+            )
+        )
+
+    return InspectResponse(
+        engine=inspect.engine or str(cm_data.get("engine") or ""),
+        build_id=inspect.build_id,
+        build_id_hex=inspect.build_id_hex,
+        codemap_status="loaded",
+        codemap_error=None,
+        symbolized=True,
+        anomaly_count=inspect.anomaly_count,
+        frame_seq=inspect.frame_seq,
+        viewport_width=inspect.viewport_width,
+        viewport_height=inspect.viewport_height,
+        nodes=enriched,
     )
 
 
@@ -164,6 +476,14 @@ class BaseDevToolsClient(ABC):
 
     @abstractmethod
     def nodes(self) -> LiveNodesResponse: ...
+
+    @abstractmethod
+    def inspect(
+        self,
+        *,
+        window_label: str | None = None,
+        strict: bool = False,
+    ) -> InspectResponse: ...
 
     @abstractmethod
     def windows(self) -> LiveWindowsResponse: ...
@@ -538,6 +858,10 @@ class DevToolsClient(BaseDevToolsClient):
             message = str(err_obj.get("message", "unknown rpc error"))
             if code == ERR_WINDOW_NOT_FOUND:
                 raise DevToolsWindowNotFoundError(message)
+            if code == ERR_CODEMAP_MISMATCH:
+                raise DevToolsCodeMapMismatchError(message)
+            if code == ERR_CODEMAP_ERROR:
+                raise DevToolsCodeMapError(message)
             raise DevToolsError(f"DevTools RPC `{method}` error ({code}): {message}")
 
         result = resp.get("result")
@@ -553,6 +877,19 @@ class DevToolsClient(BaseDevToolsClient):
 
     def nodes(self) -> LiveNodesResponse:
         return parse_live_nodes_response(self.rpc("StateApi.nodes"))
+
+    def inspect(
+        self,
+        *,
+        window_label: str | None = None,
+        strict: bool = False,
+    ) -> InspectResponse:
+        params: dict[str, Any] = {}
+        if window_label is not None:
+            params["window_label"] = window_label
+        if strict:
+            params["strict"] = True
+        return parse_inspect_response(self.rpc("StateApi.inspect", params))
 
     def windows(self) -> LiveWindowsResponse:
         return parse_live_windows_response(self.rpc("StateApi.windows"))

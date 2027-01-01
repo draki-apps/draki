@@ -1,4 +1,9 @@
-import { StaticEvalError, resolvePluginNodeEmitter, type IrNode } from "@draki/core";
+import {
+  StaticEvalError,
+  nodeClipsChildren,
+  resolvePluginNodeEmitter,
+  type IrNode,
+} from "@draki/core";
 import { emitChart } from "./chart_emit.ts";
 import { emitLottie, emitLottiePoolConstants } from "./lottie_emit.ts";
 import {
@@ -7,6 +12,7 @@ import {
   collectReferencedImageAssets,
   emitImagePoolConstants,
   emitSvgPoolConstants,
+  emitTrackedLoopKeyClosure,
   type EmitViewContext,
   type ViewMode,
 } from "./emit/context.ts";
@@ -156,20 +162,22 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
 
   if (
     ctx.devtools &&
-    node.debug?.id &&
-    node.debug?.testId &&
+    node.debug?.uid !== undefined &&
     node.tag !== "Slot" &&
     node.tag !== "Show" &&
     node.tag !== "For"
   ) {
-    const textOpt = emitGpuiTrackedNodeTextExpr(node, ctx);
-    return `draki_gpui_core::devtools::track_node_bounds(${expr}, ${JSON.stringify(node.debug.id)}, Some(${JSON.stringify(node.debug.testId)}), ${JSON.stringify(node.tag)}, ${textOpt})`;
+    const testIdOpt = node.debug.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
+    const clip = nodeClipsChildren(node);
+    const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
+    const textClosure = emitGpuiTrackedNodeTextClosure(node, ctx);
+    return `draki_gpui_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_gpui_core::devtools::TrackedNodeSpec { uid: ${node.debug.uid}u32, test_id: ${testIdOpt}, tag: ${JSON.stringify(node.tag)}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
   }
 
   return expr;
 }
 
-function emitGpuiTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string {
+function emitGpuiTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
   if (
     (node.tag === "Text" ||
       node.tag === "Button" ||
@@ -181,10 +189,10 @@ function emitGpuiTrackedNodeTextExpr(node: IrNode, ctx: EmitViewContext): string
     !node.children.some((c) => c.kind === "node")
   ) {
     const inner = emitOwnedTextChildren(node.children, node.tag, ctx);
-    return `Some((${inner}).to_string())`;
+    return `|| Some((${inner}).to_string())`;
   }
   if ((node.tag === "Input" || node.tag === "GpuiInput") && node.props.value) {
-    return `Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
+    return `|| Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
   }
-  return "None";
+  return "|| None";
 }

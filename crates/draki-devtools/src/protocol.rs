@@ -259,6 +259,13 @@ pub fn parse_pointer_button(raw: Option<&str>) -> PointerButton {
 /// Single rendered UI element bounding rectangle and optional rendered text captured per frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveNodeBounds {
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<u32>,
+    #[serde(default)]
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
@@ -272,15 +279,101 @@ pub struct LiveNodeBounds {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub clip_children: bool,
 }
 
-/// Atomic per-frame snapshot of live rendered elements served via `GET /api/nodes`.
+/// Atomic per-frame snapshot of live rendered elements served via `StateApi.nodes`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveNodesSnapshot {
+    #[serde(default)]
+    pub build_id: u64,
+    #[serde(default)]
+    pub build_id_hex: String,
     pub frame_seq: u64,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub nodes: Vec<LiveNodeBounds>,
+}
+
+/// Original TSX source location resolved from a sidecar CodeMap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+}
+
+/// Per-node layout anomaly flags computed deterministically across Iced and GPUI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LayoutAnomaly {
+    pub clipped: bool,
+    pub overflow_x: f32,
+    pub overflow_y: f32,
+    pub zero_size: bool,
+}
+
+impl LayoutAnomaly {
+    /// Returns `true` when any layout anomaly flag is active on this node.
+    pub fn has_any(&self) -> bool {
+        self.clipped || self.overflow_x > 0.0 || self.overflow_y > 0.0 || self.zero_size
+    }
+}
+
+/// Hierarchical inspected node returned by `StateApi.inspect` (raw or CodeMap-symbolized).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectNode {
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<u32>,
+    #[serde(default)]
+    pub children: Vec<u32>,
+    pub depth: u32,
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_key: Option<String>,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub window_label: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub clip_children: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocation>,
+    #[serde(default)]
+    pub component_stack: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub props: BTreeMap<String, String>,
+    pub anomalies: LayoutAnomaly,
+}
+
+/// Complete hierarchical inspect tree returned by `StateApi.inspect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectSnapshot {
+    pub engine: String,
+    pub build_id: u64,
+    pub build_id_hex: String,
+    pub frame_seq: u64,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub symbolized: bool,
+    pub codemap_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemap_error: Option<String>,
+    pub anomaly_count: u32,
+    pub nodes: Vec<InspectNode>,
 }
 
 /// Live metadata for a single registered application window served via `GET /api/windows`.
@@ -311,6 +404,12 @@ pub struct LiveWindowsSnapshot {
 pub struct DevToolsSnapshot {
     pub engine: String,
     pub app_title: String,
+    #[serde(default)]
+    pub build_id: u64,
+    #[serde(default)]
+    pub build_id_hex: String,
+    #[serde(default)]
+    pub codemap_status: String,
     pub manifest: serde_json::Value,
     pub router: RouterSnapshot,
     pub theme: ThemeSnapshot,

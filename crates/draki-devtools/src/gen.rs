@@ -6,6 +6,11 @@ pub trait StateApi {
     async fn health<'a>(&'a self) -> Result<HealthInfo, xidl_jsonrpc::Error>;
     async fn snapshot<'a>(&'a self) -> Result<SnapshotDto, xidl_jsonrpc::Error>;
     async fn nodes<'a>(&'a self) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error>;
+    async fn inspect<'a>(
+        &'a self,
+        window_label: Option<String>,
+        strict: Option<bool>,
+    ) -> Result<InspectSnapshotDto, xidl_jsonrpc::Error>;
     async fn windows<'a>(&'a self) -> Result<LiveWindowsSnapshotDto, xidl_jsonrpc::Error>;
     async fn screenshot<'a>(
         &'a self,
@@ -24,6 +29,15 @@ struct StateApihealthParams {}
 struct StateApisnapshotParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 struct StateApinodesParams {}
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+struct StateApiinspectParams {
+    #[serde(rename = "window_label")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_label: Option<String>,
+    #[serde(rename = "strict")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 struct StateApiwindowsParams {}
 #[derive(::serde::Serialize, ::serde::Deserialize)]
@@ -56,6 +70,11 @@ pub struct StateApisnapshotResult {
 pub struct StateApinodesResult {
     #[serde(rename = "return")]
     pub r#return: LiveNodesSnapshotDto,
+}
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+pub struct StateApiinspectResult {
+    #[serde(rename = "return")]
+    pub r#return: InspectSnapshotDto,
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 pub struct StateApiwindowsResult {
@@ -138,6 +157,20 @@ where
                 let wire = StateApinodesResult { r#return: result };
                 Ok(::serde_json::to_value(wire)?)
             }
+            "StateApi.inspect" => {
+                let params: StateApiinspectParams = ::serde_json::from_value(if params.is_null() {
+                    ::serde_json::json!({})
+                } else {
+                    params
+                })
+                .map_err(|err| xidl_jsonrpc::Error::invalid_params(err.to_string()))?;
+                let result = self
+                    .inner
+                    .inspect(params.window_label, params.strict)
+                    .await?;
+                let wire = StateApiinspectResult { r#return: result };
+                Ok(::serde_json::to_value(wire)?)
+            }
             "StateApi.windows" => {
                 let params: StateApiwindowsParams = ::serde_json::from_value(if params.is_null() {
                     ::serde_json::json!({})
@@ -188,6 +221,7 @@ where
             "StateApi.health"
                 | "StateApi.snapshot"
                 | "StateApi.nodes"
+                | "StateApi.inspect"
                 | "StateApi.windows"
                 | "StateApi.screenshot"
                 | "StateApi.trace"
@@ -351,6 +385,18 @@ where
     async fn nodes(&self) -> Result<LiveNodesSnapshotDto, xidl_jsonrpc::Error> {
         let params = StateApinodesParams {};
         let result: StateApinodesResult = self.client.call("StateApi.nodes", params).await?;
+        Ok(result.r#return)
+    }
+    async fn inspect(
+        &self,
+        window_label: Option<String>,
+        strict: Option<bool>,
+    ) -> Result<InspectSnapshotDto, xidl_jsonrpc::Error> {
+        let params = StateApiinspectParams {
+            window_label,
+            strict,
+        };
+        let result: StateApiinspectResult = self.client.call("StateApi.inspect", params).await?;
         Ok(result.r#return)
     }
     async fn windows(&self) -> Result<LiveWindowsSnapshotDto, xidl_jsonrpc::Error> {
@@ -1942,6 +1988,9 @@ pub struct HealthInfo {
     pub engine: String,
     pub endpoint: String,
     pub mode: String,
+    pub build_id: u64,
+    pub build_id_hex: String,
+    pub codemap_status: String,
 }
 impl HealthInfo {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
@@ -2037,6 +2086,9 @@ impl RecorderStatusDto {}
 pub struct SnapshotDto {
     pub engine: String,
     pub app_title: String,
+    pub build_id: u64,
+    pub build_id_hex: String,
+    pub codemap_status: String,
     pub manifest: ::serde_json::Value,
     pub router: RouterSnapshotDto,
     pub theme: ThemeSnapshotDto,
@@ -2059,6 +2111,11 @@ pub struct SnapshotDto {
 impl SnapshotDto {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
 pub struct LiveNodeBoundsDto {
+    pub uid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<u32>,
     pub node_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
@@ -2071,16 +2128,85 @@ pub struct LiveNodeBoundsDto {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub clip_children: bool,
 }
 impl LiveNodeBoundsDto {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
 pub struct LiveNodesSnapshotDto {
+    pub build_id: u64,
+    pub build_id_hex: String,
     pub frame_seq: u64,
     pub viewport_width: f64,
     pub viewport_height: f64,
     pub nodes: Vec<LiveNodeBoundsDto>,
 }
 impl LiveNodesSnapshotDto {}
+#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct SourceLocationDto {
+    pub file: String,
+    pub line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+}
+impl SourceLocationDto {}
+#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct LayoutAnomalyDto {
+    pub clipped: bool,
+    pub overflow_x: f64,
+    pub overflow_y: f64,
+    pub zero_size: bool,
+}
+impl LayoutAnomalyDto {}
+#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct InspectNodeDto {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<u32>,
+    pub children: Vec<u32>,
+    pub depth: u32,
+    pub uid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_key: Option<String>,
+    pub node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub window_label: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub clip_children: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocationDto>,
+    pub component_stack: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    pub props: ::std::collections::BTreeMap<String, String>,
+    pub anomalies: LayoutAnomalyDto,
+}
+impl InspectNodeDto {}
+#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct InspectSnapshotDto {
+    pub engine: String,
+    pub build_id: u64,
+    pub build_id_hex: String,
+    pub frame_seq: u64,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+    pub symbolized: bool,
+    pub codemap_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemap_error: Option<String>,
+    pub anomaly_count: u32,
+    pub nodes: Vec<InspectNodeDto>,
+}
+impl InspectSnapshotDto {}
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
 pub struct LiveWindowInfoDto {
     pub label: String,

@@ -172,7 +172,10 @@ function emitBoundaryUnit(
   if (paramsType) fnParams.push(`    params: ${paramsType}<'a>,`);
   fnParams.push("    router: &'a Router,", "    theme_mode: ThemeContext,", "    anim: AnimClock,");
   if (col.devtools) {
-    fnParams.push("    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,");
+    fnParams.push(
+      "    devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+      "    devtools_active: bool,",
+    );
   }
   col.viewFns.push(
     [
@@ -212,7 +215,7 @@ export function emitBoundaryCallExpr(
     callArgs.push(`${paramsType} { ${fields} }`);
   }
   callArgs.push("router", "theme_ctx", "anim");
-  if (col.devtools) callArgs.push("devtools_hub");
+  if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
 
   const mapClosure = hasMsg
     ? `|event| event.into_app_message(AppMessage::${entry.appMsgVariant})`
@@ -240,12 +243,12 @@ function wrapInLayouts(
       callArgs.push(`${layout.appMsgVariant}Params { ${fields} }`);
     }
     callArgs.push("router", "theme_ctx", "anim");
-    if (col.devtools) callArgs.push("devtools_hub");
+    if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
     callArgs.push(wrapExpr);
     for (const slotIdx of layout.parallelSlotIndices) {
       const sm = slotMeta[slotIdx]!;
       const slotRenderArgs = col.devtools
-        ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub`
+        ? `&slots.${sm.fieldName}, router, theme_ctx, anim, devtools_hub, devtools_active`
         : `&slots.${sm.fieldName}, router, theme_ctx, anim`;
       callArgs.push(`${sm.renderFnName}(${slotRenderArgs})`);
     }

@@ -33,6 +33,7 @@ import {
   Switch,
   Table,
   Text,
+  resolveCodeMapOutputPath,
   TextEditor,
   Tooltip,
   batch,
@@ -1051,16 +1052,18 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(
       code.includes("RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate()"),
     );
+    assert.ok(!code.includes("DRAKI_DEVTOOLS_BUILD_ID"));
     assert.ok(!code.includes("DRAKI_DEVTOOLS_MANIFEST_JSON"));
     assert.ok(!code.includes("GpuiDevTools"));
     assert.ok(!code.includes("apply_devtools_style"));
+    assert.ok(!code.includes("track_node_if_active"));
     assert.ok(!code.includes("devtools_hub"));
     assert.ok(!code.includes("start_devtools_poller"));
     assert.ok(!code.includes("wrap_root_with_recorder"));
     assert.ok(!code.includes("sync_recorder"));
   });
 
-  test("devtools: true instruments manifest, GpuiDevTools bridge, command poller, action log, and loop-safe node IDs", () => {
+  test("devtools: true instruments build_id, sidecar CodeMap, dormant gates, GpuiDevTools bridge, command poller, action log, and loop-safe numeric IDs", () => {
     const layoutRoot = validateAndLowerNode(
       jsxs(Row, {
         class: "w-full h-full",
@@ -1184,41 +1187,79 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       ],
     };
 
-    const target = gpui({ outDir: "./src/generated", format: false });
-    const files = target.emitAppRouter(tree, {
+    const prevIncludeAbs = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    let files: ReturnType<ReturnType<typeof gpui>["emitAppRouter"]>;
+    try {
+      const target = gpui({ outDir: "./src/generated", format: false });
+      files = target.emitAppRouter(tree, {
+        projectDir: "/tmp/draki-gpui-dt",
+        devtools: true,
+      });
+    } finally {
+      if (prevIncludeAbs !== undefined) {
+        process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbs;
+      }
+    }
+    assert.equal(files.length, 2);
+    const code = String(files[0]!.content);
+    const codemapFile = files[1]!;
+    assert.equal(codemapFile.path, resolveCodeMapOutputPath("/tmp/draki-gpui-dt", "gpui"));
+    assertValidRustSyntax(code);
+
+    // Compact build_id constant embedded; full manifest JSON is stripped from binary into sidecar CodeMap.
+    assert.ok(!code.includes("DRAKI_DEVTOOLS_MANIFEST_JSON"));
+    const buildIdMatch = code.match(/const DRAKI_DEVTOOLS_BUILD_ID: u64 = 0x([0-9a-f]{16})_u64;/);
+    assert.ok(buildIdMatch, "expected deterministic 64-bit hex DRAKI_DEVTOOLS_BUILD_ID literal");
+    const codemapJson = String(codemapFile.content);
+    assert.ok(!codemapJson.includes('"absFile"'), "sidecar CodeMap must strip host absFile paths by default");
+    const parsedCodeMap = JSON.parse(codemapJson);
+    assert.equal(parsedCodeMap.version, 1);
+    assert.equal(parsedCodeMap.engine, "gpui");
+    assert.equal(parsedCodeMap.buildId, buildIdMatch[1]);
+    assert.equal(parsedCodeMap.routes.length, 1);
+    assert.equal(parsedCodeMap.routes[0].source, "app/page.tsx");
+    assert.deepEqual(parsedCodeMap.routes[0].layoutIds, ["Root"]);
+    assert.ok(parsedCodeMap.nodes.some((el: { id: string; uid: number }) => el.id === "page:Home#0" && el.uid >= 1));
+    assert.ok(parsedCodeMap.nodes.some((el: { id: string; uid: number }) => el.id === "layout:Root#0" && el.uid >= 1));
+    const scrollNode = parsedCodeMap.nodes.find((el: { tag: string }) => el.tag === "ScrollArea");
+    assert.ok(scrollNode?.clipChildren === true, "ScrollArea must mark clipChildren: true in CodeMap");
+    assert.match(
+      code,
+      new RegExp(`uid:\\s*${scrollNode.uid}u32,\\s*test_id:\\s*None,\\s*tag:\\s*"ScrollArea",\\s*clip_children:\\s*true`),
+    );
+    assert.ok(
+      parsedCodeMap.nodes.every((el: { source?: { absFile?: string } }) => el.source?.absFile === undefined),
+      "sidecar CodeMap must strip host source.absFile paths by default",
+    );
+
+    // gpui({ devtools: false }) overrides ctx.devtools: true and omits CodeMap + build_id.
+    const disabledFiles = gpui({
+      outDir: "./src/generated",
+      format: false,
+      devtools: false,
+    }).emitAppRouter(tree, {
       projectDir: "/tmp/draki-gpui-dt",
       devtools: true,
     });
-    assert.equal(files.length, 1);
-    const code = String(files[0]!.content);
-    assertValidRustSyntax(code);
+    assert.equal(disabledFiles.length, 1);
+    assert.ok(!String(disabledFiles[0]!.content).includes("DRAKI_DEVTOOLS_BUILD_ID"));
 
-    // Manifest constant + JSON payload check (raw string auto-bumps # delimiters for hex colors like "#ffffff")
-    assert.ok(code.includes("const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = r#"));
-    const manifestMatch = code.match(/const DRAKI_DEVTOOLS_MANIFEST_JSON: &str = r(#+)"(.*)"\1;/);
-    assert.ok(manifestMatch, "expected raw string manifest JSON");
-    const parsedManifest = JSON.parse(manifestMatch[2]!);
-    assert.equal(parsedManifest.engine, "gpui");
-    assert.equal(parsedManifest.routes.length, 1);
-    assert.equal(parsedManifest.routes[0].source, "app/page.tsx");
-    assert.deepEqual(parsedManifest.routes[0].layoutIds, ["Root"]);
-    assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "page:Home#0"));
-    assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "layout:Root#0"));
-
-    // Runtime bridge, poller, sync, and action recording (attached on ALL windows)
+    // Runtime bridge, poller, dormant sync/dispatch guards, and action recording (attached on ALL windows)
     assert.ok(code.includes("devtools: draki_gpui_core::devtools::GpuiDevTools,"));
     assert.ok(
       code.includes(
-        "draki_gpui_core::devtools::GpuiDevTools::new(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+        "draki_gpui_core::devtools::GpuiDevTools::with_build_id(&last_title, DRAKI_DEVTOOLS_BUILD_ID)",
       ),
     );
     assert.ok(
       code.includes(
-        "draki_gpui_core::devtools::GpuiDevTools::attach_shared(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+        "draki_gpui_core::devtools::GpuiDevTools::attach_shared_with_build_id(&last_title, DRAKI_DEVTOOLS_BUILD_ID)",
       ),
     );
     assert.ok(code.includes("fn sync_devtools(&self)"));
     assert.ok(code.includes("fn sync_devtools_window(&self, window: &gpui::Window)"));
+    assert.ok(code.includes("if !self.devtools_hub.is_active() {"));
     assert.ok(code.includes("fn start_devtools_poller("));
     assert.ok(code.includes("std::time::Duration::from_millis(50)"));
     assert.ok(code.includes("app.devtools_hub.drain_commands_for_window(&app.window_label)"));
@@ -1262,14 +1303,18 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       code.includes("RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate()"),
     );
 
-    // View instrumentation: devtools_hub param, apply_devtools_style, and loop-safe IDs
+    // View instrumentation: single frame-entry devtools_active gate, apply_devtools_style_uid,
+    // full-tree track_node_if_active, and zero-alloc numeric debug element IDs.
     assert.ok(
       code.includes("devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub"),
     );
-    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style("));
-    assert.ok(code.includes('gpui::SharedString::from("page:Home#0")'));
-    // Inside <For>, sibling Row and Button IDs include the loop index tuple (nodeId, index)
-    assert.match(code, /\.id\(\("page:Home#\d+", index\)\)/);
+    assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
+    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style_uid("));
+    assert.ok(code.includes("draki_gpui_core::devtools::track_node_if_active("));
+    assert.match(code, /draki_gpui_core::devtools::debug_element_id\(\d+u32\)/);
+    // Inside <For>, sibling Row/Button IDs and loop keys carry the runtime loop index.
+    assert.match(code, /draki_gpui_core::devtools::debug_loop_element_id\(\d+u32, index\)/);
+    assert.match(code, /\|\| Some\(format!\("\{\}", index\)\)/);
     // Never double-calls .id(...).id(...) on any single element
     assert.ok(!/\.id\([^)]*\)\.id\(/.test(code));
   });
@@ -4675,7 +4720,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!orphanResolver.includes("if let Some(__draki_route)"));
   });
 
-  test("emits track_node_bounds with live text when data-testid is present under devtools", () => {
+  test("emits full-tree track_node_if_active with lazy live text under devtools (tagged & untagged)", () => {
     const evalRes = runWithEvalContext({}, (ctx) => {
       const [name, setName] = useUiState("", "name");
       const root = validateAndLowerNode(
@@ -4717,25 +4762,36 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     const code = generateGpuiAppRs(tree, "/tmp/src/generated", { devtools: true });
     assertValidRustSyntax(code);
     assert.doesNotMatch(code, /\bfn undefined\b/);
+    assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
+    // Tagged nodes carry test_id + interned static tag + lazy text closures.
     assert.match(
       code,
-      /track_node_bounds\([\s\S]*?Some\("submit-btn"\),\s*"Button",\s*Some\(\("Save"\)\.to_string\(\)\)\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("submit-btn"\),\s*tag:\s*"Button",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Save"\)\.to_string\(\)\)/,
     );
     assert.match(
       code,
-      /track_node_bounds\([\s\S]*?Some\("status-label"\),\s*"Text",\s*Some\(\("Ready"\)\.to_string\(\)\)\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("status-label"\),\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Ready"\)\.to_string\(\)\)/,
     );
     assert.match(
       code,
-      /track_node_bounds\([\s\S]*?Some\("name-input"\),\s*"Input",\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\)\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\)/,
     );
     assert.match(
       code,
-      /track_node_bounds\([\s\S]*?Some\("panel-box"\),\s*"Container",\s*None\)/,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("panel-box"\),\s*tag:\s*"Container",\s*clip_children:\s*false[\s\S]*?\|\|\s*None,\s*devtools_hub\)/,
     );
+    // Untagged nodes (Column + inner untagged Text) are ALSO tracked for full-tree inspection.
+    assert.match(
+      code,
+      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*None,\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Untagged"\)\.to_string\(\)\)/,
+    );
+    // At least 6 tracked widgets (Column, Button, Text, Input, Container, untagged Text)
+    const trackedCount = (code.match(/track_node_if_active\(/g) ?? []).length;
+    assert.ok(trackedCount >= 6, `expected full-tree tracking (>=6 widgets), got ${trackedCount}`);
 
     const prodCode = generateGpuiAppRs(tree, "/tmp/src/generated", { devtools: false });
     assertValidRustSyntax(prodCode);
+    assert.doesNotMatch(prodCode, /track_node_if_active\(/);
     assert.doesNotMatch(prodCode, /track_node_bounds\(/);
   });
 
