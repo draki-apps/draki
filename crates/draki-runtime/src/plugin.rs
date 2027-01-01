@@ -101,6 +101,8 @@ pub struct WindowOpenOptions {
     #[serde(default)]
     pub blurred_background: bool,
     #[serde(default)]
+    pub exclude_from_switcher: bool,
+    #[serde(default)]
     pub focus_if_exists: bool,
 }
 
@@ -137,6 +139,7 @@ impl WindowOpenOptions {
             always_on_top: false,
             transparent_titlebar: false,
             blurred_background: false,
+            exclude_from_switcher: false,
             focus_if_exists: false,
         }
     }
@@ -190,6 +193,11 @@ impl WindowOpenOptions {
 
     pub fn blurred_background(mut self, enabled: bool) -> Self {
         self.blurred_background = enabled;
+        self
+    }
+
+    pub fn exclude_from_switcher(mut self, enabled: bool) -> Self {
+        self.exclude_from_switcher = enabled;
         self
     }
 
@@ -249,10 +257,21 @@ pub enum WindowCommand {
     PreviewFile {
         path: String,
     },
+    /// Dismisses an active native file preview (macOS Quick Look) and restores focus to the
+    /// target window. Other platforms no-op.
+    DismissPreviewFile,
     /// Focuses the input widget registered under `id` (for example `"spark-query"`).
     /// Engines without an input host no-op; GPUI applies this in the generated view.
     FocusInput {
         id: String,
+    },
+    /// Removes focus from all focused input elements within the target window.
+    BlurInput,
+    /// Scrolls the list or scroll container identified by `id` to item `index`.
+    /// Engines without a matching view/scroll host no-op; GPUI forwards this to the view.
+    ScrollToItem {
+        id: String,
+        index: usize,
     },
 }
 
@@ -280,12 +299,18 @@ pub enum AppCommand {
 }
 
 /// Lifecycle and system events broadcast to plugins, user hooks, and [`SystemEventListener`]s.
+///
+/// Window-scoped variants (`WindowReady`, `WindowClosed`, `WindowFocused`, `WindowBlurred`)
+/// store the logical window label (`PRIMARY_WINDOW_LABEL` or a secondary window's label) in
+/// `window_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemEvent {
     Booted,
     WindowReady { window_id: String },
     WindowClosed { window_id: String },
     WindowFocused { window_id: String },
+    WindowBlurred { window_id: String },
+    PreviewClosed { window_label: Option<String> },
     RouteChanged { pathname: String },
     ThemeChanged(ThemeMode),
     Plugin(PluginEvent),

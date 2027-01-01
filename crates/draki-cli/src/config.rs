@@ -208,6 +208,10 @@ pub struct WindowConfig {
     /// macOS accessory activation (no Dock icon). Ignored by non-GPUI targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessory: Option<bool>,
+    /// Excludes the window from macOS window switcher cycling and the Window menu.
+    /// Ignored by non-GPUI targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_from_switcher: Option<bool>,
 }
 
 /// Optional declarative Web engine configuration in `draki.json`.
@@ -717,6 +721,7 @@ fn merge_window_config(
             transparent_titlebar: o.transparent_titlebar.or(b.transparent_titlebar),
             blurred_background: o.blurred_background.or(b.blurred_background),
             accessory: o.accessory.or(b.accessory),
+            exclude_from_switcher: o.exclude_from_switcher.or(b.exclude_from_switcher),
         }),
     }
 }
@@ -1693,5 +1698,86 @@ mod tests {
         )
         .expect("window without accessory should parse");
         assert_eq!(absent.window.expect("window").accessory, None);
+    }
+
+    #[test]
+    fn parses_window_exclude_from_switcher_and_merges_target_override() {
+        let raw = r#"{
+            "engine": "gpui",
+            "window": { "excludeFromSwitcher": true, "title": "Spark" },
+            "targets": {
+                "gpui": { "window": { "title": "Spark GPUI" } },
+                "iced": { "window": { "excludeFromSwitcher": false } }
+            }
+        }"#;
+        let cfg = DrakiConfig::parse_str(raw, Path::new("draki.json"))
+            .expect("excludeFromSwitcher window config should parse");
+        assert_eq!(
+            cfg.window
+                .as_ref()
+                .and_then(|win| win.exclude_from_switcher),
+            Some(true)
+        );
+        let gpui = cfg
+            .resolve_for_engine(Some(Engine::Gpui))
+            .expect("resolve gpui");
+        let gpui_win = gpui.window.expect("merged gpui window");
+        assert_eq!(gpui_win.title.as_deref(), Some("Spark GPUI"));
+        assert_eq!(gpui_win.exclude_from_switcher, Some(true));
+        let gpui_win_json = serde_json::to_value(&gpui_win).expect("serialize gpui window");
+        assert_eq!(
+            gpui_win_json["excludeFromSwitcher"],
+            serde_json::json!(true)
+        );
+
+        let iced = cfg
+            .resolve_for_engine(Some(Engine::Iced))
+            .expect("resolve iced");
+        assert_eq!(
+            iced.window
+                .expect("merged iced window")
+                .exclude_from_switcher,
+            Some(false)
+        );
+
+        let target_only = DrakiConfig::parse_str(
+            r#"{
+                "engine": "gpui",
+                "window": { "title": "Spark" },
+                "targets": {
+                    "gpui": { "window": { "excludeFromSwitcher": true } }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .expect("target-only excludeFromSwitcher should parse");
+        assert_eq!(
+            target_only
+                .resolve_for_engine(Some(Engine::Gpui))
+                .expect("resolve gpui")
+                .window
+                .expect("merged gpui window")
+                .exclude_from_switcher,
+            Some(true)
+        );
+
+        let absent = DrakiConfig::parse_str(
+            r#"{"engine":"gpui","window":{"title":"Spark"}}"#,
+            Path::new("draki.json"),
+        )
+        .expect("window without excludeFromSwitcher should parse");
+        let absent_win = absent.window.expect("window");
+        assert_eq!(absent_win.exclude_from_switcher, None);
+        let absent_json = serde_json::to_value(&absent_win).expect("serialize absent window");
+        assert!(absent_json.get("excludeFromSwitcher").is_none());
+
+        let invalid = DrakiConfig::parse_str(
+            r#"{"engine":"gpui","window":{"excludeFromSwitcher":"yes"}}"#,
+            Path::new("draki.json"),
+        );
+        assert!(
+            invalid.is_err(),
+            "non-boolean excludeFromSwitcher must fail"
+        );
     }
 }

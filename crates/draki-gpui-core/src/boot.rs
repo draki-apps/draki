@@ -26,6 +26,63 @@ use crate::theme::{
 
 gpui::actions!(draki_quick_look, [DrakiQuickLookClose]);
 
+struct ActivePreview {
+    lifecycle: Weak<Mutex<AppLifecycle>>,
+    window_label: Option<String>,
+}
+
+static ACTIVE_PREVIEW: Mutex<Option<ActivePreview>> = Mutex::new(None);
+
+#[cfg(any(target_os = "macos", test))]
+fn set_active_preview(lifecycle: Weak<Mutex<AppLifecycle>>, window_label: Option<String>) {
+    *ACTIVE_PREVIEW
+        .lock()
+        .expect("gpui active preview mutex poisoned") = Some(ActivePreview {
+        lifecycle,
+        window_label,
+    });
+}
+
+fn emit_preview_closed_if_active() -> bool {
+    let active = ACTIVE_PREVIEW
+        .lock()
+        .expect("gpui active preview mutex poisoned")
+        .take();
+    let Some(active) = active else {
+        return false;
+    };
+    if let Some(lc) = active.lifecycle.upgrade() {
+        let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+        guard.dispatch_event(&SystemEvent::PreviewClosed {
+            window_label: active.window_label,
+        });
+    }
+    true
+}
+
+fn notify_preview_dismissed(
+    dismissed: bool,
+    window_label: &str,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
+) {
+    if emit_preview_closed_if_active() || !dismissed {
+        return;
+    }
+    if let Some(lc) = lifecycle.upgrade() {
+        let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+        guard.dispatch_event(&SystemEvent::PreviewClosed {
+            window_label: Some(window_label.to_string()),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_active_preview_for_test() {
+    *ACTIVE_PREVIEW
+        .lock()
+        .expect("gpui active preview mutex poisoned") = None;
+}
+
 type PluginEventHook = fn(&str, &str, &str) -> bool;
 
 static PLUGIN_EVENT_HOOKS: Mutex<Vec<PluginEventHook>> = Mutex::new(Vec::new());
@@ -86,6 +143,9 @@ pub struct WindowConfig {
     /// When `true` on macOS, the process starts as [`gpui::ActivationPolicy::Accessory`]
     /// (no Dock icon) without switching the platform into a headless renderer.
     pub accessory: bool,
+    /// When `true` on macOS, excludes the window from Mission Control / window switcher cycling
+    /// and the Window menu, keeping it available across Spaces and full-screen apps.
+    pub exclude_from_switcher: bool,
     pub embedded_fonts: Vec<Cow<'static, [u8]>>,
 }
 
@@ -106,6 +166,7 @@ impl Default for WindowConfig {
             traffic_light_position: Some((14.0, 14.0)),
             default_theme: ThemeMode::Dark,
             accessory: false,
+            exclude_from_switcher: false,
             embedded_fonts: Vec::new(),
         }
     }
@@ -142,6 +203,7 @@ impl WindowConfig {
             traffic_light_position,
             default_theme: ThemeMode::Dark,
             accessory: false,
+            exclude_from_switcher: false,
             embedded_fonts: Vec::new(),
         }
     }
@@ -155,6 +217,7 @@ impl WindowConfig {
         if let (Some(x), Some(y)) = (options.x, options.y) {
             cfg.position = Some((x, y));
         }
+        cfg.exclude_from_switcher = options.exclude_from_switcher;
         cfg
     }
 
@@ -213,6 +276,14 @@ impl WindowConfig {
     /// Other platforms ignore the flag.
     pub fn accessory(mut self, enabled: bool) -> Self {
         self.accessory = enabled;
+        self
+    }
+
+    /// On macOS, excludes the window from Mission Control / switcher cycling and the Window menu.
+    ///
+    /// Other platforms ignore the flag.
+    pub fn exclude_from_switcher(mut self, enabled: bool) -> Self {
+        self.exclude_from_switcher = enabled;
         self
     }
 
@@ -280,6 +351,18 @@ fn create_gpui_application(accessory: bool) -> gpui::Application {
     }
 }
 
+/// Chooses the GPUI [`WindowKind`] for `always_on_top` desktop windows.
+///
+/// Linux maps `always_on_top` to [`WindowKind::Floating`] because [`WindowKind::PopUp`] sets
+/// X11 `override_redirect = true`, which breaks keyboard focus under Linux window managers.
+fn always_on_top_window_kind(is_linux: bool) -> WindowKind {
+    if is_linux {
+        WindowKind::Floating
+    } else {
+        WindowKind::PopUp
+    }
+}
+
 /// Builds GPUI [`WindowOptions`] from a [`WindowConfig`] for either desktop (`is_wasm = false`)
 /// or WebAssembly (`is_wasm = true`) targets using precomputed window bounds.
 fn build_window_options_for_target(
@@ -301,7 +384,7 @@ fn build_window_options_for_target(
         (
             Some(WindowBounds::Windowed(bounds)),
             if config.always_on_top {
-                WindowKind::PopUp
+                always_on_top_window_kind(cfg!(target_os = "linux"))
             } else {
                 WindowKind::Normal
             },
@@ -374,6 +457,8 @@ trait WindowCommandTarget {
     fn activate_app_and_window(&mut self);
     fn close(&mut self);
     fn preview_file(&mut self, path: &str);
+    fn dismiss_preview_file(&mut self);
+    fn blur_input(&mut self);
 }
 
 impl WindowCommandTarget for (&mut Window, &mut App) {
@@ -419,6 +504,15 @@ impl WindowCommandTarget for (&mut Window, &mut App) {
     fn preview_file(&mut self, path: &str) {
         preview_target_file(self.0, path);
     }
+
+    fn dismiss_preview_file(&mut self) {
+        let _ = dismiss_target_preview_file(self.0);
+        let _ = emit_preview_closed_if_active();
+    }
+
+    fn blur_input(&mut self) {
+        self.0.blur(self.1);
+    }
 }
 
 fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowCommandTarget) {
@@ -436,6 +530,8 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
         WindowCommand::SetVisible(true) | WindowCommand::Focus => target.activate_app_and_window(),
         WindowCommand::Close => target.close(),
         WindowCommand::PreviewFile { path } => target.preview_file(&path),
+        WindowCommand::DismissPreviewFile => target.dismiss_preview_file(),
+        WindowCommand::BlurInput => target.blur_input(),
         WindowCommand::SetPosition { .. }
         | WindowCommand::SetAlwaysOnTop(_)
         | WindowCommand::SetDecorations(_)
@@ -443,7 +539,8 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
         | WindowCommand::Open(_)
         | WindowCommand::Target { .. }
         | WindowCommand::NavigateWindow { .. }
-        | WindowCommand::FocusInput { .. } => {}
+        | WindowCommand::FocusInput { .. }
+        | WindowCommand::ScrollToItem { .. } => {}
     }
 }
 
@@ -451,6 +548,26 @@ fn apply_window_command_to(command: WindowCommand, target: &mut impl WindowComma
 pub fn apply_window_command(command: WindowCommand, window: &mut Window, cx: &mut App) {
     let mut target = (window, cx);
     apply_window_command_to(command, &mut target);
+}
+
+fn apply_window_command_with_lifecycle(
+    command: WindowCommand,
+    window: &mut Window,
+    cx: &mut App,
+    window_label: &str,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
+) {
+    match command {
+        WindowCommand::PreviewFile { path } => {
+            preview_target_file(window, &path);
+            sync_active_preview_after_open(window_label, lifecycle);
+        }
+        WindowCommand::DismissPreviewFile => {
+            let dismissed = dismiss_target_preview_file(window);
+            notify_preview_dismissed(dismissed, window_label, lifecycle);
+        }
+        other => apply_window_command(other, window, cx),
+    }
 }
 
 /// Presents a native file preview. macOS uses Quick Look; other platforms no-op.
@@ -465,15 +582,324 @@ fn preview_target_file(window: &Window, path: &str) {
     }
 }
 
+/// Dismisses an active native file preview and restores focus to `window`.
+///
+/// Returns `true` when a visible preview panel was dismissed. Non-macOS targets no-op.
+fn dismiss_target_preview_file(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        dismiss_preview_file_macos(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+fn sync_active_preview_after_open(window_label: &str, lifecycle: &Weak<Mutex<AppLifecycle>>) {
+    #[cfg(target_os = "macos")]
+    {
+        if is_quick_look_panel_visible_macos() {
+            ensure_quick_look_close_observer_macos();
+            set_active_preview(Weak::clone(lifecycle), Some(window_label.to_string()));
+        } else {
+            let _ = emit_preview_closed_if_active();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window_label, lifecycle);
+    }
+}
+
+fn sync_preview_closed_on_activation() {
+    #[cfg(target_os = "macos")]
+    {
+        if !is_quick_look_panel_visible_macos() {
+            let _ = emit_preview_closed_if_active();
+        }
+    }
+}
+
+fn close_quick_look_and_notify() {
+    #[cfg(target_os = "macos")]
+    {
+        order_out_quick_look_panel_macos();
+    }
+    let _ = emit_preview_closed_if_active();
+}
+
+#[cfg(target_os = "macos")]
+fn shared_quick_look_panel_if_exists_macos() -> Option<*mut objc2::runtime::AnyObject> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    let panel_class = AnyClass::get(c"QLPreviewPanel")?;
+    // SAFETY: Main thread only; `sharedPreviewPanelExists` guards against lazy initialization.
+    unsafe {
+        let exists: bool = msg_send![panel_class, sharedPreviewPanelExists];
+        if !exists {
+            return None;
+        }
+        let panel: *mut AnyObject = msg_send![panel_class, sharedPreviewPanel];
+        (!panel.is_null()).then_some(panel)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_ns_window_macos(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::RawWindowHandle;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+    // SAFETY: `ns_view` is the live GPUI NSView for `window` on the main thread.
+    let ns_window: *mut AnyObject = unsafe { msg_send![ns_view, window] };
+    (!ns_window.is_null()).then_some(ns_window)
+}
+
+#[cfg(target_os = "macos")]
+fn is_quick_look_panel_visible_macos() -> bool {
+    use objc2::msg_send;
+
+    let Some(panel) = shared_quick_look_panel_if_exists_macos() else {
+        return false;
+    };
+    // SAFETY: Main thread only; `panel` is a non-null live `QLPreviewPanel`.
+    unsafe { msg_send![panel, isVisible] }
+}
+
+#[cfg(target_os = "macos")]
+fn order_out_quick_look_panel_macos() -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    let Some(panel) = shared_quick_look_panel_if_exists_macos() else {
+        return false;
+    };
+    // SAFETY: Main thread only; `panel` is a non-null live `QLPreviewPanel`.
+    unsafe {
+        let was_visible: bool = msg_send![panel, isVisible];
+        let _: () = msg_send![panel, orderOut: std::ptr::null_mut::<AnyObject>()];
+        was_visible
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dismiss_preview_file_macos(window: &Window) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    let was_visible = order_out_quick_look_panel_macos();
+    if let Some(ns_window) = native_ns_window_macos(window) {
+        // SAFETY: `ns_window` is the live NSWindow for `window` on the main thread.
+        unsafe {
+            let _: () = msg_send![
+                ns_window,
+                makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()
+            ];
+        }
+    }
+    window.activate_window();
+    was_visible
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_quick_look_close_observer_macos() {
+    use std::ffi::c_char;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+    use objc2::{msg_send, sel};
+
+    static OBSERVER_PTR: OnceLock<usize> = OnceLock::new();
+    static OBSERVED_PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn on_preview_panel_will_close(
+        _this: &AnyObject,
+        _sel: Sel,
+        _notification: *mut AnyObject,
+    ) {
+        let _ = emit_preview_closed_if_active();
+    }
+
+    let Some(panel) = shared_quick_look_panel_if_exists_macos() else {
+        return;
+    };
+    let panel_ptr = panel as usize;
+
+    let observer_ptr = *OBSERVER_PTR.get_or_init(|| {
+        let cls = AnyClass::get(c"DrakiQuickLookCloseObserver").unwrap_or_else(|| {
+            let superclass =
+                AnyClass::get(c"NSObject").expect("NSObject class must exist on macOS");
+            let mut builder = ClassBuilder::new(c"DrakiQuickLookCloseObserver", superclass)
+                .expect("DrakiQuickLookCloseObserver class registration must succeed");
+            // SAFETY: Signature matches `-(void)onPreviewPanelWillClose:(NSNotification *)`.
+            unsafe {
+                builder.add_method(
+                    sel!(onPreviewPanelWillClose:),
+                    on_preview_panel_will_close as extern "C" fn(_, _, _),
+                );
+            }
+            builder.register()
+        });
+        // SAFETY: Allocates a process-lifetime singleton NSObject subclass instance.
+        unsafe {
+            let obj: *mut AnyObject = msg_send![cls, new];
+            obj as usize
+        }
+    });
+    if observer_ptr == 0 {
+        return;
+    }
+
+    let previous = OBSERVED_PANEL_PTR.swap(panel_ptr, Ordering::AcqRel);
+    if previous == panel_ptr {
+        return;
+    }
+
+    let Some(center_class) = AnyClass::get(c"NSNotificationCenter") else {
+        OBSERVED_PANEL_PTR.store(previous, Ordering::Release);
+        return;
+    };
+    let Some(ns_string_class) = AnyClass::get(c"NSString") else {
+        OBSERVED_PANEL_PTR.store(previous, Ordering::Release);
+        return;
+    };
+    // SAFETY: Main thread only. Registers the singleton observer for `NSWindowWillCloseNotification`
+    // scoped to the live `QLPreviewPanel` instance.
+    unsafe {
+        let center: *mut AnyObject = msg_send![center_class, defaultCenter];
+        let notif_name: *mut AnyObject = msg_send![
+            ns_string_class,
+            stringWithUTF8String: c"NSWindowWillCloseNotification".as_ptr() as *const c_char
+        ];
+        if center.is_null() || notif_name.is_null() {
+            OBSERVED_PANEL_PTR.store(previous, Ordering::Release);
+            return;
+        }
+        let observer = observer_ptr as *mut AnyObject;
+        if previous != 0 {
+            let _: () = msg_send![
+                center,
+                removeObserver: observer,
+                name: notif_name,
+                object: previous as *mut AnyObject
+            ];
+        }
+        let _: () = msg_send![
+            center,
+            addObserver: observer,
+            selector: sel!(onPreviewPanelWillClose:),
+            name: notif_name,
+            object: panel
+        ];
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn switcher_excluded_collection_behavior(current: usize) -> usize {
+    const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+    const MANAGED: usize = 1 << 2;
+    const TRANSIENT: usize = 1 << 3;
+    const STATIONARY: usize = 1 << 4;
+    const PARTICIPATES_IN_CYCLE: usize = 1 << 5;
+    const IGNORES_CYCLE: usize = 1 << 6;
+    const FULL_SCREEN_PRIMARY: usize = 1 << 7;
+    const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+    const FULL_SCREEN_NONE: usize = 1 << 9;
+
+    const CLEAR_MASK: usize = MOVE_TO_ACTIVE_SPACE
+        | MANAGED
+        | STATIONARY
+        | PARTICIPATES_IN_CYCLE
+        | FULL_SCREEN_PRIMARY
+        | FULL_SCREEN_NONE;
+    const SET_MASK: usize = CAN_JOIN_ALL_SPACES | TRANSIENT | IGNORES_CYCLE | FULL_SCREEN_AUXILIARY;
+
+    (current & !CLEAR_MASK) | SET_MASK
+}
+
+fn apply_window_switcher_exclusion(window: &Window, exclude_from_switcher: bool, accessory: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if exclude_from_switcher {
+            apply_window_switcher_exclusion_macos(window, accessory);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, exclude_from_switcher, accessory);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_window_switcher_exclusion_macos(window: &Window, accessory: bool) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
+
+    if accessory && let Some(app_class) = AnyClass::get(c"NSApplication") {
+        // SAFETY: Main thread only; reasserts accessory policy after window creation.
+        unsafe {
+            let ns_app: *mut AnyObject = msg_send![app_class, sharedApplication];
+            if !ns_app.is_null() {
+                let _: Bool = msg_send![
+                    ns_app,
+                    setActivationPolicy: NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY
+                ];
+            }
+        }
+    }
+
+    let Some(ns_window) = native_ns_window_macos(window) else {
+        return;
+    };
+    // SAFETY: `ns_window` is the live NSWindow for `window` on the main thread.
+    unsafe {
+        let current: usize = msg_send![ns_window, collectionBehavior];
+        let updated = switcher_excluded_collection_behavior(current);
+        let _: () = msg_send![ns_window, setCollectionBehavior: updated];
+        let _: () = msg_send![ns_window, setExcludedFromWindowsMenu: Bool::YES];
+    }
+}
+
 /// Hides `window` alone. Platforms without a single-window hide API no-op instead of hiding the app.
 fn hide_target_window(window: &Window) {
     #[cfg(target_os = "macos")]
     hide_target_window_macos(window);
     #[cfg(target_os = "windows")]
     hide_target_window_windows(window);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    hide_target_window_linux(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = window;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hide_target_window_linux(window: &Window) {
+    use raw_window_handle::RawWindowHandle;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_) | RawWindowHandle::Wayland(_) => {
+            // Minimizing hides only this window while keeping it mapped for EWMH
+            // `_NET_ACTIVE_WINDOW` / xdg-activation so `SetVisible(true)` brings it back cleanly.
+            window.minimize_window();
+        }
+        _ => {}
     }
 }
 
@@ -481,22 +907,14 @@ fn hide_target_window(window: &Window) {
 fn hide_target_window_macos(window: &Window) {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
-    use raw_window_handle::RawWindowHandle;
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    let Some(ns_window) = native_ns_window_macos(window) else {
         return;
     };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return;
-    };
-    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-    // SAFETY: `ns_view` is the live GPUI NSView for `window` on the main thread. `orderOut:`
+    // SAFETY: `ns_window` is the live GPUI NSWindow for `window` on the main thread. `orderOut:`
     // only removes that NSWindow from the screen; it does not hide NSApplication.
     unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if !ns_window.is_null() {
-            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
-        }
+        let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
     }
 }
 
@@ -719,11 +1137,58 @@ struct CommandDispatchPlan {
     should_quit: bool,
 }
 
+fn window_activation_event(window_label: &str, active: bool) -> SystemEvent {
+    let window_id = window_label.to_string();
+    if active {
+        SystemEvent::WindowFocused { window_id }
+    } else {
+        SystemEvent::WindowBlurred { window_id }
+    }
+}
+
+fn attach_window_activation_observer<V: 'static>(
+    window: &mut Window,
+    window_label: String,
+    lifecycle: Weak<Mutex<AppLifecycle>>,
+    cx: &mut Context<V>,
+) {
+    cx.observe_window_activation(window, move |_v, window, _cx| {
+        let active = window.is_window_active();
+        sync_preview_closed_on_activation();
+        if let Some(lc) = lifecycle.upgrade() {
+            // Lock only for the event dispatch; activation callbacks must not run under it.
+            let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+            guard.dispatch_event(&window_activation_event(&window_label, active));
+        }
+    })
+    .detach();
+}
+
 fn window_command_updates_view(command: &WindowCommand) -> bool {
     matches!(
         command,
-        WindowCommand::SetTitle(_) | WindowCommand::FocusInput { .. }
+        WindowCommand::SetTitle(_)
+            | WindowCommand::FocusInput { .. }
+            | WindowCommand::ScrollToItem { .. }
     )
+}
+
+fn unwrap_primary_window_command(mut command: WindowCommand) -> WindowCommand {
+    while let WindowCommand::Target {
+        label,
+        command: inner,
+    } = command
+    {
+        if label == PRIMARY_WINDOW_LABEL {
+            command = *inner;
+        } else {
+            return WindowCommand::Target {
+                label,
+                command: inner,
+            };
+        }
+    }
+    command
 }
 
 fn plan_command_dispatch(
@@ -740,6 +1205,7 @@ fn plan_command_dispatch(
             }
         }
         AppCommand::Window(win_cmd) => {
+            let win_cmd = unwrap_primary_window_command(win_cmd);
             let view_cmd =
                 window_command_updates_view(&win_cmd).then(|| AppCommand::Window(win_cmd.clone()));
             CommandDispatchPlan {
@@ -789,7 +1255,13 @@ where
     {
         let _ = cx.update_window(dispatch_ctx.any_window, |_root, window, cx| {
             if let Some(win_cmd) = plan.window_cmd {
-                apply_window_command(win_cmd, window, cx);
+                apply_window_command_with_lifecycle(
+                    win_cmd,
+                    window,
+                    cx,
+                    PRIMARY_WINDOW_LABEL,
+                    dispatch_ctx.lifecycle,
+                );
             }
             if let (Some(view_cmd), Some(view)) = (plan.view_cmd, dispatch_ctx.view_entity) {
                 view.update(cx, |v, cx| on_command(v, view_cmd, window, cx));
@@ -817,8 +1289,11 @@ where
         apply_startup_theme(config.default_theme, cx);
 
         let options = build_window_options(&config, cx);
+        let exclude_from_switcher = config.exclude_from_switcher;
+        let accessory = config.accessory;
         let mut build_slot = Some(build_view);
         cx.open_window(options, move |window, cx| {
+            apply_window_switcher_exclusion(window, exclude_from_switcher, accessory);
             let build = build_slot
                 .take()
                 .expect("window builder invoked more than once");
@@ -966,7 +1441,13 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             guard.command_receiver()
         };
 
+        cx.on_action(|_: &DrakiQuickLookClose, _cx| {
+            close_quick_look_and_notify();
+        });
+
         let options = build_window_options(&config, cx);
+        let exclude_from_switcher = config.exclude_from_switcher;
+        let accessory = config.accessory;
         let ready_lifecycle = Arc::clone(&lifecycle);
         let open_window_id = Arc::clone(&main_window_id);
         let view_slot: Arc<Mutex<Option<Entity<V>>>> = Arc::new(Mutex::new(None));
@@ -974,6 +1455,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         let mut build_slot = Some(build_view);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            apply_window_switcher_exclusion(window, exclude_from_switcher, accessory);
             {
                 let mut guard = open_window_id
                     .lock()
@@ -984,7 +1466,16 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
             let build = build_slot
                 .take()
                 .expect("window builder invoked more than once");
-            let view = cx.new(|cx| build(window, cx));
+            let focus_lc = Arc::downgrade(&ready_lifecycle);
+            let view = cx.new(|cx| {
+                attach_window_activation_observer(
+                    window,
+                    PRIMARY_WINDOW_LABEL.to_string(),
+                    focus_lc,
+                    cx,
+                );
+                build(window, cx)
+            });
             {
                 let mut guard = view_slot_init
                     .lock()
@@ -1136,6 +1627,7 @@ fn registry_all<V: Render + 'static>(
 fn dispatch_targeted_window_command<V, H>(
     label: &str,
     win_cmd: WindowCommand,
+    lifecycle: &Weak<Mutex<AppLifecycle>>,
     registry: &Arc<Mutex<GpuiWindowRegistry<V>>>,
     on_command: &mut H,
     cx: &mut AsyncApp,
@@ -1149,7 +1641,7 @@ fn dispatch_targeted_window_command<V, H>(
     let view_cmd =
         window_command_updates_view(&win_cmd).then(|| AppCommand::Window(win_cmd.clone()));
     let _ = cx.update_window(any_window, |_root, window, cx| {
-        apply_window_command(win_cmd, window, cx);
+        apply_window_command_with_lifecycle(win_cmd, window, cx, label, lifecycle);
         if let Some(vc) = view_cmd {
             view.update(cx, |v, cx| on_command(v, vc, window, cx));
         }
@@ -1198,18 +1690,7 @@ where
     let focus_label = open_ctx.label.clone();
     let label = open_ctx.label.clone();
     let view = cx.new(|cx| {
-        cx.observe_window_activation(window, move |_v, window, _cx| {
-            if window.is_window_active()
-                && let Some(lc) = focus_lc.upgrade()
-            {
-                // Lock only for the event dispatch; activation callbacks must not run under it.
-                let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
-                guard.dispatch_event(&SystemEvent::WindowFocused {
-                    window_id: focus_label.clone(),
-                });
-            }
-        })
-        .detach();
+        attach_window_activation_observer(window, focus_label, focus_lc, cx);
         build_view(open_ctx, window, cx)
     });
     let any_handle = Window::window_handle(window);
@@ -1236,6 +1717,7 @@ where
 struct MultiWindowLoopContext<V: Render + 'static, F> {
     primary_app_id: Option<String>,
     primary_title: String,
+    primary_accessory: bool,
     lifecycle: Weak<Mutex<AppLifecycle>>,
     registry: Arc<Mutex<GpuiWindowRegistry<V>>>,
     build_view: Arc<F>,
@@ -1275,6 +1757,8 @@ where
             }
             let mut sec_cfg = WindowConfig::from_open_options(&opts, &ctx.primary_title);
             sec_cfg.app_id = ctx.primary_app_id.clone();
+            let sec_exclude_from_switcher = sec_cfg.exclude_from_switcher;
+            let primary_accessory = ctx.primary_accessory;
             let sec_options = cx.update(|cx| build_window_options(&sec_cfg, cx));
             let sec_label = opts.label.clone();
             let open_ctx = WindowOpenContext {
@@ -1289,6 +1773,11 @@ where
             // The open callback registers the window before this await resumes, so a close
             // delivered in between cannot insert a stale handle. Tombstoned ids emit WindowClosed.
             let open_sec = cx.open_window(sec_options, move |window, cx| {
+                apply_window_switcher_exclusion(
+                    window,
+                    sec_exclude_from_switcher,
+                    primary_accessory,
+                );
                 build_tracked_root(
                     open_ctx,
                     &sec_lc,
@@ -1308,7 +1797,14 @@ where
             }
         }
         AppCommand::Window(WindowCommand::Target { label, command }) => {
-            dispatch_targeted_window_command(&label, *command, &ctx.registry, on_command, cx);
+            dispatch_targeted_window_command(
+                &label,
+                *command,
+                &ctx.lifecycle,
+                &ctx.registry,
+                on_command,
+                cx,
+            );
         }
         AppCommand::Window(WindowCommand::NavigateWindow { label, location }) => {
             if let Some((any_window, view)) = registry_get(&ctx.registry, &label) {
@@ -1323,6 +1819,7 @@ where
             dispatch_targeted_window_command(
                 PRIMARY_WINDOW_LABEL,
                 win_cmd,
+                &ctx.lifecycle,
                 &ctx.registry,
                 on_command,
                 cx,
@@ -1465,10 +1962,15 @@ pub fn run_multi_window_app<V, F, H>(
             guard.command_receiver()
         };
 
+        cx.on_action(|_: &DrakiQuickLookClose, _cx| {
+            close_quick_look_and_notify();
+        });
+
         let loop_shutdown = shutdown.clone();
         let loop_ctx = MultiWindowLoopContext {
             primary_app_id: primary_config.app_id.clone(),
             primary_title: primary_config.title.clone(),
+            primary_accessory: primary_config.accessory,
             lifecycle: Arc::downgrade(&lifecycle),
             registry: Arc::clone(&registry),
             build_view: Arc::clone(&build_view),
@@ -1476,12 +1978,19 @@ pub fn run_multi_window_app<V, F, H>(
         };
 
         let primary_options = build_window_options(&primary_config, cx);
+        let primary_exclude_from_switcher = primary_config.exclude_from_switcher;
+        let primary_accessory = primary_config.accessory;
         let primary_lc = Arc::downgrade(&lifecycle);
         let primary_builder = Arc::clone(&build_view);
         let primary_registry = Arc::clone(&registry);
         let primary_shutdown = shutdown.clone();
 
         let open_primary = cx.open_window(primary_options, move |window, cx| {
+            apply_window_switcher_exclusion(
+                window,
+                primary_exclude_from_switcher,
+                primary_accessory,
+            );
             let open_ctx = WindowOpenContext {
                 label: PRIMARY_WINDOW_LABEL.to_string(),
                 initial_route: None,
@@ -1641,13 +2150,20 @@ mod tests {
             .decorations(false)
             .transparent_titlebar(true);
 
-        // Desktop target (`is_wasm = false`): windowed bounds and PopUp for always-on-top.
+        // Desktop target (`is_wasm = false`): windowed bounds and platform-appropriate always-on-top kind.
         let popup_desktop = build_window_options_for_target(&popup_cfg, bounds, false);
         assert_eq!(
             popup_desktop.window_bounds,
             Some(WindowBounds::Windowed(bounds))
         );
-        assert_eq!(popup_desktop.kind, WindowKind::PopUp);
+        let expected_always_on_top_kind = if cfg!(target_os = "linux") {
+            WindowKind::Floating
+        } else {
+            WindowKind::PopUp
+        };
+        assert_eq!(popup_desktop.kind, expected_always_on_top_kind);
+        assert_eq!(always_on_top_window_kind(true), WindowKind::Floating);
+        assert_eq!(always_on_top_window_kind(false), WindowKind::PopUp);
         assert!(!popup_desktop.is_resizable);
         assert_eq!(popup_desktop.app_id.as_deref(), Some("dev.draki.notes"));
         assert_eq!(
@@ -1816,6 +2332,14 @@ mod tests {
         fn preview_file(&mut self, path: &str) {
             self.ops.push(format!("preview:{path}"));
         }
+
+        fn dismiss_preview_file(&mut self) {
+            self.ops.push("dismiss_preview".to_string());
+        }
+
+        fn blur_input(&mut self) {
+            self.ops.push("blur_input".to_string());
+        }
     }
 
     #[derive(Default)]
@@ -1867,6 +2391,14 @@ mod tests {
         fn preview_file(&mut self, path: &str) {
             self.ops.push(format!("preview:{path}"));
         }
+
+        fn dismiss_preview_file(&mut self) {
+            self.ops.push("dismiss_preview".to_string());
+        }
+
+        fn blur_input(&mut self) {
+            self.ops.push("blur_input".to_string());
+        }
     }
 
     #[test]
@@ -1908,6 +2440,15 @@ mod tests {
             },
             &mut target,
         );
+        apply_window_command_to(WindowCommand::DismissPreviewFile, &mut target);
+        apply_window_command_to(WindowCommand::BlurInput, &mut target);
+        apply_window_command_to(
+            WindowCommand::ScrollToItem {
+                id: "results".to_string(),
+                index: 4,
+            },
+            &mut target,
+        );
         apply_window_command_to(WindowCommand::Close, &mut target);
         assert_eq!(
             target.ops,
@@ -1921,6 +2462,8 @@ mod tests {
                 "hide_window",
                 "focus",
                 "preview:/tmp/note.png",
+                "dismiss_preview",
+                "blur_input",
                 "close",
             ]
         );
@@ -2010,6 +2553,87 @@ mod tests {
             CommandDispatchPlan {
                 window_cmd: Some(focus_input.clone()),
                 view_cmd: Some(AppCommand::Window(focus_input)),
+                should_quit: false,
+            }
+        );
+
+        let scroll_item = WindowCommand::ScrollToItem {
+            id: "results".to_string(),
+            index: 3,
+        };
+        let scroll_item_plan = plan_command_dispatch(
+            AppCommand::Window(WindowCommand::for_window(
+                PRIMARY_WINDOW_LABEL,
+                scroll_item.clone(),
+            )),
+            &weak,
+        );
+        assert_eq!(
+            scroll_item_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(scroll_item.clone()),
+                view_cmd: Some(AppCommand::Window(scroll_item)),
+                should_quit: false,
+            }
+        );
+
+        let dismiss_plan = plan_command_dispatch(
+            AppCommand::Window(WindowCommand::for_window(
+                PRIMARY_WINDOW_LABEL,
+                WindowCommand::DismissPreviewFile,
+            )),
+            &weak,
+        );
+        assert_eq!(
+            dismiss_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(WindowCommand::DismissPreviewFile),
+                view_cmd: None,
+                should_quit: false,
+            }
+        );
+
+        let blur_plan = plan_command_dispatch(
+            AppCommand::Window(WindowCommand::for_window(
+                PRIMARY_WINDOW_LABEL,
+                WindowCommand::BlurInput,
+            )),
+            &weak,
+        );
+        assert_eq!(
+            blur_plan,
+            CommandDispatchPlan {
+                window_cmd: Some(WindowCommand::BlurInput),
+                view_cmd: None,
+                should_quit: false,
+            }
+        );
+
+        let secondary_view_cmd = WindowCommand::for_window(
+            "settings",
+            WindowCommand::ScrollToItem {
+                id: "results".to_string(),
+                index: 1,
+            },
+        );
+        assert_eq!(
+            plan_command_dispatch(AppCommand::Window(secondary_view_cmd.clone()), &weak),
+            CommandDispatchPlan {
+                window_cmd: Some(secondary_view_cmd),
+                view_cmd: None,
+                should_quit: false,
+            }
+        );
+
+        let nested_primary = WindowCommand::for_window(
+            PRIMARY_WINDOW_LABEL,
+            WindowCommand::for_window(PRIMARY_WINDOW_LABEL, WindowCommand::BlurInput),
+        );
+        assert_eq!(
+            plan_command_dispatch(AppCommand::Window(nested_primary), &weak),
+            CommandDispatchPlan {
+                window_cmd: Some(WindowCommand::BlurInput),
+                view_cmd: None,
                 should_quit: false,
             }
         );
@@ -2305,5 +2929,145 @@ mod tests {
         );
         super::reset_plugin_event_hooks_for_test();
         PLUGIN_HOOK_LOG.with(|log| log.borrow_mut().clear());
+    }
+
+    #[test]
+    fn window_activation_event_emits_focused_and_blurred_with_window_label() {
+        assert_eq!(
+            super::window_activation_event(PRIMARY_WINDOW_LABEL, true),
+            SystemEvent::WindowFocused {
+                window_id: "main".to_string(),
+            }
+        );
+        assert_eq!(
+            super::window_activation_event(PRIMARY_WINDOW_LABEL, false),
+            SystemEvent::WindowBlurred {
+                window_id: "main".to_string(),
+            }
+        );
+        assert_eq!(
+            super::window_activation_event("settings", false),
+            SystemEvent::WindowBlurred {
+                window_id: "settings".to_string(),
+            }
+        );
+    }
+
+    static ACTIVE_PREVIEW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ActivePreviewTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ActivePreviewTestGuard {
+        fn lock() -> Self {
+            let guard = ACTIVE_PREVIEW_TEST_LOCK
+                .lock()
+                .expect("active preview test lock poisoned");
+            super::reset_active_preview_for_test();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for ActivePreviewTestGuard {
+        fn drop(&mut self) {
+            super::reset_active_preview_for_test();
+        }
+    }
+
+    #[test]
+    fn exclude_from_switcher_config_and_macos_collection_behavior_bits() {
+        let enabled = WindowConfig::new("Spark").exclude_from_switcher(true);
+        assert!(enabled.exclude_from_switcher);
+        assert!(!enabled.exclude_from_switcher(false).exclude_from_switcher);
+        assert!(!WindowConfig::default().exclude_from_switcher);
+
+        let from_opts_default =
+            WindowConfig::from_open_options(&WindowOpenOptions::new("launcher"), "Fallback");
+        assert!(!from_opts_default.exclude_from_switcher);
+        let from_opts_enabled = WindowConfig::from_open_options(
+            &WindowOpenOptions::new("launcher").exclude_from_switcher(true),
+            "Fallback",
+        );
+        assert!(from_opts_enabled.exclude_from_switcher);
+
+        const EXPECTED_SET: usize = (1 << 0) | (1 << 3) | (1 << 6) | (1 << 8);
+        const CLEAR_BITS: usize = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9);
+        const UNRELATED_BIT: usize = 1 << 11;
+
+        assert_eq!(
+            super::switcher_excluded_collection_behavior(0),
+            EXPECTED_SET
+        );
+        let updated = super::switcher_excluded_collection_behavior(CLEAR_BITS | UNRELATED_BIT);
+        assert_eq!(updated, EXPECTED_SET | UNRELATED_BIT);
+        assert_eq!(
+            super::switcher_excluded_collection_behavior(updated),
+            updated
+        );
+    }
+
+    #[test]
+    fn preview_closed_notification_is_emitted_once_per_active_preview() {
+        let _preview_guard = ActivePreviewTestGuard::lock();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut lc = AppLifecycle::with_target_and_capacity(
+            "PreviewTest",
+            "dev.draki.preview",
+            EngineKind::Gpui,
+            TargetPlatform::current(),
+            8,
+        );
+        lc.add_listener(Arc::new(EventCollector(Arc::clone(&events))));
+        lc.boot().unwrap();
+        let shared = Arc::new(Mutex::new(lc));
+        let weak = Arc::downgrade(&shared);
+
+        assert!(!super::emit_preview_closed_if_active());
+
+        // Active preview emits once even when multiple close hooks fire.
+        super::set_active_preview(Weak::clone(&weak), Some("main".to_string()));
+        assert!(super::emit_preview_closed_if_active());
+        assert!(!super::emit_preview_closed_if_active());
+
+        // Dismissing while an active preview is tracked emits the tracked label once and
+        // does not emit a duplicate fallback event for the dismiss target.
+        super::set_active_preview(Weak::clone(&weak), Some("main".to_string()));
+        super::notify_preview_dismissed(true, "inspector", &weak);
+        assert!(!super::emit_preview_closed_if_active());
+
+        // Active preview with `window_label: None` is drained even when `dismissed == false`.
+        super::set_active_preview(Weak::clone(&weak), None);
+        super::notify_preview_dismissed(false, "inspector", &weak);
+        assert!(!super::emit_preview_closed_if_active());
+
+        // Dismissed without tracked active state falls back to target window label.
+        super::notify_preview_dismissed(true, "inspector", &weak);
+        super::notify_preview_dismissed(false, "inspector", &weak);
+
+        let recorded = events.lock().expect("events mutex poisoned").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                SystemEvent::Booted,
+                SystemEvent::PreviewClosed {
+                    window_label: Some("main".to_string()),
+                },
+                SystemEvent::PreviewClosed {
+                    window_label: Some("main".to_string()),
+                },
+                SystemEvent::PreviewClosed { window_label: None },
+                SystemEvent::PreviewClosed {
+                    window_label: Some("inspector".to_string()),
+                },
+            ]
+        );
+
+        // Expired Weak lifecycle consumes active state and falls back without panicking.
+        drop(shared);
+        super::set_active_preview(Weak::clone(&weak), Some("main".to_string()));
+        assert!(super::emit_preview_closed_if_active());
+        assert!(!super::emit_preview_closed_if_active());
+        super::notify_preview_dismissed(true, "inspector", &weak);
     }
 }

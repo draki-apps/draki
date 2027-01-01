@@ -210,6 +210,16 @@ impl AppHandle {
         self.window(WindowCommand::Open(options))
     }
 
+    /// Requests closing the window identified by `label`.
+    pub fn close_window(&self, label: impl Into<String>) -> Result<(), PluginError> {
+        self.window_for(label, WindowCommand::Close)
+    }
+
+    /// Focuses and activates the window identified by `label`.
+    pub fn focus_window(&self, label: impl Into<String>) -> Result<(), PluginError> {
+        self.window_for(label, WindowCommand::Focus)
+    }
+
     /// Dispatches an engine-agnostic window command targeting the window named `label`.
     pub fn window_for(
         &self,
@@ -236,6 +246,32 @@ impl AppHandle {
         path: impl Into<String>,
     ) -> Result<(), PluginError> {
         self.window_for(window_id, WindowCommand::PreviewFile { path: path.into() })
+    }
+
+    /// Dismisses an active native file preview (macOS Quick Look) and restores focus to `window_id`.
+    pub fn dismiss_preview_file(&self, window_id: impl Into<String>) -> Result<(), PluginError> {
+        self.window_for(window_id, WindowCommand::DismissPreviewFile)
+    }
+
+    /// Removes focus from all focused input elements within `window_id`.
+    pub fn blur_input(&self, window_id: impl Into<String>) -> Result<(), PluginError> {
+        self.window_for(window_id, WindowCommand::BlurInput)
+    }
+
+    /// Scrolls the list or scroll container `id` inside `window_id` to `index`.
+    pub fn scroll_to_item(
+        &self,
+        window_id: impl Into<String>,
+        id: impl Into<String>,
+        index: usize,
+    ) -> Result<(), PluginError> {
+        self.window_for(
+            window_id,
+            WindowCommand::ScrollToItem {
+                id: id.into(),
+                index,
+            },
+        )
     }
 
     /// Emits a structured plugin event into the UI loop.
@@ -990,10 +1026,12 @@ mod tests {
             .always_on_top(true)
             .transparent_titlebar(true)
             .blurred_background(true)
+            .exclude_from_switcher(true)
             .focus_if_exists(true);
 
         let json = serde_json::to_string(&opts).expect("serialize WindowOpenOptions");
         assert!(json.contains("\"alwaysOnTop\":true"));
+        assert!(json.contains("\"excludeFromSwitcher\":true"));
         assert!(json.contains("\"focusIfExists\":true"));
         assert!(json.contains("\"transparentTitlebar\":true"));
         assert_eq!(
@@ -1015,6 +1053,7 @@ mod tests {
         let from_partial: WindowOpenOptions =
             serde_json::from_str(r#"{"label":"preview"}"#).expect("deserialize minimal JSON");
         assert_eq!(from_partial, WindowOpenOptions::new("preview"));
+        assert!(!from_partial.exclude_from_switcher);
 
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut host = AppLifecycle::with_target_and_capacity(
@@ -1022,13 +1061,15 @@ mod tests {
             "dev.draki.multi",
             EngineKind::Iced,
             TargetPlatform::Linux,
-            8,
+            16,
         );
         host.add_listener(Arc::new(VecListener(Arc::clone(&observed))));
         let handle = host.handle();
         let rx = host.command_receiver();
 
         handle.open_window(opts.clone()).unwrap();
+        handle.focus_window("inspector").unwrap();
+        handle.close_window("inspector").unwrap();
         handle
             .window_for("inspector", WindowCommand::SetTitle("Renamed".to_string()))
             .unwrap();
@@ -1037,6 +1078,20 @@ mod tests {
         assert_eq!(
             rx.try_recv().unwrap(),
             AppCommand::Window(WindowCommand::Open(opts))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::Focus),
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::Close),
+            })
         );
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -1055,6 +1110,13 @@ mod tests {
         handle
             .preview_file("inspector", "/tmp/note.png")
             .expect("preview_file enqueues");
+        handle
+            .dismiss_preview_file("inspector")
+            .expect("dismiss_preview_file enqueues");
+        handle.blur_input("inspector").expect("blur_input enqueues");
+        handle
+            .scroll_to_item("inspector", "results", 7)
+            .expect("scroll_to_item enqueues");
         assert_eq!(
             rx.try_recv().unwrap(),
             AppCommand::Window(WindowCommand::Target {
@@ -1064,9 +1126,40 @@ mod tests {
                 }),
             })
         );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::DismissPreviewFile),
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::BlurInput),
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AppCommand::Window(WindowCommand::Target {
+                label: "inspector".to_string(),
+                command: Box::new(WindowCommand::ScrollToItem {
+                    id: "results".to_string(),
+                    index: 7,
+                }),
+            })
+        );
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
 
         host.dispatch_event(&SystemEvent::WindowFocused {
             window_id: "inspector".to_string(),
+        });
+        host.dispatch_event(&SystemEvent::WindowBlurred {
+            window_id: "inspector".to_string(),
+        });
+        host.dispatch_event(&SystemEvent::PreviewClosed {
+            window_label: Some("inspector".to_string()),
         });
         host.dispatch_event(&SystemEvent::WindowClosed {
             window_id: "inspector".to_string(),
@@ -1077,6 +1170,12 @@ mod tests {
             vec![
                 SystemEvent::WindowFocused {
                     window_id: "inspector".to_string(),
+                },
+                SystemEvent::WindowBlurred {
+                    window_id: "inspector".to_string(),
+                },
+                SystemEvent::PreviewClosed {
+                    window_label: Some("inspector".to_string()),
                 },
                 SystemEvent::WindowClosed {
                     window_id: "inspector".to_string(),
