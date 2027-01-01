@@ -22,7 +22,8 @@ Feature: Motion Springs, Collapsible Accordion, Gestures, and Stagger Choreograp
     When I wait for the layout to stabilize
     And I click "motion-accordion-btn"
     Then "motion-accordion-body" should not be visible
-    When I click "motion-stagger-btn"
+    When I wait for the layout to stabilize
+    And I click "motion-stagger-btn"
     Then "motion-stagger-card" should not be visible
     When I click "motion-stagger-btn"
     Then there should be 3 visible "motion-stagger-card" elements

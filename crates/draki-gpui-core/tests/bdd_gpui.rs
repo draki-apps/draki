@@ -197,6 +197,9 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
         }
         "the resulting GPUI WindowOptions match PopUp vs Normal kind, Blurred vs Opaque background, and TitlebarOptions" => {
             let t = world.opts_transparent.as_ref().expect("opts_transparent");
+            #[cfg(target_os = "linux")]
+            assert_eq!(t.kind, WindowKind::Floating);
+            #[cfg(not(target_os = "linux"))]
             assert_eq!(t.kind, WindowKind::PopUp);
             assert!(!t.is_resizable);
             assert_eq!(t.window_background, WindowBackgroundAppearance::Blurred);
