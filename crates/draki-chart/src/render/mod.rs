@@ -4,6 +4,8 @@ pub mod cartesian;
 pub mod polar;
 pub mod scatter;
 
+use std::borrow::Cow;
+
 use crate::scene::{
     ChartScene, ChartThemePalette, DrawCommand, LegendHitItem, PathCmd, Point, Rect, Size,
     StrokeStyle, TextAlignH, TextAlignV, TextCmd, estimate_text_width,
@@ -14,7 +16,8 @@ use crate::state::ChartState;
 pub(crate) struct RenderContext<'a> {
     pub spec: &'a ChartSpec,
     pub state: &'a ChartState,
-    pub values: &'a [Vec<f32>],
+    pub cursor: Option<Point>,
+    pub values: &'a [Cow<'a, [f32]>],
     pub palette: ChartThemePalette,
     pub is_dark: bool,
     pub progress: f32,
@@ -35,16 +38,28 @@ pub fn render_chart_scene(
     size: Size,
     is_dark: bool,
 ) -> ChartScene {
+    render_chart_scene_with_cursor(spec, state, state.cursor, size, is_dark)
+}
+
+/// Renders a [`ChartScene`] with an explicit cursor override without cloning [`ChartState`].
+pub fn render_chart_scene_with_cursor(
+    spec: &ChartSpec,
+    state: &ChartState,
+    cursor: Option<Point>,
+    size: Size,
+    is_dark: bool,
+) -> ChartScene {
     let mut scene = ChartScene::new(size);
     if size.width < 4.0 || size.height < 4.0 {
         return scene;
     }
     let palette = ChartThemePalette::resolve(is_dark);
     let progress = state.entrance_progress(spec.animate);
-    let interp_values = state.interpolated_values(spec);
+    let interp_values = state.interpolated_values_cow(spec);
     let ctx = RenderContext {
         spec,
         state,
+        cursor,
         values: &interp_values,
         palette,
         is_dark,
@@ -88,9 +103,9 @@ pub(crate) fn draw_empty_state(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct LegendEntry {
+pub(crate) struct LegendEntry<'a> {
     pub series_index: usize,
-    pub label: String,
+    pub label: Cow<'a, str>,
     pub color: ChartColor,
     pub hidden: bool,
 }
@@ -105,7 +120,7 @@ pub(crate) struct LegendInsets {
 
 /// Computes reserved padding insets for a legend box without drawing it yet.
 pub(crate) fn measure_legend(
-    entries: &[LegendEntry],
+    entries: &[LegendEntry<'_>],
     position: LegendPosition,
     size: Size,
 ) -> LegendInsets {
@@ -144,7 +159,7 @@ pub(crate) fn measure_legend(
     }
 }
 
-fn measure_vertical_legend_width(entries: &[LegendEntry]) -> f32 {
+fn measure_vertical_legend_width(entries: &[LegendEntry<'_>]) -> f32 {
     entries
         .iter()
         .map(|e| estimate_text_width(&e.label, 11.0) + 24.0)
@@ -152,7 +167,7 @@ fn measure_vertical_legend_width(entries: &[LegendEntry]) -> f32 {
         .min(180.0)
 }
 
-fn count_horizontal_legend_rows(entries: &[LegendEntry], avail_w: f32) -> usize {
+fn count_horizontal_legend_rows(entries: &[LegendEntry<'_>], avail_w: f32) -> usize {
     let mut rows = 1usize;
     let mut x = 0.0_f32;
     for entry in entries {
@@ -170,7 +185,7 @@ fn count_horizontal_legend_rows(entries: &[LegendEntry], avail_w: f32) -> usize 
 /// Draws legend items along `position` and records clickable [`LegendHitItem`] boxes on `scene`.
 pub(crate) fn draw_legend(
     scene: &mut ChartScene,
-    entries: &[LegendEntry],
+    entries: Vec<LegendEntry<'_>>,
     position: LegendPosition,
     palette: ChartThemePalette,
     start_x_horizontal: f32,
@@ -181,7 +196,7 @@ pub(crate) fn draw_legend(
     match position {
         LegendPosition::Top | LegendPosition::Bottom => {
             let avail_w = (scene.size.width - start_x_horizontal - 12.0).max(60.0);
-            let rows = count_horizontal_legend_rows(entries, avail_w);
+            let rows = count_horizontal_legend_rows(&entries, avail_w);
             let base_y = if position == LegendPosition::Top {
                 6.0
             } else {
@@ -201,7 +216,7 @@ pub(crate) fn draw_legend(
             }
         }
         LegendPosition::Left | LegendPosition::Right => {
-            let col_w = measure_vertical_legend_width(entries).min(scene.size.width * 0.38);
+            let col_w = measure_vertical_legend_width(&entries).min(scene.size.width * 0.38);
             let x = if position == LegendPosition::Left {
                 8.0
             } else {
@@ -209,7 +224,7 @@ pub(crate) fn draw_legend(
             };
             let total_h = entries.len() as f32 * 20.0;
             let start_y = ((scene.size.height - total_h) * 0.5).max(12.0);
-            for (idx, entry) in entries.iter().enumerate() {
+            for (idx, entry) in entries.into_iter().enumerate() {
                 let y = start_y + idx as f32 * 20.0;
                 draw_legend_item(scene, entry, x, y, col_w, palette);
             }
@@ -219,7 +234,7 @@ pub(crate) fn draw_legend(
 
 fn draw_legend_item(
     scene: &mut ChartScene,
-    entry: &LegendEntry,
+    entry: LegendEntry<'_>,
     x: f32,
     y: f32,
     width: f32,
@@ -240,22 +255,32 @@ fn draw_legend_item(
         radius: 3.8,
         color: swatch_col,
     });
-    scene.push(DrawCommand::Text(TextCmd {
-        content: entry.label.clone(),
-        position: Point::new(x + 13.0, y + 7.5),
-        color: text_col,
-        size: 11.0,
-        align_x: TextAlignH::Left,
-        align_y: TextAlignV::Center,
-        bold: false,
-    }));
     if entry.hidden {
         let strike_w = estimate_text_width(&entry.label, 11.0).min(width - 14.0);
+        scene.push(DrawCommand::Text(TextCmd {
+            content: entry.label.into_owned(),
+            position: Point::new(x + 13.0, y + 7.5),
+            color: text_col,
+            size: 11.0,
+            align_x: TextAlignH::Left,
+            align_y: TextAlignV::Center,
+            bold: false,
+        }));
         scene.push(DrawCommand::Line {
             from: Point::new(x + 13.0, y + 7.5),
             to: Point::new(x + 13.0 + strike_w, y + 7.5),
             stroke: StrokeStyle::solid(text_col, 1.0),
         });
+    } else {
+        scene.push(DrawCommand::Text(TextCmd {
+            content: entry.label.into_owned(),
+            position: Point::new(x + 13.0, y + 7.5),
+            color: text_col,
+            size: 11.0,
+            align_x: TextAlignH::Left,
+            align_y: TextAlignV::Center,
+            bold: false,
+        }));
     }
     scene.legend_hits.push(LegendHitItem {
         series_index: entry.series_index,
@@ -372,10 +397,14 @@ pub(crate) fn build_curve_commands(
     clamp_y_min: f32,
     clamp_y_max: f32,
 ) -> Vec<PathCmd> {
-    let mut cmds = Vec::with_capacity(pts.len() + 2);
     if pts.is_empty() {
-        return cmds;
+        return Vec::new();
     }
+    let cap = match mode {
+        CurveMode::StepAfter | CurveMode::StepBefore => pts.len().saturating_mul(2),
+        _ => pts.len(),
+    };
+    let mut cmds = Vec::with_capacity(cap);
     cmds.push(PathCmd::MoveTo(pts[0]));
     if pts.len() == 1 {
         return cmds;
@@ -419,6 +448,33 @@ pub(crate) fn build_curve_commands(
     cmds
 }
 
+/// Pushes a bar rectangle directly as `FillRect` when square (`radius <= 0.1`), avoiding a
+/// per-bar `Vec<PathCmd>` heap allocation, or as a capped `FillPath` when rounded.
+pub(crate) fn push_bar_rect(
+    scene: &mut ChartScene,
+    rect: Rect,
+    radius: f32,
+    cap: BarCapSide,
+    color: ChartColor,
+) {
+    let r = radius
+        .min(rect.width * 0.5)
+        .min(rect.height * 0.5)
+        .max(0.0);
+    if r <= 0.1 {
+        scene.push(DrawCommand::FillRect {
+            rect,
+            color,
+            radius: 0.0,
+        });
+    } else {
+        scene.push(DrawCommand::FillPath {
+            commands: rounded_bar_path(rect, r, cap),
+            color,
+        });
+    }
+}
+
 /// Builds a rounded rectangle path with rounding on the outer cap edge of a bar.
 pub(crate) fn rounded_bar_path(rect: Rect, radius: f32, cap: BarCapSide) -> Vec<PathCmd> {
     let r = radius
@@ -444,7 +500,7 @@ pub(crate) fn rounded_bar_path(rect: Rect, radius: f32, cap: BarCapSide) -> Vec<
     let x1 = rect.right();
     let y1 = rect.bottom();
 
-    let mut cmds = Vec::with_capacity(10);
+    let mut cmds = Vec::with_capacity(8);
     cmds.push(PathCmd::MoveTo(Point::new(x0 + tl, y0)));
     cmds.push(PathCmd::LineTo(Point::new(x1 - tr, y0)));
     if tr > 0.0 {

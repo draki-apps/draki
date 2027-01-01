@@ -5,6 +5,9 @@
 //! `window.request_animation_frame()`, obeying `draki_runtime::anim_debug`
 //! pause, time-scale, scrub, and replay controls.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, LineCap, LineJoin, Path, PathBuilder, PathStyle,
@@ -96,12 +99,86 @@ impl LottieViewport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LottiePathCacheKey {
+    spec_ptr: usize,
+    frame_idx: usize,
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    width_bits: u32,
+    height_bits: u32,
+}
+
+impl LottiePathCacheKey {
+    fn new(spec: &DrakiLottieSpec, frame_idx: usize, bounds: Bounds<Pixels>) -> Self {
+        Self {
+            spec_ptr: spec as *const DrakiLottieSpec as usize,
+            frame_idx,
+            origin_x_bits: f32::from(bounds.origin.x).to_bits(),
+            origin_y_bits: f32::from(bounds.origin.y).to_bits(),
+            width_bits: f32::from(bounds.size.width).to_bits(),
+            height_bits: f32::from(bounds.size.height).to_bits(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedLottieShapePath {
+    path: Path,
+    base_color: Rgba,
+}
+
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct LottieFramePathCache {
+    cached: Option<(LottiePathCacheKey, Rc<Vec<CachedLottieShapePath>>)>,
+}
+
+impl LottieFramePathCache {
+    pub fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
+
+    fn get_or_build(
+        &mut self,
+        spec: &DrakiLottieSpec,
+        frame_idx: usize,
+        bounds: Bounds<Pixels>,
+    ) -> (Rc<Vec<CachedLottieShapePath>>, bool) {
+        let key = LottiePathCacheKey::new(spec, frame_idx, bounds);
+        if let Some((cached_key, paths)) = &self.cached
+            && *cached_key == key
+        {
+            return (Rc::clone(paths), true);
+        }
+        let paths = Rc::new(build_lottie_frame_paths(spec, frame_idx, bounds));
+        self.cached = Some((key, Rc::clone(&paths)));
+        (paths, false)
+    }
+
+    #[doc(hidden)]
+    pub fn get_or_build_stats(
+        &mut self,
+        spec: &DrakiLottieSpec,
+        frame_idx: usize,
+        bounds: Bounds<Pixels>,
+    ) -> (usize, bool) {
+        let (paths, hit) = self.get_or_build(spec, frame_idx, bounds);
+        (paths.len(), hit)
+    }
+}
+
 #[derive(Debug)]
 struct GpuiLottieState {
     spec: &'static DrakiLottieSpec,
     accumulated_secs: f32,
     last_tick: Option<Instant>,
     last_replay_epoch: u64,
+    path_cache: LottieFramePathCache,
 }
 
 impl GpuiLottieState {
@@ -111,6 +188,7 @@ impl GpuiLottieState {
             accumulated_secs: 0.0,
             last_tick: None,
             last_replay_epoch: draki_runtime::anim_debug::anim_replay_epoch(),
+            path_cache: LottieFramePathCache::new(),
         }
     }
 
@@ -121,6 +199,7 @@ impl GpuiLottieState {
             self.last_replay_epoch = replay_epoch;
             self.accumulated_secs = 0.0;
             self.last_tick = None;
+            self.path_cache.clear();
         }
 
         if let Some(scrub_secs) = draki_runtime::anim_debug::anim_scrub_secs() {
@@ -240,6 +319,7 @@ impl Styled for DrakiLottie {
 /// Layout state persisted between `request_layout`, `prepaint`, and `paint` for [`DrakiLottie`].
 pub struct DrakiLottieLayoutState {
     box_el: AnyElement,
+    state_rc: Rc<RefCell<GpuiLottieState>>,
     frame_idx: usize,
 }
 
@@ -265,16 +345,18 @@ impl Element for DrakiLottie {
         let playback = self.playback;
         let now = Instant::now();
 
-        let (frame_idx, still_running) = if let Some(gid) = global_id {
-            window.with_element_state(gid, |prev: Option<GpuiLottieState>, _win| {
-                let mut state = prev.unwrap_or_else(|| GpuiLottieState::new(playback.spec));
-                let outcome = state.tick(playback, now);
-                (outcome, state)
+        let state_rc = if let Some(gid) = global_id {
+            window.with_element_state(gid, |prev: Option<Rc<RefCell<GpuiLottieState>>>, _win| {
+                let rc = prev.unwrap_or_else(|| {
+                    Rc::new(RefCell::new(GpuiLottieState::new(playback.spec)))
+                });
+                (Rc::clone(&rc), rc)
             })
         } else {
-            let mut state = GpuiLottieState::new(playback.spec);
-            state.tick(playback, now)
+            Rc::new(RefCell::new(GpuiLottieState::new(playback.spec)))
         };
+
+        let (frame_idx, still_running) = state_rc.borrow_mut().tick(playback, now);
 
         if still_running {
             window.request_animation_frame();
@@ -295,7 +377,14 @@ impl Element for DrakiLottie {
         let mut box_el = box_div.into_any_element();
         let layout_id = box_el.request_layout(window, cx);
 
-        (layout_id, DrakiLottieLayoutState { box_el, frame_idx })
+        (
+            layout_id,
+            DrakiLottieLayoutState {
+                box_el,
+                state_rc,
+                frame_idx,
+            },
+        )
     }
 
     fn prepaint(
@@ -333,8 +422,20 @@ impl Element for DrakiLottie {
 
         let spec = self.playback.spec;
         let frame_idx = layout_state.frame_idx;
+        let (cached_paths, _) = layout_state
+            .state_rc
+            .borrow_mut()
+            .path_cache
+            .get_or_build(spec, frame_idx, bounds);
+        if cached_paths.is_empty() {
+            return;
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            paint_lottie_frame(window, spec, frame_idx, bounds, opacity);
+            for shape_path in cached_paths.iter() {
+                if let Some(hsla) = to_paint_hsla(shape_path.base_color, opacity) {
+                    window.paint_path(shape_path.path.clone(), hsla);
+                }
+            }
         });
     }
 }
@@ -594,15 +695,13 @@ fn build_shape_stroke_path(
     Some((path, applied_ops))
 }
 
-fn paint_lottie_frame(
-    window: &mut Window,
+fn build_lottie_frame_paths(
     spec: &DrakiLottieSpec,
     frame_idx: usize,
     bounds: Bounds<Pixels>,
-    opacity: f32,
-) {
+) -> Vec<CachedLottieShapePath> {
     if spec.timeline.is_empty() {
-        return;
+        return Vec::new();
     }
     let Some((ox, oy, scale)) = compute_lottie_viewport(
         spec.width,
@@ -610,32 +709,40 @@ fn paint_lottie_frame(
         f32::from(bounds.size.width),
         f32::from(bounds.size.height),
     ) else {
-        return;
+        return Vec::new();
     };
     let Some(viewport) = LottieViewport::new(
         f32::from(bounds.origin.x) + ox,
         f32::from(bounds.origin.y) + oy,
         scale,
     ) else {
-        return;
+        return Vec::new();
     };
     let Some(shapes) = resolve_frame_shapes(spec, frame_idx) else {
-        return;
+        return Vec::new();
     };
+    let mut out = Vec::with_capacity(shapes.len() * 2);
     for shape in shapes {
         if let Some(fill_col) = shape.fill
-            && let Some(hsla) = to_paint_hsla(fill_col, opacity)
+            && to_paint_hsla(fill_col, 1.0).is_some()
             && let Some((path, _)) = build_shape_fill_path(spec, shape, viewport)
         {
-            window.paint_path(path, hsla);
+            out.push(CachedLottieShapePath {
+                path,
+                base_color: fill_col,
+            });
         }
         if let Some(stroke_col) = shape.stroke
-            && let Some(hsla) = to_paint_hsla(stroke_col, opacity)
+            && to_paint_hsla(stroke_col, 1.0).is_some()
             && let Some((path, _)) = build_shape_stroke_path(spec, shape, viewport)
         {
-            window.paint_path(path, hsla);
+            out.push(CachedLottieShapePath {
+                path,
+                base_color: stroke_col,
+            });
         }
     }
+    out
 }
 
 #[cfg(test)]

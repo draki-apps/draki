@@ -1,5 +1,6 @@
 //! Polar & radial chart renderers: Donut/Pie, Radar (Spider), and Radial Gauge / Progress Rings.
 
+use std::borrow::Cow;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::render::{
@@ -63,19 +64,28 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         spec.legend_position
     };
 
-    let legend_entries: Vec<LegendEntry> = raw_slices
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, _, lbl, val, col))| {
-            let hidden = state.is_series_hidden(idx);
-            LegendEntry {
-                series_index: idx,
-                label: format!("{lbl} ({})", spec.y_axis.format.format(*val)),
-                color: *col,
-                hidden,
-            }
-        })
-        .collect();
+    let legend_entries: Vec<LegendEntry<'_>> = if spec.show_legend {
+        raw_slices
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, lbl, val, col))| {
+                let hidden = state.is_series_hidden(idx);
+                let mut label = String::with_capacity(lbl.len() + 16);
+                label.push_str(lbl);
+                label.push_str(" (");
+                spec.y_axis.format.format_into(&mut label, *val);
+                label.push(')');
+                LegendEntry {
+                    series_index: idx,
+                    label: Cow::Owned(label),
+                    color: *col,
+                    hidden,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let legend_insets = if spec.show_legend {
         measure_legend(&legend_entries, legend_pos, scene.size)
@@ -83,21 +93,26 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         Default::default()
     };
 
-    let active_slices: Vec<(usize, usize, String, f32, ChartColor)> = raw_slices
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| !state.is_series_hidden(*idx))
-        .map(|(_, item)| item)
-        .collect();
+    let mut active_slices = raw_slices;
+    let mut slice_idx = 0usize;
+    active_slices.retain(|_| {
+        let keep = !state.is_series_hidden(slice_idx);
+        slice_idx += 1;
+        keep
+    });
 
     let total: f32 = active_slices.iter().map(|(_, _, _, v, _)| *v).sum();
     if total <= 0.0 {
         if spec.show_legend {
-            draw_legend(scene, &legend_entries, legend_pos, palette, 12.0);
+            draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
         }
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
     }
+
+    scene
+        .commands
+        .reserve(active_slices.len() * 2 + legend_entries.len() * 2 + 16);
 
     let avail_w = (scene.size.width - legend_insets.left - legend_insets.right).max(32.0);
     let avail_h = (scene.size.height - legend_insets.top - legend_insets.bottom).max(32.0);
@@ -108,6 +123,21 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
 
     let full_start = normalize_start_rad(spec.start_angle_deg);
     let full_sweep = finite_sweep(spec.start_angle_deg, spec.end_angle_deg);
+
+    // Precompute polar hit test once outside the slice loop (zero `sqrt()`, single `atan2`).
+    let cursor_polar = finite_cursor(rctx.cursor).and_then(|pos| {
+        let dx = pos.x - cx;
+        let dy = pos.y - cy;
+        let r_sq = dx * dx + dy * dy;
+        let min_r_sq = inner_r * inner_r;
+        let max_r = outer_r + 8.0;
+        let max_r_sq = max_r * max_r;
+        if r_sq.is_finite() && r_sq >= min_r_sq && r_sq <= max_r_sq {
+            wrap_angle_from(dy.atan2(dx), full_start).map(|ang| (pos, ang))
+        } else {
+            None
+        }
+    });
 
     let mut cur_angle = full_start;
     let mut hovered: Option<(usize, usize, String, f32, f32, ChartColor, Point)> = None;
@@ -121,20 +151,13 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         let end_angle = cur_angle + sweep;
         let mut is_hover = false;
 
-        if let Some(pos) = finite_cursor(state.cursor) {
-            let dx = pos.x - cx;
-            let dy = pos.y - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist.is_finite()
-                && dist >= inner_r
-                && dist <= outer_r + 8.0
-                && let Some(ang) = wrap_angle_from(dy.atan2(dx), full_start)
-                && ang >= cur_angle
-                && ang <= end_angle
-            {
-                is_hover = true;
-                hovered = Some((*si, *pi, lbl.clone(), *val, frac * 100.0, *col, pos));
-            }
+        if hovered.is_none()
+            && let Some((pos, ang)) = cursor_polar
+            && ang >= cur_angle
+            && ang <= end_angle
+        {
+            is_hover = true;
+            hovered = Some((*si, *pi, lbl.clone(), *val, frac * 100.0, *col, pos));
         }
 
         let mid = cur_angle + sweep * 0.5;
@@ -199,7 +222,7 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     }
 
     if spec.show_legend {
-        draw_legend(scene, &legend_entries, legend_pos, palette, 12.0);
+        draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
     }
 
     if let Some((si, pi, lbl, val, pct, col, pos)) = hovered {
@@ -240,23 +263,26 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let n_axes = spec
         .labels
         .len()
-        .max(values.iter().map(Vec::len).max().unwrap_or(0));
+        .max(values.iter().map(|v| v.len()).max().unwrap_or(0));
     if n_axes < 3 {
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
     }
 
-    let legend_entries: Vec<LegendEntry> = spec
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| LegendEntry {
-            series_index: i,
-            label: s.label.clone(),
-            color: s.resolved_color(is_dark),
-            hidden: state.is_series_hidden(i),
-        })
-        .collect();
+    let legend_entries: Vec<LegendEntry<'_>> = if spec.show_legend {
+        spec.series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| LegendEntry {
+                series_index: i,
+                label: Cow::Borrowed(s.label.as_str()),
+                color: s.resolved_color(is_dark),
+                hidden: state.is_series_hidden(i),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let visible_indices: Vec<usize> = (0..spec.series.len())
         .filter(|&i| !state.is_series_hidden(i))
         .collect();
@@ -268,7 +294,7 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
 
     if visible_indices.is_empty() {
         if spec.show_legend {
-            draw_legend(scene, &legend_entries, spec.legend_position, palette, 12.0);
+            draw_legend(scene, legend_entries, spec.legend_position, palette, 12.0);
         }
         draw_empty_state(scene, palette, Some("All series hidden"));
         return;
@@ -351,11 +377,13 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     }
 
     // Hover spoke detection by polar angle.
-    let hovered_axis = finite_cursor(state.cursor).and_then(|pos| {
+    let max_hover_r = radius + 24.0;
+    let max_hover_r_sq = max_hover_r * max_hover_r;
+    let hovered_axis = finite_cursor(rctx.cursor).and_then(|pos| {
         let dx = pos.x - cx;
         let dy = pos.y - cy;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist.is_finite() && dist <= radius + 24.0 {
+        let r_sq = dx * dx + dy * dy;
+        if r_sq.is_finite() && r_sq <= max_hover_r_sq {
             let ang = (dy.atan2(dx) + FRAC_PI_2).rem_euclid(TAU);
             if !ang.is_finite() || n_axes == 0 {
                 return None;
@@ -417,7 +445,7 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     }
 
     if spec.show_legend {
-        draw_legend(scene, &legend_entries, spec.legend_position, palette, 12.0);
+        draw_legend(scene, legend_entries, spec.legend_position, palette, 12.0);
     }
 
     if let Some((hi, pos)) = hovered_axis {
@@ -504,54 +532,54 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         return;
     }
 
-    let legend_entries: Vec<LegendEntry> = if single {
+    let show_radial_legend = spec.show_legend && items.len() > 1;
+    let legend_entries: Vec<LegendEntry<'_>> = if show_radial_legend {
         items
             .iter()
             .enumerate()
-            .map(|(idx, (_, _, lbl, val, col))| LegendEntry {
-                series_index: idx,
-                label: format!("{lbl} ({})", spec.y_axis.format.format(*val)),
-                color: *col,
-                hidden: state.is_series_hidden(idx),
+            .map(|(idx, (si, _, lbl, val, col))| {
+                let series_index = if single { idx } else { *si };
+                let mut label = String::with_capacity(lbl.len() + 16);
+                label.push_str(lbl);
+                label.push_str(" (");
+                spec.y_axis.format.format_into(&mut label, *val);
+                label.push(')');
+                LegendEntry {
+                    series_index,
+                    label: Cow::Owned(label),
+                    color: *col,
+                    hidden: state.is_series_hidden(series_index),
+                }
             })
             .collect()
     } else {
-        items
-            .iter()
-            .map(|(si, _, lbl, val, col)| LegendEntry {
-                series_index: *si,
-                label: format!("{lbl} ({})", spec.y_axis.format.format(*val)),
-                color: *col,
-                hidden: state.is_series_hidden(*si),
-            })
-            .collect()
+        Vec::new()
     };
-    let visible: Vec<(usize, usize, String, f32, ChartColor)> = items
-        .iter()
-        .enumerate()
-        .filter(|(idx, (si, _, _, _, _))| {
-            if single {
-                !state.is_series_hidden(*idx)
-            } else {
-                !state.is_series_hidden(*si)
-            }
-        })
-        .map(|(_, item)| item.clone())
-        .collect();
+    let mut visible = items;
+    let mut item_idx = 0usize;
+    visible.retain(|(si, _, _, _, _)| {
+        let keep = if single {
+            !state.is_series_hidden(item_idx)
+        } else {
+            !state.is_series_hidden(*si)
+        };
+        item_idx += 1;
+        keep
+    });
     let legend_pos = if spec.legend_position == LegendPosition::Top && scene.size.width > 240.0 {
         LegendPosition::Right
     } else {
         spec.legend_position
     };
-    let legend_insets = if spec.show_legend && items.len() > 1 {
+    let legend_insets = if show_radial_legend {
         measure_legend(&legend_entries, legend_pos, scene.size)
     } else {
         Default::default()
     };
 
     if visible.is_empty() {
-        if spec.show_legend && items.len() > 1 {
-            draw_legend(scene, &legend_entries, legend_pos, palette, 12.0);
+        if show_radial_legend {
+            draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
         }
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
@@ -582,6 +610,13 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let start_rad = normalize_start_rad(spec.start_angle_deg);
     let full_sweep = finite_sweep(spec.start_angle_deg, spec.end_angle_deg);
 
+    let cursor_r_sq = finite_cursor(rctx.cursor).and_then(|pos| {
+        let dx = pos.x - cx;
+        let dy = pos.y - cy;
+        let r_sq = dx * dx + dy * dy;
+        r_sq.is_finite().then_some((pos, r_sq))
+    });
+
     let mut hovered: Option<(usize, usize, String, f32, ChartColor, Point)> = None;
 
     for (idx, (si, pi, lbl, val, col)) in visible.iter().enumerate() {
@@ -609,11 +644,12 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             });
         }
 
-        if let Some(pos) = finite_cursor(state.cursor) {
-            let dist = ((pos.x - cx).powi(2) + (pos.y - cy).powi(2)).sqrt();
-            if dist.is_finite() && dist >= r_inner && dist <= r_outer {
-                hovered = Some((*si, *pi, lbl.clone(), *val, *col, pos));
-            }
+        if hovered.is_none()
+            && let Some((pos, r_sq)) = cursor_r_sq
+            && r_sq >= r_inner * r_inner
+            && r_sq <= r_outer * r_outer
+        {
+            hovered = Some((*si, *pi, lbl.clone(), *val, *col, pos));
         }
     }
 
@@ -642,8 +678,8 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         bold: false,
     }));
 
-    if spec.show_legend && items.len() > 1 {
-        draw_legend(scene, &legend_entries, legend_pos, palette, 12.0);
+    if show_radial_legend {
+        draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
     }
 
     if let Some((si, pi, lbl, val, col, pos)) = hovered {
@@ -683,26 +719,58 @@ fn annular_sector_path(
     sweep: f32,
 ) -> Vec<PathCmd> {
     let steps = ((sweep / TAU) * 56.0).ceil().max(6.0) as usize;
-    let mut cmds = Vec::with_capacity(steps * 2 + 4);
-    for step in 0..=steps {
-        let a = start_angle + sweep * (step as f32 / steps as f32);
-        let pt = Point::new(cx + a.cos() * outer_r, cy + a.sin() * outer_r);
-        if step == 0 {
-            cmds.push(PathCmd::MoveTo(pt));
-        } else {
-            cmds.push(PathCmd::LineTo(pt));
+    let has_inner = inner_r > 0.5;
+    let cap = if has_inner {
+        (steps + 1) * 2 + 1
+    } else {
+        steps + 3
+    };
+    let mut cmds = Vec::with_capacity(cap);
+    let inv_steps = 1.0 / steps as f32;
+    let mut unit_buf = [(0.0_f32, 0.0_f32); 64];
+    let use_buf = has_inner && steps < unit_buf.len();
+
+    if use_buf {
+        for (step, slot) in unit_buf.iter_mut().take(steps + 1).enumerate() {
+            let a = start_angle + sweep * (step as f32 * inv_steps);
+            let (sin_a, cos_a) = a.sin_cos();
+            *slot = (cos_a, sin_a);
+            let pt = Point::new(cx + cos_a * outer_r, cy + sin_a * outer_r);
+            if step == 0 {
+                cmds.push(PathCmd::MoveTo(pt));
+            } else {
+                cmds.push(PathCmd::LineTo(pt));
+            }
         }
-    }
-    if inner_r > 0.5 {
-        for step in (0..=steps).rev() {
-            let a = start_angle + sweep * (step as f32 / steps as f32);
+        for &(cos_a, sin_a) in unit_buf[..=steps].iter().rev() {
             cmds.push(PathCmd::LineTo(Point::new(
-                cx + a.cos() * inner_r,
-                cy + a.sin() * inner_r,
+                cx + cos_a * inner_r,
+                cy + sin_a * inner_r,
             )));
         }
     } else {
-        cmds.push(PathCmd::LineTo(Point::new(cx, cy)));
+        for step in 0..=steps {
+            let a = start_angle + sweep * (step as f32 * inv_steps);
+            let (sin_a, cos_a) = a.sin_cos();
+            let pt = Point::new(cx + cos_a * outer_r, cy + sin_a * outer_r);
+            if step == 0 {
+                cmds.push(PathCmd::MoveTo(pt));
+            } else {
+                cmds.push(PathCmd::LineTo(pt));
+            }
+        }
+        if has_inner {
+            for step in (0..=steps).rev() {
+                let a = start_angle + sweep * (step as f32 * inv_steps);
+                let (sin_a, cos_a) = a.sin_cos();
+                cmds.push(PathCmd::LineTo(Point::new(
+                    cx + cos_a * inner_r,
+                    cy + sin_a * inner_r,
+                )));
+            }
+        } else {
+            cmds.push(PathCmd::LineTo(Point::new(cx, cy)));
+        }
     }
     cmds.push(PathCmd::Close);
     cmds

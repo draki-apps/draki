@@ -4,7 +4,7 @@
 //! `AsRef<[T]>` so `@draki/iced-core` can emit 1-to-1 calls with zero
 //! type-coercion guesswork.
 
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 
 // ---------------------------------------------------------------------------
 // Strings
@@ -278,7 +278,11 @@ pub fn str_is_empty(s: impl AsRef<str>) -> bool {
 }
 
 pub fn str_len(s: impl AsRef<str>) -> usize {
-    s.as_ref().chars().count()
+    let s = s.as_ref();
+    if s.is_ascii() {
+        return s.len();
+    }
+    s.chars().count()
 }
 
 pub fn str_concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String {
@@ -294,27 +298,32 @@ pub fn str_fmt(prefix: impl AsRef<str>, val: impl Display, suffix: impl AsRef<st
 
 pub fn num_fmt(val: f32, suffix: impl AsRef<str>) -> String {
     let suffix = suffix.as_ref();
-    format!("{}{suffix}", format_num_fmt_value(val))
-}
-
-fn format_num_fmt_value(val: f32) -> String {
+    let base_cap = if val.is_finite() && val.abs() >= 1.0e15 {
+        48
+    } else {
+        24
+    };
+    let mut out = String::with_capacity(base_cap + suffix.len());
     if val.is_finite() {
         let nearest = val.round();
         if (val - nearest).abs() <= 1e-4 && nearest.abs() < 1.0e15 {
-            return format!("{}", nearest as i64);
-        }
-        let mut text = format!("{val:.4}");
-        if text.contains('.') {
-            while text.ends_with('0') {
-                text.pop();
+            let _ = write!(out, "{}", nearest as i64);
+        } else {
+            let _ = write!(out, "{val:.4}");
+            if out.contains('.') {
+                let without_zeros = out.trim_end_matches('0');
+                let trimmed_len = without_zeros
+                    .strip_suffix('.')
+                    .unwrap_or(without_zeros)
+                    .len();
+                out.truncate(trimmed_len);
             }
-            if text.ends_with('.') {
-                text.pop();
-            }
         }
-        return text;
+    } else {
+        let _ = write!(out, "{val}");
     }
-    format!("{val}")
+    out.push_str(suffix);
+    out
 }
 
 pub fn unwrap_or<T: Clone>(opt: Option<T>, default: T) -> T {

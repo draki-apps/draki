@@ -1,5 +1,9 @@
 //! Native vector QR code element backed by the `qrcode` crate and GPUI quad painting.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use gpui::{
     App, Bounds, IntoElement, ParentElement, Refineable as _, RenderOnce, StyleRefinement, Styled,
     Window, canvas, div, fill, point, px, size,
@@ -11,6 +15,104 @@ use crate::color::{rgb_u8, rgba_f32};
 const QUIET_ZONE_MODULES: usize = 4;
 const DEFAULT_CELL_SIZE: f32 = 4.0;
 const DEFAULT_TOTAL_SIZE: f32 = 160.0;
+const MAX_QR_CACHE_ENTRIES: usize = 128;
+
+/// Pre-encoded QR matrix metadata with coalesced horizontal dark `(row, col_start, col_end)` runs.
+#[doc(hidden)]
+pub struct CachedQrRuns {
+    pub matrix_width: usize,
+    pub runs: Box<[(u16, u16, u16)]>,
+}
+
+struct QrLruCache {
+    stamp: u64,
+    entries: HashMap<String, (u64, Option<Arc<CachedQrRuns>>)>,
+}
+
+impl QrLruCache {
+    fn new() -> Self {
+        Self {
+            stamp: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp
+    }
+
+    fn get_or_encode(&mut self, payload: &str) -> Option<Arc<CachedQrRuns>> {
+        let stamp = self.next_stamp();
+        if let Some((entry_stamp, cached)) = self.entries.get_mut(payload) {
+            *entry_stamp = stamp;
+            return cached.clone();
+        }
+        let encoded = encode_qr_runs(payload).map(Arc::new);
+        if self.entries.len() >= MAX_QR_CACHE_ENTRIES
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (entry_stamp, _))| *entry_stamp)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries
+            .insert(payload.to_string(), (stamp, encoded.clone()));
+        encoded
+    }
+}
+
+thread_local! {
+    static QR_CACHE: RefCell<QrLruCache> = RefCell::new(QrLruCache::new());
+}
+
+fn encode_qr_runs(payload: &str) -> Option<CachedQrRuns> {
+    let code = ::qrcode::QrCode::new(payload.as_bytes()).ok()?;
+    let width = code.width();
+    let colors = code.into_colors();
+    let mut runs = Vec::new();
+    for row in 0..width {
+        let row_offset = row * width;
+        let mut col = 0;
+        while col < width {
+            if colors[row_offset + col] != ::qrcode::Color::Dark {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            while col < width && colors[row_offset + col] == ::qrcode::Color::Dark {
+                col += 1;
+            }
+            runs.push((row as u16, run_start as u16, col as u16));
+        }
+    }
+    Some(CachedQrRuns {
+        matrix_width: width,
+        runs: runs.into_boxed_slice(),
+    })
+}
+
+/// Looks up or encodes `payload` in the bounded thread-local LRU QR cache.
+#[doc(hidden)]
+pub fn cached_qr_runs(payload: &str) -> Option<Arc<CachedQrRuns>> {
+    QR_CACHE.with(|cache| cache.borrow_mut().get_or_encode(payload))
+}
+
+#[doc(hidden)]
+pub fn qr_cache_len() -> usize {
+    QR_CACHE.with(|cache| cache.borrow().entries.len())
+}
+
+#[doc(hidden)]
+pub fn clear_qr_cache() {
+    QR_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        c.entries.clear();
+        c.stamp = 0;
+    });
+}
 
 /// Encodes `payload` into a square QR module matrix `(width, modules)` where
 /// `modules.len() == width * width` and `true` marks a dark module.
@@ -45,6 +147,7 @@ impl QrSizing {
 
 /// Computes coalesced horizontal dark-module quad bounds centered inside `bounds` with a 4-module
 /// ISO quiet zone. Coalescing horizontal runs cuts GPU quad count and prevents sub-pixel seams.
+#[cfg(test)]
 fn compute_qr_module_quads(
     matrix_width: usize,
     modules: &[bool],
@@ -162,7 +265,7 @@ impl RenderOnce for DrakiQrCode {
             rgba_f32(24, 24, 27, 0.12)
         };
 
-        let Some((matrix_width, modules)) = encode_qr_matrix(&self.payload) else {
+        let Some(cached) = cached_qr_runs(&self.payload) else {
             let fallback_side = match self.sizing {
                 QrSizing::CellSize(cell) => (cell * 29.0).max(96.0),
                 QrSizing::TotalSize(total) => total,
@@ -184,14 +287,34 @@ impl RenderOnce for DrakiQrCode {
             return fallback;
         };
 
-        let side_px = self.sizing.resolve_side_px(matrix_width);
+        let side_px = self.sizing.resolve_side_px(cached.matrix_width);
 
         let qr_canvas = canvas(
             |_bounds, _window, _cx| (),
             move |bounds, _prepaint, window, _cx| {
                 window.paint_quad(fill(bounds, bg_color));
-                for module_bounds in compute_qr_module_quads(matrix_width, &modules, bounds) {
-                    window.paint_quad(fill(module_bounds, fg_color));
+                let avail_w = bounds.size.width.as_f32();
+                let avail_h = bounds.size.height.as_f32();
+                let square = avail_w.min(avail_h).max(0.0);
+                if square <= 0.0 || cached.matrix_width == 0 {
+                    return;
+                }
+                let origin_x = bounds.origin.x.as_f32() + (avail_w - square) * 0.5;
+                let origin_y = bounds.origin.y.as_f32() + (avail_h - square) * 0.5;
+                let total_f = (cached.matrix_width + QUIET_ZONE_MODULES * 2) as f32;
+                let step = square / total_f;
+                for &(row, col_start, col_end) in cached.runs.iter() {
+                    let y0 = origin_y + (row as usize + QUIET_ZONE_MODULES) as f32 * step;
+                    let y1 = origin_y + (row as usize + 1 + QUIET_ZONE_MODULES) as f32 * step;
+                    let x0 = origin_x + (col_start as usize + QUIET_ZONE_MODULES) as f32 * step;
+                    let x1 = origin_x + (col_end as usize + QUIET_ZONE_MODULES) as f32 * step;
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(px(x0), px(y0)),
+                            size: size(px(x1 - x0), px(y1 - y0)),
+                        },
+                        fg_color,
+                    ));
                 }
             },
         )

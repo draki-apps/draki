@@ -1,5 +1,7 @@
 //! Visible range extraction strategies modeled after TanStack Virtual's `rangeExtractor`.
 
+use std::sync::{Arc, LazyLock};
+
 use serde::{Deserialize, Serialize};
 
 /// Visible index bounds and overscan parameters passed to a [`RangeExtractor`].
@@ -19,6 +21,17 @@ pub trait RangeExtractor: Send + Sync {
 /// Standard overscanned range extractor matching TanStack Virtual's `defaultRangeExtractor`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultRangeExtractor;
+
+static DEFAULT_RANGE_EXTRACTOR: LazyLock<Arc<dyn RangeExtractor>> =
+    LazyLock::new(|| Arc::new(DefaultRangeExtractor));
+
+pub(crate) fn default_range_extractor_arc() -> Arc<dyn RangeExtractor> {
+    Arc::clone(&DEFAULT_RANGE_EXTRACTOR)
+}
+
+pub(crate) fn is_default_range_extractor(extractor: &Arc<dyn RangeExtractor>) -> bool {
+    Arc::ptr_eq(extractor, &DEFAULT_RANGE_EXTRACTOR)
+}
 
 impl RangeExtractor for DefaultRangeExtractor {
     fn extract(&self, range: VirtualRange) -> Vec<usize> {

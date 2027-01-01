@@ -8,7 +8,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use draki_ops::{filter_ref, str_contains_ci, str_eq_ci, str_starts_with_ci};
+use draki_ops::{filter_ref, num_fmt, str_contains_ci, str_eq_ci, str_len, str_starts_with_ci};
 
 struct CountingAlloc;
 
@@ -231,4 +231,82 @@ fn filter_ref_borrows_non_clone_rows() {
         allocs_during(|| filter_ref(std::hint::black_box(rows.as_slice()), |_| false));
     assert!(none_matched.is_empty());
     assert_eq!(zero_allocs, 0);
+}
+
+#[test]
+fn str_len_never_allocates_on_ascii_or_unicode() {
+    let long_ascii = "a".repeat(1024);
+    let cases: &[(&str, usize)] = &[
+        ("", 0),
+        ("draki", 5),
+        ("Architecture.MD", 15),
+        (long_ascii.as_str(), 1024),
+        ("Stra\u{00DF}e", 6),
+        ("i\u{0307}stanbul", 9),
+        ("\u{4F60}\u{597D}\u{1F680}", 3),
+        ("Draki \u{1F680} UI", 10),
+    ];
+
+    for &(input, expected) in cases {
+        let (got, allocs) = allocs_during(|| str_len(std::hint::black_box(input)));
+        assert_eq!(got, expected, "str_len({input:?})");
+        assert_eq!(allocs, 0, "str_len({input:?}) allocated {allocs}x");
+    }
+
+    let owned = String::from("Caf\u{00E9} \u{1F680}");
+    let (got_ref, allocs_ref) = allocs_during(|| str_len(std::hint::black_box(&owned)));
+    assert_eq!(got_ref, 6);
+    assert_eq!(allocs_ref, 0);
+
+    let (got_val, allocs_val) = allocs_during(|| str_len(std::hint::black_box(owned)));
+    assert_eq!(got_val, 6);
+    assert_eq!(allocs_val, 0);
+}
+
+#[test]
+fn num_fmt_allocates_at_most_once_for_int_frac_and_specials() {
+    let cases: &[(f32, &str, &str)] = &[
+        (0.0, "px", "0px"),
+        (-0.0, "px", "0px"),
+        (-0.00004, "px", "0px"),
+        (-0.00012, "px", "-0.0001px"),
+        (14.0, "px", "14px"),
+        (42.00004, "%", "42%"),
+        (-128.0, "ms", "-128ms"),
+        (1.5, "px", "1.5px"),
+        (99.65, "%", "99.65%"),
+        (0.125, "rem", "0.125rem"),
+        (-std::f32::consts::PI, "rad", "-3.1416rad"),
+        (10.0002, "", "10.0002"),
+        (1_125_899_906_842_624.0, "px", "1125899906842624px"),
+        (-18_446_744_073_709_551_616.0, "", "-18446744073709551616"),
+        (f32::NAN, "px", "NaNpx"),
+        (f32::INFINITY, "%", "inf%"),
+        (f32::NEG_INFINITY, "s", "-infs"),
+    ];
+
+    for &(val, suffix, expected) in cases {
+        let (formatted, allocs) = allocs_during(|| {
+            num_fmt(std::hint::black_box(val), std::hint::black_box(suffix))
+        });
+        assert_eq!(formatted, expected, "num_fmt({val:?}, {suffix:?})");
+        assert_eq!(
+            allocs, 1,
+            "num_fmt({val:?}, {suffix:?}) allocated {allocs}x (expected 1)"
+        );
+    }
+
+    for extreme in [f32::MAX, f32::MIN] {
+        let (formatted, allocs) = allocs_during(|| {
+            num_fmt(std::hint::black_box(extreme), std::hint::black_box("px"))
+        });
+        assert!(
+            formatted.ends_with("px") && !formatted.contains('.') && formatted.len() >= 41,
+            "unexpected extreme format: {formatted}"
+        );
+        assert_eq!(
+            allocs, 1,
+            "num_fmt({extreme:e}, \"px\") allocated {allocs}x (expected 1)"
+        );
+    }
 }

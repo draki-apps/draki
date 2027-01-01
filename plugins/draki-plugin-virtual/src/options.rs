@@ -6,7 +6,7 @@ use derive_more::Debug as DeriveDebug;
 use serde::{Deserialize, Serialize};
 
 use crate::error::VirtualError;
-use crate::range::{DefaultRangeExtractor, RangeExtractor};
+use crate::range::{RangeExtractor, default_range_extractor_arc};
 
 /// Estimated main-axis size provider for unmeasured virtual items.
 #[derive(Clone, DeriveDebug)]
@@ -228,7 +228,7 @@ impl VirtualizerOptions {
             enabled: true,
             should_adjust_scroll_position_on_item_size_change: true,
             key_extractor: KeyExtractor::Index,
-            range_extractor: Arc::new(DefaultRangeExtractor),
+            range_extractor: default_range_extractor_arc(),
         }
     }
 

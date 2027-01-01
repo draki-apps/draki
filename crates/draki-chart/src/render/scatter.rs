@@ -1,6 +1,8 @@
 //! Scatter & Bubble chart renderer with numeric X/Y axes, negative ranges, variable bubble radii,
 //! reference lines/bands, interactive legend toggling, and nearest-point hover/click hit-testing.
 
+use std::borrow::Cow;
+
 use crate::render::{
     LegendEntry, RenderContext, draw_empty_state, draw_legend, draw_tooltip, measure_legend,
 };
@@ -9,7 +11,7 @@ use crate::scene::{
     ChartScene, DrawCommand, Point, Rect, StrokeStyle, TextAlignH, TextAlignV, TextCmd,
     estimate_text_width,
 };
-use crate::spec::{ChartClickEvent, RefAxis};
+use crate::spec::{AxisScale, ChartClickEvent, RefAxis};
 
 pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let spec = rctx.spec;
@@ -18,17 +20,20 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let palette = rctx.palette;
     let is_dark = rctx.is_dark;
     let progress = rctx.progress;
-    let legend_entries: Vec<LegendEntry> = spec
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| LegendEntry {
-            series_index: i,
-            label: s.label.clone(),
-            color: s.resolved_color(is_dark),
-            hidden: state.is_series_hidden(i),
-        })
-        .collect();
+    let legend_entries: Vec<LegendEntry<'_>> = if spec.show_legend {
+        spec.series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| LegendEntry {
+                series_index: i,
+                label: Cow::Borrowed(s.label.as_str()),
+                color: s.resolved_color(is_dark),
+                hidden: state.is_series_hidden(i),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let visible_indices: Vec<usize> = (0..spec.series.len())
         .filter(|&i| !state.is_series_hidden(i))
@@ -73,7 +78,7 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
 
     if !x_min.is_finite() || !y_min.is_finite() {
         if spec.show_legend {
-            draw_legend(scene, &legend_entries, spec.legend_position, palette, 16.0);
+            draw_legend(scene, legend_entries, spec.legend_position, palette, 16.0);
         }
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
@@ -101,11 +106,20 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let show_y = spec.show_axes && spec.y_axis.show;
     let show_x = spec.show_axes && spec.x_axis.show;
 
-    let left_w = if show_y {
+    let y_tick_labels: Vec<String> = if show_y {
         y_scale
             .ticks
             .iter()
-            .map(|&t| estimate_text_width(&spec.y_axis.format.format(t), 10.0))
+            .map(|&t| spec.y_axis.format.format(t))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let left_w = if show_y {
+        y_tick_labels
+            .iter()
+            .map(|lbl| estimate_text_width(lbl, 10.0))
             .fold(28.0_f32, f32::max)
             .clamp(30.0, 72.0)
             + 12.0
@@ -128,21 +142,42 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     );
     scene.plot_rect = Some(plot);
 
+    let total_points: usize = visible_indices.iter().map(|&si| values[si].len()).sum();
+    scene
+        .commands
+        .reserve(total_points * 2 + y_scale.ticks.len() * 2 + x_scale.ticks.len() * 2 + 32);
+
     let zoom_lo = if spec.zoomable { state.zoom_start } else { 0.0 };
     let zoom_hi = if spec.zoomable { state.zoom_end } else { 1.0 };
-    let zoom_span = (zoom_hi - zoom_lo).max(0.05);
+    let inv_zoom_span = 1.0 / (zoom_hi - zoom_lo).max(0.05);
+
+    let x_inv_span = linear_inv_span(&x_scale);
+    let y_inv_span = linear_inv_span(&y_scale);
 
     let x_for = |xv: f32| -> f32 {
-        let raw_norm = x_scale.normalize(xv);
-        let z_norm = (raw_norm - zoom_lo) / zoom_span;
+        let raw_norm = if let Some(inv) = x_inv_span
+            && xv.is_finite()
+        {
+            ((f64::from(xv) - f64::from(x_scale.min)) * inv) as f32
+        } else {
+            x_scale.normalize(xv)
+        };
+        let z_norm = (raw_norm - zoom_lo) * inv_zoom_span;
         plot.x + z_norm * plot.width
     };
     let y_for = |yv: f32| -> f32 {
-        let norm = y_scale.normalize(yv);
+        let norm = if let Some(inv) = y_inv_span
+            && yv.is_finite()
+        {
+            ((f64::from(yv) - f64::from(y_scale.min)) * inv) as f32
+        } else {
+            y_scale.normalize(yv)
+        };
         plot.y + plot.height * (1.0 - norm)
     };
 
     // Gridlines and ticks.
+    let mut y_labels_iter = y_tick_labels.into_iter();
     for &ty in &y_scale.ticks {
         let gy = y_for(ty);
         if spec.show_grid {
@@ -156,9 +191,11 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 ),
             });
         }
-        if show_y {
+        if show_y
+            && let Some(content) = y_labels_iter.next()
+        {
             scene.push(DrawCommand::Text(TextCmd {
-                content: spec.y_axis.format.format(ty),
+                content,
                 position: Point::new(plot.x - 7.0, gy),
                 color: palette.muted,
                 size: 10.0,
@@ -226,7 +263,7 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     }
 
     if spec.show_legend {
-        draw_legend(scene, &legend_entries, spec.legend_position, palette, pad_l);
+        draw_legend(scene, legend_entries, spec.legend_position, palette, pad_l);
     }
 
     // Reference lines.
@@ -261,9 +298,9 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         }
     }
 
-    // Hit-test nearest bubble/point to cursor.
+    // Hit-test nearest bubble/point to cursor using squared distance (zero `sqrt()` in loop).
     struct HitCandidate {
-        dist: f32,
+        dist_sq: f32,
         si: usize,
         pi: usize,
         pt: Point,
@@ -273,6 +310,11 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         sv: Option<f32>,
     }
     let mut best: Option<HitCandidate> = None;
+    let finite_cursor = rctx.cursor.filter(|c| c.x.is_finite() && c.y.is_finite());
+    let cull_min_x = plot.x - 16.0;
+    let cull_max_x = plot.right() + 16.0;
+    let cull_min_y = plot.y - 16.0;
+    let cull_max_y = plot.bottom() + 16.0;
 
     scene.push(DrawCommand::PushClip(Rect::new(
         plot.x - 12.0,
@@ -284,6 +326,10 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     for &si in &visible_indices {
         let ser = &spec.series[si];
         let col = ser.resolved_color(is_dark);
+        let fill_col = col.scale_alpha(0.72);
+        let stroke = StrokeStyle::solid(col, 1.3);
+        let s_span = s_max - s_min;
+        let has_s_span = s_span.abs() >= 1e-6;
         for (pi, &yv) in values[si].iter().enumerate() {
             if !yv.is_finite() {
                 continue;
@@ -293,15 +339,19 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 continue;
             }
             let pt = Point::new(x_for(xv), y_for(yv));
-            if pt.x < plot.x - 16.0 || pt.x > plot.right() + 16.0 {
+            if pt.x < cull_min_x || pt.x > cull_max_x || pt.y < cull_min_y || pt.y > cull_max_y {
                 continue;
             }
-            let sv = ser.size_values.get(pi).copied().filter(|v| v.is_finite() && *v >= 0.0);
+            let sv = ser
+                .size_values
+                .get(pi)
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0);
             let base_r = if let Some(size_val) = sv {
-                let norm = if (s_max - s_min).abs() < 1e-6 {
-                    0.5
+                let norm = if has_s_span {
+                    (size_val - s_min) / s_span
                 } else {
-                    (size_val - s_min) / (s_max - s_min)
+                    0.5
                 };
                 5.0 + norm * 13.0
             } else {
@@ -312,19 +362,25 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             scene.push(DrawCommand::FillCircle {
                 center: pt,
                 radius: r,
-                color: col.scale_alpha(0.72),
+                color: fill_col,
             });
             scene.push(DrawCommand::StrokeCircle {
                 center: pt,
                 radius: r,
-                stroke: StrokeStyle::solid(col, 1.3),
+                stroke,
             });
 
-            if let Some(cursor) = state.cursor.filter(|c| c.x.is_finite() && c.y.is_finite()) {
-                let d = ((cursor.x - pt.x).powi(2) + (cursor.y - pt.y).powi(2)).sqrt();
-                if d.is_finite() && d <= (r + 14.0) && best.as_ref().is_none_or(|b| d < b.dist) {
+            if let Some(cursor) = finite_cursor {
+                let dx = cursor.x - pt.x;
+                let dy = cursor.y - pt.y;
+                let d_sq = dx * dx + dy * dy;
+                let max_r = r + 14.0;
+                if d_sq.is_finite()
+                    && d_sq <= max_r * max_r
+                    && best.as_ref().is_none_or(|b| d_sq < b.dist_sq)
+                {
                     best = Some(HitCandidate {
-                        dist: d,
+                        dist_sq: d_sq,
                         si,
                         pi,
                         pt,
@@ -367,7 +423,20 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             if let Some(sv) = hit.sv {
                 rows.push((col, "Size".to_string(), spec.y_axis.format.format(sv)));
             }
-            draw_tooltip(scene, state.cursor.unwrap_or(hit.pt), &title, &rows, palette);
+            draw_tooltip(scene, finite_cursor.unwrap_or(hit.pt), &title, &rows, palette);
         }
+    }
+}
+
+#[inline]
+fn linear_inv_span(scale: &NumericScale) -> Option<f64> {
+    if scale.scale != AxisScale::Linear || !scale.min.is_finite() || !scale.max.is_finite() {
+        return None;
+    }
+    let span = f64::from(scale.max) - f64::from(scale.min);
+    if span.abs() < 1e-9 || !span.is_finite() {
+        None
+    } else {
+        Some(1.0 / span)
     }
 }

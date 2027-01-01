@@ -11,8 +11,6 @@ use crate::pose::{MotionPose, MotionVelocity};
 
 /// Maximum single-step delta (seconds) to avoid extreme jumps after system sleep/suspend.
 const MAX_STEP_DT: f32 = 0.25;
-/// Hard cap on scrub integration steps (`MAX_STEP_DT * MAX_EVAL_STEPS` seconds).
-const MAX_EVAL_STEPS: usize = 4096;
 
 /// Settling tolerances for a single animated channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,53 +73,7 @@ impl SpringParams {
         dt: f32,
         tol: ChannelTolerance,
     ) -> (f32, f32, bool) {
-        // `f32::NAN.clamp(...)` returns NaN, so reject non-finite inputs before clamping.
-        if !pos.is_finite()
-            || !target.is_finite()
-            || !vel.is_finite()
-            || !self.stiffness.is_finite()
-            || !self.damping.is_finite()
-            || !self.mass.is_finite()
-        {
-            let safe_target = if target.is_finite() { target } else { 0.0 };
-            return (safe_target, 0.0, true);
-        }
-        let dt = if dt.is_finite() {
-            dt.clamp(0.0, MAX_STEP_DT)
-        } else if dt.is_infinite() && dt.is_sign_positive() {
-            MAX_STEP_DT
-        } else {
-            0.0
-        };
-        let x0 = pos - target;
-        if x0.abs() <= tol.pos_eps && vel.abs() <= tol.vel_eps {
-            return (target, 0.0, true);
-        }
-        if dt <= 0.0 {
-            return (pos, vel, false);
-        }
-
-        // Integrate in f64 so large `k * m` / zeta never overflow f32 or cancel.
-        let (x, v) = step_scalar_f64(
-            self.stiffness as f64,
-            self.damping as f64,
-            self.mass as f64,
-            x0 as f64,
-            vel as f64,
-            dt as f64,
-        );
-        let Some(x) = finite_f32(x) else {
-            return (target, 0.0, true);
-        };
-        let Some(v) = finite_f32(v) else {
-            return (target, 0.0, true);
-        };
-
-        if x.abs() <= tol.pos_eps && v.abs() <= tol.vel_eps {
-            (target, 0.0, true)
-        } else {
-            (target + x, v, false)
-        }
+        PoseStepper::new(self, sanitize_step_dt(dt)).step(pos, target, vel, tol)
     }
 
     /// Evaluates the closed-form pose at absolute `elapsed` seconds starting from `from` with
@@ -139,33 +91,7 @@ impl SpringParams {
         if elapsed <= 0.0 {
             return (from, from.approx_eq(to));
         }
-        // Cap scrub length so `1e9 - 0.25 == 1e9` cannot spin forever.
-        let max_scrub = MAX_STEP_DT * MAX_EVAL_STEPS as f32;
-        let mut remaining = elapsed.min(max_scrub);
-        let mut pose = from;
-        let mut vel = MotionVelocity::ZERO;
-        let mut settled = false;
-        for _ in 0..MAX_EVAL_STEPS {
-            if remaining <= 0.0 {
-                break;
-            }
-            let chunk = remaining.min(MAX_STEP_DT);
-            if !chunk.is_finite() || chunk <= 0.0 {
-                break;
-            }
-            let (next_pose, next_vel, done) = self.step_pose(pose, to, vel, chunk);
-            pose = next_pose;
-            vel = next_vel;
-            settled = done;
-            if done {
-                break;
-            }
-            let next_remaining = remaining - chunk;
-            if !next_remaining.is_finite() || next_remaining >= remaining {
-                break;
-            }
-            remaining = next_remaining;
-        }
+        let (pose, _, settled) = self.advance_pose_unclamped(from, to, MotionVelocity::ZERO, elapsed);
         (pose, settled)
     }
 
@@ -178,26 +104,36 @@ impl SpringParams {
         vel: MotionVelocity,
         dt: f32,
     ) -> (MotionPose, MotionVelocity, bool) {
+        self.advance_pose_unclamped(current, target, vel, sanitize_step_dt(dt))
+    }
+
+    fn advance_pose_unclamped(
+        self,
+        current: MotionPose,
+        target: MotionPose,
+        vel: MotionVelocity,
+        dt: f32,
+    ) -> (MotionPose, MotionVelocity, bool) {
         let px_tol = ChannelTolerance::new(self.rest_delta, self.rest_speed);
         let unit_tol = ChannelTolerance::new(
             (self.rest_delta * 0.005).min(0.001),
             (self.rest_speed * 0.01).min(0.01),
         );
+        let mut stepper = PoseStepper::new(self, dt);
 
-        let (x, vx, sx) = self.step_scalar(current.x, target.x, vel.x, dt, px_tol);
-        let (y, vy, sy) = self.step_scalar(current.y, target.y, vel.y, dt, px_tol);
+        let (x, vx, sx) = stepper.step(current.x, target.x, vel.x, px_tol);
+        let (y, vy, sy) = stepper.step(current.y, target.y, vel.y, px_tol);
         let (scale_x, vsx, ssx) =
-            self.step_scalar(current.scale_x, target.scale_x, vel.scale_x, dt, unit_tol);
+            stepper.step(current.scale_x, target.scale_x, vel.scale_x, unit_tol);
         let (scale_y, vsy, ssy) =
-            self.step_scalar(current.scale_y, target.scale_y, vel.scale_y, dt, unit_tol);
-        let (rotate, vr, sr) =
-            self.step_scalar(current.rotate, target.rotate, vel.rotate, dt, px_tol);
+            stepper.step(current.scale_y, target.scale_y, vel.scale_y, unit_tol);
+        let (rotate, vr, sr) = stepper.step(current.rotate, target.rotate, vel.rotate, px_tol);
         let (opacity, vop, sop) =
-            self.step_scalar(current.opacity, target.opacity, vel.opacity, dt, unit_tol);
+            stepper.step(current.opacity, target.opacity, vel.opacity, unit_tol);
 
         let (width, vw, sw) = match (current.width, target.width) {
             (Some(cw), Some(tw)) => {
-                let (nw, nvw, done) = self.step_scalar(cw, tw, vel.width, dt, px_tol);
+                let (nw, nvw, done) = stepper.step(cw, tw, vel.width, px_tol);
                 (Some(nw.max(0.0)), nvw, done)
             }
             (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
@@ -205,7 +141,7 @@ impl SpringParams {
 
         let (height, vh, sh) = match (current.height, target.height) {
             (Some(ch), Some(th)) => {
-                let (nh, nvh, done) = self.step_scalar(ch, th, vel.height, dt, px_tol);
+                let (nh, nvh, done) = stepper.step(ch, th, vel.height, px_tol);
                 (Some(nh.max(0.0)), nvh, done)
             }
             (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
@@ -327,6 +263,17 @@ impl DecayParams {
 }
 
 #[inline]
+fn sanitize_step_dt(dt: f32) -> f32 {
+    if dt.is_finite() {
+        dt.clamp(0.0, MAX_STEP_DT)
+    } else if dt.is_infinite() && dt.is_sign_positive() {
+        MAX_STEP_DT
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn finite_f32(v: f64) -> Option<f32> {
     if v.is_finite() && v.abs() <= f64::from(f32::MAX) {
         Some(v as f32)
@@ -335,62 +282,205 @@ fn finite_f32(v: f64) -> Option<f32> {
     }
 }
 
-/// Closed-form damped harmonic step evaluated in `f64`.
+struct PoseStepper {
+    params: SpringParams,
+    dt: f32,
+    kernel: Option<SpringKernel>,
+}
+
+impl PoseStepper {
+    #[inline]
+    const fn new(params: SpringParams, dt: f32) -> Self {
+        Self {
+            params,
+            dt,
+            kernel: None,
+        }
+    }
+
+    #[inline]
+    fn step(
+        &mut self,
+        pos: f32,
+        target: f32,
+        vel: f32,
+        tol: ChannelTolerance,
+    ) -> (f32, f32, bool) {
+        if !pos.is_finite()
+            || !target.is_finite()
+            || !vel.is_finite()
+            || !self.params.stiffness.is_finite()
+            || !self.params.damping.is_finite()
+            || !self.params.mass.is_finite()
+        {
+            let safe_target = if target.is_finite() { target } else { 0.0 };
+            return (safe_target, 0.0, true);
+        }
+        let x0 = f64::from(pos) - f64::from(target);
+        if x0.abs() <= f64::from(tol.pos_eps) && f64::from(vel).abs() <= f64::from(tol.vel_eps) {
+            return (target, 0.0, true);
+        }
+        if self.dt <= 0.0 {
+            return (pos, vel, false);
+        }
+
+        // Integrate in f64 so large `k * m` / zeta or extreme `pos - target` never overflow f32 or cancel.
+        let params = self.params;
+        let dt = self.dt;
+        let kernel = *self.kernel.get_or_insert_with(|| {
+            SpringKernel::new(
+                params.stiffness as f64,
+                params.damping as f64,
+                params.mass as f64,
+                dt as f64,
+            )
+        });
+        let (x, v) = kernel.eval(x0, f64::from(vel));
+        let Some(next_pos) = finite_f32(f64::from(target) + x) else {
+            return (target, 0.0, true);
+        };
+        let Some(v) = finite_f32(v) else {
+            return (target, 0.0, true);
+        };
+
+        if x.abs() <= f64::from(tol.pos_eps) && v.abs() <= tol.vel_eps {
+            (target, 0.0, true)
+        } else {
+            (next_pos, v, false)
+        }
+    }
+}
+
+/// Precomputed closed-form damped harmonic step basis in `f64` for a fixed `(k, c, m, dt)`.
 ///
 /// Overdamped roots use the stable pair `r2 = -w0 * (zeta + sqrt(zeta^2 - 1))`,
 /// `r1 = w0^2 / r2` so `zeta > 4096` does not cancel to `0` in `f32`.
-fn step_scalar_f64(stiffness: f64, damping: f64, mass: f64, x0: f64, vel: f64, dt: f64) -> (f64, f64) {
-    let k = stiffness.max(1e-3);
-    let c = damping.max(1e-3);
-    let m = mass.max(1e-3);
-    let w0 = (k / m).sqrt();
-    let zeta = c / (2.0 * (k * m).sqrt());
-    if !w0.is_finite() || !zeta.is_finite() {
-        return (0.0, 0.0);
+#[derive(Clone, Copy)]
+enum SpringKernel {
+    Zero,
+    Critical {
+        w0: f64,
+        dt: f64,
+        exp: f64,
+    },
+    Underdamped {
+        w0: f64,
+        zeta: f64,
+        wd: f64,
+        exp: f64,
+        sin: f64,
+        cos: f64,
+    },
+    Overdamped {
+        r1: f64,
+        r2: f64,
+        denom: f64,
+        e1: f64,
+        e2: f64,
+    },
+}
+
+impl SpringKernel {
+    fn new(stiffness: f64, damping: f64, mass: f64, dt: f64) -> Self {
+        let k = stiffness.max(1e-3);
+        let c = damping.max(1e-3);
+        let m = mass.max(1e-3);
+        let w0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        if !w0.is_finite() || !zeta.is_finite() {
+            return Self::Zero;
+        }
+
+        if (zeta - 1.0).abs() < 1e-4 {
+            let exp = (-w0 * dt).exp();
+            if exp == 0.0 {
+                return Self::Zero;
+            }
+            Self::Critical { w0, dt, exp }
+        } else if zeta < 1.0 {
+            let wd = w0 * (1.0 - zeta * zeta).max(0.0).sqrt();
+            if wd < 1e-8 {
+                let exp = (-w0 * dt).exp();
+                if exp == 0.0 {
+                    return Self::Zero;
+                }
+                return Self::Critical { w0, dt, exp };
+            }
+            let exp = (-zeta * w0 * dt).exp();
+            if exp == 0.0 {
+                return Self::Zero;
+            }
+            let (sin, cos) = (wd * dt).sin_cos();
+            Self::Underdamped {
+                w0,
+                zeta,
+                wd,
+                exp,
+                sin,
+                cos,
+            }
+        } else {
+            let disc = (zeta * zeta - 1.0).max(0.0).sqrt();
+            let r2 = -w0 * (zeta + disc);
+            if !r2.is_finite() || r2.abs() < 1e-12 {
+                return Self::Zero;
+            }
+            let r1 = (w0 * w0) / r2;
+            let denom = r1 - r2;
+            if !r1.is_finite() || !denom.is_finite() || denom.abs() < 1e-12 {
+                return Self::Zero;
+            }
+            let e1 = (r1 * dt).exp();
+            let e2 = (r2 * dt).exp();
+            Self::Overdamped {
+                r1,
+                r2,
+                denom,
+                e1,
+                e2,
+            }
+        }
     }
 
-    if (zeta - 1.0).abs() < 1e-4 {
-        let a = x0;
-        let b = vel + w0 * x0;
-        let exp = (-w0 * dt).exp();
-        let x = exp * (a + b * dt);
-        let v = exp * (b - w0 * (a + b * dt));
-        (x, v)
-    } else if zeta < 1.0 {
-        let wd = w0 * (1.0 - zeta * zeta).max(0.0).sqrt();
-        if wd < 1e-8 {
-            let a = x0;
-            let b = vel + w0 * x0;
-            let exp = (-w0 * dt).exp();
-            let x = exp * (a + b * dt);
-            let v = exp * (b - w0 * (a + b * dt));
-            return (x, v);
+    #[inline]
+    fn eval(self, x0: f64, vel: f64) -> (f64, f64) {
+        match self {
+            Self::Zero => (0.0, 0.0),
+            Self::Critical { w0, dt, exp } => {
+                let a = x0;
+                let b = vel + w0 * x0;
+                let x = exp * (a + b * dt);
+                let v = exp * (b - w0 * (a + b * dt));
+                (x, v)
+            }
+            Self::Underdamped {
+                w0,
+                zeta,
+                wd,
+                exp,
+                sin,
+                cos,
+            } => {
+                let a = x0;
+                let b = (vel + zeta * w0 * x0) / wd;
+                let x = exp * (a * cos + b * sin);
+                let v = exp * ((-zeta * w0 * a + wd * b) * cos + (-zeta * w0 * b - wd * a) * sin);
+                (x, v)
+            }
+            Self::Overdamped {
+                r1,
+                r2,
+                denom,
+                e1,
+                e2,
+            } => {
+                let c1 = (vel - r2 * x0) / denom;
+                let c2 = (r1 * x0 - vel) / denom;
+                let x = c1 * e1 + c2 * e2;
+                let v = c1 * r1 * e1 + c2 * r2 * e2;
+                (x, v)
+            }
         }
-        let a = x0;
-        let b = (vel + zeta * w0 * x0) / wd;
-        let exp = (-zeta * w0 * dt).exp();
-        let (sin, cos) = (wd * dt).sin_cos();
-        let x = exp * (a * cos + b * sin);
-        let v = exp * ((-zeta * w0 * a + wd * b) * cos + (-zeta * w0 * b - wd * a) * sin);
-        (x, v)
-    } else {
-        let disc = (zeta * zeta - 1.0).max(0.0).sqrt();
-        let r2 = -w0 * (zeta + disc);
-        if !r2.is_finite() || r2.abs() < 1e-12 {
-            return (0.0, 0.0);
-        }
-        let r1 = (w0 * w0) / r2;
-        let denom = r1 - r2;
-        if !r1.is_finite() || !denom.is_finite() || denom.abs() < 1e-12 {
-            return (0.0, 0.0);
-        }
-        let c1 = (vel - r2 * x0) / denom;
-        let c2 = (r1 * x0 - vel) / denom;
-        let e1 = (r1 * dt).exp();
-        let e2 = (r2 * dt).exp();
-        let x = c1 * e1 + c2 * e2;
-        let v = c1 * r1 * e1 + c2 * r2 * e2;
-        (x, v)
     }
 }
 

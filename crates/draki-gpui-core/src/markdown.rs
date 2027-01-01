@@ -257,11 +257,24 @@ fn parse_ordered_item(line: &str) -> Option<(usize, &str)> {
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
-    let stripped: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    stripped.len() >= 3
-        && (stripped.bytes().all(|b| b == b'-')
-            || stripped.bytes().all(|b| b == b'*')
-            || stripped.bytes().all(|b| b == b'_'))
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match marker {
+            None if matches!(ch, '-' | '*' | '_') => {
+                marker = Some(ch);
+                count = 1;
+            }
+            Some(m) if ch == m => {
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
 }
 
 #[cfg(test)]

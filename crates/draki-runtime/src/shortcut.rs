@@ -220,81 +220,86 @@ impl KeyCode {
         if raw == " " {
             return Some(Self::Space);
         }
-        let upper = raw.trim().to_ascii_uppercase();
-        match upper.as_str() {
-            "A" | "KEYA" => Some(Self::KeyA),
-            "B" | "KEYB" => Some(Self::KeyB),
-            "C" | "KEYC" => Some(Self::KeyC),
-            "D" | "KEYD" => Some(Self::KeyD),
-            "E" | "KEYE" => Some(Self::KeyE),
-            "F" | "KEYF" => Some(Self::KeyF),
-            "G" | "KEYG" => Some(Self::KeyG),
-            "H" | "KEYH" => Some(Self::KeyH),
-            "I" | "KEYI" => Some(Self::KeyI),
-            "J" | "KEYJ" => Some(Self::KeyJ),
-            "K" | "KEYK" => Some(Self::KeyK),
-            "L" | "KEYL" => Some(Self::KeyL),
-            "M" | "KEYM" => Some(Self::KeyM),
-            "N" | "KEYN" => Some(Self::KeyN),
-            "O" | "KEYO" => Some(Self::KeyO),
-            "P" | "KEYP" => Some(Self::KeyP),
-            "Q" | "KEYQ" => Some(Self::KeyQ),
-            "R" | "KEYR" => Some(Self::KeyR),
-            "S" | "KEYS" => Some(Self::KeyS),
-            "T" | "KEYT" => Some(Self::KeyT),
-            "U" | "KEYU" => Some(Self::KeyU),
-            "V" | "KEYV" => Some(Self::KeyV),
-            "W" | "KEYW" => Some(Self::KeyW),
-            "X" | "KEYX" => Some(Self::KeyX),
-            "Y" | "KEYY" => Some(Self::KeyY),
-            "Z" | "KEYZ" => Some(Self::KeyZ),
-            "0" | "DIGIT0" => Some(Self::Digit0),
-            "1" | "DIGIT1" => Some(Self::Digit1),
-            "2" | "DIGIT2" => Some(Self::Digit2),
-            "3" | "DIGIT3" => Some(Self::Digit3),
-            "4" | "DIGIT4" => Some(Self::Digit4),
-            "5" | "DIGIT5" => Some(Self::Digit5),
-            "6" | "DIGIT6" => Some(Self::Digit6),
-            "7" | "DIGIT7" => Some(Self::Digit7),
-            "8" | "DIGIT8" => Some(Self::Digit8),
-            "9" | "DIGIT9" => Some(Self::Digit9),
-            "F1" => Some(Self::F1),
-            "F2" => Some(Self::F2),
-            "F3" => Some(Self::F3),
-            "F4" => Some(Self::F4),
-            "F5" => Some(Self::F5),
-            "F6" => Some(Self::F6),
-            "F7" => Some(Self::F7),
-            "F8" => Some(Self::F8),
-            "F9" => Some(Self::F9),
-            "F10" => Some(Self::F10),
-            "F11" => Some(Self::F11),
-            "F12" => Some(Self::F12),
-            "SPACE" => Some(Self::Space),
-            "ENTER" | "RETURN" => Some(Self::Enter),
-            "ESCAPE" | "ESC" => Some(Self::Escape),
-            "TAB" => Some(Self::Tab),
-            "BACKSPACE" => Some(Self::Backspace),
-            "DELETE" | "DEL" => Some(Self::Delete),
-            "HOME" => Some(Self::Home),
-            "END" => Some(Self::End),
-            "PAGEUP" | "PGUP" => Some(Self::PageUp),
-            "PAGEDOWN" | "PGDN" => Some(Self::PageDown),
-            "ARROWUP" | "UP" => Some(Self::ArrowUp),
-            "ARROWDOWN" | "DOWN" => Some(Self::ArrowDown),
-            "ARROWLEFT" | "LEFT" => Some(Self::ArrowLeft),
-            "ARROWRIGHT" | "RIGHT" => Some(Self::ArrowRight),
-            "/" | "SLASH" => Some(Self::Slash),
-            "," | "COMMA" => Some(Self::Comma),
-            "." | "PERIOD" => Some(Self::Period),
-            "-" | "MINUS" => Some(Self::Minus),
-            "=" | "EQUAL" | "PLUS" => Some(Self::Equal),
-            "[" | "BRACKETLEFT" => Some(Self::BracketLeft),
-            "]" | "BRACKETRIGHT" => Some(Self::BracketRight),
-            "\\" | "BACKSLASH" => Some(Self::Backslash),
-            ";" | "SEMICOLON" => Some(Self::Semicolon),
-            "'" | "QUOTE" => Some(Self::Quote),
-            "`" | "BACKQUOTE" | "GRAVE" => Some(Self::Backquote),
+        let mut buf = [0u8; 16];
+        let upper = ascii_upper_stack(raw.trim(), &mut buf)?;
+        Self::from_upper_bytes(upper)
+    }
+
+    fn from_upper_bytes(upper: &[u8]) -> Option<Self> {
+        match upper {
+            b"A" | b"KEYA" => Some(Self::KeyA),
+            b"B" | b"KEYB" => Some(Self::KeyB),
+            b"C" | b"KEYC" => Some(Self::KeyC),
+            b"D" | b"KEYD" => Some(Self::KeyD),
+            b"E" | b"KEYE" => Some(Self::KeyE),
+            b"F" | b"KEYF" => Some(Self::KeyF),
+            b"G" | b"KEYG" => Some(Self::KeyG),
+            b"H" | b"KEYH" => Some(Self::KeyH),
+            b"I" | b"KEYI" => Some(Self::KeyI),
+            b"J" | b"KEYJ" => Some(Self::KeyJ),
+            b"K" | b"KEYK" => Some(Self::KeyK),
+            b"L" | b"KEYL" => Some(Self::KeyL),
+            b"M" | b"KEYM" => Some(Self::KeyM),
+            b"N" | b"KEYN" => Some(Self::KeyN),
+            b"O" | b"KEYO" => Some(Self::KeyO),
+            b"P" | b"KEYP" => Some(Self::KeyP),
+            b"Q" | b"KEYQ" => Some(Self::KeyQ),
+            b"R" | b"KEYR" => Some(Self::KeyR),
+            b"S" | b"KEYS" => Some(Self::KeyS),
+            b"T" | b"KEYT" => Some(Self::KeyT),
+            b"U" | b"KEYU" => Some(Self::KeyU),
+            b"V" | b"KEYV" => Some(Self::KeyV),
+            b"W" | b"KEYW" => Some(Self::KeyW),
+            b"X" | b"KEYX" => Some(Self::KeyX),
+            b"Y" | b"KEYY" => Some(Self::KeyY),
+            b"Z" | b"KEYZ" => Some(Self::KeyZ),
+            b"0" | b"DIGIT0" => Some(Self::Digit0),
+            b"1" | b"DIGIT1" => Some(Self::Digit1),
+            b"2" | b"DIGIT2" => Some(Self::Digit2),
+            b"3" | b"DIGIT3" => Some(Self::Digit3),
+            b"4" | b"DIGIT4" => Some(Self::Digit4),
+            b"5" | b"DIGIT5" => Some(Self::Digit5),
+            b"6" | b"DIGIT6" => Some(Self::Digit6),
+            b"7" | b"DIGIT7" => Some(Self::Digit7),
+            b"8" | b"DIGIT8" => Some(Self::Digit8),
+            b"9" | b"DIGIT9" => Some(Self::Digit9),
+            b"F1" => Some(Self::F1),
+            b"F2" => Some(Self::F2),
+            b"F3" => Some(Self::F3),
+            b"F4" => Some(Self::F4),
+            b"F5" => Some(Self::F5),
+            b"F6" => Some(Self::F6),
+            b"F7" => Some(Self::F7),
+            b"F8" => Some(Self::F8),
+            b"F9" => Some(Self::F9),
+            b"F10" => Some(Self::F10),
+            b"F11" => Some(Self::F11),
+            b"F12" => Some(Self::F12),
+            b"SPACE" => Some(Self::Space),
+            b"ENTER" | b"RETURN" => Some(Self::Enter),
+            b"ESCAPE" | b"ESC" => Some(Self::Escape),
+            b"TAB" => Some(Self::Tab),
+            b"BACKSPACE" => Some(Self::Backspace),
+            b"DELETE" | b"DEL" => Some(Self::Delete),
+            b"HOME" => Some(Self::Home),
+            b"END" => Some(Self::End),
+            b"PAGEUP" | b"PGUP" => Some(Self::PageUp),
+            b"PAGEDOWN" | b"PGDN" => Some(Self::PageDown),
+            b"ARROWUP" | b"UP" => Some(Self::ArrowUp),
+            b"ARROWDOWN" | b"DOWN" => Some(Self::ArrowDown),
+            b"ARROWLEFT" | b"LEFT" => Some(Self::ArrowLeft),
+            b"ARROWRIGHT" | b"RIGHT" => Some(Self::ArrowRight),
+            b"/" | b"SLASH" => Some(Self::Slash),
+            b"," | b"COMMA" => Some(Self::Comma),
+            b"." | b"PERIOD" => Some(Self::Period),
+            b"-" | b"MINUS" => Some(Self::Minus),
+            b"=" | b"EQUAL" | b"PLUS" => Some(Self::Equal),
+            b"[" | b"BRACKETLEFT" => Some(Self::BracketLeft),
+            b"]" | b"BRACKETRIGHT" => Some(Self::BracketRight),
+            b"\\" | b"BACKSLASH" => Some(Self::Backslash),
+            b";" | b"SEMICOLON" => Some(Self::Semicolon),
+            b"'" | b"QUOTE" => Some(Self::Quote),
+            b"`" | b"BACKQUOTE" | b"GRAVE" => Some(Self::Backquote),
             _ => None,
         }
     }
@@ -369,6 +374,7 @@ impl Shortcut {
         let mut saw_explicit_ctrl = false;
         let mut saw_explicit_meta = false;
         let mut key: Option<KeyCode> = None;
+        let mut upper_buf = [0u8; 16];
 
         for raw_token in trimmed.split('+') {
             let token = raw_token.trim();
@@ -379,47 +385,48 @@ impl Shortcut {
                 });
             }
 
-            let upper = token.to_ascii_uppercase();
-            if let Some((modifier, kind)) = parse_modifier(&upper, platform) {
-                if key.is_some() {
-                    return Err(ShortcutParseError::InvalidShortcut {
-                        input: input.to_string(),
-                        reason: format!("modifier `{token}` must appear before the main key"),
-                    });
-                }
-                let conflict = match kind {
-                    ModifierTokenKind::CmdOrCtrl => {
-                        saw_cmd_or_ctrl || saw_explicit_ctrl || saw_explicit_meta
+            if let Some(upper) = ascii_upper_stack(token, &mut upper_buf) {
+                if let Some((modifier, kind)) = parse_modifier(upper, platform) {
+                    if key.is_some() {
+                        return Err(ShortcutParseError::InvalidShortcut {
+                            input: input.to_string(),
+                            reason: format!("modifier `{token}` must appear before the main key"),
+                        });
                     }
-                    ModifierTokenKind::Ctrl => saw_explicit_ctrl || saw_cmd_or_ctrl,
-                    ModifierTokenKind::Meta => saw_explicit_meta || saw_cmd_or_ctrl,
-                    ModifierTokenKind::Other => modifiers.contains(modifier),
-                };
-                if conflict || modifiers.contains(modifier) {
-                    return Err(ShortcutParseError::InvalidShortcut {
-                        input: input.to_string(),
-                        reason: format!("duplicate modifier `{token}`"),
-                    });
+                    let conflict = match kind {
+                        ModifierTokenKind::CmdOrCtrl => {
+                            saw_cmd_or_ctrl || saw_explicit_ctrl || saw_explicit_meta
+                        }
+                        ModifierTokenKind::Ctrl => saw_explicit_ctrl || saw_cmd_or_ctrl,
+                        ModifierTokenKind::Meta => saw_explicit_meta || saw_cmd_or_ctrl,
+                        ModifierTokenKind::Other => modifiers.contains(modifier),
+                    };
+                    if conflict || modifiers.contains(modifier) {
+                        return Err(ShortcutParseError::InvalidShortcut {
+                            input: input.to_string(),
+                            reason: format!("duplicate modifier `{token}`"),
+                        });
+                    }
+                    match kind {
+                        ModifierTokenKind::CmdOrCtrl => saw_cmd_or_ctrl = true,
+                        ModifierTokenKind::Ctrl => saw_explicit_ctrl = true,
+                        ModifierTokenKind::Meta => saw_explicit_meta = true,
+                        ModifierTokenKind::Other => {}
+                    }
+                    modifiers.insert(modifier);
+                    continue;
                 }
-                match kind {
-                    ModifierTokenKind::CmdOrCtrl => saw_cmd_or_ctrl = true,
-                    ModifierTokenKind::Ctrl => saw_explicit_ctrl = true,
-                    ModifierTokenKind::Meta => saw_explicit_meta = true,
-                    ModifierTokenKind::Other => {}
-                }
-                modifiers.insert(modifier);
-                continue;
-            }
 
-            if let Some(parsed_key) = KeyCode::parse_token(token) {
-                if key.is_some() {
-                    return Err(ShortcutParseError::InvalidShortcut {
-                        input: input.to_string(),
-                        reason: format!("multiple main keys specified (`{token}`)"),
-                    });
+                if let Some(parsed_key) = KeyCode::from_upper_bytes(upper) {
+                    if key.is_some() {
+                        return Err(ShortcutParseError::InvalidShortcut {
+                            input: input.to_string(),
+                            reason: format!("multiple main keys specified (`{token}`)"),
+                        });
+                    }
+                    key = Some(parsed_key);
+                    continue;
                 }
-                key = Some(parsed_key);
-                continue;
             }
 
             return Err(ShortcutParseError::InvalidShortcut {
@@ -450,21 +457,19 @@ impl FromStr for Shortcut {
 
 impl fmt::Display for Shortcut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts: Vec<&'static str> = Vec::with_capacity(5);
         if self.modifiers.contains(ShortcutModifiers::META) {
-            parts.push("Meta");
+            f.write_str("Meta+")?;
         }
         if self.modifiers.contains(ShortcutModifiers::CONTROL) {
-            parts.push("Ctrl");
+            f.write_str("Ctrl+")?;
         }
         if self.modifiers.contains(ShortcutModifiers::ALT) {
-            parts.push("Alt");
+            f.write_str("Alt+")?;
         }
         if self.modifiers.contains(ShortcutModifiers::SHIFT) {
-            parts.push("Shift");
+            f.write_str("Shift+")?;
         }
-        parts.push(self.key.as_str());
-        f.write_str(&parts.join("+"))
+        f.write_str(self.key.as_str())
     }
 }
 
@@ -570,6 +575,18 @@ impl ShortcutBinding {
     }
 }
 
+#[inline]
+fn ascii_upper_stack<'a>(token: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = src.to_ascii_uppercase();
+    }
+    Some(&buf[..bytes.len()])
+}
+
 enum ModifierTokenKind {
     CmdOrCtrl,
     Ctrl,
@@ -578,17 +595,17 @@ enum ModifierTokenKind {
 }
 
 fn parse_modifier(
-    upper: &str,
+    upper: &[u8],
     platform: TargetPlatform,
 ) -> Option<(ShortcutModifiers, ModifierTokenKind)> {
     match upper {
-        "CMD" | "COMMAND" | "SUPER" | "META" => {
+        b"CMD" | b"COMMAND" | b"SUPER" | b"META" => {
             Some((ShortcutModifiers::META, ModifierTokenKind::Meta))
         }
-        "CTRL" | "CONTROL" => Some((ShortcutModifiers::CONTROL, ModifierTokenKind::Ctrl)),
-        "ALT" | "OPTION" => Some((ShortcutModifiers::ALT, ModifierTokenKind::Other)),
-        "SHIFT" => Some((ShortcutModifiers::SHIFT, ModifierTokenKind::Other)),
-        "CMDORCTRL" | "COMMANDORCONTROL" | "CMDORCONTROL" | "COMMANDORCTRL" | "MOD" => {
+        b"CTRL" | b"CONTROL" => Some((ShortcutModifiers::CONTROL, ModifierTokenKind::Ctrl)),
+        b"ALT" | b"OPTION" => Some((ShortcutModifiers::ALT, ModifierTokenKind::Other)),
+        b"SHIFT" => Some((ShortcutModifiers::SHIFT, ModifierTokenKind::Other)),
+        b"CMDORCTRL" | b"COMMANDORCONTROL" | b"CMDORCONTROL" | b"COMMANDORCTRL" | b"MOD" => {
             let resolved = match platform {
                 TargetPlatform::Macos => ShortcutModifiers::META,
                 TargetPlatform::Linux | TargetPlatform::Windows | TargetPlatform::Wasm => {

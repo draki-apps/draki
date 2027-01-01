@@ -15,6 +15,7 @@ pub mod qrcode;
 #[cfg(feature = "devtools")]
 pub mod recorder;
 pub mod shortcut;
+pub mod svg;
 pub mod theme;
 pub mod widgets;
 
@@ -43,6 +44,7 @@ pub use markdown::{
     render_markdown_with_size,
 };
 pub use qrcode::{DrakiQrCode, encode_qr_matrix};
+pub use svg::{DrakiStaticSvg, static_svg};
 pub use theme::{
     apply_theme, current_theme_preference, from_gpui_theme_mode, from_window_appearance,
     reset_current_theme_preference, set_current_theme_preference, sync_system_theme,

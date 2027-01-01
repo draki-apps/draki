@@ -274,13 +274,15 @@ pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
     units * font_size
 }
 
+#[inline]
 fn is_wide_char(ch: char) -> bool {
     let c = ch as u32;
-    (0x1100..=0x115F).contains(&c)
-        || (0x2E80..=0xA4CF).contains(&c)
-        || (0xAC00..=0xD7A3).contains(&c)
-        || (0xF900..=0xFAFF).contains(&c)
-        || (0xFE10..=0xFE6F).contains(&c)
-        || (0xFF00..=0xFF60).contains(&c)
-        || (0x20000..=0x2FFFD).contains(&c)
+    c >= 0x1100
+        && ((0x1100..=0x115F).contains(&c)
+            || (0x2E80..=0xA4CF).contains(&c)
+            || (0xAC00..=0xD7A3).contains(&c)
+            || (0xF900..=0xFAFF).contains(&c)
+            || (0xFE10..=0xFE6F).contains(&c)
+            || (0xFF00..=0xFF60).contains(&c)
+            || (0x20000..=0x2FFFD).contains(&c))
 }

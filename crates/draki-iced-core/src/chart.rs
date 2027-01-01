@@ -1,8 +1,8 @@
 //! Thin Iced 0.14 GPU Canvas adapter powered by the engine-agnostic [`draki_chart`] kernel.
 
 use std::fmt;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use draki_chart::{
@@ -11,7 +11,8 @@ pub use draki_chart::{
     PathCmd, Point, Rect, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, Size, StackingMode,
     StrokeStyle, TextAlignH, TextAlignV, ValueFormat, ValueNotation, apply_chart_override,
     build_live_chart_snapshot, default_dark_palette, default_light_palette, effective_chart_spec,
-    effective_chart_spec_cow, render_chart_scene, scene_to_svg,
+    effective_chart_spec_cow, render_chart_scene, render_chart_scene_with_cursor, scene_to_svg,
+    snapshot_matches_spec,
 };
 
 /// Backwards-compatible alias for [`ChartKind`].
@@ -65,24 +66,44 @@ const THEME_UNOBSERVED: u8 = 0;
 const THEME_LIGHT: u8 = 1;
 const THEME_DARK: u8 = 2;
 
-/// Persistent Iced canvas state wrapping the engine-agnostic [`ChartState`].
-#[derive(Debug, Clone)]
-struct ChartHitCache {
-    region_key: u64,
-    cursor: Option<(u32, u32)>,
-    legend_hits: Vec<LegendHitItem>,
-    reset_zoom_rect: Option<Rect>,
-    hovered_click: Option<ChartClickEvent>,
+/// Layout-level cache key (independent of cursor position) for reusing hit-test geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChartLayoutKey {
+    spec_hash: u64,
+    size_bits: (u32, u32),
+    is_dark: bool,
+    progress_bits: u32,
+    data_anim_bits: u32,
+    data_revision: u64,
+    zoom_bits: (u32, u32),
+    hidden_series_hash: u64,
 }
 
+/// Full scene & GPU geometry cache key (layout + live cursor position).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChartSceneCacheKey {
+    layout: ChartLayoutKey,
+    hover_bits: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedChartScene {
+    key: ChartSceneCacheKey,
+    scene: Arc<ChartScene>,
+}
+
+/// Persistent Iced canvas state wrapping the engine-agnostic [`ChartState`].
 #[derive(Debug)]
 pub struct DrakiChartState {
     pub inner: ChartState,
     last_tick: Option<iced::time::Instant>,
     last_click_at: Option<iced::time::Instant>,
+    data_revision: u64,
     theme_mode: AtomicU8,
     last_reported_snapshot: Mutex<Option<draki_runtime::chart_debug::LiveChartSnapshot>>,
-    hit_cache: Mutex<Option<ChartHitCache>>,
+    geometry_cache: iced::widget::canvas::Cache,
+    scene_cache: Mutex<Option<CachedChartScene>>,
+    last_drawn_key: Mutex<Option<ChartSceneCacheKey>>,
 }
 
 impl Default for DrakiChartState {
@@ -91,9 +112,12 @@ impl Default for DrakiChartState {
             inner: ChartState::default(),
             last_tick: None,
             last_click_at: None,
+            data_revision: 0,
             theme_mode: AtomicU8::new(THEME_UNOBSERVED),
             last_reported_snapshot: Mutex::new(None),
-            hit_cache: Mutex::new(None),
+            geometry_cache: iced::widget::canvas::Cache::default(),
+            scene_cache: Mutex::new(None),
+            last_drawn_key: Mutex::new(None),
         }
     }
 }
@@ -103,6 +127,9 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(320);
 impl DrakiChartState {
     fn tick(&mut self, spec: &ChartSpec, now: iced::time::Instant) -> bool {
         let data_changed = self.inner.sync_spec(spec);
+        if data_changed {
+            self.data_revision = self.data_revision.wrapping_add(1);
+        }
         let dt = self
             .last_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
@@ -125,20 +152,27 @@ impl DrakiChartState {
     }
 
     fn report_devtools_if_changed(&self, chart_id: &str, spec: &ChartSpec, is_dark: bool) {
-        let snapshot = build_live_chart_snapshot(chart_id, spec, is_dark);
-        let changed = {
+        let to_report = {
             let mut last = self
                 .last_reported_snapshot
                 .lock()
                 .expect("chart devtools snapshot mutex poisoned");
-            if last.as_ref() != Some(&snapshot) {
-                *last = Some(snapshot.clone());
-                true
+            if last
+                .as_ref()
+                .is_some_and(|snap| snapshot_matches_spec(snap, chart_id, spec, is_dark))
+            {
+                None
             } else {
-                false
+                let snapshot = build_live_chart_snapshot(chart_id, spec, is_dark);
+                if last.as_ref() != Some(&snapshot) {
+                    *last = Some(snapshot.clone());
+                    Some(snapshot)
+                } else {
+                    None
+                }
             }
         };
-        if changed {
+        if let Some(snapshot) = to_report {
             draki_runtime::chart_debug::report_live_chart(snapshot);
         }
     }
@@ -156,6 +190,66 @@ impl DrakiChartState {
             self.report_devtools_if_changed(id, spec, is_dark);
         }
         is_dark
+    }
+
+    fn get_or_render_scene(
+        &self,
+        spec: &ChartSpec,
+        cursor: Option<Point>,
+        size: Size,
+        is_dark: bool,
+    ) -> (Arc<ChartScene>, ChartSceneCacheKey) {
+        let layout = chart_layout_key(&self.inner, self.data_revision, size, spec, is_dark);
+        let key = ChartSceneCacheKey {
+            layout,
+            hover_bits: cursor_bits(cursor),
+        };
+        {
+            let cache = self
+                .scene_cache
+                .lock()
+                .expect("iced chart scene cache poisoned");
+            if let Some(cached) = cache.as_ref()
+                && cached.key == key
+            {
+                return (Arc::clone(&cached.scene), key);
+            }
+        }
+        let rendered = Arc::new(render_chart_scene_with_cursor(
+            spec,
+            &self.inner,
+            cursor,
+            size,
+            is_dark,
+        ));
+        let mut cache = self
+            .scene_cache
+            .lock()
+            .expect("iced chart scene cache poisoned");
+        *cache = Some(CachedChartScene {
+            key,
+            scene: Arc::clone(&rendered),
+        });
+        (rendered, key)
+    }
+
+    fn resolve_scene_for_draw(
+        &self,
+        spec: &ChartSpec,
+        cursor: Option<Point>,
+        size: Size,
+        is_dark: bool,
+    ) -> (Arc<ChartScene>, bool) {
+        let (scene, key) = self.get_or_render_scene(spec, cursor, size, is_dark);
+        let mut drawn = self
+            .last_drawn_key
+            .lock()
+            .expect("iced chart drawn key mutex poisoned");
+        let dirty = drawn.as_ref() != Some(&key);
+        if dirty {
+            *drawn = Some(key);
+        }
+        (scene, dirty)
     }
 }
 
@@ -414,8 +508,12 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
                 state.last_click_at = Some(now);
                 state.inner.cursor = Some(pt);
 
-                let hit_scene =
-                    render_chart_scene(&effective, &state.inner, size, state.is_dark_or_default());
+                let (hit_scene, _) = state.get_or_render_scene(
+                    &effective,
+                    Some(pt),
+                    size,
+                    state.is_dark_or_default(),
+                );
                 let outcome = state
                     .inner
                     .on_pointer_down(pt, &hit_scene, &effective, click_count);
@@ -471,15 +569,19 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
         let is_dark =
             state.sync_theme_and_report_devtools(self.debug_id.as_deref(), &effective, theme);
         let size = Size::new(bounds.width, bounds.height);
+        let live_cursor = cursor.position_in(bounds).map(|p| Point::new(p.x, p.y));
 
-        // Ensure cursor matches live draw coordinates even on initial hover before move settles.
-        let mut draw_state = state.inner.clone();
-        draw_state.cursor = cursor.position_in(bounds).map(|p| Point::new(p.x, p.y));
-
-        let scene = render_chart_scene(&effective, &draw_state, size, is_dark);
-        let mut frame = iced::widget::canvas::Frame::new(renderer, to_iced_size(size));
-        paint_chart_scene(&mut frame, &scene);
-        vec![frame.into_geometry()]
+        let (scene, geometry_dirty) =
+            state.resolve_scene_for_draw(&effective, live_cursor, size, is_dark);
+        if geometry_dirty {
+            state.geometry_cache.clear();
+        }
+        let geom = state
+            .geometry_cache
+            .draw(renderer, to_iced_size(size), |frame| {
+                paint_chart_scene(frame, &scene);
+            });
+        vec![geom]
     }
 
     fn mouse_interaction(
@@ -498,46 +600,53 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
         let pt = Point::new(rel.x, rel.y);
         let size = Size::new(bounds.width, bounds.height);
         let is_dark = state.is_dark_or_default();
-        let cursor_bits = Some((pt.x.to_bits(), pt.y.to_bits()));
-        let region_key = chart_hit_region_key(&state.inner, size, &effective, is_dark);
-        let hits = {
-            let mut cache = state
-                .hit_cache
+        let layout = chart_layout_key(&state.inner, state.data_revision, size, &effective, is_dark);
+        let want_hover_bits = cursor_bits(Some(pt));
+
+        let cached_for_layout = {
+            let cache = state
+                .scene_cache
                 .lock()
-                .expect("iced chart hit cache poisoned");
-            let reusable = cache
+                .expect("iced chart scene cache poisoned");
+            cache
                 .as_ref()
-                .is_some_and(|hit| hit.region_key == region_key);
-            if reusable
-                && (self.on_point_click.is_none()
-                    || cache.as_ref().is_some_and(|hit| hit.cursor == cursor_bits))
-            {
-                cache.clone()
-            } else {
-                let mut hover = state.inner.clone();
-                hover.cursor = Some(pt);
-                let scene = render_chart_scene(&effective, &hover, size, is_dark);
-                let fresh = ChartHitCache {
-                    region_key,
-                    cursor: cursor_bits,
-                    legend_hits: scene.legend_hits,
-                    reset_zoom_rect: scene.reset_zoom_rect,
-                    hovered_click: scene.hovered_click,
-                };
-                *cache = Some(fresh.clone());
-                Some(fresh)
-            }
+                .filter(|c| c.key.layout == layout)
+                .map(|c| (c.key.hover_bits, Arc::clone(&c.scene)))
         };
-        if let Some(hit) = hits {
-            let over_legend = effective.show_legend
-                && effective.interactive_legend
-                && hit.legend_hits.iter().any(|h| h.rect.contains(pt));
-            let over_reset = hit.reset_zoom_rect.is_some_and(|r| r.contains(pt));
-            let over_point = self.on_point_click.is_some() && hit.hovered_click.is_some();
-            if over_legend || over_reset || over_point {
-                return iced::mouse::Interaction::Pointer;
+
+        let (scene, exact_cursor) = if let Some((cached_hover, scene)) = cached_for_layout {
+            (scene, cached_hover == want_hover_bits)
+        } else {
+            let (fresh, _) = state.get_or_render_scene(&effective, Some(pt), size, is_dark);
+            (fresh, true)
+        };
+
+        let over_legend = effective.show_legend
+            && effective.interactive_legend
+            && scene.legend_hits.iter().any(|h| h.rect.contains(pt));
+        let over_reset = scene.reset_zoom_rect.is_some_and(|r| r.contains(pt));
+        if over_legend || over_reset {
+            return iced::mouse::Interaction::Pointer;
+        }
+
+        if self.on_point_click.is_some() {
+            let inside_plot = scene
+                .plot_rect
+                .is_none_or(|plot| plot_contains_with_margin(plot, pt, effective.kind));
+            if inside_plot {
+                let over_point = if exact_cursor {
+                    scene.hovered_click.is_some()
+                } else {
+                    let (hover_scene, _) =
+                        state.get_or_render_scene(&effective, Some(pt), size, is_dark);
+                    hover_scene.hovered_click.is_some()
+                };
+                if over_point {
+                    return iced::mouse::Interaction::Pointer;
+                }
             }
         }
+
         if effective.zoomable && state.inner.is_zoomed() {
             return iced::mouse::Interaction::Grab;
         }
@@ -545,36 +654,198 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
     }
 }
 
-fn mix_hash(hash: &mut u64, value: u64) {
-    *hash = hash.wrapping_mul(0x100000001b3).wrapping_add(value);
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        0x7fc0_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
+    }
 }
 
-fn chart_hit_region_key(state: &ChartState, size: Size, spec: &ChartSpec, is_dark: bool) -> u64 {
-    let mut hash = 0xcbf29ce484222325;
-    mix_hash(&mut hash, size.width.to_bits() as u64);
-    mix_hash(&mut hash, size.height.to_bits() as u64);
-    mix_hash(&mut hash, u64::from(is_dark));
-    mix_hash(&mut hash, state.elapsed.to_bits() as u64);
-    mix_hash(&mut hash, state.zoom_start.to_bits() as u64);
-    mix_hash(&mut hash, state.zoom_end.to_bits() as u64);
-    mix_hash(&mut hash, state.last_replay_epoch);
-    mix_hash(&mut hash, state.hidden_series.len() as u64);
-    for (idx, hidden) in state.hidden_series.iter().enumerate() {
-        if *hidden {
+#[inline]
+fn cursor_bits(cursor: Option<Point>) -> Option<(u32, u32)> {
+    cursor.map(|p| (canonical_f32_bits(p.x), canonical_f32_bits(p.y)))
+}
+
+#[inline]
+fn plot_contains_with_margin(plot: Rect, pt: Point, kind: ChartKind) -> bool {
+    let margin = if kind == ChartKind::Scatter { 36.0 } else { 12.0 };
+    pt.x >= plot.x - margin
+        && pt.x <= plot.right() + margin
+        && pt.y >= plot.y - margin
+        && pt.y <= plot.bottom() + margin
+}
+
+#[inline]
+fn mix_hash(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
+#[inline]
+fn mix_f32(hash: &mut u64, value: f32) {
+    mix_hash(hash, u64::from(canonical_f32_bits(value)));
+}
+
+#[inline]
+fn mix_str(hash: &mut u64, s: &str) {
+    mix_hash(hash, s.len() as u64);
+    for &b in s.as_bytes() {
+        mix_hash(hash, u64::from(b));
+    }
+}
+
+#[inline]
+fn mix_color(hash: &mut u64, c: ChartColor) {
+    mix_f32(hash, c.r);
+    mix_f32(hash, c.g);
+    mix_f32(hash, c.b);
+    mix_f32(hash, c.a);
+}
+
+fn mix_axis(hash: &mut u64, axis: &AxisSpec) {
+    mix_hash(hash, u64::from(axis.show));
+    mix_hash(hash, u64::from(axis.title.is_some()));
+    if let Some(ref t) = axis.title {
+        mix_str(hash, t);
+    }
+    mix_hash(hash, u64::from(axis.min.is_some()));
+    if let Some(v) = axis.min {
+        mix_f32(hash, v);
+    }
+    mix_hash(hash, u64::from(axis.max.is_some()));
+    if let Some(v) = axis.max {
+        mix_f32(hash, v);
+    }
+    mix_hash(hash, axis.scale as u64);
+    mix_hash(hash, u64::from(axis.tick_count));
+    mix_hash(hash, u64::from(axis.show_grid));
+    mix_hash(hash, axis.format.notation as u64);
+    mix_hash(hash, u64::from(axis.format.decimals.unwrap_or(255)));
+    mix_str(hash, &axis.format.prefix);
+    mix_str(hash, &axis.format.suffix);
+}
+
+fn hash_chart_spec(spec: &ChartSpec) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    mix_hash(&mut hash, spec.kind as u64);
+    mix_hash(&mut hash, spec.labels.len() as u64);
+    for lbl in &spec.labels {
+        mix_str(&mut hash, lbl);
+    }
+    mix_hash(&mut hash, spec.series.len() as u64);
+    for s in &spec.series {
+        mix_str(&mut hash, &s.label);
+        mix_hash(&mut hash, s.values.len() as u64);
+        for &v in &s.values {
+            mix_f32(&mut hash, v);
+        }
+        mix_hash(&mut hash, s.x_values.len() as u64);
+        for &v in &s.x_values {
+            mix_f32(&mut hash, v);
+        }
+        mix_hash(&mut hash, s.size_values.len() as u64);
+        for &v in &s.size_values {
+            mix_f32(&mut hash, v);
+        }
+        mix_color(&mut hash, s.color);
+        mix_color(&mut hash, s.dark_color);
+        mix_hash(&mut hash, s.kind as u64);
+        mix_hash(&mut hash, s.y_axis as u64);
+        mix_hash(&mut hash, u64::from(s.fill_area));
+        mix_f32(&mut hash, s.stroke_width);
+        mix_hash(&mut hash, u64::from(s.dashed));
+        mix_hash(&mut hash, u64::from(s.show_points));
+        mix_f32(&mut hash, s.point_radius);
+        mix_hash(&mut hash, s.curve.map_or(255, |c| c as u64));
+    }
+    let flags: u64 = u64::from(spec.smooth)
+        | (u64::from(spec.horizontal) << 1)
+        | (u64::from(spec.show_grid) << 2)
+        | (u64::from(spec.show_axes) << 3)
+        | (u64::from(spec.show_legend) << 4)
+        | (u64::from(spec.interactive_legend) << 5)
+        | (u64::from(spec.show_tooltip) << 6)
+        | (u64::from(spec.show_values) << 7)
+        | (u64::from(spec.connect_nulls) << 8)
+        | (u64::from(spec.animate) << 9)
+        | (u64::from(spec.zoomable) << 10);
+    mix_hash(&mut hash, flags);
+    mix_hash(&mut hash, spec.curve as u64);
+    mix_hash(&mut hash, spec.stacking as u64);
+    mix_hash(&mut hash, spec.legend_position as u64);
+    mix_f32(&mut hash, spec.donut_ratio);
+    mix_f32(&mut hash, spec.bar_radius);
+    mix_f32(&mut hash, spec.start_angle_deg);
+    mix_f32(&mut hash, spec.end_angle_deg);
+    mix_axis(&mut hash, &spec.x_axis);
+    mix_axis(&mut hash, &spec.y_axis);
+    mix_hash(&mut hash, u64::from(spec.y_axis_right.is_some()));
+    if let Some(ref right) = spec.y_axis_right {
+        mix_axis(&mut hash, right);
+    }
+    mix_hash(&mut hash, spec.reference_lines.len() as u64);
+    for rl in &spec.reference_lines {
+        mix_f32(&mut hash, rl.value);
+        mix_hash(&mut hash, rl.axis as u64);
+        mix_hash(&mut hash, u64::from(rl.dashed));
+        mix_color(&mut hash, rl.color);
+        mix_color(&mut hash, rl.dark_color);
+        if let Some(ref lbl) = rl.label {
+            mix_str(&mut hash, lbl);
+        }
+    }
+    mix_hash(&mut hash, spec.reference_bands.len() as u64);
+    for rb in &spec.reference_bands {
+        mix_f32(&mut hash, rb.from);
+        mix_f32(&mut hash, rb.to);
+        mix_hash(&mut hash, rb.axis as u64);
+        mix_color(&mut hash, rb.color);
+        mix_color(&mut hash, rb.dark_color);
+        if let Some(ref lbl) = rb.label {
+            mix_str(&mut hash, lbl);
+        }
+    }
+    if let Some(ref empty) = spec.empty_text {
+        mix_str(&mut hash, empty);
+    }
+    hash
+}
+
+fn hash_hidden_series(hidden: &[bool]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    mix_hash(&mut hash, hidden.len() as u64);
+    for (idx, &is_hidden) in hidden.iter().enumerate() {
+        if is_hidden {
             mix_hash(&mut hash, idx as u64 + 1);
         }
     }
-    mix_hash(&mut hash, spec.labels.len() as u64);
-    mix_hash(&mut hash, spec.series.len() as u64);
-    mix_hash(&mut hash, u64::from(spec.show_legend));
-    mix_hash(&mut hash, u64::from(spec.interactive_legend));
-    mix_hash(&mut hash, u64::from(spec.zoomable));
-    mix_hash(&mut hash, u64::from(spec.show_tooltip));
-    mix_hash(&mut hash, spec.kind.as_str().len() as u64);
-    for series in &spec.series {
-        mix_hash(&mut hash, series.values.len() as u64);
-    }
     hash
+}
+
+fn chart_layout_key(
+    state: &ChartState,
+    data_revision: u64,
+    size: Size,
+    spec: &ChartSpec,
+    is_dark: bool,
+) -> ChartLayoutKey {
+    ChartLayoutKey {
+        spec_hash: hash_chart_spec(spec),
+        size_bits: (canonical_f32_bits(size.width), canonical_f32_bits(size.height)),
+        is_dark,
+        progress_bits: canonical_f32_bits(state.entrance_progress(spec.animate)),
+        data_anim_bits: canonical_f32_bits(state.data_progress(spec.animate)),
+        data_revision,
+        zoom_bits: (
+            canonical_f32_bits(state.zoom_start),
+            canonical_f32_bits(state.zoom_end),
+        ),
+        hidden_series_hash: hash_hidden_series(&state.hidden_series),
+    }
 }
 
 #[cfg(test)]
@@ -896,5 +1167,102 @@ mod tests {
         assert_eq!(light_live.len(), 1);
         assert!(!light_live[0].show_grid);
         assert_eq!(light_live[0].series[0].color, "#38bdf8");
+    }
+
+    #[test]
+    fn scene_cache_reuses_scene_and_services_mouse_interaction_without_empty_space_rerenders() {
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        let mut spec = sample_spec();
+        spec.animate = false;
+        let prog = DrakiChartProgram::new(spec.clone()).on_point_click(|ev| ev.point_index);
+        let mut state = DrakiChartState::default();
+        state.inner.sync_spec(&spec);
+
+        let bounds = iced::Rectangle::with_size(iced::Size::new(360.0, 220.0));
+        let size = Size::new(bounds.width, bounds.height);
+
+        let cached_scene = |st: &DrakiChartState| -> Arc<ChartScene> {
+            Arc::clone(
+                &st.scene_cache
+                    .lock()
+                    .expect("iced chart scene cache poisoned")
+                    .as_ref()
+                    .expect("scene cache populated")
+                    .scene,
+            )
+        };
+
+        // First draw populates both the scene cache and drawn key (dirty = true).
+        let (scene1, dirty1) = state.resolve_scene_for_draw(&spec, None, size, false);
+        assert!(dirty1);
+        assert!(Arc::ptr_eq(&scene1, &cached_scene(&state)));
+
+        // Second identical draw hits the cache cleanly with geometry_dirty == false.
+        let (scene2, dirty2) = state.resolve_scene_for_draw(&spec, None, size, false);
+        assert!(!dirty2);
+        assert!(Arc::ptr_eq(&scene1, &scene2));
+
+        // Moving cursor over legend hits returns Pointer from cached scene without replacing it.
+        let legend_rect = scene1.legend_hits[0].rect;
+        let legend_pt = iced::Point::new(legend_rect.x + 4.0, legend_rect.y + 4.0);
+        let legend_interaction = iced::widget::canvas::Program::mouse_interaction(
+            &prog,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Available(legend_pt),
+        );
+        assert_eq!(legend_interaction, iced::mouse::Interaction::Pointer);
+        assert!(Arc::ptr_eq(&scene1, &cached_scene(&state)));
+
+        // Moving cursor pixel-by-pixel across empty space outside plot_rect (top-left margin)
+        // must NOT trigger any full `render_chart_scene` calls!
+        for x in 1..=6 {
+            let empty_pt = iced::Point::new(x as f32, bounds.height - 2.0);
+            let interaction = iced::widget::canvas::Program::mouse_interaction(
+                &prog,
+                &state,
+                bounds,
+                iced::mouse::Cursor::Available(empty_pt),
+            );
+            assert_eq!(interaction, iced::mouse::Interaction::default());
+        }
+        assert!(
+            Arc::ptr_eq(&scene1, &cached_scene(&state)),
+            "empty-space cursor moves must not re-render chart scenes"
+        );
+
+        // Hovering inside plot_rect with on_point_click resolves Pointer and caches that scene
+        // so an immediate draw/click at the same point reuses it without re-rendering.
+        let plot = scene1.plot_rect.expect("plot rect");
+        let center_pt = iced::Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5);
+        let plot_interaction = iced::widget::canvas::Program::mouse_interaction(
+            &prog,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Available(center_pt),
+        );
+        assert_eq!(plot_interaction, iced::mouse::Interaction::Pointer);
+        let hovered_cached = cached_scene(&state);
+        assert!(!Arc::ptr_eq(&scene1, &hovered_cached));
+
+        let (scene3, dirty3) = state.resolve_scene_for_draw(
+            &spec,
+            Some(Point::new(center_pt.x, center_pt.y)),
+            size,
+            false,
+        );
+        assert!(dirty3, "cursor moved into plot, so GPU geometry must refresh");
+        assert!(scene3.hovered_click.is_some());
+        assert!(
+            Arc::ptr_eq(&hovered_cached, &scene3),
+            "draw must reuse the scene already rendered by mouse_interaction"
+        );
+
+        // Theme switch invalidates the cache and triggers a fresh render.
+        let (dark_scene, dirty_dark) = state.resolve_scene_for_draw(&spec, None, size, true);
+        assert!(dirty_dark);
+        assert!(!Arc::ptr_eq(&scene3, &dark_scene));
     }
 }

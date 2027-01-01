@@ -296,6 +296,9 @@ impl AppHandle {
                 .listeners
                 .lock()
                 .expect("app handle listeners mutex poisoned");
+            if guard.is_empty() {
+                return;
+            }
             guard
                 .iter()
                 .map(|(_, listener)| Arc::clone(listener))
@@ -595,12 +598,14 @@ impl AppLifecycle {
 
     /// Broadcasts a [`SystemEvent`] to all plugins, user hooks, and registered listeners.
     pub fn dispatch_event(&mut self, event: &SystemEvent) {
-        let ctx = BootContext::new(self.handle.clone());
-        for plugin in &mut self.plugins {
-            plugin.on_event(&ctx, event);
-        }
-        for hook in &mut self.event_hooks {
-            hook(&ctx, event);
+        if !self.plugins.is_empty() || !self.event_hooks.is_empty() {
+            let ctx = BootContext::new(self.handle.clone());
+            for plugin in &mut self.plugins {
+                plugin.on_event(&ctx, event);
+            }
+            for hook in &mut self.event_hooks {
+                hook(&ctx, event);
+            }
         }
         self.handle.notify_listeners(event);
     }

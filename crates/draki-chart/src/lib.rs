@@ -12,7 +12,7 @@ pub mod spec;
 pub mod state;
 pub mod svg;
 
-pub use render::render_chart_scene;
+pub use render::{render_chart_scene, render_chart_scene_with_cursor};
 pub use scale::NumericScale;
 pub use scene::{
     ChartScene, ChartThemePalette, DrawCommand, LegendHitItem, PathCmd, Point, Rect, Size,
@@ -23,6 +23,7 @@ pub use spec::{
     CurveMode, LegendPosition, RefAxis, ReferenceBand, ReferenceLine, SeriesKind, StackingMode,
     ValueFormat, ValueNotation, apply_chart_override, build_live_chart_snapshot,
     default_dark_palette, default_light_palette, effective_chart_spec, effective_chart_spec_cow,
+    snapshot_matches_spec,
 };
 pub use state::{ChartState, PointerDownOutcome};
 pub use svg::scene_to_svg;

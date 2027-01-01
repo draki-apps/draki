@@ -57,19 +57,18 @@ pub fn draki_lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
 
 /// Builds an embedded GPUI [`Image`] from raw bytes, inferring [`ImageFormat`] from `file_name`.
 pub fn image_from_bytes(file_name: &str, bytes: &[u8]) -> Arc<Image> {
-    let ext = file_name
-        .rsplit('.')
-        .next()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let format = match ext.as_str() {
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::Webp,
-        "gif" => ImageFormat::Gif,
-        "svg" => ImageFormat::Svg,
-        "bmp" => ImageFormat::Bmp,
-        "tif" | "tiff" => ImageFormat::Tiff,
-        "ico" => ImageFormat::Ico,
+    let format = match file_name.rsplit('.').next() {
+        Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+            ImageFormat::Jpeg
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => ImageFormat::Webp,
+        Some(ext) if ext.eq_ignore_ascii_case("gif") => ImageFormat::Gif,
+        Some(ext) if ext.eq_ignore_ascii_case("svg") => ImageFormat::Svg,
+        Some(ext) if ext.eq_ignore_ascii_case("bmp") => ImageFormat::Bmp,
+        Some(ext) if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") => {
+            ImageFormat::Tiff
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("ico") => ImageFormat::Ico,
         _ => ImageFormat::Png,
     };
     Arc::new(Image::from_bytes(format, bytes.to_vec()))

@@ -2,9 +2,11 @@
 //! percent/horizontal/negative), Combo (dual Y-axis), Sparkline, Reference Lines & Bands,
 //! Data Labels, Zoom/Pan, Crosshair, and Hover/Click Hit-Testing.
 
+use std::borrow::Cow;
+
 use crate::render::{
     BarCapSide, LegendEntry, LegendInsets, RenderContext, build_curve_commands, draw_empty_state,
-    draw_legend, draw_tooltip, measure_legend, rounded_bar_path,
+    draw_legend, draw_tooltip, measure_legend, push_bar_rect,
 };
 use crate::scale::NumericScale;
 use crate::scene::{
@@ -12,24 +14,27 @@ use crate::scene::{
     TextAlignV, TextCmd, estimate_text_width,
 };
 use crate::spec::{
-    AxisSide, ChartClickEvent, ChartKind, ChartSpec, RefAxis, SeriesKind, StackingMode,
+    AxisScale, AxisSide, ChartClickEvent, ChartKind, ChartSpec, RefAxis, SeriesKind, StackingMode,
     ValueFormat, ValueNotation,
 };
-use crate::state::ChartState;
 
 struct CartesianContext<'a> {
     spec: &'a ChartSpec,
-    state: &'a ChartState,
-    values: &'a [Vec<f32>],
+    cursor: Option<Point>,
+    values: &'a [Cow<'a, [f32]>],
     visible_indices: Vec<usize>,
     palette: ChartThemePalette,
     is_dark: bool,
     progress: f32,
+    settled: bool,
     plot: Rect,
     vis_start: usize,
     vis_end: usize,
+    x_step: f32,
     left_scale: NumericScale,
+    left_linear_inv_span: Option<f64>,
     right_scale: Option<NumericScale>,
+    right_linear_inv_span: Option<f64>,
     has_bars: bool,
     percent_mode: bool,
 }
@@ -43,7 +48,7 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
     let progress = rctx.progress;
 
     let is_spark = spec.kind == ChartKind::Sparkline;
-    let n_points = values.iter().map(Vec::len).max().unwrap_or(0);
+    let n_points = values.iter().map(|v| v.len()).max().unwrap_or(0);
     if n_points == 0 {
         if !is_spark {
             draw_empty_state(scene, palette, spec.empty_text.as_deref());
@@ -51,17 +56,20 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         return;
     }
 
-    let legend_entries: Vec<LegendEntry> = spec
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| LegendEntry {
-            series_index: i,
-            label: s.label.clone(),
-            color: s.resolved_color(is_dark),
-            hidden: state.is_series_hidden(i),
-        })
-        .collect();
+    let legend_entries: Vec<LegendEntry<'_>> = if spec.show_legend && !is_spark {
+        spec.series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| LegendEntry {
+                series_index: i,
+                label: Cow::Borrowed(s.label.as_str()),
+                color: s.resolved_color(is_dark),
+                hidden: state.is_series_hidden(i),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let visible_indices: Vec<usize> = (0..spec.series.len())
         .filter(|&i| !state.is_series_hidden(i))
@@ -75,14 +83,14 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
 
     if visible_indices.is_empty() {
         if spec.show_legend && !is_spark {
-            draw_legend(scene, &legend_entries, spec.legend_position, palette, 16.0);
+            draw_legend(scene, legend_entries, spec.legend_position, palette, 16.0);
         }
         draw_empty_state(scene, palette, Some("All series hidden (click legend to show)"));
         return;
     }
 
     if spec.horizontal && spec.kind == ChartKind::Bar {
-        render_horizontal_bar(rctx, &visible_indices, &legend_entries, legend_insets, scene);
+        render_horizontal_bar(rctx, &visible_indices, legend_entries, legend_insets, scene);
         return;
     }
 
@@ -129,7 +137,7 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
     };
 
     let right_scale = if has_right_axis {
-        let right_spec = spec.effective_right_axis();
+        let right_spec = spec.effective_right_axis_ref();
         let (rmin, rmax) = compute_axis_bounds(
             spec,
             values,
@@ -152,45 +160,63 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         None
     };
 
-    let y_fmt = if percent_mode {
-        ValueFormat {
+    let y_fmt: Cow<'_, ValueFormat> = if percent_mode {
+        Cow::Owned(ValueFormat {
             notation: ValueNotation::Percent,
             decimals: Some(0),
             ..ValueFormat::default()
-        }
+        })
     } else {
-        spec.y_axis.format.clone()
+        Cow::Borrowed(&spec.y_axis.format)
     };
 
     let show_y_labels = !is_spark && spec.show_axes && spec.y_axis.show;
     let show_x_labels = !is_spark && spec.show_axes && spec.x_axis.show;
 
+    let left_tick_labels: Vec<String> = if show_y_labels {
+        left_scale.ticks.iter().map(|&t| y_fmt.format(t)).collect()
+    } else {
+        Vec::new()
+    };
+
     let left_tick_w = if show_y_labels {
-        left_scale
-            .ticks
+        left_tick_labels
             .iter()
-            .map(|&t| estimate_text_width(&y_fmt.format(t), 10.0))
+            .map(|lbl| estimate_text_width(lbl, 10.0))
             .fold(28.0_f32, f32::max)
             .clamp(30.0, 76.0)
             + 12.0
             + if spec.y_axis.title.is_some() { 14.0 } else { 0.0 }
+    } else if is_spark {
+        3.0
     } else {
-        if is_spark { 3.0 } else { 12.0 }
+        12.0
     };
 
-    let right_tick_w = if let Some(ref rscale) = right_scale
+    let right_tick_labels: Vec<String> = if let Some(ref rscale) = right_scale
         && show_y_labels
     {
-        let rfmt = &spec.effective_right_axis().format;
+        let right_spec = spec.effective_right_axis_ref();
         rscale
             .ticks
             .iter()
-            .map(|&t| estimate_text_width(&rfmt.format(t), 10.0))
+            .map(|&t| right_spec.format.format(t))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let right_tick_w = if !right_tick_labels.is_empty() {
+        right_tick_labels
+            .iter()
+            .map(|lbl| estimate_text_width(lbl, 10.0))
             .fold(28.0_f32, f32::max)
             .clamp(30.0, 72.0)
             + 14.0
+    } else if is_spark {
+        3.0
     } else {
-        if is_spark { 3.0 } else { 14.0 }
+        14.0
     };
 
     let pad_l = left_tick_w + legend_insets.left;
@@ -219,33 +245,71 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
     let has_bars = visible_indices
         .iter()
         .any(|&i| spec.series[i].resolved_kind(spec.kind) == SeriesKind::Bar);
+    let has_lines = visible_indices.iter().any(|&i| {
+        matches!(
+            spec.series[i].resolved_kind(spec.kind),
+            SeriesKind::Line | SeriesKind::Area
+        )
+    });
+
+    let est_bars = if has_bars {
+        visible_indices.len() * ((vis_end - vis_start) + 1)
+    } else {
+        0
+    };
+    scene
+        .commands
+        .reserve(left_scale.ticks.len() * 2 + legend_entries.len() * 2 + est_bars + 32);
+
+    let vis_count = (vis_end - vis_start) + 1;
+    let x_step = if has_bars {
+        plot.width / vis_count.max(1) as f32
+    } else if vis_count <= 1 {
+        0.0
+    } else {
+        plot.width / (vis_count - 1) as f32
+    };
+    let left_linear_inv_span = linear_inv_span(&left_scale);
+    let right_linear_inv_span = right_scale.as_ref().and_then(linear_inv_span);
 
     let ctx = CartesianContext {
         spec,
-        state,
+        cursor: rctx.cursor,
         values,
         visible_indices,
         palette,
         is_dark,
         progress,
+        settled: (progress - 1.0).abs() < 1e-6,
         plot,
         vis_start,
         vis_end,
+        x_step,
         left_scale,
+        left_linear_inv_span,
         right_scale,
+        right_linear_inv_span,
         has_bars,
         percent_mode,
     };
 
     // 1. Gridlines, Y-axis ticks & zero baseline.
-    draw_cartesian_grid_and_axes(&ctx, &y_fmt, is_spark, show_y_labels, show_x_labels, scene);
+    draw_cartesian_grid_and_axes(
+        &ctx,
+        left_tick_labels,
+        right_tick_labels,
+        is_spark,
+        show_y_labels,
+        show_x_labels,
+        scene,
+    );
 
     // 2. Reference bands (behind series).
     draw_reference_bands(&ctx, scene);
 
     // 3. Legend (outside plot clip so it's always crisp and clickable).
     if spec.show_legend && !is_spark {
-        draw_legend(scene, &legend_entries, spec.legend_position, palette, pad_l);
+        draw_legend(scene, legend_entries, spec.legend_position, palette, pad_l);
     }
 
     // 4. Hover index calculation (independent of tooltip visibility so clicks still resolve).
@@ -263,8 +327,12 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         plot.width + 4.0,
         plot.height + 12.0,
     )));
-    draw_bar_series(&ctx, hover_visual, &y_fmt, scene);
-    draw_line_and_area_series(&ctx, &y_fmt, is_spark, scene);
+    if has_bars {
+        draw_bar_series(&ctx, hover_visual, &y_fmt, scene);
+    }
+    if has_lines {
+        draw_line_and_area_series(&ctx, &y_fmt, is_spark, scene);
+    }
     draw_reference_lines(&ctx, scene);
     scene.push(DrawCommand::PopClip);
 
@@ -276,7 +344,7 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
 
 fn compute_axis_bounds(
     spec: &ChartSpec,
-    values: &[Vec<f32>],
+    values: &[Cow<'_, [f32]>],
     visible_indices: &[usize],
     side: AxisSide,
     vis_start: usize,
@@ -359,22 +427,24 @@ fn compute_axis_bounds(
 }
 
 impl<'a> CartesianContext<'a> {
+    #[inline]
     fn visible_count(&self) -> usize {
         (self.vis_end - self.vis_start) + 1
     }
 
+    #[inline]
     fn x_for(&self, index: usize) -> f32 {
-        let count = self.visible_count();
         let rel = index.saturating_sub(self.vis_start) as f32;
         if self.has_bars {
-            self.plot.x + (rel + 0.5) * (self.plot.width / count.max(1) as f32)
-        } else if count <= 1 {
+            self.plot.x + (rel + 0.5) * self.x_step
+        } else if self.vis_end == self.vis_start {
             self.plot.x + self.plot.width * 0.5
         } else {
-            self.plot.x + (rel / (count - 1) as f32) * self.plot.width
+            self.plot.x + rel * self.x_step
         }
     }
 
+    #[inline]
     fn scale_for(&self, side: AxisSide) -> &NumericScale {
         if side == AxisSide::Right
             && let Some(ref rs) = self.right_scale
@@ -384,28 +454,61 @@ impl<'a> CartesianContext<'a> {
         &self.left_scale
     }
 
+    #[inline]
     fn y_for_raw(&self, v: f32, side: AxisSide) -> f32 {
-        let scale = self.scale_for(side);
-        let norm = scale.normalize(v).clamp(-0.05, 1.05);
-        self.plot.y + self.plot.height * (1.0 - norm)
+        let (scale, inv_span) = if side == AxisSide::Right
+            && let Some(ref rs) = self.right_scale
+        {
+            (rs, self.right_linear_inv_span)
+        } else {
+            (&self.left_scale, self.left_linear_inv_span)
+        };
+        let norm = if let Some(inv) = inv_span
+            && v.is_finite()
+        {
+            let n = (f64::from(v) - f64::from(scale.min)) * inv;
+            if n.is_finite() { n as f32 } else { 0.0 }
+        } else {
+            scale.normalize(v)
+        };
+        self.plot.y + self.plot.height * (1.0 - norm.clamp(-0.05, 1.05))
     }
 
+    #[inline]
     fn y_for_animated(&self, v: f32, side: AxisSide) -> f32 {
+        if self.settled {
+            return self.y_for_raw(v, side);
+        }
         let scale = self.scale_for(side);
         let base = scale.baseline();
         let animated_v = base + (v - base) * self.progress;
         self.y_for_raw(animated_v, side)
     }
 
+    #[inline]
     fn baseline_y(&self, side: AxisSide) -> f32 {
         let scale = self.scale_for(side);
         self.y_for_raw(scale.baseline(), side)
     }
 }
 
+#[inline]
+fn linear_inv_span(scale: &NumericScale) -> Option<f64> {
+    if scale.scale != AxisScale::Linear || !scale.min.is_finite() || !scale.max.is_finite() {
+        return None;
+    }
+    let span = f64::from(scale.max) - f64::from(scale.min);
+    if span.abs() < 1e-9 || !span.is_finite() {
+        None
+    } else {
+        Some(1.0 / span)
+    }
+}
+
 fn draw_cartesian_grid_and_axes(
     ctx: &CartesianContext<'_>,
-    y_fmt: &ValueFormat,
+    left_tick_labels: Vec<String>,
+    right_tick_labels: Vec<String>,
     is_spark: bool,
     show_y_labels: bool,
     show_x_labels: bool,
@@ -416,6 +519,7 @@ fn draw_cartesian_grid_and_axes(
     }
 
     let show_h_grid = ctx.spec.show_grid && ctx.spec.y_axis.show_grid;
+    let mut left_labels_iter = left_tick_labels.into_iter();
     for &tick in &ctx.left_scale.ticks {
         let gy = ctx.y_for_raw(tick, AxisSide::Left);
         if show_h_grid {
@@ -433,9 +537,11 @@ fn draw_cartesian_grid_and_axes(
                 ),
             });
         }
-        if show_y_labels {
+        if show_y_labels
+            && let Some(content) = left_labels_iter.next()
+        {
             scene.push(DrawCommand::Text(TextCmd {
-                content: y_fmt.format(tick),
+                content,
                 position: Point::new(ctx.plot.x - 7.0, gy),
                 color: ctx.palette.muted,
                 size: 10.0,
@@ -460,11 +566,10 @@ fn draw_cartesian_grid_and_axes(
     if let Some(ref rscale) = ctx.right_scale
         && show_y_labels
     {
-        let rspec = ctx.spec.effective_right_axis();
-        for &tick in &rscale.ticks {
+        for (&tick, content) in rscale.ticks.iter().zip(right_tick_labels) {
             let gy = ctx.y_for_raw(tick, AxisSide::Right);
             scene.push(DrawCommand::Text(TextCmd {
-                content: rspec.format.format(tick),
+                content,
                 position: Point::new(ctx.plot.right() + 7.0, gy),
                 color: ctx.palette.muted,
                 size: 10.0,
@@ -736,11 +841,7 @@ fn draw_bar_series(
                 } else {
                     BarCapSide::Bottom
                 };
-                let path = rounded_bar_path(rect, radius, cap);
-                scene.push(DrawCommand::FillPath {
-                    commands: path,
-                    color: col,
-                });
+                push_bar_rect(scene, rect, radius, cap, col);
             }
         }
     } else {
@@ -774,11 +875,7 @@ fn draw_bar_series(
                 } else {
                     BarCapSide::Bottom
                 };
-                let path = rounded_bar_path(rect, ctx.spec.bar_radius, cap);
-                scene.push(DrawCommand::FillPath {
-                    commands: path,
-                    color: col,
-                });
+                push_bar_rect(scene, rect, ctx.spec.bar_radius, cap, col);
 
                 if ctx.spec.show_values && h > 4.0 {
                     let ly = if raw >= 0.0 {
@@ -824,7 +921,11 @@ fn draw_line_and_area_series(
 
     let stacked_area = ctx.spec.stacking != StackingMode::None && ctx.spec.kind == ChartKind::Area;
     let count = ctx.visible_count();
-    let mut prev_stack: Vec<f32> = vec![0.0; count];
+    let mut prev_stack: Vec<f32> = if stacked_area {
+        vec![0.0; count]
+    } else {
+        Vec::new()
+    };
 
     // Precompute percent denominators when percent-stacked area is active.
     let totals: Vec<f32> = if stacked_area && ctx.percent_mode {
@@ -843,79 +944,46 @@ fn draw_line_and_area_series(
         Vec::new()
     };
 
+    // Reusable segment scratch buffers shared across all series to avoid per-series allocations.
+    let mut cur_top: Vec<Point> = Vec::with_capacity(count);
+    let mut cur_bot: Vec<Point> = if stacked_area {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut cur_meta: Vec<(usize, f32)> = Vec::new();
+
     for &si in &line_indices {
         let s = &ctx.spec.series[si];
         let col = s.resolved_color(ctx.is_dark);
         let curve_mode = ctx.spec.effective_curve(s);
         let fill_area = s.fill_area || s.resolved_kind(ctx.spec.kind) == SeriesKind::Area;
         let baseline_y = ctx.baseline_y(s.y_axis);
-
-        struct LineSegment {
-            top_pts: Vec<Point>,
-            bot_pts: Vec<Point>,
-            meta: Vec<(usize, f32)>,
-        }
-
-        // Split into contiguous finite segments unless `connect_nulls` is enabled.
-        let mut segments: Vec<LineSegment> = Vec::new();
-        let mut cur_top: Vec<Point> = Vec::new();
-        let mut cur_bot: Vec<Point> = Vec::new();
-        let mut cur_meta: Vec<(usize, f32)> = Vec::new();
-
-        for idx in ctx.vis_start..=ctx.vis_end {
-            let rel = idx - ctx.vis_start;
-            let raw = ctx.values[si].get(idx).copied().unwrap_or(f32::NAN);
-            if !raw.is_finite() {
-                if !ctx.spec.connect_nulls && !cur_top.is_empty() {
-                    segments.push(LineSegment {
-                        top_pts: std::mem::take(&mut cur_top),
-                        bot_pts: std::mem::take(&mut cur_bot),
-                        meta: std::mem::take(&mut cur_meta),
-                    });
-                }
-                continue;
-            }
-            let x = ctx.x_for(idx);
-            let (top_val, bot_y) = if stacked_area {
-                let v = if ctx.percent_mode {
-                    (raw / totals[rel]) * 100.0
-                } else {
-                    raw
-                };
-                let b_val = prev_stack[rel];
-                let t_val = b_val + v;
-                prev_stack[rel] = t_val;
-                (t_val, ctx.y_for_animated(b_val, s.y_axis))
-            } else {
-                (raw, baseline_y)
-            };
-            let ty = ctx.y_for_animated(top_val, s.y_axis);
-            cur_top.push(Point::new(x, ty));
-            cur_bot.push(Point::new(x, bot_y));
-            cur_meta.push((idx, raw));
-        }
-        if !cur_top.is_empty() {
-            segments.push(LineSegment {
-                top_pts: cur_top,
-                bot_pts: cur_bot,
-                meta: cur_meta,
-            });
+        let need_bot = fill_area && stacked_area;
+        let need_meta = (ctx.spec.show_values && !is_spark) || (is_spark && s.show_points);
+        if need_meta && cur_meta.capacity() < count {
+            cur_meta.reserve(count - cur_meta.len());
         }
 
         let mut spark_min: Option<(Point, f32)> = None;
         let mut spark_max: Option<(Point, f32)> = None;
 
-        for LineSegment {
-            top_pts,
-            bot_pts,
-            meta,
-        } in segments
-        {
+        let flush_segment = |top_pts: &mut Vec<Point>,
+                             bot_pts: &mut Vec<Point>,
+                             meta: &mut Vec<(usize, f32)>,
+                             spark_min: &mut Option<(Point, f32)>,
+                             spark_max: &mut Option<(Point, f32)>,
+                             scene: &mut ChartScene| {
+            if top_pts.is_empty() {
+                return;
+            }
             let curve_cmds =
-                build_curve_commands(&top_pts, curve_mode, ctx.plot.y, ctx.plot.bottom());
+                build_curve_commands(top_pts, curve_mode, ctx.plot.y, ctx.plot.bottom());
 
             if fill_area && top_pts.len() >= 2 {
-                let mut area_cmds = curve_cmds.clone();
+                let extra = if stacked_area { bot_pts.len() + 1 } else { 3 };
+                let mut area_cmds = Vec::with_capacity(curve_cmds.len() + extra);
+                area_cmds.extend_from_slice(&curve_cmds);
                 if stacked_area {
                     for &bp in bot_pts.iter().rev() {
                         area_cmds.push(PathCmd::LineTo(bp));
@@ -947,7 +1015,7 @@ fn draw_line_and_area_series(
             }
 
             if s.show_points || top_pts.len() == 1 {
-                for &pt in &top_pts {
+                for &pt in top_pts.iter() {
                     scene.push(DrawCommand::FillCircle {
                         center: pt,
                         radius: s.point_radius + 1.2,
@@ -978,14 +1046,71 @@ fn draw_line_and_area_series(
             if is_spark && s.show_points {
                 for (pt, &(_, raw)) in top_pts.iter().zip(meta.iter()) {
                     if spark_min.is_none_or(|(_, m)| raw < m) {
-                        spark_min = Some((*pt, raw));
+                        *spark_min = Some((*pt, raw));
                     }
                     if spark_max.is_none_or(|(_, m)| raw > m) {
-                        spark_max = Some((*pt, raw));
+                        *spark_max = Some((*pt, raw));
                     }
                 }
             }
+
+            top_pts.clear();
+            bot_pts.clear();
+            meta.clear();
+        };
+
+        cur_top.clear();
+        cur_bot.clear();
+        cur_meta.clear();
+
+        // Split into contiguous finite segments unless `connect_nulls` is enabled.
+        for idx in ctx.vis_start..=ctx.vis_end {
+            let rel = idx - ctx.vis_start;
+            let raw = ctx.values[si].get(idx).copied().unwrap_or(f32::NAN);
+            if !raw.is_finite() {
+                if !ctx.spec.connect_nulls && !cur_top.is_empty() {
+                    flush_segment(
+                        &mut cur_top,
+                        &mut cur_bot,
+                        &mut cur_meta,
+                        &mut spark_min,
+                        &mut spark_max,
+                        scene,
+                    );
+                }
+                continue;
+            }
+            let x = ctx.x_for(idx);
+            let (top_val, bot_y) = if stacked_area {
+                let v = if ctx.percent_mode {
+                    (raw / totals[rel]) * 100.0
+                } else {
+                    raw
+                };
+                let b_val = prev_stack[rel];
+                let t_val = b_val + v;
+                prev_stack[rel] = t_val;
+                (t_val, ctx.y_for_animated(b_val, s.y_axis))
+            } else {
+                (raw, baseline_y)
+            };
+            let ty = ctx.y_for_animated(top_val, s.y_axis);
+            cur_top.push(Point::new(x, ty));
+            if need_bot {
+                cur_bot.push(Point::new(x, bot_y));
+            }
+            if need_meta {
+                cur_meta.push((idx, raw));
+            }
         }
+        flush_segment(
+            &mut cur_top,
+            &mut cur_bot,
+            &mut cur_meta,
+            &mut spark_min,
+            &mut spark_max,
+            scene,
+        );
 
         if is_spark && s.show_points {
             if let Some((pt, _)) = spark_min {
@@ -1007,7 +1132,7 @@ fn draw_line_and_area_series(
 }
 
 fn compute_hover(ctx: &CartesianContext<'_>) -> Option<(usize, Point)> {
-    let pos = ctx.state.cursor?;
+    let pos = ctx.cursor?;
     if !pos.x.is_finite() || !pos.y.is_finite() {
         return None;
     }
@@ -1060,7 +1185,8 @@ fn draw_cartesian_hover(
     let mut best_click: Option<(f32, ChartClickEvent)> = None;
     let stacked_area = ctx.spec.stacking != StackingMode::None && ctx.spec.kind == ChartKind::Area;
     let mut stack_acc = 0.0_f32;
-    let right_fmt = ctx.spec.effective_right_axis().format;
+    let right_axis = ctx.spec.effective_right_axis_ref();
+    let right_fmt = &right_axis.format;
 
     let pct_total: f32 = if ctx.percent_mode {
         ctx.visible_indices
@@ -1111,7 +1237,7 @@ fn draw_cartesian_hover(
         }
 
         let fmt = if s.y_axis == AxisSide::Right {
-            &right_fmt
+            right_fmt
         } else if ctx.percent_mode {
             &ctx.spec.y_axis.format
         } else {
@@ -1150,18 +1276,17 @@ fn draw_cartesian_hover(
 fn render_horizontal_bar(
     rctx: &RenderContext<'_>,
     visible_indices: &[usize],
-    legend_entries: &[LegendEntry],
+    legend_entries: Vec<LegendEntry<'_>>,
     legend_insets: LegendInsets,
     scene: &mut ChartScene,
 ) {
     let spec = rctx.spec;
-    let state = rctx.state;
     let values = rctx.values;
     let palette = rctx.palette;
     let is_dark = rctx.is_dark;
     let progress = rctx.progress;
 
-    let n_rows = values.iter().map(Vec::len).max().unwrap_or(0);
+    let n_rows = values.iter().map(|v| v.len()).max().unwrap_or(0);
     if n_rows == 0 {
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
@@ -1191,14 +1316,14 @@ fn render_horizontal_bar(
             spec.y_axis.max,
         )
     };
-    let val_fmt = if percent_mode {
-        ValueFormat {
+    let val_fmt: Cow<'_, ValueFormat> = if percent_mode {
+        Cow::Owned(ValueFormat {
             notation: ValueNotation::Percent,
             decimals: Some(0),
             ..ValueFormat::default()
-        }
+        })
     } else {
-        spec.y_axis.format.clone()
+        Cow::Borrowed(&spec.y_axis.format)
     };
 
     let cat_w = if spec.show_axes {
@@ -1266,7 +1391,7 @@ fn render_horizontal_bar(
     }
 
     let row_h = plot.height / n_rows as f32;
-    let hover_row = state.cursor.filter(|pos| pos.x.is_finite() && pos.y.is_finite()).and_then(|pos| {
+    let hover_row = rctx.cursor.filter(|pos| pos.x.is_finite() && pos.y.is_finite()).and_then(|pos| {
         if plot.contains(pos) {
             let r = (((pos.y - plot.y) / plot.height) * n_rows as f32)
                 .floor()
@@ -1349,11 +1474,7 @@ fn render_horizontal_bar(
                 } else {
                     BarCapSide::Left
                 };
-                let path = rounded_bar_path(rect, radius, cap);
-                scene.push(DrawCommand::FillPath {
-                    commands: path,
-                    color: col,
-                });
+                push_bar_rect(scene, rect, radius, cap, col);
             }
         } else {
             let s_count = visible_indices.len() as f32;
@@ -1380,11 +1501,7 @@ fn render_horizontal_bar(
                 } else {
                     BarCapSide::Left
                 };
-                let path = rounded_bar_path(rect, spec.bar_radius, cap);
-                scene.push(DrawCommand::FillPath {
-                    commands: path,
-                    color: col,
-                });
+                push_bar_rect(scene, rect, spec.bar_radius, cap, col);
                 if spec.show_values {
                     let tx = if raw >= 0.0 {
                         (rect.right() + 5.0).min(plot.right() - 4.0)

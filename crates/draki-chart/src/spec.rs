@@ -1,6 +1,7 @@
 //! Engine-agnostic chart specification, series definitions, axes, annotations, and formatting.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use draki_runtime::chart_debug::{ChartOverride, LiveChartSeries, LiveChartSnapshot};
 
@@ -72,16 +73,44 @@ impl ChartColor {
     }
 
     pub fn to_hex(self) -> String {
+        let mut buf = [0u8; 9];
+        let len = self.write_hex_bytes(&mut buf);
+        std::str::from_utf8(&buf[..len])
+            .unwrap_or("#000000")
+            .to_string()
+    }
+
+    /// Formats this color as lowercase `#rrggbb` or `#rrggbbaa` into `buf` without heap allocation.
+    #[inline]
+    pub(crate) fn write_hex_bytes(self, buf: &mut [u8; 9]) -> usize {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let r = (finite_unit(self.r, 0.0) * 255.0).round() as u8;
         let g = (finite_unit(self.g, 0.0) * 255.0).round() as u8;
         let b = (finite_unit(self.b, 0.0) * 255.0).round() as u8;
         let a = finite_unit(self.a, 1.0);
+        buf[0] = b'#';
+        buf[1] = HEX[(r >> 4) as usize];
+        buf[2] = HEX[(r & 0x0f) as usize];
+        buf[3] = HEX[(g >> 4) as usize];
+        buf[4] = HEX[(g & 0x0f) as usize];
+        buf[5] = HEX[(b >> 4) as usize];
+        buf[6] = HEX[(b & 0x0f) as usize];
         if a < 0.999 {
             let a = (a * 255.0).round() as u8;
-            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+            buf[7] = HEX[(a >> 4) as usize];
+            buf[8] = HEX[(a & 0x0f) as usize];
+            9
         } else {
-            format!("#{r:02x}{g:02x}{b:02x}")
+            7
         }
+    }
+
+    /// Zero-allocation equality check against a hex string produced by [`Self::to_hex`].
+    #[inline]
+    pub(crate) fn matches_hex(self, hex: &str) -> bool {
+        let mut buf = [0u8; 9];
+        let len = self.write_hex_bytes(&mut buf);
+        hex.as_bytes() == &buf[..len]
     }
 
     pub fn to_css_rgba(self) -> String {
@@ -228,44 +257,55 @@ pub struct ValueFormat {
 }
 
 impl ValueFormat {
-    pub fn format(&self, v: f32) -> String {
-        if !v.is_finite() {
-            return "—".to_string();
+    /// Formats `val` directly into `out` without allocating an intermediate `String`.
+    pub fn format_into(&self, out: &mut String, val: f32) {
+        if !val.is_finite() {
+            out.push('—');
+            return;
         }
-        let is_neg = v < 0.0 && v.abs() >= 1e-6;
-        let abs = v.abs();
-        let body = match self.notation {
+        let is_neg = val < 0.0 && val.abs() >= 1e-6;
+        let abs = val.abs();
+        if is_neg {
+            out.push('-');
+        }
+        if !self.prefix.is_empty() {
+            out.push_str(&self.prefix);
+        }
+        match self.notation {
             ValueNotation::Percent => {
                 let d = usize::from(self.decimals.unwrap_or(0));
-                format!("{abs:.d$}%")
+                let _ = write!(out, "{abs:.d$}%");
             }
             ValueNotation::Fixed => {
                 let d = usize::from(self.decimals.unwrap_or(1));
-                format!("{abs:.d$}")
+                let _ = write!(out, "{abs:.d$}");
             }
             ValueNotation::Compact | ValueNotation::Auto => {
                 let d = usize::from(self.decimals.unwrap_or(1));
                 if abs >= 1_000_000_000.0 {
-                    format!("{:.*}B", d, abs / 1_000_000_000.0)
+                    let _ = write!(out, "{:.*}B", d, abs / 1_000_000_000.0);
                 } else if abs >= 1_000_000.0 {
-                    format!("{:.*}M", d, abs / 1_000_000.0)
+                    let _ = write!(out, "{:.*}M", d, abs / 1_000_000.0);
                 } else if abs >= 1_000.0 {
-                    format!("{:.*}k", d, abs / 1_000.0)
+                    let _ = write!(out, "{:.*}k", d, abs / 1_000.0);
                 } else if let Some(dec) = self.decimals {
-                    format!("{:.*}", usize::from(dec), abs)
+                    let _ = write!(out, "{:.*}", usize::from(dec), abs);
                 } else if abs.fract() < 0.05 {
-                    format!("{abs:.0}")
+                    let _ = write!(out, "{abs:.0}");
                 } else {
-                    format!("{abs:.1}")
+                    let _ = write!(out, "{abs:.1}");
                 }
             }
-        };
-        let sign = if is_neg { "-" } else { "" };
-        if self.prefix.is_empty() && self.suffix.is_empty() {
-            format!("{sign}{body}")
-        } else {
-            format!("{sign}{}{body}{}", self.prefix, self.suffix)
         }
+        if !self.suffix.is_empty() {
+            out.push_str(&self.suffix);
+        }
+    }
+
+    pub fn format(&self, v: f32) -> String {
+        let mut out = String::with_capacity(self.prefix.len() + self.suffix.len() + 12);
+        self.format_into(&mut out, v);
+        out
     }
 }
 
@@ -487,6 +527,26 @@ impl ChartSpec {
             ..AxisSpec::default()
         })
     }
+
+    /// Borrowing variant of [`Self::effective_right_axis`] that avoids cloning `AxisSpec`.
+    pub fn effective_right_axis_ref(&self) -> Cow<'_, AxisSpec> {
+        static DEFAULT_RIGHT_AXIS: AxisSpec = AxisSpec {
+            show: true,
+            title: None,
+            min: None,
+            max: None,
+            scale: AxisScale::Linear,
+            tick_count: 5,
+            show_grid: false,
+            format: ValueFormat {
+                notation: ValueNotation::Auto,
+                decimals: None,
+                prefix: String::new(),
+                suffix: String::new(),
+            },
+        };
+        Cow::Borrowed(self.y_axis_right.as_ref().unwrap_or(&DEFAULT_RIGHT_AXIS))
+    }
 }
 
 /// Payload produced when the user clicks a chart datum (point, bar, or slice).
@@ -499,9 +559,7 @@ pub struct ChartClickEvent {
     pub value: f32,
 }
 
-/// Applies a single [`ChartOverride`] patch from DevTools onto `spec`.
-pub fn apply_chart_override(spec: &ChartSpec, ov: &ChartOverride) -> ChartSpec {
-    let mut out = spec.clone();
+fn apply_chart_override_in_place(out: &mut ChartSpec, ov: &ChartOverride) {
     if let Some(v) = ov.show_grid {
         out.show_grid = v;
         out.y_axis.show_grid = v;
@@ -528,6 +586,12 @@ pub fn apply_chart_override(spec: &ChartSpec, ov: &ChartOverride) -> ChartSpec {
     if let Some(v) = ov.animate {
         out.animate = v;
     }
+}
+
+/// Applies a single [`ChartOverride`] patch from DevTools onto `spec`.
+pub fn apply_chart_override(spec: &ChartSpec, ov: &ChartOverride) -> ChartSpec {
+    let mut out = spec.clone();
+    apply_chart_override_in_place(&mut out, ov);
     out
 }
 
@@ -548,12 +612,40 @@ pub fn effective_chart_spec_cow<'a>(
     }
     let mut out = spec.clone();
     if let Some(ov) = global_ov {
-        out = apply_chart_override(&out, &ov);
+        apply_chart_override_in_place(&mut out, &ov);
     }
     if let Some(ov) = specific_ov {
-        out = apply_chart_override(&out, &ov);
+        apply_chart_override_in_place(&mut out, &ov);
     }
     Cow::Owned(out)
+}
+
+/// Zero-allocation check whether an existing [`LiveChartSnapshot`] already reflects
+/// `(chart_id, spec, is_dark)`.
+pub fn snapshot_matches_spec(
+    snap: &LiveChartSnapshot,
+    chart_id: &str,
+    spec: &ChartSpec,
+    is_dark: bool,
+) -> bool {
+    if snap.chart_id != chart_id
+        || snap.chart_type != spec.kind.as_str()
+        || snap.smooth != spec.smooth
+        || snap.show_grid != spec.show_grid
+        || snap.show_axes != spec.show_axes
+        || snap.show_legend != spec.show_legend
+        || snap.show_tooltip != spec.show_tooltip
+        || snap.animate != spec.animate
+        || snap.labels != spec.labels
+        || snap.series.len() != spec.series.len()
+    {
+        return false;
+    }
+    snap.series.iter().zip(spec.series.iter()).all(|(live, s)| {
+        live.label == s.label
+            && s.resolved_color(is_dark).matches_hex(&live.color)
+            && live.values == s.values
+    })
 }
 
 /// Builds a serializable [`LiveChartSnapshot`] with series statistics for DevTools inspection.

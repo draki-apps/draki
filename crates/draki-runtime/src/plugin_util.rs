@@ -3,10 +3,17 @@
 //! Plugins should delegate JSON payload handling, application-id checks, Unix
 //! directory hardening, and background event pumps here instead of copying them.
 
+use std::fmt::Write as _;
 #[cfg(unix)]
 use std::path::Path;
 
-const CORRELATION_KEYS: &[&str] = &["correlationId", "requestId", "correlation_id", "request_id"];
+#[inline]
+fn is_correlation_key_bytes(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"correlationId" | b"requestId" | b"correlation_id" | b"request_id"
+    )
+}
 
 /// Escapes `value` for inclusion inside a JSON string literal.
 ///
@@ -24,7 +31,8 @@ pub fn json_escape_string(value: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let b = c as u8;
+                let _ = write!(out, "\\u{:04x}", b);
             }
             c => out.push(c),
         }
@@ -49,17 +57,18 @@ pub fn extract_plugin_correlation_id(payload: &str) -> Option<String> {
     }
     loop {
         cursor.skip_ws();
-        let key = cursor.parse_string()?;
+        let is_match = cursor.parse_is_correlation_key()?;
         cursor.skip_ws();
         if cursor.bump() != Some(b':') {
             return None;
         }
         cursor.skip_ws();
-        let value = cursor.parse_correlation_value()?;
-        if CORRELATION_KEYS.contains(&key.as_str())
-            && let Some(id) = value
-        {
-            return Some(id);
+        if is_match {
+            if let Some(id) = cursor.parse_correlation_value()? {
+                return Some(id);
+            }
+        } else {
+            cursor.skip_value()?;
         }
         cursor.skip_ws();
         match cursor.bump() {
@@ -290,14 +299,45 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Option<String> {
+    fn scan_string(&mut self) -> Option<(&'a [u8], bool)> {
         if self.bump() != Some(b'"') {
             return None;
         }
         let start = self.index;
-        self.finish_string()?;
-        let end = self.index - 1;
-        let body = std::str::from_utf8(&self.bytes[start..end]).ok()?;
+        let mut escaped = false;
+        let mut has_escape = false;
+        while let Some(byte) = self.bump() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' => {
+                    escaped = true;
+                    has_escape = true;
+                }
+                b'"' => return Some((&self.bytes[start..self.index - 1], has_escape)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn parse_is_correlation_key(&mut self) -> Option<bool> {
+        let (raw, has_escape) = self.scan_string()?;
+        if !has_escape {
+            return Some(is_correlation_key_bytes(raw));
+        }
+        let body = std::str::from_utf8(raw).ok()?;
+        match_escaped_correlation_key(body)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        let (raw, has_escape) = self.scan_string()?;
+        let body = std::str::from_utf8(raw).ok()?;
+        if !has_escape {
+            return Some(body.to_owned());
+        }
         unescape_json_string(body)
     }
 
@@ -315,6 +355,26 @@ impl<'a> JsonCursor<'a> {
             }
         }
         None
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => {
+                let (raw, has_escape) = self.scan_string()?;
+                if has_escape {
+                    let body = std::str::from_utf8(raw).ok()?;
+                    validate_json_string_escapes(body)?;
+                }
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            b'{' => self.skip_container(b'{', b'}'),
+            b'[' => self.skip_container(b'[', b']'),
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            _ => None,
+        }
     }
 
     fn parse_correlation_value(&mut self) -> Option<Option<String>> {
@@ -418,23 +478,22 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
-fn unescape_json_string(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(input.len());
+fn decode_json_chars(input: &str, mut on_char: impl FnMut(char)) -> Option<()> {
     let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
-            out.push(ch);
+            on_char(ch);
             continue;
         }
-        match chars.next()? {
-            '"' => out.push('"'),
-            '\\' => out.push('\\'),
-            '/' => out.push('/'),
-            'b' => out.push('\u{0008}'),
-            'f' => out.push('\u{000c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
+        let decoded = match chars.next()? {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            'b' => '\u{0008}',
+            'f' => '\u{000c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
             'u' => {
                 let unit = read_hex4(&mut chars)?;
                 if (0xD800..=0xDBFF).contains(&unit) {
@@ -447,17 +506,47 @@ fn unescape_json_string(input: &str) -> Option<String> {
                     }
                     let code_point =
                         0x1_0000 + (((u32::from(unit) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                    out.push(char::from_u32(code_point)?);
+                    char::from_u32(code_point)?
                 } else if (0xDC00..=0xDFFF).contains(&unit) {
                     return None;
                 } else {
-                    out.push(char::from_u32(u32::from(unit))?);
+                    char::from_u32(u32::from(unit))?
                 }
             }
             _ => return None,
-        }
+        };
+        on_char(decoded);
     }
+    Some(())
+}
+
+fn unescape_json_string(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    decode_json_chars(input, |ch| out.push(ch))?;
     Some(out)
+}
+
+fn validate_json_string_escapes(input: &str) -> Option<()> {
+    decode_json_chars(input, |_| {})
+}
+
+fn match_escaped_correlation_key(input: &str) -> Option<bool> {
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    let mut overflow = false;
+    decode_json_chars(input, |ch| {
+        if overflow {
+            return;
+        }
+        let need = ch.len_utf8();
+        if len + need <= buf.len() {
+            ch.encode_utf8(&mut buf[len..]);
+            len += need;
+        } else {
+            overflow = true;
+        }
+    })?;
+    Some(!overflow && is_correlation_key_bytes(&buf[..len]))
 }
 
 fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u16> {

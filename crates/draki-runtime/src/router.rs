@@ -1,46 +1,164 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Maximum redirect hops allowed during a single guarded navigation before declaring a redirect loop.
 pub const DEFAULT_MAX_REDIRECT_HOPS: usize = 8;
 
-fn decode_structural_chars(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let mut cleaned = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        match ch {
-            '\t' | '\r' | '\n' => {}
-            '\\' => cleaned.push('/'),
-            _ => cleaned.push(ch),
+/// Returns `true` when `s` is already in canonical normalized pathname form, verified in one
+/// zero-allocation byte scan.
+pub fn is_canonical_pathname(s: &str) -> bool {
+    if s == "/" {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len < 2 || bytes[0] != b'/' {
+        return false;
+    }
+    let last = bytes[len - 1];
+    if last == b'/' {
+        return false;
+    }
+    if last.is_ascii() {
+        if last.is_ascii_whitespace() || last == 0x0b {
+            return false;
+        }
+    } else if s.ends_with(char::is_whitespace) {
+        return false;
+    }
+
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i < len {
+        match bytes[i] {
+            b'\t' | b'\r' | b'\n' | b'\\' => return false,
+            b'%' if i + 2 < len => {
+                let h1 = bytes[i + 1];
+                let h2 = bytes[i + 2].to_ascii_lowercase();
+                if (h1 == b'2' && (h2 == b'e' || h2 == b'f')) || (h1 == b'5' && h2 == b'c') {
+                    return false;
+                }
+            }
+            b'/' => {
+                let seg = &bytes[seg_start..i];
+                if seg.is_empty() || seg == b"." || seg == b".." {
+                    return false;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let tail = &bytes[seg_start..len];
+    !tail.is_empty() && tail != b"." && tail != b".."
+}
+
+/// Borrows `raw_path` with zero allocations when it is already canonical; otherwise returns
+/// the normalized owned pathname.
+pub fn normalize_pathname_cow(raw_path: &str) -> Cow<'_, str> {
+    if is_canonical_pathname(raw_path) {
+        return Cow::Borrowed(raw_path);
+    }
+    let trimmed = raw_path.trim();
+    if is_canonical_pathname(trimmed) {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(normalize_pathname_trimmed(trimmed))
+}
+
+#[inline]
+fn next_unstripped_byte(bytes: &[u8], mut idx: usize) -> Option<(u8, usize)> {
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if !matches!(b, b'\t' | b'\r' | b'\n') {
+            return Some((b, idx + 1));
+        }
+        idx += 1;
+    }
+    None
+}
+
+#[inline]
+fn finalize_segment(out: &mut String, seg_start: usize) {
+    match &out[seg_start + 1..] {
+        "" | "." => out.truncate(seg_start),
+        ".." => {
+            out.truncate(seg_start);
+            if !out.is_empty() {
+                let prev_slash = out.rfind('/').unwrap_or(0);
+                out.truncate(prev_slash);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_pathname_trimmed(trimmed: &str) -> String {
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 1);
+    let mut seg_start = 0usize;
+    out.push('/');
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'/' | b'\\' => {
+                finalize_segment(&mut out, seg_start);
+                seg_start = out.len();
+                out.push('/');
+                i += 1;
+            }
+            b'%' => {
+                if let Some((h1, next1)) = next_unstripped_byte(bytes, i + 1)
+                    && let Some((h2_raw, next2)) = next_unstripped_byte(bytes, next1)
+                {
+                    let h2 = h2_raw.to_ascii_lowercase();
+                    if h1 == b'2' && h2 == b'e' {
+                        out.push('.');
+                        i = next2;
+                        continue;
+                    }
+                    if (h1 == b'2' && h2 == b'f') || (h1 == b'5' && h2 == b'c') {
+                        finalize_segment(&mut out, seg_start);
+                        seg_start = out.len();
+                        out.push('/');
+                        i = next2;
+                        continue;
+                    }
+                }
+                out.push('%');
+                i += 1;
+            }
+            b if b.is_ascii() => {
+                out.push(b as char);
+                i += 1;
+            }
+            _ => {
+                let ch = trimmed[i..]
+                    .chars()
+                    .next()
+                    .expect("trimmed slice starts on valid UTF-8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
 
-    let bytes = cleaned.as_bytes();
-    let mut decoded = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = bytes[i + 1].to_ascii_lowercase();
-            let h2 = bytes[i + 2].to_ascii_lowercase();
-            match (h1, h2) {
-                (b'2', b'e') => {
-                    decoded.push('.');
-                    i += 3;
-                    continue;
-                }
-                (b'2', b'f') | (b'5', b'c') => {
-                    decoded.push('/');
-                    i += 3;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let ch = cleaned[i..].chars().next().unwrap();
-        decoded.push(ch);
-        i += ch.len_utf8();
+    finalize_segment(&mut out, seg_start);
+    if out.is_empty() {
+        out.push('/');
     }
-    decoded
+    out
 }
 
 /// Normalizes a URL pathname by trimming outer whitespace, stripping ASCII tabs/newlines,
@@ -48,27 +166,14 @@ fn decode_structural_chars(raw: &str) -> String {
 /// collapsing consecutive slashes, resolving `.` and `..` segments (clamped at `/`),
 /// ensuring a single leading `/`, and stripping any trailing `/` except for `"/"`.
 pub fn normalize_pathname(raw_path: &str) -> String {
-    let decoded = decode_structural_chars(raw_path);
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in decoded.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            seg => segments.push(seg),
-        }
+    if is_canonical_pathname(raw_path) {
+        return raw_path.to_owned();
     }
-    if segments.is_empty() {
-        "/".to_string()
-    } else {
-        let mut out = String::with_capacity(segments.iter().map(|s| s.len() + 1).sum());
-        for seg in segments {
-            out.push('/');
-            out.push_str(seg);
-        }
-        out
+    let trimmed = raw_path.trim();
+    if is_canonical_pathname(trimmed) {
+        return trimmed.to_owned();
     }
+    normalize_pathname_trimmed(trimmed)
 }
 
 /// Parsed URL location consisting of a normalized pathname, sorted query map, and optional hash.
@@ -115,7 +220,9 @@ impl Location {
     }
 
     fn normalized(mut self) -> Self {
-        self.pathname = normalize_pathname(&self.pathname);
+        if !is_canonical_pathname(&self.pathname) {
+            self.pathname = normalize_pathname(&self.pathname);
+        }
         self
     }
 
@@ -132,18 +239,35 @@ impl Location {
     }
 
     pub fn starts_with(&self, prefix: &str) -> bool {
-        let p = normalize_pathname(prefix);
+        let p = normalize_pathname_cow(prefix);
         if p == "/" {
             return true;
         }
-        let current = normalize_pathname(&self.pathname);
+        let current = normalize_pathname_cow(&self.pathname);
         current
-            .strip_prefix(p.as_str())
+            .strip_prefix(p.as_ref())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
     pub fn to_url(&self) -> String {
-        let mut out = normalize_pathname(&self.pathname);
+        let path = normalize_pathname_cow(&self.pathname);
+        let query_len = if self.query.is_empty() {
+            0
+        } else {
+            self.query.len()
+                + self
+                    .query
+                    .iter()
+                    .map(|(k, v)| k.len() + if v.is_empty() { 0 } else { 1 + v.len() })
+                    .sum::<usize>()
+        };
+        let hash_len = self.hash.as_ref().map_or(0, |h| 1 + h.len());
+        if query_len == 0 && hash_len == 0 {
+            return path.into_owned();
+        }
+
+        let mut out = String::with_capacity(path.len() + query_len + hash_len);
+        out.push_str(&path);
         if !self.query.is_empty() {
             out.push('?');
             for (idx, (k, v)) in self.query.iter().enumerate() {
@@ -378,10 +502,14 @@ impl Router {
         allow_identical: bool,
     ) -> NavigationResult {
         let initial_target = initial_target.normalized();
-        let from = self.current().clone();
-        if !allow_identical && from == initial_target {
+        if !allow_identical && self.current() == &initial_target {
             return NavigationResult::Unchanged;
         }
+        if self.guards.is_empty() {
+            return NavigationResult::Navigated(initial_target);
+        }
+
+        let from = self.current();
         let mut target = initial_target.clone();
         let mut hops: usize = 0;
 
@@ -389,9 +517,9 @@ impl Router {
             for phase_is_deactivate in [true, false] {
                 for guard in &self.guards {
                     let decision = if phase_is_deactivate {
-                        guard.can_deactivate(&from, &target)
+                        guard.can_deactivate(from, &target)
                     } else {
-                        guard.before_navigate(&from, &target)
+                        guard.before_navigate(from, &target)
                     };
                     match decision {
                         GuardDecision::Allow => {}
@@ -422,7 +550,7 @@ impl Router {
                 to: target,
                 hops,
             }
-        } else if !allow_identical && from == target {
+        } else if !allow_identical && from == &target {
             NavigationResult::Unchanged
         } else {
             NavigationResult::Navigated(target)

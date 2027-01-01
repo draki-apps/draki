@@ -1,10 +1,14 @@
 //! Engine-agnostic interactive state machine for charts: entrance & data-update animations,
 //! interactive legend visibility toggling, cursor hover, zoom/pan, and DevTools reporting.
 
+use std::borrow::Cow;
+
 use draki_runtime::chart_debug::LiveChartSnapshot;
 
 use crate::scene::{ChartScene, Point, Size};
-use crate::spec::{ChartClickEvent, ChartKind, ChartSpec, build_live_chart_snapshot};
+use crate::spec::{
+    ChartClickEvent, ChartKind, ChartSpec, build_live_chart_snapshot, snapshot_matches_spec,
+};
 
 pub const CHART_ENTRANCE_DURATION_SECS: f32 = 0.65;
 pub const CHART_DATA_TRANSITION_SECS: f32 = 0.35;
@@ -70,9 +74,8 @@ impl ChartState {
             self.hidden_series.resize(slots, false);
         }
         if !self.data_initialized {
-            let incoming = clone_series_values(spec);
-            self.prev_values = incoming.clone();
-            self.target_values = incoming;
+            copy_series_values_into(&mut self.prev_values, spec);
+            copy_series_values_into(&mut self.target_values, spec);
             self.data_anim_elapsed = CHART_DATA_TRANSITION_SECS;
             self.data_initialized = true;
             return false;
@@ -81,19 +84,17 @@ impl ChartState {
         if series_matches_spec(&self.target_values, spec) {
             return false;
         }
-        let incoming = clone_series_values(spec);
-        // Snapshot currently rendered values (prev -> previous target) before retargeting.
-        let current = self.blend_internal(spec.animate);
-        self.prev_values = current;
-        self.target_values = incoming;
-        if spec.animate {
-            self.data_anim_elapsed = 0.0;
-            true
-        } else {
-            self.prev_values = self.target_values.clone();
+        if !spec.animate {
+            copy_series_values_into(&mut self.target_values, spec);
+            copy_series_values_into(&mut self.prev_values, spec);
             self.data_anim_elapsed = CHART_DATA_TRANSITION_SECS;
-            false
+            return false;
         }
+        // Snapshot currently rendered values (prev -> previous target) in place before retargeting.
+        self.blend_into_prev(true);
+        copy_series_values_into(&mut self.target_values, spec);
+        self.data_anim_elapsed = 0.0;
+        true
     }
 
     /// Advances entrance and data-transition clocks by `dt_secs`.
@@ -174,60 +175,92 @@ impl ChartState {
         1.0 - (1.0 - t).powi(3)
     }
 
-    fn blend_internal(&self, animate: bool) -> Vec<Vec<f32>> {
+    fn blend_into_prev(&mut self, animate: bool) {
         let p = self.data_progress(animate);
         if p >= 0.999 {
-            return self.target_values.clone();
+            copy_nested_slices_into(&mut self.prev_values, &self.target_values);
+            return;
         }
-        self.target_values
-            .iter()
-            .enumerate()
-            .map(|(si, target_series)| {
-                let prev = self.prev_values.get(si);
-                target_series
-                    .iter()
-                    .enumerate()
-                    .map(|(pi, &target)| {
+        self.prev_values.truncate(self.target_values.len());
+        for (si, target_series) in self.target_values.iter().enumerate() {
+            if si < self.prev_values.len() {
+                let prev_series = &mut self.prev_values[si];
+                let overlap = prev_series.len().min(target_series.len());
+                for pi in 0..overlap {
+                    let target = target_series[pi];
+                    if !target.is_finite() {
+                        prev_series[pi] = target;
+                    } else {
+                        let from = if prev_series[pi].is_finite() {
+                            prev_series[pi]
+                        } else {
+                            0.0
+                        };
+                        prev_series[pi] = from + (target - from) * p;
+                    }
+                }
+                prev_series.truncate(target_series.len());
+                if target_series.len() > overlap {
+                    prev_series.reserve(target_series.len() - overlap);
+                    for &target in &target_series[overlap..] {
                         if !target.is_finite() {
-                            return target;
+                            prev_series.push(target);
+                        } else {
+                            prev_series.push(target * p);
                         }
-                        let from = prev
-                            .and_then(|v| v.get(pi).copied())
-                            .filter(|v| v.is_finite())
-                            .unwrap_or(0.0);
-                        from + (target - from) * p
-                    })
-                    .collect()
-            })
-            .collect()
+                    }
+                }
+            } else {
+                let mut blended = Vec::with_capacity(target_series.len());
+                for &target in target_series {
+                    if !target.is_finite() {
+                        blended.push(target);
+                    } else {
+                        blended.push(target * p);
+                    }
+                }
+                self.prev_values.push(blended);
+            }
+        }
     }
 
-    /// Returns interpolated series values blending `prev_values -> spec.series[i].values`.
-    pub fn interpolated_values(&self, spec: &ChartSpec) -> Vec<Vec<f32>> {
+    /// Borrows series values directly when settled, or blends `prev_values -> spec.series[i].values`.
+    pub(crate) fn interpolated_values_cow<'a>(&self, spec: &'a ChartSpec) -> Vec<Cow<'a, [f32]>> {
         let p = self.data_progress(spec.animate);
         if p >= 0.999 || !self.data_initialized {
-            return spec.series.iter().map(|s| s.values.clone()).collect();
+            return spec
+                .series
+                .iter()
+                .map(|s| Cow::Borrowed(s.values.as_slice()))
+                .collect();
         }
         spec.series
             .iter()
             .enumerate()
             .map(|(si, s)| {
                 let prev = self.prev_values.get(si);
-                s.values
-                    .iter()
-                    .enumerate()
-                    .map(|(pi, &target)| {
-                        if !target.is_finite() {
-                            return target;
-                        }
+                let mut out = Vec::with_capacity(s.values.len());
+                for (pi, &target) in s.values.iter().enumerate() {
+                    if !target.is_finite() {
+                        out.push(target);
+                    } else {
                         let from = prev
                             .and_then(|v| v.get(pi).copied())
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.0);
-                        from + (target - from) * p
-                    })
-                    .collect()
+                        out.push(from + (target - from) * p);
+                    }
+                }
+                Cow::Owned(out)
             })
+            .collect()
+    }
+
+    /// Returns interpolated series values blending `prev_values -> spec.series[i].values`.
+    pub fn interpolated_values(&self, spec: &ChartSpec) -> Vec<Vec<f32>> {
+        self.interpolated_values_cow(spec)
+            .into_iter()
+            .map(Cow::into_owned)
             .collect()
     }
 
@@ -413,6 +446,13 @@ impl ChartState {
 
     /// Reports live series snapshot to `draki_runtime::chart_debug` when changed.
     pub fn report_devtools_if_changed(&mut self, chart_id: &str, spec: &ChartSpec, is_dark: bool) {
+        if self
+            .last_reported_snapshot
+            .as_ref()
+            .is_some_and(|snap| snapshot_matches_spec(snap, chart_id, spec, is_dark))
+        {
+            return;
+        }
         let snapshot = build_live_chart_snapshot(chart_id, spec, is_dark);
         if self.last_reported_snapshot.as_ref() != Some(&snapshot) {
             draki_runtime::chart_debug::report_live_chart(snapshot.clone());
@@ -421,8 +461,28 @@ impl ChartState {
     }
 }
 
-fn clone_series_values(spec: &ChartSpec) -> Vec<Vec<f32>> {
-    spec.series.iter().map(|s| s.values.clone()).collect()
+fn copy_series_values_into(dst: &mut Vec<Vec<f32>>, spec: &ChartSpec) {
+    dst.truncate(spec.series.len());
+    for (i, s) in spec.series.iter().enumerate() {
+        if i < dst.len() {
+            dst[i].clear();
+            dst[i].extend_from_slice(&s.values);
+        } else {
+            dst.push(s.values.clone());
+        }
+    }
+}
+
+fn copy_nested_slices_into(dst: &mut Vec<Vec<f32>>, src: &[Vec<f32>]) {
+    dst.truncate(src.len());
+    for (i, s) in src.iter().enumerate() {
+        if i < dst.len() {
+            dst[i].clear();
+            dst[i].extend_from_slice(s);
+        } else {
+            dst.push(s.clone());
+        }
+    }
 }
 
 fn series_matches_spec(target: &[Vec<f32>], spec: &ChartSpec) -> bool {

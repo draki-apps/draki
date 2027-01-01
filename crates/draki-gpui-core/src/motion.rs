@@ -55,6 +55,7 @@ pub type DrakiMotionConfig = MotionConfig;
 struct GpuiMotionState {
     controller: MotionController,
     last_tick: Option<Instant>,
+    registered_unmount_motion: bool,
 }
 
 impl GpuiMotionState {
@@ -62,6 +63,7 @@ impl GpuiMotionState {
         Self {
             controller: MotionController::new(config, active_when),
             last_tick: None,
+            registered_unmount_motion: false,
         }
     }
 
@@ -170,26 +172,44 @@ impl Element for DrakiMotion {
             Rc::new(RefCell::new(GpuiMotionState::new(config, active_when)))
         };
 
-        let (pose, flip, mounted, interactive, still_running) = {
+        let (pose, flip, mounted, interactive, still_running, unmount_transition) = {
             let mut st = state_rc.borrow_mut();
             let when_changed = st.controller.set_active_when(config, active_when);
             st.prepare_retarget(when_changed, now);
             let running = st.tick(config, now);
+            let mounted = st.controller.is_mounted(config);
+            let unmount_transition = if config.unmount_on_exit {
+                if mounted && !st.registered_unmount_motion {
+                    st.registered_unmount_motion = true;
+                    Some(true)
+                } else if !mounted && st.registered_unmount_motion {
+                    st.registered_unmount_motion = false;
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if st.registered_unmount_motion {
+                st.registered_unmount_motion = false;
+                Some(false)
+            } else {
+                None
+            };
             (
                 st.controller.current_pose(),
                 st.controller.layout_delta(),
-                st.controller.is_mounted(config),
+                mounted,
                 st.controller.is_interactive(config),
                 running || st.controller.is_animating(),
+                unmount_transition,
             )
         };
 
         let mut just_unmounted = false;
-        if config.unmount_on_exit {
+        if let Some(should_insert) = unmount_transition {
             let key = (window.window_handle().window_id(), self.id.clone());
             ACTIVE_UNMOUNT_MOTIONS.with(|set| {
                 let mut set = set.borrow_mut();
-                if mounted {
+                if should_insert {
                     set.insert(key);
                 } else {
                     just_unmounted = set.remove(&key);

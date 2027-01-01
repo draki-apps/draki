@@ -1,7 +1,7 @@
 //! FLIP (First-Last-Invert-Play) layout & shared-element (`layoutId`) transition tracking.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::spring::{ChannelTolerance, SpringParams};
 
@@ -84,10 +84,25 @@ struct SharedLayoutEntry {
 #[derive(Debug, Default)]
 struct SharedLayoutStore {
     next_seq: u64,
-    entries: HashMap<String, SharedLayoutEntry>,
+    entries: HashMap<Arc<str>, SharedLayoutEntry>,
+    by_seq: BTreeMap<u64, Arc<str>>,
 }
 
 impl SharedLayoutStore {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_seq.clear();
+        self.next_seq = 0;
+    }
+
+    fn remove(&mut self, layout_id: &str) -> bool {
+        let Some(removed) = self.entries.remove(layout_id) else {
+            return false;
+        };
+        self.by_seq.remove(&removed.seq);
+        true
+    }
+
     fn alloc_seq(&mut self) -> u64 {
         if let Some(next) = self.next_seq.checked_add(1) {
             self.next_seq = next;
@@ -99,15 +114,18 @@ impl SharedLayoutStore {
     }
 
     fn compact_sequences(&mut self) {
-        let mut ordered: Vec<(u64, String)> = self
+        let mut ordered: Vec<(u64, Arc<str>)> = self
             .entries
             .iter()
-            .map(|(k, entry)| (entry.seq, k.clone()))
+            .map(|(k, entry)| (entry.seq, Arc::clone(k)))
             .collect();
         ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.by_seq.clear();
         for (idx, (_, key)) in ordered.into_iter().enumerate() {
+            let new_seq = (idx as u64) + 1;
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.seq = (idx as u64) + 1;
+                entry.seq = new_seq;
+                self.by_seq.insert(new_seq, key);
             }
         }
         self.next_seq = self.entries.len() as u64;
@@ -120,33 +138,34 @@ impl SharedLayoutStore {
         max_entries: usize,
     ) -> Option<LayoutRect> {
         if max_entries == 0 {
-            self.entries.clear();
-            self.next_seq = 0;
+            self.clear();
             return None;
         }
 
         let seq = self.alloc_seq();
         if let Some(existing) = self.entries.get_mut(layout_id) {
-            let prev = existing.rect;
+            let prev_rect = existing.rect;
+            let prev_seq = existing.seq;
             existing.rect = rect;
             existing.seq = seq;
-            return Some(prev);
+            let key = self
+                .by_seq
+                .remove(&prev_seq)
+                .unwrap_or_else(|| Arc::from(layout_id));
+            self.by_seq.insert(seq, key);
+            return Some(prev_rect);
         }
 
         while self.entries.len() >= max_entries {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(k, _)| k.clone())
-            else {
+            let Some((_, oldest_key)) = self.by_seq.pop_first() else {
                 break;
             };
             self.entries.remove(&oldest_key);
         }
 
-        self.entries
-            .insert(layout_id.to_string(), SharedLayoutEntry { rect, seq });
+        let key: Arc<str> = Arc::from(layout_id);
+        self.by_seq.insert(seq, Arc::clone(&key));
+        self.entries.insert(key, SharedLayoutEntry { rect, seq });
         None
     }
 }
@@ -196,7 +215,7 @@ impl SharedLayoutRegistry {
         let mut guard = store
             .lock()
             .expect("shared layout registry mutex poisoned");
-        guard.entries.remove(layout_id).is_some()
+        guard.remove(layout_id)
     }
 
     /// Returns the number of currently stored `layout_id` entries.
@@ -221,8 +240,7 @@ impl SharedLayoutRegistry {
             let mut guard = store
                 .lock()
                 .expect("shared layout registry mutex poisoned");
-            guard.entries.clear();
-            guard.next_seq = 0;
+            guard.clear();
         }
     }
 }
@@ -262,6 +280,9 @@ impl LayoutTracker {
     /// Observes the element's new layout rectangle; returns `true` if a new FLIP animation started.
     pub fn observe(&mut self, rect: LayoutRect, layout_id: Option<&str>) -> bool {
         if !rect.is_finite() {
+            return false;
+        }
+        if self.last_rect == Some(rect) {
             return false;
         }
         let prev = match self.last_rect {

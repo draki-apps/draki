@@ -8,7 +8,10 @@ use crate::options::{
     ScrollAdjustment, ScrollAlignment, ScrollDirection, ScrollTarget, ScrollToOptions,
     SizeEstimator, VirtualItem, VirtualizerOptions,
 };
-use crate::range::{RangeExtractor, VirtualRange};
+use crate::range::{RangeExtractor, VirtualRange, is_default_range_extractor};
+
+const SPARSE_DELTA_THRESHOLD: usize = 512;
+const STACK_LANE_CAP: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 struct CachedMeasurement {
@@ -17,6 +20,547 @@ struct CachedMeasurement {
     size: f32,
     lane: usize,
     prefix_max_end: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SparseEntry {
+    index: usize,
+    size: f32,
+    delta: f64,
+    prefix_before: f64,
+}
+
+/// Incremental prefix-sum index for single-lane `SizeEstimator::Fixed` layouts with measured overrides.
+#[derive(Debug, Clone, Default)]
+enum FixedDeltaStorage {
+    #[default]
+    Empty,
+    Sparse {
+        entries: Vec<SparseEntry>,
+        total_delta: f64,
+    },
+    Fenwick {
+        bit: Vec<f64>,
+        total_delta: f64,
+    },
+}
+
+#[inline]
+fn bit_prefix_sum(bit: &[f64], mut idx: usize) -> f64 {
+    let mut sum = 0.0;
+    while idx > 0 {
+        sum += bit[idx];
+        idx -= idx.isolate_lowest_one();
+    }
+    sum
+}
+
+#[inline]
+fn bit_add(bit: &mut [f64], index: usize, delta: f64) {
+    let mut idx = index + 1;
+    let len = bit.len();
+    while idx < len {
+        bit[idx] += delta;
+        idx += idx.isolate_lowest_one();
+    }
+}
+
+#[inline]
+fn is_item_before(start: f32, end: f32, scroll_start: f32) -> bool {
+    end < scroll_start || (end == scroll_start && start < scroll_start)
+}
+
+impl FixedDeltaStorage {
+    fn total_delta(&self) -> f64 {
+        match self {
+            Self::Empty => 0.0,
+            Self::Sparse { total_delta, .. } | Self::Fenwick { total_delta, .. } => *total_delta,
+        }
+    }
+
+    fn item_geometry(
+        &self,
+        index: usize,
+        base: f64,
+        stride: f64,
+        est: f32,
+        measured_sizes: &HashMap<usize, f32>,
+    ) -> (f32, f32, f32) {
+        match self {
+            Self::Empty => {
+                let start = base + (index as f64) * stride;
+                let end = start + f64::from(est);
+                (start as f32, end as f32, est)
+            }
+            Self::Sparse {
+                entries,
+                total_delta,
+            } => {
+                let k = entries.partition_point(|e| e.index < index);
+                let (prefix, size) = if k < entries.len() && entries[k].index == index {
+                    (entries[k].prefix_before, entries[k].size)
+                } else if k == 0 {
+                    (0.0, est)
+                } else if k < entries.len() {
+                    (entries[k].prefix_before, est)
+                } else {
+                    (*total_delta, est)
+                };
+                let start = base + (index as f64) * stride + prefix;
+                let end = start + f64::from(size);
+                (start as f32, end as f32, size)
+            }
+            Self::Fenwick { bit, .. } => {
+                let prefix = bit_prefix_sum(bit, index);
+                let size = measured_sizes.get(&index).copied().unwrap_or(est);
+                let start = base + (index as f64) * stride + prefix;
+                let end = start + f64::from(size);
+                (start as f32, end as f32, size)
+            }
+        }
+    }
+
+    fn range(
+        &self,
+        count: usize,
+        base: f64,
+        stride: f64,
+        est: f32,
+        scroll_start: f32,
+        scroll_end: f32,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::Empty => calculate_fixed_range(count, base, stride, est, scroll_start, scroll_end),
+            Self::Sparse {
+                entries,
+                total_delta,
+            } => sparse_range(
+                entries,
+                *total_delta,
+                count,
+                base,
+                stride,
+                est,
+                scroll_start,
+                scroll_end,
+            ),
+            Self::Fenwick { bit, .. } => {
+                fenwick_range(bit, count, base, stride, est, scroll_start, scroll_end)
+            }
+        }
+    }
+
+    fn flush_into(&mut self, measured_sizes: &mut HashMap<usize, f32>) {
+        if let Self::Sparse { entries, .. } = self {
+            measured_sizes.reserve(entries.len());
+            for entry in entries.drain(..) {
+                measured_sizes.insert(entry.index, entry.size);
+            }
+        }
+        *self = Self::Empty;
+    }
+
+    fn rebuild_from_map(
+        &mut self,
+        count: usize,
+        est: f32,
+        measured_sizes: &mut HashMap<usize, f32>,
+    ) {
+        if count == 0 {
+            measured_sizes.clear();
+            *self = Self::Empty;
+            return;
+        }
+        measured_sizes.retain(|&idx, _| idx < count);
+        if measured_sizes.is_empty() {
+            *self = Self::Empty;
+            return;
+        }
+        let est_f64 = f64::from(est);
+        if measured_sizes.len() <= SPARSE_DELTA_THRESHOLD {
+            let mut sorted: Vec<(usize, f32)> = measured_sizes.drain().collect();
+            sorted.sort_unstable_by_key(|&(i, _)| i);
+            let mut entries = Vec::with_capacity(sorted.len());
+            let mut total_delta = 0.0;
+            for (index, size) in sorted {
+                let delta = f64::from(size) - est_f64;
+                entries.push(SparseEntry {
+                    index,
+                    size,
+                    delta,
+                    prefix_before: total_delta,
+                });
+                total_delta += delta;
+            }
+            *self = Self::Sparse {
+                entries,
+                total_delta,
+            };
+        } else {
+            let mut bit = vec![0.0; count + 1];
+            let mut total_delta = 0.0;
+            for (&index, &size) in measured_sizes.iter() {
+                let delta = f64::from(size) - est_f64;
+                if delta != 0.0 {
+                    bit_add(&mut bit, index, delta);
+                    total_delta += delta;
+                }
+            }
+            *self = Self::Fenwick { bit, total_delta };
+        }
+    }
+
+    fn record_measurement(
+        &mut self,
+        count: usize,
+        est: f32,
+        index: usize,
+        size: f32,
+        measured_sizes: &mut HashMap<usize, f32>,
+    ) {
+        let est_f64 = f64::from(est);
+        let new_delta = f64::from(size) - est_f64;
+
+        match self {
+            Self::Empty => {
+                let mut entries = Vec::with_capacity(8);
+                entries.push(SparseEntry {
+                    index,
+                    size,
+                    delta: new_delta,
+                    prefix_before: 0.0,
+                });
+                *self = Self::Sparse {
+                    entries,
+                    total_delta: new_delta,
+                };
+            }
+            Self::Sparse {
+                entries,
+                total_delta,
+            } => match entries.binary_search_by_key(&index, |e| e.index) {
+                Ok(pos) => {
+                    let old_delta = entries[pos].delta;
+                    entries[pos].size = size;
+                    entries[pos].delta = new_delta;
+                    let diff = new_delta - old_delta;
+                    if diff != 0.0 {
+                        for entry in &mut entries[pos + 1..] {
+                            entry.prefix_before += diff;
+                        }
+                        *total_delta += diff;
+                    }
+                }
+                Err(pos) => {
+                    if entries.len() < SPARSE_DELTA_THRESHOLD {
+                        let prefix_before = if pos < entries.len() {
+                            entries[pos].prefix_before
+                        } else {
+                            *total_delta
+                        };
+                        entries.insert(
+                            pos,
+                            SparseEntry {
+                                index,
+                                size,
+                                delta: new_delta,
+                                prefix_before,
+                            },
+                        );
+                        if new_delta != 0.0 {
+                            for entry in &mut entries[pos + 1..] {
+                                entry.prefix_before += new_delta;
+                            }
+                            *total_delta += new_delta;
+                        }
+                    } else {
+                        let mut bit = vec![0.0; count + 1];
+                        let mut fenwick_total = *total_delta + new_delta;
+                        measured_sizes.reserve(entries.len() + 1);
+                        for entry in entries.drain(..) {
+                            measured_sizes.insert(entry.index, entry.size);
+                            if entry.delta != 0.0 {
+                                bit_add(&mut bit, entry.index, entry.delta);
+                            }
+                        }
+                        measured_sizes.insert(index, size);
+                        if new_delta != 0.0 {
+                            bit_add(&mut bit, index, new_delta);
+                        } else {
+                            fenwick_total = *total_delta;
+                        }
+                        *self = Self::Fenwick {
+                            bit,
+                            total_delta: fenwick_total,
+                        };
+                    }
+                }
+            },
+            Self::Fenwick { bit, total_delta } => {
+                let old_delta = measured_sizes
+                    .get(&index)
+                    .map_or(0.0, |&s| f64::from(s) - est_f64);
+                let diff = new_delta - old_delta;
+                measured_sizes.insert(index, size);
+                if diff != 0.0 {
+                    bit_add(bit, index, diff);
+                    *total_delta += diff;
+                }
+            }
+        }
+    }
+
+    fn handle_resize_count(
+        &mut self,
+        prev_count: usize,
+        new_count: usize,
+        est: f32,
+        measured_sizes: &mut HashMap<usize, f32>,
+    ) {
+        if new_count == 0 {
+            measured_sizes.clear();
+            *self = Self::Empty;
+            return;
+        }
+        if new_count < prev_count {
+            match self {
+                Self::Empty => {}
+                Self::Sparse {
+                    entries,
+                    total_delta,
+                } => {
+                    let keep = entries.partition_point(|e| e.index < new_count);
+                    if keep == 0 {
+                        *self = Self::Empty;
+                    } else if keep < entries.len() {
+                        *total_delta = entries[keep].prefix_before;
+                        entries.truncate(keep);
+                    }
+                }
+                Self::Fenwick { bit, total_delta } => {
+                    measured_sizes.retain(|&idx, _| idx < new_count);
+                    if measured_sizes.len() <= SPARSE_DELTA_THRESHOLD {
+                        self.rebuild_from_map(new_count, est, measured_sizes);
+                    } else {
+                        bit.truncate(new_count + 1);
+                        *total_delta = bit_prefix_sum(bit, new_count);
+                    }
+                }
+            }
+        } else if new_count > prev_count && matches!(self, Self::Fenwick { .. }) {
+            self.rebuild_from_map(new_count, est, measured_sizes);
+        }
+    }
+}
+
+fn calculate_fixed_range(
+    count: usize,
+    base: f64,
+    stride: f64,
+    size: f32,
+    scroll_start: f32,
+    scroll_end: f32,
+) -> Option<(usize, usize)> {
+    let size_f64 = f64::from(size);
+    let s_start = f64::from(scroll_start);
+    let s_end = f64::from(scroll_end);
+
+    if stride == 0.0 {
+        return (base >= s_start && base < s_end).then_some((0, count - 1));
+    }
+
+    let item_start = |idx: usize| -> f64 { base + (idx as f64) * stride };
+    let item_end = |idx: usize| -> f64 { item_start(idx) + size_f64 };
+    let is_before = |idx: usize| -> bool {
+        let end = item_end(idx);
+        end < s_start || (end == s_start && item_start(idx) < s_start)
+    };
+
+    let mut start_index = if s_start <= base {
+        0
+    } else {
+        let approx = ((s_start - base - size_f64).max(0.0) / stride)
+            .floor()
+            .min(count as f64) as usize;
+        approx.min(count)
+    };
+    while start_index > 0 && !is_before(start_index - 1) {
+        start_index -= 1;
+    }
+    while start_index < count && is_before(start_index) {
+        start_index += 1;
+    }
+
+    let mut end_exclusive = if s_end <= base {
+        0
+    } else {
+        let approx = ((s_end - base) / stride).ceil().min(count as f64) as usize;
+        approx.min(count)
+    };
+    while end_exclusive > 0 && item_start(end_exclusive - 1) >= s_end {
+        end_exclusive -= 1;
+    }
+    while end_exclusive < count && item_start(end_exclusive) < s_end {
+        end_exclusive += 1;
+    }
+
+    if end_exclusive == 0 || start_index >= end_exclusive {
+        return None;
+    }
+    Some((start_index, end_exclusive - 1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_range(
+    entries: &[SparseEntry],
+    total_delta: f64,
+    count: usize,
+    base: f64,
+    stride: f64,
+    est: f32,
+    scroll_start: f32,
+    scroll_end: f32,
+) -> Option<(usize, usize)> {
+    let est_f64 = f64::from(est);
+    let entry_start = |e: &SparseEntry| base + (e.index as f64) * stride + e.prefix_before;
+
+    let k_start = entries.partition_point(|e| {
+        let s = entry_start(e);
+        is_item_before(s as f32, (s + f64::from(e.size)) as f32, scroll_start)
+    });
+    let lo_start = if k_start == 0 {
+        0
+    } else {
+        entries[k_start - 1].index + 1
+    };
+    let hi_start = if k_start < entries.len() {
+        entries[k_start].index
+    } else {
+        count
+    };
+    let start_index = if lo_start >= hi_start {
+        hi_start
+    } else {
+        let prefix = if k_start < entries.len() {
+            entries[k_start].prefix_before
+        } else {
+            total_delta
+        };
+        let eff_base = base + prefix;
+        if stride == 0.0 {
+            if is_item_before(eff_base as f32, (eff_base + est_f64) as f32, scroll_start) {
+                hi_start
+            } else {
+                lo_start
+            }
+        } else {
+            let is_before_unmeasured = |idx: usize| -> bool {
+                let s = eff_base + (idx as f64) * stride;
+                is_item_before(s as f32, (s + est_f64) as f32, scroll_start)
+            };
+            let approx = ((f64::from(scroll_start) - eff_base - est_f64).max(0.0) / stride)
+                .floor()
+                .min(hi_start as f64) as usize;
+            let mut idx = approx.clamp(lo_start, hi_start);
+            while idx > lo_start && !is_before_unmeasured(idx - 1) {
+                idx -= 1;
+            }
+            while idx < hi_start && is_before_unmeasured(idx) {
+                idx += 1;
+            }
+            idx
+        }
+    };
+
+    let k_end = entries.partition_point(|e| (entry_start(e) as f32) < scroll_end);
+    let lo_end = if k_end == 0 {
+        0
+    } else {
+        entries[k_end - 1].index + 1
+    };
+    let hi_end = if k_end < entries.len() {
+        entries[k_end].index
+    } else {
+        count
+    };
+    let end_exclusive = if lo_end >= hi_end {
+        hi_end
+    } else {
+        let prefix = if k_end < entries.len() {
+            entries[k_end].prefix_before
+        } else {
+            total_delta
+        };
+        let eff_base = base + prefix;
+        if stride == 0.0 {
+            if (eff_base as f32) < scroll_end {
+                hi_end
+            } else {
+                lo_end
+            }
+        } else {
+            let approx = ((f64::from(scroll_end) - eff_base).max(0.0) / stride)
+                .ceil()
+                .min(hi_end as f64) as usize;
+            let mut idx = approx.clamp(lo_end, hi_end);
+            while idx > lo_end && ((eff_base + ((idx - 1) as f64) * stride) as f32) >= scroll_end {
+                idx -= 1;
+            }
+            while idx < hi_end && ((eff_base + (idx as f64) * stride) as f32) < scroll_end {
+                idx += 1;
+            }
+            idx
+        }
+    };
+
+    if end_exclusive == 0 || start_index >= end_exclusive {
+        return None;
+    }
+    Some((start_index, end_exclusive - 1))
+}
+
+fn fenwick_range(
+    bit: &[f64],
+    count: usize,
+    base: f64,
+    stride: f64,
+    est: f32,
+    scroll_start: f32,
+    scroll_end: f32,
+) -> Option<(usize, usize)> {
+    let est_f64 = f64::from(est);
+
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let s = base + (mid as f64) * stride + bit_prefix_sum(bit, mid);
+        let e = base + (mid as f64) * stride + est_f64 + bit_prefix_sum(bit, mid + 1);
+        if is_item_before(s as f32, e as f32, scroll_start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start_index = lo;
+
+    let mut lo_end = start_index;
+    let mut hi_end = count;
+    while lo_end < hi_end {
+        let mid = lo_end + (hi_end - lo_end) / 2;
+        let s = base + (mid as f64) * stride + bit_prefix_sum(bit, mid);
+        if (s as f32) < scroll_end {
+            lo_end = mid + 1;
+        } else {
+            hi_end = mid;
+        }
+    }
+    let end_exclusive = lo_end;
+
+    if end_exclusive == 0 || start_index >= end_exclusive {
+        return None;
+    }
+    Some((start_index, end_exclusive - 1))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +584,7 @@ impl From<ResolvedAlignment> for ScrollAlignment {
 pub struct Virtualizer {
     options: VirtualizerOptions,
     measured_sizes: HashMap<usize, f32>,
+    fixed_deltas: FixedDeltaStorage,
     measurements: Vec<CachedMeasurement>,
     lane_items: Vec<Vec<usize>>,
     dirty_from: usize,
@@ -54,12 +599,17 @@ impl Virtualizer {
         options.validate()?;
         let scroll_offset = options.initial_offset;
         let viewport_size = options.viewport_size;
-        let lanes = options.lanes;
+        let lane_items = if options.lanes > 1 {
+            vec![Vec::new(); options.lanes]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             options,
             measured_sizes: HashMap::new(),
+            fixed_deltas: FixedDeltaStorage::Empty,
             measurements: Vec::new(),
-            lane_items: vec![Vec::new(); lanes],
+            lane_items,
             dirty_from: 0,
             scroll_offset,
             viewport_size,
@@ -108,6 +658,8 @@ impl Virtualizer {
 
         options.validate()?;
         let prev_count = self.options.count;
+        let was_fixed_single = self.fixed_estimator().is_some();
+        let prev_fixed_est = self.fixed_estimator();
         let layout_changed = self.options.lanes != options.lanes
             || self.options.padding_start != options.padding_start
             || self.options.scroll_margin != options.scroll_margin
@@ -117,17 +669,44 @@ impl Virtualizer {
         self.viewport_size = options.viewport_size;
         self.options = options;
 
-        if self.options.count < prev_count {
-            let new_count = self.options.count;
-            self.measured_sizes.retain(|&idx, _| idx < new_count);
-            self.measurements.truncate(new_count);
-            self.dirty_from = self.dirty_from.min(new_count);
-        }
+        let new_count = self.options.count;
+        let now_fixed_est = self.fixed_estimator();
 
-        if layout_changed {
+        if let Some(new_est) = now_fixed_est {
+            self.measurements.clear();
+            self.lane_items.clear();
             self.dirty_from = 0;
-        } else if self.options.count > prev_count {
-            self.dirty_from = self.dirty_from.min(prev_count);
+            if was_fixed_single {
+                let prev_est = prev_fixed_est.expect("was fixed single");
+                self.fixed_deltas.handle_resize_count(
+                    prev_count,
+                    new_count,
+                    prev_est,
+                    &mut self.measured_sizes,
+                );
+                if new_est != prev_est {
+                    self.fixed_deltas.flush_into(&mut self.measured_sizes);
+                    self.fixed_deltas
+                        .rebuild_from_map(new_count, new_est, &mut self.measured_sizes);
+                }
+            } else {
+                self.fixed_deltas
+                    .rebuild_from_map(new_count, new_est, &mut self.measured_sizes);
+            }
+        } else {
+            if was_fixed_single {
+                self.fixed_deltas.flush_into(&mut self.measured_sizes);
+            }
+            if new_count < prev_count {
+                self.measured_sizes.retain(|&idx, _| idx < new_count);
+                self.measurements.truncate(new_count);
+                self.dirty_from = self.dirty_from.min(new_count);
+            }
+            if layout_changed {
+                self.dirty_from = 0;
+            } else if new_count > prev_count {
+                self.dirty_from = self.dirty_from.min(prev_count);
+            }
         }
 
         self.clamp_scroll_offset();
@@ -141,6 +720,14 @@ impl Virtualizer {
             return;
         }
         self.options.count = count;
+        if let Some(est) = self.fixed_estimator() {
+            self.fixed_deltas
+                .handle_resize_count(prev, count, est, &mut self.measured_sizes);
+            if count < prev {
+                self.clamp_scroll_offset();
+            }
+            return;
+        }
         if count < prev {
             self.measured_sizes.retain(|&idx, _| idx < count);
             self.measurements.truncate(count);
@@ -176,6 +763,7 @@ impl Virtualizer {
     /// Clears all measured overrides and resets the incremental measurement cache.
     pub fn measure(&mut self) {
         self.measured_sizes.clear();
+        self.fixed_deltas = FixedDeltaStorage::Empty;
         self.measurements.clear();
         for lane in &mut self.lane_items {
             lane.clear();
@@ -188,6 +776,79 @@ impl Virtualizer {
     /// recomputations or scroll-offset adjustments.
     pub(crate) fn seed_measured_sizes(&mut self, sizes: impl IntoIterator<Item = (usize, f32)>) {
         let count = self.options.count;
+        if let Some(est) = self.fixed_estimator() {
+            let mut iter = sizes.into_iter();
+            if matches!(self.fixed_deltas, FixedDeltaStorage::Empty) {
+                let (_, upper) = iter.size_hint();
+                let mut entries: Vec<SparseEntry> =
+                    Vec::with_capacity(upper.map_or(0, |u| u.min(SPARSE_DELTA_THRESHOLD)));
+                let mut total_delta = 0.0;
+                let est_f64 = f64::from(est);
+                let mut overflow: Option<(usize, f32)> = None;
+
+                for (index, size) in &mut iter {
+                    if index >= count || !size.is_finite() || size <= 0.0 {
+                        continue;
+                    }
+                    if entries.last().is_none_or(|last| last.index < index)
+                        && entries.len() < SPARSE_DELTA_THRESHOLD
+                    {
+                        let delta = f64::from(size) - est_f64;
+                        entries.push(SparseEntry {
+                            index,
+                            size,
+                            delta,
+                            prefix_before: total_delta,
+                        });
+                        total_delta += delta;
+                    } else {
+                        overflow = Some((index, size));
+                        break;
+                    }
+                }
+
+                if !entries.is_empty() {
+                    self.fixed_deltas = FixedDeltaStorage::Sparse {
+                        entries,
+                        total_delta,
+                    };
+                }
+                if let Some((index, size)) = overflow {
+                    self.fixed_deltas.record_measurement(
+                        count,
+                        est,
+                        index,
+                        size,
+                        &mut self.measured_sizes,
+                    );
+                    for (index, size) in iter {
+                        if index < count && size.is_finite() && size > 0.0 {
+                            self.fixed_deltas.record_measurement(
+                                count,
+                                est,
+                                index,
+                                size,
+                                &mut self.measured_sizes,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            for (index, size) in iter {
+                if index < count && size.is_finite() && size > 0.0 {
+                    self.fixed_deltas.record_measurement(
+                        count,
+                        est,
+                        index,
+                        size,
+                        &mut self.measured_sizes,
+                    );
+                }
+            }
+            return;
+        }
+
         let mut min_dirty: Option<usize> = None;
         for (index, size) in sizes {
             if index < count && size.is_finite() && size > 0.0 {
@@ -206,11 +867,12 @@ impl Virtualizer {
         if count == 0 {
             return (self.options.padding_start + self.options.padding_end).max(0.0);
         }
-        if let Some(fixed_size) = self.fixed_fast_path_size() {
-            let stride = f64::from(fixed_size) + f64::from(self.options.gap);
+        if let Some(est) = self.fixed_estimator() {
+            let stride = f64::from(est) + f64::from(self.options.gap);
             let content_end = f64::from(self.options.padding_start)
                 + ((count - 1) as f64) * stride
-                + f64::from(fixed_size)
+                + f64::from(est)
+                + self.fixed_deltas.total_delta()
                 + f64::from(self.options.padding_end);
             return (content_end as f32).max(0.0);
         }
@@ -230,8 +892,12 @@ impl Virtualizer {
         let scroll_start = self.scroll_offset;
         let scroll_end = self.scroll_offset + self.viewport_size;
 
-        let (start_index, end_index) = if let Some(fixed_size) = self.fixed_fast_path_size() {
-            self.calculate_fixed_range(fixed_size, scroll_start, scroll_end)?
+        let (start_index, end_index) = if let Some(est) = self.fixed_estimator() {
+            let base =
+                f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
+            let stride = f64::from(est) + f64::from(self.options.gap);
+            self.fixed_deltas
+                .range(count, base, stride, est, scroll_start, scroll_end)?
         } else if self.options.lanes > 1 {
             self.ensure_measurements();
             self.calculate_multi_lane_bounds(scroll_start, scroll_end)?
@@ -266,6 +932,63 @@ impl Virtualizer {
             return Vec::new();
         };
 
+        if self.options.lanes == 1 && is_default_range_extractor(&self.options.range_extractor) {
+            let max_index = range.count - 1;
+            let start = range
+                .start_index
+                .min(max_index)
+                .saturating_sub(range.overscan);
+            let end = range
+                .end_index
+                .saturating_add(range.overscan)
+                .min(max_index);
+            if start > end {
+                return Vec::new();
+            }
+
+            let mut items = Vec::with_capacity(end - start + 1);
+            if let Some(est) = self.fixed_estimator()
+                && let FixedDeltaStorage::Sparse {
+                    entries,
+                    total_delta,
+                } = &self.fixed_deltas
+            {
+                let base =
+                    f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
+                let stride = f64::from(est) + f64::from(self.options.gap);
+                let mut cursor = entries.partition_point(|e| e.index < start);
+                for index in start..=end {
+                    while cursor < entries.len() && entries[cursor].index < index {
+                        cursor += 1;
+                    }
+                    let (prefix, size) = if cursor < entries.len() && entries[cursor].index == index
+                    {
+                        (entries[cursor].prefix_before, entries[cursor].size)
+                    } else if cursor < entries.len() {
+                        (entries[cursor].prefix_before, est)
+                    } else {
+                        (*total_delta, est)
+                    };
+                    let item_start = base + (index as f64) * stride + prefix;
+                    let item_end = item_start + f64::from(size);
+                    items.push(VirtualItem {
+                        index,
+                        key: self.options.key_extractor.key_for(index),
+                        start: item_start as f32,
+                        end: item_end as f32,
+                        size,
+                        lane: 0,
+                    });
+                }
+                return items;
+            }
+
+            for index in start..=end {
+                items.push(self.item_at_unchecked(index));
+            }
+            return items;
+        }
+
         let indices = if self.options.lanes > 1 {
             self.collect_multi_lane_indices(range)
         } else {
@@ -285,13 +1008,39 @@ impl Virtualizer {
         items
     }
 
+    pub(crate) fn visible_flow_indices(&mut self) -> Vec<usize> {
+        let Some(range) = self.range() else {
+            return Vec::new();
+        };
+        if self.options.lanes > 1 {
+            self.collect_multi_lane_indices(range)
+        } else if is_default_range_extractor(&self.options.range_extractor) {
+            let max_index = range.count - 1;
+            let start = range
+                .start_index
+                .min(max_index)
+                .saturating_sub(range.overscan);
+            let end = range
+                .end_index
+                .saturating_add(range.overscan)
+                .min(max_index);
+            if start > end {
+                Vec::new()
+            } else {
+                (start..=end).collect()
+            }
+        } else {
+            self.options.range_extractor.extract(range)
+        }
+    }
+
     /// Returns the computed position and size of a single item by index.
     pub fn measurement_at(&mut self, index: usize) -> Result<VirtualItem, VirtualError> {
         let count = self.options.count;
         if index >= count {
             return Err(VirtualError::IndexOutOfBounds { index, count });
         }
-        if self.fixed_fast_path_size().is_none() {
+        if self.fixed_estimator().is_none() {
             self.ensure_measurements();
         }
         Ok(self.item_at_unchecked(index))
@@ -312,8 +1061,25 @@ impl Virtualizer {
             return Err(VirtualError::InvalidSize { size });
         }
 
-        let previous = self.measurement_at(index)?;
-        let size_delta = size - previous.size;
+        if let Some(est) = self.fixed_estimator() {
+            let (previous_start, _, previous_size, _) = self.item_geometry_at(index);
+            let size_delta = size - previous_size;
+            self.fixed_deltas.record_measurement(
+                count,
+                est,
+                index,
+                size,
+                &mut self.measured_sizes,
+            );
+            if size_delta == 0.0 {
+                return Ok(None);
+            }
+            return Ok(self.apply_measure_scroll_adjustment(index, previous_start, size_delta));
+        }
+
+        self.ensure_measurements();
+        let (previous_start, _, previous_size, _) = self.item_geometry_at(index);
+        let size_delta = size - previous_size;
         if size_delta == 0.0 {
             self.measured_sizes.insert(index, size);
             return Ok(None);
@@ -326,14 +1092,23 @@ impl Virtualizer {
             self.dirty_from = 0;
         }
 
+        Ok(self.apply_measure_scroll_adjustment(index, previous_start, size_delta))
+    }
+
+    fn apply_measure_scroll_adjustment(
+        &mut self,
+        index: usize,
+        previous_start: f32,
+        size_delta: f32,
+    ) -> Option<ScrollAdjustment> {
         let should_adjust = self
             .options
             .should_adjust_scroll_position_on_item_size_change
-            && previous.start < self.scroll_offset;
+            && previous_start < self.scroll_offset;
 
         if !should_adjust {
             self.clamp_scroll_offset();
-            return Ok(None);
+            return None;
         }
 
         let previous_offset = self.scroll_offset;
@@ -341,13 +1116,13 @@ impl Virtualizer {
         let new_offset = (previous_offset + size_delta).clamp(0.0, max_offset);
         self.scroll_offset = new_offset;
 
-        Ok(Some(ScrollAdjustment {
+        Some(ScrollAdjustment {
             index,
             delta: new_offset - previous_offset,
             size_delta,
             previous_offset,
             new_offset,
-        }))
+        })
     }
 
     /// Computes the target scroll offset for `index` under `align` without mutating scroll state.
@@ -356,14 +1131,21 @@ impl Virtualizer {
         index: usize,
         align: ScrollAlignment,
     ) -> Result<(f32, ScrollAlignment), VirtualError> {
-        let item = self.measurement_at(index)?;
+        let count = self.options.count;
+        if index >= count {
+            return Err(VirtualError::IndexOutOfBounds { index, count });
+        }
+        if self.fixed_estimator().is_none() {
+            self.ensure_measurements();
+        }
+        let (item_start, item_end, item_size, _) = self.item_geometry_at(index);
         let viewport = self.viewport_size;
         let current = self.scroll_offset;
 
         let resolved = match align {
             ScrollAlignment::Auto => {
-                let starts_before = item.start < current;
-                let ends_after = item.end > current + viewport;
+                let starts_before = item_start < current;
+                let ends_after = item_end > current + viewport;
                 if (starts_before && ends_after) || (!starts_before && !ends_after) {
                     return Ok((current, ScrollAlignment::Auto));
                 }
@@ -379,9 +1161,9 @@ impl Virtualizer {
         };
 
         let raw_offset = match resolved {
-            ResolvedAlignment::Start => item.start - self.options.padding_start,
-            ResolvedAlignment::Center => item.start + item.size * 0.5 - viewport * 0.5,
-            ResolvedAlignment::End => item.end - viewport + self.options.padding_end,
+            ResolvedAlignment::Start => item_start - self.options.padding_start,
+            ResolvedAlignment::Center => item_start + item_size * 0.5 - viewport * 0.5,
+            ResolvedAlignment::End => item_end - viewport + self.options.padding_end,
         };
 
         let max_offset = self.max_scroll_offset();
@@ -446,8 +1228,9 @@ impl Virtualizer {
         self.scroll_offset = clamped;
     }
 
-    fn fixed_fast_path_size(&self) -> Option<f32> {
-        if self.options.lanes != 1 || !self.measured_sizes.is_empty() {
+    #[inline]
+    fn fixed_estimator(&self) -> Option<f32> {
+        if self.options.lanes != 1 {
             return None;
         }
         match self.options.estimate_size {
@@ -504,86 +1287,50 @@ impl Virtualizer {
         let scroll_end = self.scroll_offset + self.viewport_size;
         let overscan = self.options.overscan;
 
-        let mut selected: Vec<usize> = Vec::new();
-        for lane_indices in &self.lane_items {
+        let mut total_selected = 0usize;
+        let mut stack_slices = [(0usize, 0usize); STACK_LANE_CAP];
+        let mut heap_slices = Vec::new();
+        let lane_slices: &mut [(usize, usize)] = if self.lane_items.len() <= STACK_LANE_CAP {
+            &mut stack_slices[..self.lane_items.len()]
+        } else {
+            heap_slices.resize(self.lane_items.len(), (0, 0));
+            &mut heap_slices
+        };
+
+        for (i, lane_indices) in self.lane_items.iter().enumerate() {
             if let Some((start_pos, end_pos)) =
                 self.lane_visible_slice(lane_indices, scroll_start, scroll_end)
             {
                 let lo = start_pos.saturating_sub(overscan);
                 let hi = (end_pos + overscan).min(lane_indices.len() - 1);
-                selected.extend_from_slice(&lane_indices[lo..=hi]);
+                let slice_end = hi + 1;
+                lane_slices[i] = (lo, slice_end);
+                total_selected += slice_end - lo;
             }
         }
 
-        // Preserve any extra indices pinned by a custom RangeExtractor (such as sticky headers)
-        // outside the contiguous default overscan span.
-        let default_lo = range.start_index.saturating_sub(range.overscan);
-        let default_hi = (range.end_index + range.overscan).min(range.count.saturating_sub(1));
-        for idx in self.options.range_extractor.extract(range) {
-            if idx < default_lo || idx > default_hi {
-                selected.push(idx);
+        let mut selected: Vec<usize> = Vec::with_capacity(total_selected);
+        for (lane_indices, &(lo, slice_end)) in self.lane_items.iter().zip(lane_slices.iter()) {
+            if lo < slice_end {
+                selected.extend_from_slice(&lane_indices[lo..slice_end]);
+            }
+        }
+
+        if !is_default_range_extractor(&self.options.range_extractor) {
+            // Preserve any extra indices pinned by a custom RangeExtractor (such as sticky headers)
+            // outside the contiguous default overscan span.
+            let default_lo = range.start_index.saturating_sub(range.overscan);
+            let default_hi = (range.end_index + range.overscan).min(range.count.saturating_sub(1));
+            for idx in self.options.range_extractor.extract(range) {
+                if idx < default_lo || idx > default_hi {
+                    selected.push(idx);
+                }
             }
         }
 
         selected.sort_unstable();
         selected.dedup();
         selected
-    }
-
-    fn calculate_fixed_range(
-        &self,
-        size: f32,
-        scroll_start: f32,
-        scroll_end: f32,
-    ) -> Option<(usize, usize)> {
-        let count = self.options.count;
-        let base = f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
-        let size_f64 = f64::from(size);
-        let stride = size_f64 + f64::from(self.options.gap);
-        let s_start = f64::from(scroll_start);
-        let s_end = f64::from(scroll_end);
-
-        if stride == 0.0 {
-            return (base >= s_start && base < s_end).then_some((0, count - 1));
-        }
-
-        let item_start = |idx: usize| -> f64 { base + (idx as f64) * stride };
-        let item_end = |idx: usize| -> f64 { item_start(idx) + size_f64 };
-        let is_before = |idx: usize| -> bool {
-            let end = item_end(idx);
-            end < s_start || (end == s_start && item_start(idx) < s_start)
-        };
-
-        let mut start_index = if s_start <= base {
-            0
-        } else {
-            let approx = ((s_start - base - size_f64).max(0.0) / stride).floor() as usize;
-            approx.min(count)
-        };
-        while start_index > 0 && !is_before(start_index - 1) {
-            start_index -= 1;
-        }
-        while start_index < count && is_before(start_index) {
-            start_index += 1;
-        }
-
-        let mut end_exclusive = if s_end <= base {
-            0
-        } else {
-            let approx = ((s_end - base) / stride).ceil() as usize;
-            approx.min(count)
-        };
-        while end_exclusive > 0 && item_start(end_exclusive - 1) >= s_end {
-            end_exclusive -= 1;
-        }
-        while end_exclusive < count && item_start(end_exclusive) < s_end {
-            end_exclusive += 1;
-        }
-
-        if end_exclusive == 0 || start_index >= end_exclusive {
-            return None;
-        }
-        Some((start_index, end_exclusive - 1))
     }
 
     fn ensure_measurements(&mut self) {
@@ -618,13 +1365,23 @@ impl Virtualizer {
         let lanes = self.options.lanes;
         if count == 0 {
             self.measurements.clear();
-            self.lane_items = vec![Vec::new(); lanes];
+            if lanes > 1 {
+                if self.lane_items.len() == lanes {
+                    for lane in &mut self.lane_items {
+                        lane.clear();
+                    }
+                } else {
+                    self.lane_items = vec![Vec::new(); lanes];
+                }
+            } else {
+                self.lane_items.clear();
+            }
             self.dirty_from = 0;
             return;
         }
         if self.dirty_from >= count
             && self.measurements.len() == count
-            && self.lane_items.len() == lanes
+            && (lanes == 1 || self.lane_items.len() == lanes)
         {
             return;
         }
@@ -633,12 +1390,20 @@ impl Virtualizer {
         self.measurements.truncate(start_idx);
         self.measurements.reserve(count - start_idx);
 
-        if self.lane_items.len() != lanes || start_idx == 0 {
-            self.lane_items = vec![Vec::new(); lanes];
+        if lanes == 1 {
+            self.lane_items.clear();
+        } else if self.lane_items.len() != lanes || start_idx == 0 {
+            if self.lane_items.len() == lanes {
+                for lane in &mut self.lane_items {
+                    lane.clear();
+                }
+            } else {
+                self.lane_items = vec![Vec::new(); lanes];
+            }
             for (idx, m) in self.measurements.iter().enumerate() {
                 self.lane_items[m.lane].push(idx);
             }
-        } else if lanes > 1 {
+        } else {
             for lane_vec in &mut self.lane_items {
                 let keep = lane_vec.partition_point(|&idx| idx < start_idx);
                 lane_vec.truncate(keep);
@@ -648,8 +1413,18 @@ impl Virtualizer {
         let gap = f64::from(self.options.gap);
         let base = f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
 
-        let mut lane_ends = vec![base; lanes];
-        let mut lane_has_item = vec![false; lanes];
+        let mut stack_ends = [base; STACK_LANE_CAP];
+        let mut stack_has = [false; STACK_LANE_CAP];
+        let mut heap_ends = Vec::new();
+        let mut heap_has = Vec::new();
+        let (lane_ends, lane_has_item): (&mut [f64], &mut [bool]) = if lanes <= STACK_LANE_CAP {
+            (&mut stack_ends[..lanes], &mut stack_has[..lanes])
+        } else {
+            heap_ends.resize(lanes, base);
+            heap_has.resize(lanes, false);
+            (&mut heap_ends, &mut heap_has)
+        };
+
         if start_idx > 0 {
             let mut remaining = lanes;
             for m in self.measurements[..start_idx].iter().rev() {
@@ -671,7 +1446,7 @@ impl Virtualizer {
         };
 
         for idx in start_idx..count {
-            let (lane, start) = select_shortest_lane(&lane_ends, &lane_has_item, gap);
+            let (lane, start) = select_shortest_lane(lane_ends, lane_has_item, gap);
             let size = self
                 .measured_sizes
                 .get(&idx)
@@ -698,32 +1473,31 @@ impl Virtualizer {
         self.dirty_from = count;
     }
 
-    fn item_at_unchecked(&self, index: usize) -> VirtualItem {
-        let key = self.options.key_extractor.key_for(index);
-        if let Some(size) = self.fixed_fast_path_size() {
+    fn item_geometry_at(&self, index: usize) -> (f32, f32, f32, usize) {
+        if let Some(est) = self.fixed_estimator() {
             let base =
                 f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
-            let stride = f64::from(size) + f64::from(self.options.gap);
-            let start = base + (index as f64) * stride;
-            let end = start + f64::from(size);
-            return VirtualItem {
-                index,
-                key,
-                start: start as f32,
-                end: end as f32,
-                size,
-                lane: 0,
-            };
+            let stride = f64::from(est) + f64::from(self.options.gap);
+            let (start, end, size) =
+                self.fixed_deltas
+                    .item_geometry(index, base, stride, est, &self.measured_sizes);
+            return (start, end, size, 0);
         }
 
         let m = self.measurements[index];
+        (m.start, m.end, m.size, m.lane)
+    }
+
+    fn item_at_unchecked(&self, index: usize) -> VirtualItem {
+        let key = self.options.key_extractor.key_for(index);
+        let (start, end, size, lane) = self.item_geometry_at(index);
         VirtualItem {
             index,
             key,
-            start: m.start,
-            end: m.end,
-            size: m.size,
-            lane: m.lane,
+            start,
+            end,
+            size,
+            lane,
         }
     }
 }

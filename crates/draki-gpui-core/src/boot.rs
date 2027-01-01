@@ -102,10 +102,15 @@ pub fn register_plugin_event_hook(hook: PluginEventHook) {
 ///
 /// Returns `true` when any hook requests a redraw.
 pub fn dispatch_plugin_event_hooks(plugin: &str, kind: &str, payload: &str) -> bool {
-    let hooks = PLUGIN_EVENT_HOOKS
-        .lock()
-        .expect("plugin event hook mutex poisoned")
-        .clone();
+    let hooks = {
+        let guard = PLUGIN_EVENT_HOOKS
+            .lock()
+            .expect("plugin event hook mutex poisoned");
+        if guard.is_empty() {
+            return false;
+        }
+        guard.clone()
+    };
     let mut refresh = false;
     for hook in hooks {
         if hook(plugin, kind, payload) {

@@ -29,22 +29,30 @@ use gpui::{
 /// Callback invoked when the user clicks a point, bar, or slice inside a GPUI [`DrakiChart`].
 pub type ChartClickCallback = Box<dyn Fn(ChartClickEvent, &mut Window, &mut App)>;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ChartSceneCacheKey {
     size_w: u32,
     size_h: u32,
     cursor: Option<(u32, u32)>,
     is_dark: bool,
-    elapsed: u32,
-    data_anim_elapsed: u32,
+    entrance_progress: u32,
+    data_progress: u32,
     zoom_start: u32,
     zoom_end: u32,
-    hidden_series: Vec<bool>,
+    hidden_series_hash: u64,
     replay_epoch: u64,
+}
+
+fn hash_hidden_series(hidden: &[bool]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hidden.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn scene_cache_key(
     state: &ChartState,
+    animate: bool,
     size: Size,
     is_dark: bool,
 ) -> ChartSceneCacheKey {
@@ -53,17 +61,18 @@ fn scene_cache_key(
         size_h: size.height.to_bits(),
         cursor: state.cursor.map(|p| (p.x.to_bits(), p.y.to_bits())),
         is_dark,
-        elapsed: state.elapsed.to_bits(),
-        data_anim_elapsed: state.data_anim_elapsed().to_bits(),
+        entrance_progress: state.entrance_progress(animate).to_bits(),
+        data_progress: state.data_progress(animate).to_bits(),
         zoom_start: state.zoom_start.to_bits(),
         zoom_end: state.zoom_end.to_bits(),
-        hidden_series: state.hidden_series.clone(),
+        hidden_series_hash: hash_hidden_series(&state.hidden_series),
         replay_epoch: state.last_replay_epoch,
     }
 }
 
 struct CachedChartScene {
     key: ChartSceneCacheKey,
+    hidden_series: Vec<bool>,
     spec: Arc<ChartSpec>,
     scene: Rc<ChartScene>,
 }
@@ -74,9 +83,10 @@ fn cached_or_render(
     size: Size,
     is_dark: bool,
 ) -> Rc<ChartScene> {
-    let key = scene_cache_key(&state.inner, size, is_dark);
+    let key = scene_cache_key(&state.inner, spec.animate, size, is_dark);
     if let Some(cached) = &state.cached_scene
         && cached.key == key
+        && cached.hidden_series.as_slice() == state.inner.hidden_series.as_slice()
         && (Arc::ptr_eq(&cached.spec, spec) || cached.spec.as_ref() == spec.as_ref())
     {
         return Rc::clone(&cached.scene);
@@ -84,6 +94,7 @@ fn cached_or_render(
     let scene = Rc::new(render_chart_scene(spec, &state.inner, size, is_dark));
     state.cached_scene = Some(CachedChartScene {
         key,
+        hidden_series: state.inner.hidden_series.clone(),
         spec: Arc::clone(spec),
         scene: Rc::clone(&scene),
     });
@@ -183,7 +194,7 @@ impl Element for DrakiChart {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let effective_spec = Arc::new(effective_chart_spec(&self.spec, self.debug_id.as_deref()));
+        let effective_cow = effective_chart_spec_cow(&self.spec, self.debug_id.as_deref());
         let now = Instant::now();
 
         let state_rc = if let Some(gid) = global_id {
@@ -195,13 +206,22 @@ impl Element for DrakiChart {
             Rc::new(RefCell::new(GpuiChartState::default()))
         };
 
-        let still_running = {
+        let (effective_spec, still_running) = {
             let mut st = state_rc.borrow_mut();
+            let effective_spec = if let Some(cached) = &st.cached_scene
+                && cached.spec.as_ref() == effective_cow.as_ref()
+            {
+                Arc::clone(&cached.spec)
+            } else {
+                Arc::new(effective_cow.into_owned())
+            };
             if let Some(id) = self.debug_id.as_deref() {
                 st.inner
                     .report_devtools_if_changed(id, &effective_spec, self.is_dark);
             }
-            st.tick(&effective_spec, now) || st.inner.is_animating(effective_spec.animate)
+            let running =
+                st.tick(&effective_spec, now) || st.inner.is_animating(effective_spec.animate);
+            (effective_spec, running)
         };
 
         if still_running {
@@ -562,7 +582,11 @@ fn paint_gpui_commands(
                 if t.content.is_empty() {
                     continue;
                 }
-                let text = SharedString::from(t.content.replace('\n', " "));
+                let text = if t.content.contains('\n') {
+                    SharedString::from(t.content.replace('\n', " "))
+                } else {
+                    SharedString::new(&t.content)
+                };
                 let mut font = window.text_style().font();
                 if t.bold {
                     font.weight = FontWeight::SEMIBOLD;

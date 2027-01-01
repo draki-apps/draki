@@ -19,14 +19,23 @@ use gpui_component::tooltip::Tooltip;
 type ScrollHandleObserver = fn(&str, ScrollHandle);
 
 thread_local! {
-    static SCROLL_HANDLES_BY_RAW_ID: RefCell<HashMap<String, ScrollHandle>> =
+    static NEXT_SCROLL_HANDLE_ID: Cell<u64> = const { Cell::new(1) };
+    static SCROLL_HANDLES_BY_RAW_ID: RefCell<HashMap<String, (u64, ScrollHandle)>> =
         RefCell::new(HashMap::new());
     static SCROLL_HANDLE_OBSERVER: RefCell<Option<ScrollHandleObserver>> = const { RefCell::new(None) };
 }
 
+fn next_scroll_handle_id() -> u64 {
+    NEXT_SCROLL_HANDLE_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.wrapping_add(1).max(1));
+        id
+    })
+}
+
 /// Returns the [`ScrollHandle`] most recently created for a raw element id.
 pub fn scroll_handle_by_id(id: &str) -> Option<ScrollHandle> {
-    SCROLL_HANDLES_BY_RAW_ID.with(|map| map.borrow().get(id).cloned())
+    SCROLL_HANDLES_BY_RAW_ID.with(|map| map.borrow().get(id).map(|(_, handle)| handle.clone()))
 }
 
 /// Observes raw scroll ids as [`InputHost::ensure_scroll_handle`] publishes them.
@@ -39,13 +48,24 @@ pub fn set_scroll_handle_observer(observer: ScrollHandleObserver) {
     });
 }
 
-fn remember_scroll_handle(raw_id: Option<&str>, handle: &ScrollHandle) {
+fn remember_scroll_handle(raw_id: Option<&str>, handle_id: u64, handle: &ScrollHandle) {
     let Some(id) = raw_id.filter(|id| !id.is_empty()) else {
         return;
     };
+    let mut already_mapped = false;
     SCROLL_HANDLES_BY_RAW_ID.with(|map| {
-        map.borrow_mut().insert(id.to_string(), handle.clone());
+        let mut map = map.borrow_mut();
+        if let Some((existing_id, _)) = map.get(id)
+            && *existing_id == handle_id
+        {
+            already_mapped = true;
+            return;
+        }
+        map.insert(id.to_string(), (handle_id, handle.clone()));
     });
+    if already_mapped {
+        return;
+    }
     let observer = SCROLL_HANDLE_OBSERVER.with(|slot| *slot.borrow());
     if let Some(observer) = observer {
         observer(id, handle.clone());
@@ -508,6 +528,7 @@ impl<E, S> SelectRecord<E, S> {
 
 struct ScrollRecord<H> {
     handle: H,
+    handle_id: u64,
     last_seen_frame: u64,
     raw_id: Option<String>,
     last_scroll_to_index: Option<usize>,
@@ -523,11 +544,6 @@ struct KeyedInputStore<I, T, L, D, H, S> {
     focus_aliases: HashMap<String, String>,
     scroll_aliases: HashMap<String, String>,
     frame_tracking: bool,
-    touched_inputs: HashSet<String>,
-    touched_textareas: HashSet<String>,
-    touched_sliders: HashSet<String>,
-    touched_selects: HashSet<String>,
-    touched_scroll_handles: HashSet<String>,
 }
 
 impl<I, T, L, D, H, S> Default for KeyedInputStore<I, T, L, D, H, S> {
@@ -542,11 +558,6 @@ impl<I, T, L, D, H, S> Default for KeyedInputStore<I, T, L, D, H, S> {
             focus_aliases: HashMap::new(),
             scroll_aliases: HashMap::new(),
             frame_tracking: false,
-            touched_inputs: HashSet::new(),
-            touched_textareas: HashSet::new(),
-            touched_sliders: HashSet::new(),
-            touched_selects: HashSet::new(),
-            touched_scroll_handles: HashSet::new(),
         }
     }
 }
@@ -565,45 +576,30 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     }
 
     fn mark_input_touched(&mut self, key: &str) {
-        if self.frame_tracking {
-            self.touched_inputs.insert(key.to_string());
-        }
         if let Some(entry) = self.inputs.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
         }
     }
 
     fn mark_textarea_touched(&mut self, key: &str) {
-        if self.frame_tracking {
-            self.touched_textareas.insert(key.to_string());
-        }
         if let Some(entry) = self.textareas.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
         }
     }
 
     fn mark_slider_touched(&mut self, key: &str) {
-        if self.frame_tracking {
-            self.touched_sliders.insert(key.to_string());
-        }
         if let Some(entry) = self.sliders.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
         }
     }
 
     fn mark_select_touched(&mut self, key: &str) {
-        if self.frame_tracking {
-            self.touched_selects.insert(key.to_string());
-        }
         if let Some(entry) = self.selects.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
         }
     }
 
     fn mark_scroll_handle_touched(&mut self, key: &str) {
-        if self.frame_tracking {
-            self.touched_scroll_handles.insert(key.to_string());
-        }
         if let Some(entry) = self.scroll_handles.get_mut(key) {
             entry.last_seen_frame = self.frame_seq;
         }
@@ -611,6 +607,9 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
 
     fn register_focus_alias(&mut self, raw_id: &str, key: &str) {
         if !raw_id.is_empty() && raw_id != key {
+            if self.focus_aliases.get(raw_id).map(String::as_str) == Some(key) {
+                return;
+            }
             self.focus_aliases
                 .insert(raw_id.to_string(), key.to_string());
         }
@@ -618,6 +617,9 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
 
     fn register_scroll_alias(&mut self, raw_id: &str, key: &str) {
         if !raw_id.is_empty() && raw_id != key {
+            if self.scroll_aliases.get(raw_id).map(String::as_str) == Some(key) {
+                return;
+            }
             self.scroll_aliases
                 .insert(raw_id.to_string(), key.to_string());
         }
@@ -690,11 +692,6 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         let removed_slider = self.sliders.remove(key).is_some();
         let removed_select = self.selects.remove(key).is_some();
         let removed_scroll = self.scroll_handles.remove(key).is_some();
-        self.touched_inputs.remove(key);
-        self.touched_textareas.remove(key);
-        self.touched_sliders.remove(key);
-        self.touched_selects.remove(key);
-        self.touched_scroll_handles.remove(key);
         self.prune_stale_aliases();
         removed_input || removed_textarea || removed_slider || removed_select || removed_scroll
     }
@@ -705,13 +702,6 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         self.sliders.retain(|k, _| active.contains(k));
         self.selects.retain(|k, _| active.contains(k));
         self.scroll_handles.retain(|k, _| active.contains(k));
-        if self.frame_tracking {
-            self.touched_inputs.retain(|k| active.contains(k));
-            self.touched_textareas.retain(|k| active.contains(k));
-            self.touched_sliders.retain(|k| active.contains(k));
-            self.touched_selects.retain(|k| active.contains(k));
-            self.touched_scroll_handles.retain(|k| active.contains(k));
-        }
         self.prune_stale_aliases();
     }
 
@@ -722,14 +712,6 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         self.sliders.retain(|k, _| !k.starts_with(prefix));
         self.selects.retain(|k, _| !k.starts_with(prefix));
         self.scroll_handles.retain(|k, _| !k.starts_with(prefix));
-        if self.frame_tracking {
-            self.touched_inputs.retain(|k| !k.starts_with(prefix));
-            self.touched_textareas.retain(|k| !k.starts_with(prefix));
-            self.touched_sliders.retain(|k| !k.starts_with(prefix));
-            self.touched_selects.retain(|k| !k.starts_with(prefix));
-            self.touched_scroll_handles
-                .retain(|k| !k.starts_with(prefix));
-        }
         self.prune_stale_aliases();
         before - self.len()
     }
@@ -742,22 +724,12 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         self.scroll_handles.clear();
         self.focus_aliases.clear();
         self.scroll_aliases.clear();
-        self.touched_inputs.clear();
-        self.touched_textareas.clear();
-        self.touched_sliders.clear();
-        self.touched_selects.clear();
-        self.touched_scroll_handles.clear();
         self.frame_tracking = false;
     }
 
     fn begin_frame(&mut self) {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         self.frame_tracking = true;
-        self.touched_inputs.clear();
-        self.touched_textareas.clear();
-        self.touched_sliders.clear();
-        self.touched_selects.clear();
-        self.touched_scroll_handles.clear();
     }
 
     fn end_frame(&mut self) -> usize {
@@ -765,17 +737,16 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
             return 0;
         }
         let before = self.len();
-        let touched_inputs = std::mem::take(&mut self.touched_inputs);
-        let touched_textareas = std::mem::take(&mut self.touched_textareas);
-        let touched_sliders = std::mem::take(&mut self.touched_sliders);
-        let touched_selects = std::mem::take(&mut self.touched_selects);
-        let touched_scroll_handles = std::mem::take(&mut self.touched_scroll_handles);
-        self.inputs.retain(|k, _| touched_inputs.contains(k));
-        self.textareas.retain(|k, _| touched_textareas.contains(k));
-        self.sliders.retain(|k, _| touched_sliders.contains(k));
-        self.selects.retain(|k, _| touched_selects.contains(k));
+        let active_frame = self.frame_seq;
+        self.inputs.retain(|_, r| r.last_seen_frame == active_frame);
+        self.textareas
+            .retain(|_, r| r.last_seen_frame == active_frame);
+        self.sliders
+            .retain(|_, r| r.last_seen_frame == active_frame);
+        self.selects
+            .retain(|_, r| r.last_seen_frame == active_frame);
         self.scroll_handles
-            .retain(|k, _| touched_scroll_handles.contains(k));
+            .retain(|_, r| r.last_seen_frame == active_frame);
         self.frame_tracking = false;
         self.prune_stale_aliases();
         before - self.len()
@@ -849,6 +820,9 @@ impl InputHost {
     /// and panics if `gpui_component::Root` is not mounted in the window.
     pub fn has_focused_input(&self, window: &Window, cx: &gpui::App) -> bool {
         use gpui::Focusable as _;
+        if window.focused(cx).is_none() {
+            return false;
+        }
         self.store.has_focused_entry(
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
@@ -956,13 +930,14 @@ impl InputHost {
         let normalized_raw_id = raw_id.filter(|id| !id.is_empty() && *id != key);
         let active_frame = self.store.frame_seq;
 
-        let handle = if let Some(entry) = self.store.scroll_handles.get_mut(key) {
+        let (handle_id, handle) = if let Some(entry) = self.store.scroll_handles.get_mut(key) {
             entry.last_seen_frame = active_frame;
             let prev_alias = if entry.raw_id.as_deref() != normalized_raw_id {
                 std::mem::replace(&mut entry.raw_id, normalized_raw_id.map(str::to_string))
             } else {
                 None
             };
+            let handle_id = entry.handle_id;
             let handle = entry.handle.clone();
             if let Some(old) = prev_alias
                 && self.store.scroll_aliases.get(&old).map(String::as_str) == Some(key)
@@ -972,24 +947,26 @@ impl InputHost {
             if let Some(alias) = normalized_raw_id {
                 self.store.register_scroll_alias(alias, key);
             }
-            handle
+            (handle_id, handle)
         } else {
             if let Some(alias) = normalized_raw_id {
                 self.store.register_scroll_alias(alias, key);
             }
+            let handle_id = next_scroll_handle_id();
             let handle = ScrollHandle::new();
             self.store.scroll_handles.insert(
                 key.to_string(),
                 ScrollRecord {
                     handle: handle.clone(),
+                    handle_id,
                     last_seen_frame: active_frame,
                     raw_id: normalized_raw_id.map(str::to_string),
                     last_scroll_to_index: None,
                 },
             );
-            handle
+            (handle_id, handle)
         };
-        remember_scroll_handle(raw_id, &handle);
+        remember_scroll_handle(raw_id, handle_id, &handle);
         handle
     }
 
@@ -1066,9 +1043,21 @@ impl InputHost {
     ///
     /// Returns `true` if `scroll_to_item(index)` was triggered.
     pub fn sync_scroll_to_index(&mut self, key: &str, index: usize) -> bool {
-        let resolved = self.store.resolve_scroll_key(key).to_string();
         let active_frame = self.store.frame_seq;
-        let Some(entry) = self.store.scroll_handles.get_mut(&resolved) else {
+        let entry = if self.store.scroll_handles.contains_key(key) {
+            self.store.scroll_handles.get_mut(key)
+        } else if let Some(resolved) = self
+            .store
+            .scroll_aliases
+            .get(key)
+            .or_else(|| self.store.focus_aliases.get(key))
+            .map(String::as_str)
+        {
+            self.store.scroll_handles.get_mut(resolved)
+        } else {
+            return false;
+        };
+        let Some(entry) = entry else {
             return false;
         };
         if entry.last_seen_frame != active_frame {
@@ -1711,6 +1700,7 @@ mod tests {
             key.to_string(),
             ScrollRecord {
                 handle: DropCounter(Rc::clone(drops)),
+                handle_id: next_scroll_handle_id(),
                 last_seen_frame: store.frame_seq,
                 raw_id: raw_id.map(str::to_string),
                 last_scroll_to_index: None,
