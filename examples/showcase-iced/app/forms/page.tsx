@@ -41,7 +41,7 @@ export default function FormsPage() {
     <ScrollArea class="w-full h-full">
       <Column class="w-full p-6 gap-5">
         <Row class="w-full items-center gap-3">
-          <Column class="gap-1">
+          <Column class="w-full flex-1 gap-1">
             <Text
               data-testid="forms-heading"
               style={{ fontFamily: sans }}
@@ -53,10 +53,9 @@ export default function FormsPage() {
               Pure TSX reactive controls compiled without page.rs, using data-[active]: Tailwind variants.
             </Text>
           </Column>
-          <Spacer />
           <Container
             data-active={isReady}
-            class="px-3 py-1 rounded-full bg-zinc-200 dark:bg-zinc-800 data-[active]:bg-emerald-600"
+            class="px-3 py-1 shrink-0 rounded-full bg-zinc-200 dark:bg-zinc-800 data-[active]:bg-emerald-600"
           >
             <Text
               data-testid="form-ready-pill"

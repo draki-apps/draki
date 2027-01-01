@@ -504,7 +504,7 @@ class _StubDevToolsClient(BaseDevToolsClient):
             "selected_node": None,
             "anim_debug": {"paused": False, "time_scale": 1.0},
             "page_state_debug": "Home { ready: true }",
-            "recorder": {"frame_count": 4},
+            "recorder": {"recording": True, "frame_count": 4},
             "live_charts": [{"id": "chart-1"}],
         }
 
@@ -632,6 +632,8 @@ class _StubDevToolsClient(BaseDevToolsClient):
             self._snapshot["anim_debug"]["time_scale"] = float(payload["scale"])
         elif kind == "anim_reset":
             self._snapshot["anim_debug"] = {"paused": False, "time_scale": 1.0}
+        elif kind == "record_stop":
+            self._snapshot["recorder"] = dict(self._snapshot["recorder"], recording=False)
         return self.snapshot()
 
     def trace(self) -> dict[str, Any]:
@@ -831,6 +833,8 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
         dt_screen.reset_anim_debug()
         dt_screen.assert_anim_paused(False)
         dt_screen.assert_anim_time_scale(1.0)
+        stopped = dt_screen.stop_recording()
+        self.assertFalse(stopped["recorder"]["recording"])
 
         # Assert exact wire payloads (including test_id -> node_id resolution & await_frame).
         self.assertEqual(
@@ -848,8 +852,34 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
                 {"type": "anim_set_time_scale", "scale": 0.5},
                 {"type": "clear_style_override", "await_frame": True},
                 {"type": "anim_reset"},
+                {"type": "record_stop"},
             ],
         )
+
+        # Verify stop_recording fails loudly if recording_enabled=True and < 2 frames captured,
+        # or if record_stop leaves recording=True.
+        client._snapshot["recorder"] = {"recording": True, "frame_count": 1}
+        driver.recording_enabled = True  # type: ignore[attr-defined]
+        with (
+            mock.patch("draki_bdd.drivers.base.time.sleep"),
+            mock.patch(
+                "draki_bdd.drivers.base.time.monotonic",
+                side_effect=[0.0, 0.1, 10.0],
+            ),
+            self.assertRaisesRegex(AssertionError, "frame_count >= 2"),
+        ):
+            dt_screen.stop_recording()
+        driver.recording_enabled = False  # type: ignore[attr-defined]
+        client._snapshot["recorder"] = {"recording": True, "frame_count": 4}
+        with (
+            mock.patch.object(
+                client,
+                "command",
+                return_value={"recorder": {"recording": True, "frame_count": 4}},
+            ),
+            self.assertRaisesRegex(AssertionError, "recording=False"),
+        ):
+            dt_screen.stop_recording()
 
         # Verify negative/failure paths on DevToolsScreen fail loudly.
         with self.assertRaises(AssertionError):

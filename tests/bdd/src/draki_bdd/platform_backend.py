@@ -714,6 +714,35 @@ class WindowsBackend(PlatformBackend):
         self._user32.SetClipboardData.restype = ctypes.c_void_p
         self._user32.VkKeyScanW.argtypes = [ctypes.c_wchar]
         self._user32.VkKeyScanW.restype = ctypes.c_short
+        self._user32.IsIconic.argtypes = [ctypes.c_void_p]
+        self._user32.IsIconic.restype = ctypes.c_int
+        self._user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._user32.ShowWindow.restype = ctypes.c_int
+        self._user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        self._user32.SetWindowPos.restype = ctypes.c_int
+        self._user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+        self._user32.BringWindowToTop.restype = ctypes.c_int
+        self._user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        self._user32.SetForegroundWindow.restype = ctypes.c_int
+        self._user32.GetForegroundWindow.argtypes = []
+        self._user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self._user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        self._user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        self._user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int]
+        self._user32.AttachThreadInput.restype = ctypes.c_int
+        self._kernel32.GetCurrentThreadId.argtypes = []
+        self._kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
 
     def _window_geometry(self, hwnd: int) -> WindowGeometry | None:
         class RECT(ctypes.Structure):
@@ -790,17 +819,40 @@ class WindowsBackend(PlatformBackend):
 
     def focus_window(self, wid: str) -> None:
         hwnd = ctypes.c_void_p(int(wid))
-        self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        # Keep the window inside the primary virtual display if Windows cascaded it past the edge.
+        if self._user32.IsIconic(hwnd):
+            self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        # Keep the window inside the primary virtual display if Windows cascaded it past the edge,
+        # and promote via HWND_TOPMOST -> HWND_NOTOPMOST so Z-order is guaranteed even when Windows
+        # ForegroundLockTimeout throttles SetForegroundWindow across consecutive GUI spawns.
         geom = self._window_geometry(int(wid))
+        swp_flags = 0x0001 | 0x0040  # SWP_NOSIZE | SWP_SHOWWINDOW
+        target_x, target_y = 0, 0
+        needs_move = False
         if geom is not None:
             screen_w = max(1, int(self._user32.GetSystemMetrics(0)))
             screen_h = max(1, int(self._user32.GetSystemMetrics(1)))
             if geom.x < 0 or geom.y < 0 or geom.x + geom.width > screen_w or geom.y + geom.height > screen_h:
-                # SWP_NOSIZE (0x0001) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
-                self._user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0015)
-        self._user32.BringWindowToTop(hwnd)
-        self._user32.SetForegroundWindow(hwnd)
+                needs_move = True
+        if not needs_move:
+            swp_flags |= 0x0002  # SWP_NOMOVE
+        hwnd_topmost = ctypes.c_void_p(-1 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))
+        hwnd_notopmost = ctypes.c_void_p(-2 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))
+        self._user32.SetWindowPos(hwnd, hwnd_topmost, target_x, target_y, 0, 0, swp_flags)
+        self._user32.SetWindowPos(hwnd, hwnd_notopmost, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+
+        fg_hwnd = self._user32.GetForegroundWindow()
+        cur_tid = int(self._kernel32.GetCurrentThreadId())
+        fg_pid = ctypes.c_ulong(0)
+        fg_tid = int(self._user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))) if fg_hwnd else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(self._user32.AttachThreadInput(cur_tid, fg_tid, 1))
+        try:
+            self._user32.BringWindowToTop(hwnd)
+            self._user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                self._user32.AttachThreadInput(cur_tid, fg_tid, 0)
         time.sleep(0.05)
 
     def _to_screen(self, x: float, y: float, win: WindowGeometry) -> tuple[int, int]:

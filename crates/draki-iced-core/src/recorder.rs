@@ -795,6 +795,366 @@ pub fn inject_input_task<M: Send + 'static>(
     inject_input_sequence_task(target_window, vec![event], map_noop)
 }
 
+/// Bounded per-window queue of synthetic [`DevToolsInputEvent`]s drained inside
+/// `FrameBoundsScope::update` so high-level DevTools commands (`click_node`, `type_into`, and
+/// non-macOS `inject_input`) execute deterministically in-process without XInput2/Win32 cursor races.
+const MAX_SYNTHETIC_WINDOWS: usize = 64;
+const MAX_SYNTHETIC_EVENTS_PER_WINDOW: usize = 256;
+
+type SyntheticQueueMap =
+    std::collections::HashMap<(usize, String), std::collections::VecDeque<DevToolsInputEvent>>;
+
+fn synthetic_queues() -> &'static std::sync::Mutex<SyntheticQueueMap> {
+    static QUEUES: std::sync::OnceLock<std::sync::Mutex<SyntheticQueueMap>> =
+        std::sync::OnceLock::new();
+    QUEUES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn hub_queue_key(hub: &DevToolsHub) -> usize {
+    std::ptr::from_ref(hub) as usize
+}
+
+/// Enqueues synthetic [`DevToolsInputEvent`]s to be dispatched directly into `window_label`'s
+/// Iced widget tree on its next `FrameBoundsScope::update` pass.
+pub fn enqueue_synthetic_window_events(
+    hub: &DevToolsHub,
+    window_label: &str,
+    events: Vec<DevToolsInputEvent>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let normalized = {
+        let trimmed = window_label.trim();
+        if trimmed.is_empty() {
+            draki_runtime::PRIMARY_WINDOW_LABEL.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let key = (hub_queue_key(hub), normalized);
+    {
+        let mut map = synthetic_queues()
+            .lock()
+            .expect("iced synthetic input queue mutex poisoned");
+        if !map.contains_key(&key) && map.len() >= MAX_SYNTHETIC_WINDOWS {
+            map.retain(|_, q| !q.is_empty());
+            if map.len() >= MAX_SYNTHETIC_WINDOWS
+                && let Some(first_key) = map.keys().next().cloned()
+            {
+                map.remove(&first_key);
+            }
+        }
+        let queue = map.entry(key).or_default();
+        for ev in events {
+            if queue.len() >= MAX_SYNTHETIC_EVENTS_PER_WINDOW {
+                queue.pop_front();
+            }
+            queue.push_back(ev);
+        }
+    }
+}
+
+/// Drains all queued synthetic [`DevToolsInputEvent`]s for `(hub, window_label)`.
+pub fn drain_synthetic_window_events(
+    hub: &DevToolsHub,
+    window_label: &str,
+) -> Vec<DevToolsInputEvent> {
+    let normalized = {
+        let trimmed = window_label.trim();
+        if trimmed.is_empty() {
+            draki_runtime::PRIMARY_WINDOW_LABEL
+        } else {
+            trimmed
+        }
+    };
+    let mut map = synthetic_queues()
+        .lock()
+        .expect("iced synthetic input queue mutex poisoned");
+    let Some(queue) = map.remove(&(hub_queue_key(hub), normalized.to_string())) else {
+        return Vec::new();
+    };
+    queue.into_iter().collect()
+}
+
+/// Removes all queued synthetic events associated with `hub` when an `IcedDevTools` drops.
+pub fn clear_synthetic_hub_events(hub: &DevToolsHub) {
+    let target = hub_queue_key(hub);
+    let mut map = synthetic_queues()
+        .lock()
+        .expect("iced synthetic input queue mutex poisoned");
+    map.retain(|(hub_id, _), _| *hub_id != target);
+}
+
+fn map_pointer_to_iced_button(button: PointerButton) -> iced::mouse::Button {
+    match button {
+        PointerButton::Left | PointerButton::Other => iced::mouse::Button::Left,
+        PointerButton::Right => iced::mouse::Button::Right,
+        PointerButton::Middle => iced::mouse::Button::Middle,
+    }
+}
+
+fn parse_iced_modifiers(raw_mods: &[String]) -> iced::keyboard::Modifiers {
+    let mut mods = iced::keyboard::Modifiers::empty();
+    for raw in raw_mods {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shift" => mods |= iced::keyboard::Modifiers::SHIFT,
+            "ctrl" | "control" => mods |= iced::keyboard::Modifiers::CTRL,
+            "alt" | "opt" | "option" => mods |= iced::keyboard::Modifiers::ALT,
+            "cmd" | "command" | "meta" | "super" | "win" | "logo" => {
+                mods |= iced::keyboard::Modifiers::LOGO;
+            }
+            "secondary" => mods |= iced::keyboard::Modifiers::COMMAND,
+            _ => {}
+        }
+    }
+    mods
+}
+
+fn parse_iced_key(raw: &str) -> Option<(iced::keyboard::Key, iced::keyboard::key::Physical)> {
+    use iced::keyboard::Key;
+    use iced::keyboard::key::{Code, Named, NativeCode, Physical};
+
+    if raw == " " {
+        return Some((Key::Named(Named::Space), Physical::Code(Code::Space)));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unnamed = Physical::Unidentified(NativeCode::Unidentified);
+    let named = match trimmed.to_ascii_lowercase().as_str() {
+        "backspace" | "back_space" => Some((Named::Backspace, Physical::Code(Code::Backspace))),
+        "delete" | "del" => Some((Named::Delete, Physical::Code(Code::Delete))),
+        "enter" | "return" => Some((Named::Enter, Physical::Code(Code::Enter))),
+        "tab" => Some((Named::Tab, Physical::Code(Code::Tab))),
+        "escape" | "esc" => Some((Named::Escape, Physical::Code(Code::Escape))),
+        "space" | "spacebar" => Some((Named::Space, Physical::Code(Code::Space))),
+        "home" => Some((Named::Home, Physical::Code(Code::Home))),
+        "end" => Some((Named::End, Physical::Code(Code::End))),
+        "pageup" | "page_up" | "prior" => Some((Named::PageUp, Physical::Code(Code::PageUp))),
+        "pagedown" | "page_down" | "next" => {
+            Some((Named::PageDown, Physical::Code(Code::PageDown)))
+        }
+        "left" | "arrowleft" | "arrow_left" => {
+            Some((Named::ArrowLeft, Physical::Code(Code::ArrowLeft)))
+        }
+        "right" | "arrowright" | "arrow_right" => {
+            Some((Named::ArrowRight, Physical::Code(Code::ArrowRight)))
+        }
+        "up" | "arrowup" | "arrow_up" => Some((Named::ArrowUp, Physical::Code(Code::ArrowUp))),
+        "down" | "arrowdown" | "arrow_down" => {
+            Some((Named::ArrowDown, Physical::Code(Code::ArrowDown)))
+        }
+        _ => None,
+    };
+    if let Some((n, phys)) = named {
+        return Some((Key::Named(n), phys));
+    }
+    let phys = if trimmed.len() == 1 {
+        match trimmed.as_bytes()[0].to_ascii_lowercase() {
+            b'a' => Physical::Code(Code::KeyA),
+            b'c' => Physical::Code(Code::KeyC),
+            b'v' => Physical::Code(Code::KeyV),
+            b'x' => Physical::Code(Code::KeyX),
+            b'z' => Physical::Code(Code::KeyZ),
+            _ => unnamed,
+        }
+    } else {
+        unnamed
+    };
+    Some((Key::Character(trimmed.into()), phys))
+}
+
+/// Translates synthetic [`DevToolsInputEvent`]s into concrete [`iced::Event`] steps paired with
+/// the active logical cursor position for in-process widget tree dispatch.
+pub(crate) fn expand_synthetic_iced_events(
+    events: &[DevToolsInputEvent],
+    cursor: &mut Option<iced::Point>,
+    modifiers: &mut iced::keyboard::Modifiers,
+) -> Vec<(iced::Event, Option<iced::Point>)> {
+    use iced::keyboard::key::{Code, Named, NativeCode, Physical};
+    use iced::keyboard::{Event as KeyEv, Key, Location, Modifiers};
+    use iced::mouse::{Event as MouseEv, ScrollDelta};
+
+    let mut out = Vec::with_capacity(events.len() * 2);
+    let sync_mods = |target: Modifiers,
+                     cur: &mut Modifiers,
+                     buf: &mut Vec<(iced::Event, Option<iced::Point>)>,
+                     pt: Option<iced::Point>| {
+        if *cur != target {
+            *cur = target;
+            buf.push((iced::Event::Keyboard(KeyEv::ModifiersChanged(target)), pt));
+        }
+    };
+
+    for event in events {
+        match event {
+            DevToolsInputEvent::MouseMove { x, y } if x.is_finite() && y.is_finite() => {
+                let pt = iced::Point::new(*x, *y);
+                *cursor = Some(pt);
+                out.push((
+                    iced::Event::Mouse(MouseEv::CursorMoved { position: pt }),
+                    *cursor,
+                ));
+            }
+            DevToolsInputEvent::MouseDown { x, y, button } if x.is_finite() && y.is_finite() => {
+                let pt = iced::Point::new(*x, *y);
+                *cursor = Some(pt);
+                out.push((
+                    iced::Event::Mouse(MouseEv::ButtonPressed(map_pointer_to_iced_button(*button))),
+                    *cursor,
+                ));
+            }
+            DevToolsInputEvent::MouseUp { x, y, button } if x.is_finite() && y.is_finite() => {
+                let pt = iced::Point::new(*x, *y);
+                *cursor = Some(pt);
+                out.push((
+                    iced::Event::Mouse(MouseEv::ButtonReleased(map_pointer_to_iced_button(
+                        *button,
+                    ))),
+                    *cursor,
+                ));
+            }
+            DevToolsInputEvent::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } if x.is_finite() && y.is_finite() && delta_x.is_finite() && delta_y.is_finite() => {
+                let pt = iced::Point::new(*x, *y);
+                *cursor = Some(pt);
+                out.push((
+                    iced::Event::Mouse(MouseEv::WheelScrolled {
+                        delta: ScrollDelta::Lines {
+                            x: *delta_x,
+                            y: *delta_y,
+                        },
+                    }),
+                    *cursor,
+                ));
+            }
+            DevToolsInputEvent::KeyDown {
+                key,
+                modifiers: raw_mods,
+                text,
+            } => {
+                let Some((iced_key, physical_key)) = parse_iced_key(key) else {
+                    continue;
+                };
+                let next_mods = parse_iced_modifiers(raw_mods);
+                sync_mods(next_mods, modifiers, &mut out, *cursor);
+                let has_cmd = next_mods.control() || next_mods.logo() || next_mods.alt();
+                let resolved_text = if has_cmd {
+                    None
+                } else if let Some(explicit) = text.as_deref().filter(|s| !s.is_empty()) {
+                    Some(explicit.into())
+                } else {
+                    match &iced_key {
+                        Key::Named(Named::Space) => Some(" ".into()),
+                        Key::Character(ch) if ch.chars().count() == 1 => Some(ch.clone()),
+                        _ => None,
+                    }
+                };
+                out.push((
+                    iced::Event::Keyboard(KeyEv::KeyPressed {
+                        key: iced_key.clone(),
+                        modified_key: iced_key,
+                        physical_key,
+                        location: Location::Standard,
+                        modifiers: next_mods,
+                        text: resolved_text,
+                        repeat: false,
+                    }),
+                    *cursor,
+                ));
+            }
+            DevToolsInputEvent::KeyUp {
+                key,
+                modifiers: raw_mods,
+            } => {
+                if let Some((iced_key, physical_key)) = parse_iced_key(key) {
+                    out.push((
+                        iced::Event::Keyboard(KeyEv::KeyReleased {
+                            key: iced_key.clone(),
+                            modified_key: iced_key,
+                            physical_key,
+                            location: Location::Standard,
+                            modifiers: *modifiers,
+                        }),
+                        *cursor,
+                    ));
+                }
+                if !raw_mods.is_empty() {
+                    sync_mods(Modifiers::empty(), modifiers, &mut out, *cursor);
+                }
+            }
+            DevToolsInputEvent::InsertText { text } => {
+                sync_mods(Modifiers::empty(), modifiers, &mut out, *cursor);
+                let unnamed = Physical::Unidentified(NativeCode::Unidentified);
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    let (iced_key, phys, txt): (Key, Physical, iced::advanced::graphics::core::SmolStr) =
+                        if ch == ' ' {
+                            (Key::Named(Named::Space), Physical::Code(Code::Space), " ".into())
+                        } else {
+                            let mut buf = [0u8; 4];
+                            let s: iced::advanced::graphics::core::SmolStr =
+                                ch.encode_utf8(&mut buf).into();
+                            (Key::Character(s.clone()), unnamed, s)
+                        };
+                    out.push((
+                        iced::Event::Keyboard(KeyEv::KeyPressed {
+                            key: iced_key.clone(),
+                            modified_key: iced_key.clone(),
+                            physical_key: phys,
+                            location: Location::Standard,
+                            modifiers: Modifiers::empty(),
+                            text: Some(txt),
+                            repeat: false,
+                        }),
+                        *cursor,
+                    ));
+                    out.push((
+                        iced::Event::Keyboard(KeyEv::KeyReleased {
+                            key: iced_key.clone(),
+                            modified_key: iced_key,
+                            physical_key: phys,
+                            location: Location::Standard,
+                            modifiers: Modifiers::empty(),
+                        }),
+                        *cursor,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Dispatches a single synthetic [`DevToolsInputEvent`] to `window_label`: uses native `NSView`
+/// dispatch on macOS (preserving window-level shortcut subscriptions) and deterministic in-process
+/// `FrameBoundsScope` widget dispatch on Linux and Windows.
+pub fn inject_window_input_task<M: Send + 'static>(
+    target_window: Option<iced::window::Id>,
+    hub: &DevToolsHub,
+    window_label: &str,
+    event: DevToolsInputEvent,
+    map_noop: fn() -> M,
+) -> iced::Task<M> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (hub, window_label);
+        inject_input_task(target_window, event, map_noop)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_window;
+        enqueue_synthetic_window_events(hub, window_label, vec![event]);
+        iced::Task::done(map_noop())
+    }
+}
+
 /// Resolves `test_id` within `window_label` from `hub` and clicks its center in-process.
 pub fn inject_click_node_task<M: Send + 'static>(
     target_window: Option<iced::window::Id>,
@@ -804,10 +1164,12 @@ pub fn inject_click_node_task<M: Send + 'static>(
     button: PointerButton,
     map_noop: fn() -> M,
 ) -> iced::Task<M> {
-    let Some((_, x, y)) = hub.resolve_click_node(test_id, window_label) else {
+    let _ = target_window;
+    let Some((resolved_window, x, y)) = hub.resolve_click_node(test_id, window_label) else {
         return iced::Task::none();
     };
-    inject_input_sequence_task(target_window, build_click_events(x, y, button), map_noop)
+    enqueue_synthetic_window_events(hub, &resolved_window, build_click_events(x, y, button));
+    iced::Task::done(map_noop())
 }
 
 /// Parameters for [`inject_type_into_task`].
@@ -827,18 +1189,47 @@ pub fn inject_type_into_task<M: Send + 'static>(
     req: TypeIntoRequest<'_>,
     map_noop: fn() -> M,
 ) -> iced::Task<M> {
-    let click_pos = hub
-        .resolve_click_node(req.test_id, req.window_label)
-        .map(|(_, x, y)| (x, y));
+    let resolved = hub.resolve_click_node(req.test_id, req.window_label);
+    let resolved_window = resolved
+        .as_ref()
+        .map(|(w, _, _)| w.as_str())
+        .or(req.window_label)
+        .unwrap_or(draki_runtime::PRIMARY_WINDOW_LABEL);
+    let click_pos = resolved.as_ref().map(|(_, x, y)| (*x, *y));
     let focus_win_task = match target_window {
         Some(id) => iced::window::gain_focus(id),
         None => iced::Task::none(),
     };
     let focus_widget_task =
         iced::widget::operation::focus(iced::widget::Id::from(req.test_id.to_string()));
-    let events = build_type_into_events(click_pos, req.text, req.clear);
-    let inject_task = inject_input_sequence_task(target_window, events, map_noop);
-    iced::Task::batch([focus_win_task, focus_widget_task]).chain(inject_task)
+    let mut events = build_type_into_events(click_pos, req.text, req.clear);
+    if !req.clear && click_pos.is_some() {
+        let insert_idx = events
+            .iter()
+            .position(|ev| matches!(ev, DevToolsInputEvent::InsertText { .. }))
+            .unwrap_or(events.len());
+        events.insert(
+            insert_idx,
+            DevToolsInputEvent::KeyUp {
+                key: "End".to_string(),
+                modifiers: Vec::new(),
+            },
+        );
+        events.insert(
+            insert_idx,
+            DevToolsInputEvent::KeyDown {
+                key: "End".to_string(),
+                modifiers: Vec::new(),
+                text: None,
+            },
+        );
+    }
+    enqueue_synthetic_window_events(hub, resolved_window, events);
+    iced::Task::batch([
+        focus_win_task,
+        focus_widget_task,
+        iced::Task::done(map_noop()),
+    ])
 }
 
 #[cfg(target_os = "macos")]
@@ -1208,16 +1599,21 @@ mod x11_input {
             {
                 return None;
             }
-            let default_root: XDefaultRootWindowFn = unsafe { std::mem::transmute(root_ptr) };
+            let default_root =
+                unsafe { std::mem::transmute::<*mut c_void, XDefaultRootWindowFn>(root_ptr) };
             let root = unsafe { default_root(display) };
             Some(Self {
                 display,
                 window,
                 root,
-                send_event: unsafe { std::mem::transmute(send_ptr) },
-                flush: unsafe { std::mem::transmute(flush_ptr) },
-                string_to_keysym: unsafe { std::mem::transmute(str_keysym_ptr) },
-                keysym_to_keycode: unsafe { std::mem::transmute(keysym_code_ptr) },
+                send_event: unsafe { std::mem::transmute::<*mut c_void, XSendEventFn>(send_ptr) },
+                flush: unsafe { std::mem::transmute::<*mut c_void, XFlushFn>(flush_ptr) },
+                string_to_keysym: unsafe {
+                    std::mem::transmute::<*mut c_void, XStringToKeysymFn>(str_keysym_ptr)
+                },
+                keysym_to_keycode: unsafe {
+                    std::mem::transmute::<*mut c_void, XKeysymToKeycodeFn>(keysym_code_ptr)
+                },
             })
         }
 

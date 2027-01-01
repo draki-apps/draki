@@ -30,7 +30,7 @@ export default function GpuiStudioPage() {
 
   return (
     <Column class="w-full h-full p-5 gap-4">
-      <Row class="w-full items-center gap-3">
+      <Row class="w-full items-center gap-3 flex-wrap">
         <Text
           data-testid="gpui-studio-heading"
           style={{ fontFamily: sans }}
@@ -67,7 +67,7 @@ export default function GpuiStudioPage() {
 
       <Container
         data-testid="gpui-studio-split"
-        class="w-full h-full rounded-2xl border border-zinc-200 dark:border-zinc-800"
+        class="w-full flex-1 min-h-0 rounded-2xl border border-zinc-200 dark:border-zinc-800"
       >
         <KitResizableSplit id="showcase-gpui-split" axis="horizontal">
           <KitMarkdownEditor

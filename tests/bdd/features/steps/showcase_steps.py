@@ -11,11 +11,99 @@ from draki_bdd import config
 
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _CHROME_PREFIXES = ("nav-", "toggle-", "theme-")
+_MODAL_PREFIXES = ("modal-", "sidebar-")
+
+
+def _focus_and_scroll_main_pane(app, sx: float, sy: float, *, direction: int) -> None:
+    """Focus the native window, refresh post-focus geometry, and scroll ~240px in `direction` (+1 down, -1 up)."""
+    platform = getattr(app, "platform", None)
+    refresh_window = getattr(app, "refresh_window", None)
+    if platform is None or refresh_window is None:
+        return
+    focus_refresh = getattr(app, "focus_and_refresh_window", None)
+    if focus_refresh is not None:
+        win = focus_refresh()
+    else:
+        win = refresh_window()
+        platform.focus_window(win.wid)
+        win = refresh_window()
+    client = getattr(app, "client", None)
+    if (
+        getattr(app, "engine", "") == "gpui"
+        and getattr(platform, "platform_name", "") == "macos"
+        and client is not None
+    ):
+        # GPUI maps DevTools Scroll.delta_y to pixels, while MacOSBackend.scroll emits 3-line deltas.
+        step_px = -60.0 if direction > 0 else 60.0
+        for _ in range(4):
+            client.command(
+                {
+                    "type": "inject_input",
+                    "event": {
+                        "action": "scroll",
+                        "x": float(sx),
+                        "y": float(sy),
+                        "delta_x": 0.0,
+                        "delta_y": step_px,
+                    },
+                }
+            )
+            time.sleep(0.02)
+        return
+    platform.scroll(sx, sy, clicks=4 * direction, win=win, client=client)
+
+
+def _ensure_visible_in_scroll_area(app, test_id: str, *, nth: int = 0) -> None:
+    """Scroll the main showcase ScrollArea only when `test_id` is culled outside the fold."""
+    if test_id.startswith(_CHROME_PREFIXES) or test_id.startswith(_MODAL_PREFIXES):
+        return
+    platform = getattr(app, "platform", None)
+    refresh_window = getattr(app, "refresh_window", None)
+    if platform is None or refresh_window is None:
+        return
+
+    probe_deadline = time.monotonic() + 0.35
+    res = app.devtools.nodes()
+    matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
+    while len(matching) <= nth and time.monotonic() < probe_deadline:
+        time.sleep(config.POLL_INTERVAL)
+        res = app.devtools.nodes()
+        matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
+
+    if len(matching) > nth:
+        return
+
+    vw = res.viewport_width or 1280.0
+    vh = res.viewport_height or 800.0
+    sidebar = next((n for n in res.nodes if n.test_id == "sidebar-panel" and n.is_visible), None)
+    inspector = next(
+        (n for n in res.nodes if n.test_id == "parallel-inspector" and n.is_visible),
+        None,
+    )
+    pane_left = (sidebar.x + sidebar.width) if sidebar is not None else 236.0
+    pane_right = inspector.x if inspector is not None else vw
+    sx = (pane_left + pane_right) / 2.0
+    sy = vh * 0.55
+
+    for direction in (1, -1):
+        prev_sig: tuple[tuple[str, int], ...] | None = None
+        for _ in range(6):
+            _focus_and_scroll_main_pane(app, sx, sy, direction=direction)
+            time.sleep(0.16)
+            res = app.devtools.nodes()
+            visible_nodes = [n for n in res.for_window(None) if n.is_visible]
+            matching = [n for n in visible_nodes if n.test_id == test_id]
+            if len(matching) > nth:
+                return
+            sig = tuple((n.node_id, round(n.y)) for n in visible_nodes[:8])
+            if prev_sig is not None and sig == prev_sig:
+                break
+            prev_sig = sig
 
 
 def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) -> None:
-    """Scroll the main showcase content pane if `test_id` is clipped or culled below the fold."""
-    if test_id.startswith(_CHROME_PREFIXES):
+    """Scroll the main showcase content pane if `test_id` is clipped or culled outside the fold."""
+    if test_id.startswith(_CHROME_PREFIXES) or test_id.startswith(_MODAL_PREFIXES):
         return
     platform = getattr(app, "platform", None)
     refresh_window = getattr(app, "refresh_window", None)
@@ -55,13 +143,11 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
             cy = matching[nth].center[1]
             if 56.0 <= cy <= vh - 84.0:
                 return
-            clicks = 4 if cy > vh - 84.0 else -4
+            direction = 1 if cy > vh - 84.0 else -1
         else:
-            clicks = 4
+            direction = 1
 
-        win = refresh_window()
-        platform.focus_window(win.wid)
-        platform.scroll(sx, sy, clicks=clicks, win=win, client=getattr(app, "client", None))
+        _focus_and_scroll_main_pane(app, sx, sy, direction=direction)
         time.sleep(0.16)
 
         res = app.devtools.nodes()
@@ -95,21 +181,25 @@ def step_click_nth(context, index: int, test_id: str) -> None:
 
 @when('I right-click "{test_id}"')
 def step_right_click(context, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.right_click(test_id)
 
 
 @when('I hover "{test_id}"')
 def step_hover(context, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.hover(test_id)
 
 
 @when('I type "{text}" into "{test_id}"')
 def step_fill(context, text: str, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.fill(test_id, text, clear=True)
 
 
 @when('I clear "{test_id}"')
 def step_clear(context, test_id: str) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.fill(test_id, "", clear=True)
 
 
@@ -120,6 +210,7 @@ def step_press_key(context, key_combo: str) -> None:
 
 @when('I drag slider "{test_id}" to {percent:d}%')
 def step_drag_slider(context, test_id: str, percent: int) -> None:
+    _ensure_scrollable_target_in_viewport(context.app, test_id, nth=0)
     context.app.drag_slider(test_id, percent / 100.0)
 
 
@@ -215,6 +306,7 @@ def step_assert_theme(context, mode: str) -> None:
 
 @then('"{test_id}" should be visible')
 def step_assert_visible(context, test_id: str) -> None:
+    _ensure_visible_in_scroll_area(context.app, test_id, nth=0)
     context.app.wait_for_node(test_id, visible=True)
 
 
@@ -225,21 +317,25 @@ def step_assert_not_visible(context, test_id: str) -> None:
 
 @then('"{test_id}" should have text "{expected}"')
 def step_assert_text_exact(context, test_id: str, expected: str) -> None:
+    _ensure_visible_in_scroll_area(context.app, test_id, nth=0)
     context.app.wait_for_text(test_id, expected, contains=False)
 
 
 @then('"{test_id}" should have empty text')
 def step_assert_text_empty(context, test_id: str) -> None:
+    _ensure_visible_in_scroll_area(context.app, test_id, nth=0)
     context.app.wait_for_text(test_id, "", contains=False)
 
 
 @then('"{test_id}" should not have text "{unexpected}"')
 def step_assert_text_not_equal(context, test_id: str, unexpected: str) -> None:
+    _ensure_visible_in_scroll_area(context.app, test_id, nth=0)
     context.app.wait_for_text_not_equal(test_id, unexpected)
 
 
 @then('"{test_id}" should contain text "{expected}"')
 def step_assert_text_contains(context, test_id: str, expected: str) -> None:
+    _ensure_visible_in_scroll_area(context.app, test_id, nth=0)
     context.app.wait_for_text(test_id, expected, contains=True)
 
 
@@ -286,6 +382,8 @@ def step_assert_not_scrolled(context, index: int, test_id: str) -> None:
 
 @then('there should be {count:d} visible "{test_id}" elements')
 def step_assert_count(context, count: int, test_id: str) -> None:
+    if count > 0:
+        _ensure_visible_in_scroll_area(context.app, test_id, nth=count - 1)
     context.app.wait_for_count(test_id, count)
 
 

@@ -77,28 +77,32 @@ export default function MotionPage() {
               <CardTitle>Gestures, CSS Spin &amp; Lottie</CardTitle>
             </CardHeader>
             <CardContent>
-              <Row class="gap-4 items-center">
-                <Motion
-                  whileHover={{ scale: 1.06, y: -2 }}
-                  whileTap={{ scale: 0.94 }}
-                  transition={{ type: "spring", stiffness: 380, damping: 20 }}
-                >
-                  <Button data-testid="motion-gesture-btn" onClick={setTaps.inc()}>
-                    Tap Spring
-                  </Button>
-                </Motion>
-                <Text
-                  data-testid="motion-gesture-count"
-                  style={{ fontFamily: mono }}
-                  class="text-xs font-semibold text-indigo-700 dark:text-indigo-300"
-                >
-                  Taps: {taps}
-                </Text>
-                <FiLoader className="size-4 text-blue-600 animate-spin" />
-                <Container data-testid="motion-lottie">
-                  <Lottie src={pulseLoader} style={{ width: 36, height: 36 }} loop playing />
-                </Container>
-              </Row>
+              <Column class="w-full gap-3">
+                <Row class="gap-3 items-center">
+                  <Motion
+                    whileHover={{ scale: 1.06, y: -2 }}
+                    whileTap={{ scale: 0.94 }}
+                    transition={{ type: "spring", stiffness: 380, damping: 20 }}
+                  >
+                    <Button data-testid="motion-gesture-btn" onClick={setTaps.inc()}>
+                      Tap Spring
+                    </Button>
+                  </Motion>
+                  <Text
+                    data-testid="motion-gesture-count"
+                    style={{ fontFamily: mono }}
+                    class="text-xs font-semibold text-indigo-700 dark:text-indigo-300"
+                  >
+                    Taps: {taps}
+                  </Text>
+                </Row>
+                <Row class="gap-3 items-center">
+                  <FiLoader className="size-4 text-blue-600 animate-spin" />
+                  <Container data-testid="motion-lottie" class="w-9 h-9 shrink-0">
+                    <Lottie src={pulseLoader} style={{ width: 36, height: 36 }} loop playing />
+                  </Container>
+                </Row>
+              </Column>
             </CardContent>
           </Card>
         </Row>

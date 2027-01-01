@@ -124,7 +124,7 @@ pub fn try_default_ipc_endpoint(engine: &str) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        Ok(format!("ipc://draki-{engine_part}-{pid}-{seq}"))
+        Ok(format!(r"ipc://\\.\pipe\draki-{engine_part}-{pid}-{seq}"))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -146,7 +146,11 @@ pub fn default_ipc_endpoint(engine: &str) -> String {
                     .display()
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            format!(r"ipc://\\.\pipe\draki-{}-{seq}", std::process::id())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             format!("ipc://draki-{}-{seq}", std::process::id())
         }

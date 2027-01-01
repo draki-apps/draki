@@ -77,7 +77,7 @@ export default function PluginsPage() {
               <CardDescription>Declarative clipboard.write() and clipboard.read()</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-copy-btn"
@@ -116,7 +116,7 @@ export default function PluginsPage() {
               <CardDescription>Dispatches draki-plugin-notification via HostCommand</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-notify-btn"
@@ -150,7 +150,7 @@ export default function PluginsPage() {
               <CardDescription>Deterministic file pick and save dialogs</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-dialog-pick-btn"
@@ -169,7 +169,7 @@ export default function PluginsPage() {
                   {pickedFile}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   variant="outline"
                   size="sm"
@@ -198,7 +198,7 @@ export default function PluginsPage() {
               <CardDescription>URL/path launch policy and primary display capture</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-open-url-btn"
@@ -231,7 +231,7 @@ export default function PluginsPage() {
                   Opened: {openerCount}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   variant="secondary"
                   size="sm"
@@ -263,7 +263,7 @@ export default function PluginsPage() {
               <CardDescription>Redacted OS credential store and login item toggle</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-secret-set-btn"
@@ -298,7 +298,7 @@ export default function PluginsPage() {
                   {secretVal}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   variant="outline"
                   size="sm"
@@ -335,7 +335,7 @@ export default function PluginsPage() {
               <CardDescription>Live announcements, tray tooltip, and simulated triggers</CardDescription>
             </CardHeader>
             <CardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   size="sm"
                   data-testid="plugin-a11y-btn"
@@ -357,7 +357,7 @@ export default function PluginsPage() {
                   Announced: {a11yCount}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <Button
                   variant="outline"
                   size="sm"

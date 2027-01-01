@@ -50,7 +50,7 @@ export default function OverlaysPage() {
   return (
     <Stack class="w-full h-full">
       <ScrollArea class="w-full h-full">
-        <Column class="w-full p-6 gap-5">
+        <Column class="w-full p-5 gap-4">
           <Text
             data-testid="overlays-heading"
             style={{ fontFamily: sans }}
@@ -111,12 +111,12 @@ export default function OverlaysPage() {
           </KitCard>
 
           <Row class="w-full gap-4">
-            <KitCard className="w-full">
+            <KitCard className="flex-1 min-w-0">
               <KitCardHeader>
                 <KitCardTitle>Native Modal Dialog &amp; Tooltip</KitCardTitle>
               </KitCardHeader>
               <KitCardContent>
-                <Row class="gap-3 items-center">
+                <Row class="gap-2 items-center flex-wrap">
                   <KitButton variant="primary" data-testid="open-modal-btn" onClick={setModalOpen(true)}>
                     Open Confirm Dialog
                   </KitButton>
@@ -136,13 +136,13 @@ export default function OverlaysPage() {
               </KitCardContent>
             </KitCard>
 
-            <KitCard className="w-full">
+            <KitCard className="flex-1 min-w-0">
               <KitCardHeader>
                 <KitCardTitle>RichText &amp; QR Code</KitCardTitle>
               </KitCardHeader>
               <KitCardContent>
                 <Row class="w-full gap-4 items-center">
-                  <Column class="w-full gap-2">
+                  <Column class="flex-1 min-w-0 gap-2">
                     <RichText data-testid="showcase-richtext" class="text-sm text-zinc-700 dark:text-zinc-300">
                       {"Native "}
                       <Span class="font-bold text-blue-600 dark:text-blue-400">RichText</Span>

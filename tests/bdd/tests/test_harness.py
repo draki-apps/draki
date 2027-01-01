@@ -18,6 +18,7 @@ from draki_bdd.platform_backend import (
     LinuxX11Backend,
     MacOSBackend,
     WindowGeometry,
+    WindowsBackend,
     _Win32Input,
     button_int_to_name,
     create_platform_backend,
@@ -487,6 +488,85 @@ class HarnessUnitTests(unittest.TestCase):
                 interval=0.01,
                 require_frame_advance=True,
             )
+
+    def test_windows_focus_window_and_driver_post_focus_geometry_refresh(self) -> None:
+        backend = WindowsBackend.__new__(WindowsBackend)
+        backend._user32 = mock.MagicMock()
+        backend._kernel32 = mock.MagicMock()
+        backend._cursor_screen = (640, 410)
+        backend._init_prototypes()
+
+        backend._user32.GetSystemMetrics.side_effect = lambda idx: 1280 if idx == 0 else 800
+        backend._user32.GetForegroundWindow.return_value = 999
+        backend._kernel32.GetCurrentThreadId.return_value = 101
+        backend._user32.GetWindowThreadProcessId.return_value = 202
+        backend._user32.AttachThreadInput.return_value = 1
+
+        # 1. Non-iconic, in-bounds window skips SW_RESTORE and preserves position (SWP_NOMOVE=0x0002).
+        backend._user32.IsIconic.return_value = 0
+        in_bounds = WindowGeometry(wid="500", x=40, y=30, width=1024, height=645, scale=1.0)
+        with (
+            mock.patch.object(backend, "_window_geometry", return_value=in_bounds),
+            mock.patch("draki_bdd.platform_backend.time.sleep"),
+        ):
+            backend.focus_window("500")
+        backend._user32.ShowWindow.assert_not_called()
+        first_swp = backend._user32.SetWindowPos.call_args_list[0].args
+        self.assertEqual(first_swp[6], 0x0001 | 0x0002 | 0x0040)
+        self.assertEqual(
+            [c.args for c in backend._user32.AttachThreadInput.call_args_list],
+            [(101, 202, 1), (101, 202, 0)],
+        )
+
+        # 2. Iconic, off-screen cascaded window restores via SW_RESTORE and moves to (0, 0) (no SWP_NOMOVE).
+        backend._user32.reset_mock()
+        backend._user32.GetSystemMetrics.side_effect = lambda idx: 1280 if idx == 0 else 800
+        backend._user32.GetForegroundWindow.return_value = 999
+        backend._user32.GetWindowThreadProcessId.return_value = 202
+        backend._user32.AttachThreadInput.return_value = 1
+        backend._user32.IsIconic.return_value = 1
+        cascaded = WindowGeometry(wid="500", x=420, y=260, width=1024, height=645, scale=1.0)
+        with (
+            mock.patch.object(backend, "_window_geometry", return_value=cascaded),
+            mock.patch("draki_bdd.platform_backend.time.sleep"),
+        ):
+            backend.focus_window("500")
+        backend._user32.ShowWindow.assert_called_once()
+        self.assertEqual(backend._user32.ShowWindow.call_args.args[1], 9)
+        moved_swp = backend._user32.SetWindowPos.call_args_list[0].args
+        self.assertEqual(moved_swp[2:5], (0, 0, 0))
+        self.assertEqual(moved_swp[6], 0x0001 | 0x0040)
+
+        # 3. Exception during foreground activation still detaches AttachThreadInput in finally block.
+        backend._user32.reset_mock()
+        backend._user32.GetSystemMetrics.side_effect = lambda idx: 1280 if idx == 0 else 800
+        backend._user32.GetForegroundWindow.return_value = 999
+        backend._user32.GetWindowThreadProcessId.return_value = 202
+        backend._user32.AttachThreadInput.return_value = 1
+        backend._user32.IsIconic.return_value = 0
+        backend._user32.BringWindowToTop.side_effect = RuntimeError("win32 boom")
+        with (
+            mock.patch.object(backend, "_window_geometry", return_value=in_bounds),
+            mock.patch("draki_bdd.platform_backend.time.sleep"),
+            self.assertRaisesRegex(RuntimeError, "win32 boom"),
+        ):
+            backend.focus_window("500")
+        self.assertEqual(
+            [c.args for c in backend._user32.AttachThreadInput.call_args_list],
+            [(101, 202, 1), (101, 202, 0)],
+        )
+
+        # 4. NativeAppDriver.focus_and_refresh_window returns post-focus relocated WindowGeometry.
+        relocated = WindowGeometry(wid="500", x=0, y=0, width=1024, height=645, scale=1.0)
+        fake_platform = mock.MagicMock()
+        fake_platform.find_window.side_effect = [cascaded, relocated]
+        drv = DrakiAppDriver(engine="gpui", platform_backend=fake_platform)
+        drv._proc = mock.MagicMock(pid=777)
+        refreshed = drv.focus_and_refresh_window()
+        self.assertEqual(refreshed, relocated)
+        self.assertEqual(drv.window, relocated)
+        fake_platform.focus_window.assert_called_once_with("500")
+        self.assertEqual(fake_platform.find_window.call_count, 2)
 
 
 if __name__ == "__main__":

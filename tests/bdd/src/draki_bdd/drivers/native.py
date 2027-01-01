@@ -442,10 +442,16 @@ class NativeAppDriver(BaseAppDriver):
             node = latest
         return node
 
-    def click(self, test_id: str, *, nth: int = 0, button: int = 1) -> LiveNode:
-        node = self._wait_for_stable_node(test_id, nth=nth)
+    def focus_and_refresh_window(self) -> WindowGeometry:
         win = self.refresh_window()
         self.platform.focus_window(win.wid)
+        return self.refresh_window()
+
+    _focus_and_refresh_window = focus_and_refresh_window
+
+    def click(self, test_id: str, *, nth: int = 0, button: int = 1) -> LiveNode:
+        node = self._wait_for_stable_node(test_id, nth=nth)
+        win = self._focus_and_refresh_window()
         cx, cy = node.center
         self.platform.click(cx, cy, button=button, win=win, client=self.client)
         time.sleep(0.15)
@@ -456,8 +462,7 @@ class NativeAppDriver(BaseAppDriver):
 
     def hover(self, test_id: str, *, nth: int = 0) -> LiveNode:
         node = self._wait_for_stable_node(test_id, nth=nth)
-        win = self.refresh_window()
-        self.platform.focus_window(win.wid)
+        win = self._focus_and_refresh_window()
         cx, cy = node.center
         self.platform.smooth_move(cx, cy, win=win, client=self.client)
         time.sleep(0.15)
@@ -481,23 +486,31 @@ class NativeAppDriver(BaseAppDriver):
         return node
 
     def press_key(self, key_combo: str) -> None:
-        win = self.refresh_window()
-        self.platform.focus_window(win.wid)
+        self._focus_and_refresh_window()
         self.platform.press_key(key_combo, client=self.client)
         time.sleep(0.12)
 
     def scroll_on(self, test_id: str, *, clicks: int) -> None:
         node = self._wait_for_stable_node(test_id)
-        win = self.refresh_window()
-        self.platform.focus_window(win.wid)
+        win = self._focus_and_refresh_window()
         cx, cy = node.center
+        res = self.devtools.nodes()
+        vw = res.viewport_width or float(win.width)
+        vh = res.viewport_height or float(win.height)
+        vis_left = max(node.x + 4.0, 8.0)
+        vis_right = min(node.x + node.width - 4.0, vw - 8.0)
+        vis_top = max(node.y + 4.0, 8.0)
+        vis_bottom = min(node.y + node.height - 4.0, vh - 8.0)
+        if vis_left <= vis_right:
+            cx = min(max(cx, vis_left), vis_right)
+        if vis_top <= vis_bottom:
+            cy = min(max(cy, vis_top), vis_bottom)
         self.platform.scroll(cx, cy, clicks=clicks, win=win, client=self.client)
         time.sleep(0.15)
 
     def drag_slider(self, test_id: str, fraction: float) -> LiveNode:
         node = self._wait_for_stable_node(test_id)
-        win = self.refresh_window()
-        self.platform.focus_window(win.wid)
+        win = self._focus_and_refresh_window()
         clamped = max(0.05, min(0.95, fraction))
         cy = node.y + node.height / 2.0
         start_x = node.x + node.width * 0.15

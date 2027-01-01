@@ -178,7 +178,22 @@ class DevToolsScreen(BaseScreen):
         assert abs(actual - expected) < 1e-3, f"Expected time_scale={expected}, got {actual}"
 
     def stop_recording(self) -> dict[str, Any]:
-        return self.app.devtools.record_stop()
+        snap = self.app.snapshot()
+        if snap.get("recorder", {}).get("recording"):
+            if getattr(self.app, "recording_enabled", False):
+                self.app.wait_for_recorder_frames(minimum=2, timeout=5.0)
+            else:
+                try:
+                    self.app.wait_for_recorder_frames(minimum=2, timeout=3.0)
+                except AssertionError:
+                    pass
+        res = self.app.devtools.record_stop()
+        rec = res.get("recorder")
+        if isinstance(rec, dict) and "recording" in rec:
+            assert rec.get("recording") is False, (
+                f"Expected recorder.recording=False after record_stop, got {rec!r}"
+            )
+        return res
 
     def click_node(
         self,

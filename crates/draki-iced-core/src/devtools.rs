@@ -255,6 +255,12 @@ impl IcedDevTools {
     }
 }
 
+impl Drop for IcedDevTools {
+    fn drop(&mut self) {
+        crate::recorder::clear_synthetic_hub_events(&self.hub);
+    }
+}
+
 /// Translated action produced from a [`DevToolsCommand`] for an Iced application's `update` loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IcedDevToolsPoll {
@@ -807,6 +813,9 @@ struct FrameBoundsScopeState {
     latest_layout_hash: u64,
     last_drawn_layout_hash: AtomicU64,
     has_drawn_layout: AtomicBool,
+    synthetic_cursor: Option<iced::Point>,
+    synthetic_modifiers: iced::keyboard::Modifiers,
+    synthetic_tracker: crate::recorder::IcedInputTracker,
 }
 
 struct FrameBoundsScope<'a, M> {
@@ -897,6 +906,14 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
         shell: &mut iced::advanced::Shell<'_, M>,
         viewport: &iced::Rectangle,
     ) {
+        if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event
+            && position.x.is_finite()
+            && position.y.is_finite()
+        {
+            tree.state
+                .downcast_mut::<FrameBoundsScopeState>()
+                .synthetic_cursor = Some(*position);
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -907,12 +924,57 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             shell,
             viewport,
         );
+        let queued = crate::recorder::drain_synthetic_window_events(self.hub, self.window_label);
+        let mut synthetic_mutated = false;
+        if !queued.is_empty() {
+            let steps = {
+                let state = tree.state.downcast_mut::<FrameBoundsScopeState>();
+                let expanded = crate::recorder::expand_synthetic_iced_events(
+                    &queued,
+                    &mut state.synthetic_cursor,
+                    &mut state.synthetic_modifiers,
+                );
+                for (iced_ev, _) in &expanded {
+                    let _ = crate::recorder::record_iced_event(
+                        &mut state.synthetic_tracker,
+                        iced_ev,
+                        self.hub,
+                    );
+                }
+                expanded
+            };
+            for (iced_ev, synth_pt) in steps {
+                let synth_cursor = synth_pt
+                    .map(iced::mouse::Cursor::Available)
+                    .unwrap_or(cursor);
+                let mut local_messages = Vec::new();
+                let mut sub_shell = iced::advanced::Shell::new(&mut local_messages);
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &iced_ev,
+                    layout,
+                    synth_cursor,
+                    renderer,
+                    clipboard,
+                    &mut sub_shell,
+                    viewport,
+                );
+                if !sub_shell.is_empty()
+                    || sub_shell.is_layout_invalid()
+                    || sub_shell.are_widgets_invalid()
+                {
+                    synthetic_mutated = true;
+                }
+                shell.merge(sub_shell, std::convert::identity);
+            }
+            shell.request_redraw();
+        }
         if let Some(sync) = self.sync
-            && !matches!(
-                event,
-                iced::Event::Window(iced::window::Event::RedrawRequested(_))
-            )
-            && (shell.is_layout_invalid() || shell.are_widgets_invalid())
+            && (synthetic_mutated
+                || (!matches!(
+                    event,
+                    iced::Event::Window(iced::window::Event::RedrawRequested(_))
+                ) && (shell.is_layout_invalid() || shell.are_widgets_invalid())))
         {
             sync.mark_dirty();
         }
@@ -2236,5 +2298,202 @@ mod tests {
             &viewport,
         );
         assert_eq!(hub.diagnostics_snapshot().frame_count, 1);
+    }
+
+    #[test]
+    fn frame_bounds_scope_dispatches_in_process_click_node_and_unicode_type_into() {
+        use draki_devtools::RecorderConfig;
+        use iced::advanced::clipboard::Null as NullClipboard;
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell};
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Msg {
+            Clicked,
+            InputChanged(String),
+            Noop,
+        }
+
+        let dt = IcedDevTools::dormant_with_build_id("Synth Dispatch", 0x9988_7766);
+        let hub = dt.hub();
+        hub.set_inspection_active(true);
+        hub.start_recording(RecorderConfig {
+            fps: 15,
+            show_overlay: true,
+            ..Default::default()
+        });
+
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let viewport = iced::Rectangle::with_size(iced::Size::new(420.0, 200.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+        let mut clipboard = NullClipboard;
+
+        let build_ui = |text_val: &str| -> iced::Element<'_, Msg> {
+            let btn = wrap_tracked_element(
+                iced::widget::button(iced::widget::text("+1"))
+                    .on_press(Msg::Clicked)
+                    .into(),
+                "page:Home#1",
+                Some("inc-btn"),
+                "Button",
+                Some("+1".into()),
+                hub,
+            );
+            let input = wrap_tracked_element(
+                iced::widget::text_input("Task...", text_val)
+                    .id(iced::widget::Id::new("task-input"))
+                    .on_input(Msg::InputChanged)
+                    .into(),
+                "page:Home#2",
+                Some("task-input"),
+                "Input",
+                Some(text_val.to_string()),
+                hub,
+            );
+            let col = iced::widget::column![btn, input].spacing(12).padding(12);
+            wrap_frame_bounds_scope_synced_for_window(col.into(), hub, dt.surface_sync(), "inspector")
+        };
+
+        let mut current_text = String::new();
+        let mut clicks = 0usize;
+
+        // Initial layout + draw commits live bounds for window "inspector".
+        let mut tree = {
+            let root = build_ui(&current_text);
+            Tree::new(&root)
+        };
+        let pump_cycle = |tree: &mut Tree,
+                          renderer: &mut iced::Renderer,
+                          clipboard: &mut NullClipboard,
+                          current_text: &mut String,
+                          clicks: &mut usize| {
+            let mut root = build_ui(current_text);
+            root.as_widget_mut().diff(tree);
+            let node = root.as_widget_mut().layout(tree, renderer, &limits);
+            root.as_widget().draw(
+                tree,
+                renderer,
+                &iced::Theme::Light,
+                &iced::advanced::renderer::Style::default(),
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let mut msgs = Vec::new();
+            let mut shell = Shell::new(&mut msgs);
+            let redraw_ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ));
+            root.as_widget_mut().update(
+                tree,
+                &redraw_ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut shell,
+                &viewport,
+            );
+            for m in msgs {
+                match m {
+                    Msg::Clicked => *clicks += 1,
+                    Msg::InputChanged(next) => *current_text = next,
+                    Msg::Noop => {}
+                }
+            }
+        };
+
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+
+        // 1. Click button with Cursor::Unavailable (simulating OS cursor outside window).
+        let _ = crate::recorder::inject_click_node_task(
+            None,
+            hub,
+            Some("inspector"),
+            "inc-btn",
+            PointerButton::Left,
+            || Msg::Noop,
+        );
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert_eq!(clicks, 1);
+
+        // 2. Type Unicode/CJK + spaces + digits into text_input.
+        let _ = crate::recorder::inject_type_into_task(
+            None,
+            hub,
+            crate::recorder::TypeIntoRequest {
+                window_label: Some("inspector"),
+                test_id: "task-input",
+                text: "你好 Draki 123".to_string(),
+                clear: true,
+            },
+            || Msg::Noop,
+        );
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert_eq!(current_text, "你好 Draki 123");
+
+        // 3. Immediate second type_into with clear=true replaces existing content cleanly.
+        let _ = crate::recorder::inject_type_into_task(
+            None,
+            hub,
+            crate::recorder::TypeIntoRequest {
+                window_label: Some("inspector"),
+                test_id: "task-input",
+                text: "clean-reset".to_string(),
+                clear: true,
+            },
+            || Msg::Noop,
+        );
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert_eq!(current_text, "clean-reset");
+
+        // 4. Third type_into with clear=false appends without clobbering double-clicked word.
+        let _ = crate::recorder::inject_type_into_task(
+            None,
+            hub,
+            crate::recorder::TypeIntoRequest {
+                window_label: Some("inspector"),
+                test_id: "task-input",
+                text: "-tail".to_string(),
+                clear: false,
+            },
+            || Msg::Noop,
+        );
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert_eq!(current_text, "clean-reset-tail");
+        assert_eq!(hub.recorder_status().click_count, 4);
+        // Synthetic mutation during `update` (after `draw`) marks `surface_sync` dirty until redrawn.
+        assert!(dt.surface_sync().clean_token(hub).is_none());
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert!(dt.surface_sync().clean_token(hub).is_some());
+
+        // 5. Unknown test_id / mismatched window_label is a no-op and per-window queues stay isolated.
+        let missing_task = crate::recorder::inject_click_node_task(
+            None,
+            hub,
+            Some("other-window"),
+            "inc-btn",
+            PointerButton::Left,
+            || Msg::Noop,
+        );
+        assert_eq!(missing_task.units(), 0);
+        crate::recorder::enqueue_synthetic_window_events(
+            hub,
+            "other-window",
+            crate::recorder::build_click_events(20.0, 20.0, PointerButton::Left),
+        );
+        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        assert_eq!(clicks, 1);
+        assert_eq!(hub.recorder_status().click_count, 4);
+        assert_eq!(
+            crate::recorder::drain_synthetic_window_events(hub, "other-window").len(),
+            3
+        );
     }
 }

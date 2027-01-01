@@ -78,13 +78,13 @@ export default function PluginsPage() {
 
         {/* Row 1: Clipboard & Desktop Notifications */}
         <Row class="w-full gap-3">
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">System Clipboard</KitCardTitle>
               <KitCardDescription>Declarative clipboard.write() and clipboard.read()</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -118,13 +118,13 @@ export default function PluginsPage() {
             </KitCardContent>
           </KitCard>
 
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">Desktop Notifications</KitCardTitle>
               <KitCardDescription>Dispatches draki-plugin-notification via HostCommand</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -153,13 +153,13 @@ export default function PluginsPage() {
 
         {/* Row 2: Dialogs & Opener + Screenshot */}
         <Row class="w-full gap-3">
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">Native File Dialogs</KitCardTitle>
               <KitCardDescription>Deterministic file pick and save dialogs</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -179,7 +179,7 @@ export default function PluginsPage() {
                   {pickedFile}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="glass"
                   size="sm"
@@ -202,13 +202,13 @@ export default function PluginsPage() {
             </KitCardContent>
           </KitCard>
 
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">Opener &amp; Screenshot</KitCardTitle>
               <KitCardDescription>URL/path launch policy and primary display capture</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -242,7 +242,7 @@ export default function PluginsPage() {
                   Opened: {openerCount}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="subtle"
                   size="sm"
@@ -268,13 +268,13 @@ export default function PluginsPage() {
 
         {/* Row 3: Secret Store + Autostart & A11y / Tray / Hotkey / Deep Link */}
         <Row class="w-full gap-3">
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">Secret Store &amp; Autostart</KitCardTitle>
               <KitCardDescription>Redacted OS credential store and login item toggle</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -310,7 +310,7 @@ export default function PluginsPage() {
                   {secretVal}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="glass"
                   size="sm"
@@ -341,13 +341,13 @@ export default function PluginsPage() {
             </KitCardContent>
           </KitCard>
 
-          <KitCard className="w-full">
+          <KitCard className="flex-1 min-w-0">
             <KitCardHeader className="p-3.5 pb-2">
               <KitCardTitle className="text-sm">A11y, Tray, Hotkey &amp; Deep Link</KitCardTitle>
               <KitCardDescription>Live announcements, tray tooltip, and simulated triggers</KitCardDescription>
             </KitCardHeader>
             <KitCardContent className="px-3.5 pb-3.5 gap-2">
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="primary"
                   size="sm"
@@ -370,7 +370,7 @@ export default function PluginsPage() {
                   Announced: {a11yCount}
                 </Text>
               </Row>
-              <Row class="w-full gap-2 items-center">
+              <Row class="w-full gap-2 items-center flex-wrap">
                 <KitButton
                   variant="glass"
                   size="sm"

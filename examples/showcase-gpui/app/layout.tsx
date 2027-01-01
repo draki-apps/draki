@@ -175,7 +175,7 @@ export default function RootLayout({
         </Container>
       </Collapsible>
 
-      <Column class="w-full h-full">
+      <Column class="flex-1 min-w-0 h-full">
         <Container class="w-full pl-5 pr-24 py-3 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
           <Row class="w-full items-center gap-3">
             <Text style={{ fontFamily: sans }} class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -231,12 +231,12 @@ export default function RootLayout({
           </Row>
         </Container>
 
-        <Row class="w-full h-full">
-          <Container class="w-full h-full">{children}</Container>
+        <Row class="w-full flex-1 min-h-0">
+          <Container class="flex-1 min-w-0 h-full">{children}</Container>
           <Show when={inspectorOpen}>
             <Container
               data-testid="parallel-inspector"
-              class="w-60 h-full bg-white dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800 p-4"
+              class="w-60 shrink-0 h-full bg-white dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800 p-4"
             >
               {inspector}
             </Container>

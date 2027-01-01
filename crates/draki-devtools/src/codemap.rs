@@ -395,12 +395,14 @@ pub fn read_safe_codemap_file(path: &Path) -> Result<String, CodeMapError> {
     }
 
     let checked = Path::new(trimmed);
-    for comp in checked.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(CodeMapError::InvalidPath(
-                "path must not contain parent directory traversal ('..')".to_string(),
-            ));
-        }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        || checked
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir) || comp.as_os_str() == "..")
+    {
+        return Err(CodeMapError::InvalidPath(
+            "path must not contain parent directory traversal ('..')".to_string(),
+        ));
     }
 
     let file_name = checked
@@ -872,9 +874,24 @@ mod tests {
             }
         };
 
-        // Parent traversal `..` is rejected before touching disk.
-        let traversal = dir.path().join("sub/../demo.draki-codemap.json");
-        assert_invalid_path(&traversal, "parent directory traversal");
+        // Parent traversal `..` is rejected before touching disk (including verbatim Windows paths).
+        for bad_traversal in [
+            PathBuf::from("sub/../demo.draki-codemap.json"),
+            PathBuf::from(r"sub\..\demo.draki-codemap.json"),
+            PathBuf::from(r"\\?\C:\temp\sub\..\demo.draki-codemap.json"),
+            PathBuf::from(format!(
+                "{}/sub/../demo.draki-codemap.json",
+                dir.path().display()
+            )),
+        ] {
+            assert_invalid_path(&bad_traversal, "parent directory traversal");
+        }
+
+        // Double dots within a filename segment (`..` substring, not a parent traversal) remain valid.
+        let double_dot_file = dir.path().join("demo..draki-codemap.json");
+        std::fs::write(&double_dot_file, sample_codemap_json("0123456789abcdef"))
+            .expect("write double-dot filename");
+        assert!(CodeMap::load_from_path(&double_dot_file, Some(0x0123_4567_89ab_cdef)).is_ok());
 
         // Empty and control-char paths rejected.
         assert_invalid_path(Path::new("   "), "must not be empty");

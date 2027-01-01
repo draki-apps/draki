@@ -9,7 +9,7 @@ export default function ChartsPage() {
   return (
     <ScrollArea class="w-full h-full">
       <Column class="w-full p-6 gap-5">
-        <Row class="w-full items-center gap-3">
+        <Row class="w-full items-center gap-3 flex-wrap">
           <Text
             data-testid="charts-heading"
             style={{ fontFamily: sans }}
@@ -38,7 +38,7 @@ export default function ChartsPage() {
           <KitChartCard
             title="Frame Throughput (FPS)"
             description="Smooth multi-series canvas LineChart"
-            className="w-full"
+            className="flex-1 min-w-0"
           >
             <Show
               when={altDataset}
@@ -75,7 +75,7 @@ export default function ChartsPage() {
           <KitChartCard
             title="Build Latency (ms)"
             description="Grouped BarChart with rounded bars"
-            className="w-full"
+            className="flex-1 min-w-0"
           >
             <BarChart
               data-testid="chart-bar"
