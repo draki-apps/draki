@@ -34,6 +34,7 @@ import {
   localLottie,
   navigate,
   runWithEvalContext,
+  setActiveStylePlugin,
   structSchema,
   useParams,
   useRoute,
@@ -52,6 +53,7 @@ import {
   type StrExpr,
 } from "@draki/core";
 import { jsx } from "@draki/core/jsx-runtime";
+import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { emitContractRustModule } from "../src/contract_emit.ts";
 import { formatRustCode, generateAppRouterRs, iced } from "../src/index.ts";
 
@@ -1538,8 +1540,11 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /draki_ops::str_len\(&state\.__draki_text_editor\)/);
     assert.match(
       code,
-      /draki_ops::filter\(\s*&state\.files,\s*\|f\|\s*(?:draki_ops::str_contains_ci\(f,\s*&state\.query\)|\{\s*draki_ops::str_contains_ci\(f,\s*&state\.query\)\s*\}),?\s*\)\s*\.into_iter\(\)/,
+      /draki_ops::filter_ref\(\s*&state\.files,\s*\|f\|\s*(?:draki_ops::str_contains_ci\(f,\s*&state\.query\)|\{\s*draki_ops::str_contains_ci\(f,\s*&state\.query\)\s*\}),?\s*\)\s*\.into_iter\(\)/,
     );
+    // Read-only <For each={filter}> borrows `&String` items: zero clones.
+    assert.match(code, /\.map\(\|item\| iced::Element::from\(iced::widget::text\(item\)\)\)/);
+    assert.doesNotMatch(code, /draki_ops::filter\(/);
     assert.match(code, /\.highlight\(\s*"md"/);
     assert.match(code, /iced::highlighter::Theme::SolarizedDark/);
     assert.match(code, /self\.__draki_text_editor = self\.editor\.text\(\);/);
@@ -1782,11 +1787,12 @@ describe("@draki/iced-core codegen", () => {
     const code = emitSinglePageApp(doc);
     assert.match(
       code,
-      /let __draki_c0 = draki_ops::filter\(&state\.items, \|it\|\s*\{?\s*draki_ops::str_contains_ci\(it, &state\.query\)\s*\}?\);/,
+      /let __draki_c0 = draki_ops::filter_ref\(&state\.items, \|it\|\s*\{?\s*draki_ops::str_contains_ci\(it, &state\.query\)\s*\}?\);/,
     );
-    assert.equal(code.match(/draki_ops::filter\(/g)?.length, 1);
+    assert.equal(code.match(/draki_ops::filter_ref\(/g)?.length, 1);
+    assert.doesNotMatch(code, /draki_ops::filter\(/);
     assert.match(code, /draki_ops::is_empty\(&__draki_c0\)/);
-    assert.match(code, /__draki_c0\s*\.iter\(\)/);
+    assert.match(code, /__draki_c0\s*\.iter\(\)\s*\.copied\(\)\s*\.map\(\|item\| iced::Element::from\(iced::widget::text\(item\)\)\)/);
   });
 
   test("emits data_styles conditional overrides, method_call CSE hoisting, and Rust contract Message/update()", () => {
@@ -2039,9 +2045,10 @@ describe("@draki/iced-core codegen", () => {
     const code = emitSinglePageApp(doc, contract);
     assert.match(
       code,
-      /let __draki_c0 = draki_ops::filter\(&state\.data\.files, \|__u0\|\s*\{?\s*draki_ops::str_contains_ci\(__u0, &state\.ui\.query\)\s*\}?\);/,
+      /let __draki_c0 = draki_ops::filter_ref\(&state\.data\.files, \|__u0\|\s*\{?\s*draki_ops::str_contains_ci\(__u0, &state\.ui\.query\)\s*\}?\);/,
     );
-    assert.equal(code.match(/draki_ops::filter\(/g)?.length, 1);
+    assert.equal(code.match(/draki_ops::filter_ref\(/g)?.length, 1);
+    assert.doesNotMatch(code, /draki_ops::filter\(/);
     assert.match(code, /draki_ops::select_str\(\s*state\.data\.dirty,\s*"Unsaved",\s*"Saved",?\s*\)/);
     assert.match(code, /draki_ops::is_empty\(&__draki_c0\)/);
     assert.match(code, /__draki_c0\s*\.iter\(\)/);
@@ -6383,16 +6390,21 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(
       code,
-      /draki_ops::filter\(&state\.projects,\s*\|__u\d+\|\s*__u\d+\.active\)\s*\.into_iter\(\)/,
+      /draki_ops::filter_ref\(&state\.projects,\s*\|__u\d+\|\s*__u\d+\.active\)\s*\.into_iter\(\)/,
     );
     assert.match(code, /\.enumerate\(\)\s*\.map\(\s*\|\(index,\s*item\)\|/);
     assert.match(
       code,
       /item\s*\.tags\s*\.iter\(\)\s*\.enumerate\(\)\s*\.map\(\s*\|\(index_1,\s*item_1\)\|/,
     );
-    // Owned filtered outer loop clones p.title and inner item_1 so no local borrow escapes
-    assert.match(code, /iced::widget::text\(item\.title\.clone\(\)\)/);
-    assert.match(code, /iced::widget::text\(item_1\.clone\(\)\)/);
+    // Borrowed (`filter_ref`) filtered outer loop: `&'a Project` items, so p.title and the
+    // inner item_1 borrow view state directly with zero clones.
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(&state\.projects,\s*\|__u\d+\|\s*__u\d+\.active\)\s*\.into_iter\(\)\s*\.map\(\|item\| \{\s*iced::Element::from\(\s*iced::widget::Column::new\(\)\s*\.push\(iced::widget::text\(&item\.title\)\)\s*\.extend\(\s*item\.tags\.iter\(\)\.map\(\|item_1\| \{?\s*iced::Element::from\(iced::widget::text\(item_1\)\)/,
+    );
+    assert.doesNotMatch(code, /item\.title\.clone\(\)/);
+    assert.doesNotMatch(code, /item_1\.clone\(\)/);
   });
 
   test("emits per-item loop-scoped useUiState HashMap<usize, T>, scoped setters/ops, and dynamic set_expr (single & batched)", () => {
@@ -7389,7 +7401,7 @@ describe("@draki/iced-core codegen", () => {
     );
 
     // draki_ops queries on struct_list
-    assert.match(code, /draki_ops::filter\(&state\.ui\.tasks, \|__u\d+\| draki_ops::not\(__u\d+\.done\)\)/);
+    assert.match(code, /draki_ops::filter_ref\(&state\.ui\.tasks, \|__u\d+\| draki_ops::not\(__u\d+\.done\)\)/);
     assert.match(code, /draki_ops::count\(&state\.ui\.tasks, \|__u\d+\| __u\d+\.done\)/);
     assert.match(code, /draki_ops::map\(&state\.ui\.tasks, \|__u\d+\| __u\d+\.title\.clone\(\)\)/);
   });
@@ -8435,6 +8447,275 @@ describe("@draki/iced-core codegen", () => {
     assert.match(
       viewBody,
       /draki_iced_core::devtools::wrap_frame_bounds_scope_synced\(\s*draki_iced_core::recorder::wrap_with_pointer_overlay\([\s\S]*?self\.devtools\.surface_sync\(\)\.as_ref\(\),?\s*\)/,
+    );
+  });
+
+  test("emits zero-copy draki_ops::filter_ref for read-only paths, CSE hoisting, chains, and safe owned fallbacks", async () => {
+    interface TaskExpr {
+      readonly title: StrExpr;
+      readonly done: BoolExpr;
+      readonly urgent: BoolExpr;
+    }
+    interface GroupExpr {
+      readonly items: ListExpr<string>;
+    }
+    interface Model {
+      readonly tasks: ListExpr<TaskExpr>;
+      readonly groups: ListExpr<GroupExpr>;
+      readonly tags: ListExpr<string>;
+      readonly flags: ListExpr<boolean>;
+      readonly query: StrExpr;
+      visible_items(): ListExpr<string>;
+      extra_items(): ListExpr<string>;
+    }
+
+    const model = createContractModelProxy<Model>({
+      structs: {
+        Task: { title: "str", done: "bool", urgent: "bool" },
+        Group: { items: "list_str" },
+      },
+      fields: {
+        tasks: { listStruct: "Task" },
+        groups: { listStruct: "Group" },
+        tags: "list_str",
+        flags: "list_bool",
+        query: "str",
+      },
+      getters: {
+        visible_items: { kind: "list_str", isList: true },
+        extra_items: { kind: "list_str", isList: true },
+      },
+    });
+    const submitTasks = createContractAction<[ListExpr<TaskExpr>]>("SubmitTasks");
+
+    await registerTailwindStylePlugin();
+    let evalRes: { root: ReturnType<typeof validateAndLowerNode>; decls: any[] };
+    try {
+      evalRes = runWithEvalContext({}, (ctx) => {
+        // 1. Read-only CSE: used in .isEmpty(), .len(), data_styles, BOOL_ARG_OPS, and <For each={...}>
+        const activeTasks = model.tasks.filter((t) => t.done.not());
+        // 2. Mixed read-only + owned: used in .len() AND contract action payload -> MUST stay owned `filter`
+        const ownedMixed = model.tasks.filter((t) => t.urgent);
+        // 3. Chained filter on hoisted borrowed filter + unhoisted chain
+        const chained = activeTasks.filter((t) => t.title.containsCi(model.query));
+        // 4. Temporary sources (`method_call().filter(...)`, distinct unhoisted getters):
+        //    - In <For each={...}> -> MUST fall back to owned `draki_ops::filter` (no E0716)
+        //    - In scalar .len() -> borrows temp via `draki_ops::filter_ref(&(state.data.extra_items()), ...)`
+        const tempForEach = model.visible_items().filter((s) => s.containsCi("a"));
+        const tempForLen = model.extra_items().filter((s) => s.containsCi("b"));
+
+        const root = validateAndLowerNode(
+          jsx(Column, {
+            children: [
+              // CSE hoisted borrowed filter: .len(), .isEmpty(), data_styles, BOOL_ARG_OPS, and <For each>
+              jsx(Container, {
+                "data-active": activeTasks,
+                class: "data-[active]:bg-blue-600",
+                children: jsx(Text, { children: activeTasks.len() }),
+              }),
+              jsx(Show, {
+                when: model.flags.any((f) => f).and(activeTasks as unknown as BoolExpr),
+                children: jsx(Text, { children: "FlagsAndActive" }),
+              }),
+              jsx(Show, {
+                when: activeTasks.isEmpty(),
+                fallback: jsx(For, {
+                  each: activeTasks,
+                  children: (t: TaskExpr) => jsx(Text, { children: t.title }),
+                }),
+                children: jsx(Text, { children: "No active tasks" }),
+              }),
+            // Unhoisted <Show when={list.filter(...)}> truthiness -> borrows via filter_ref
+            jsx(Show, {
+              when: model.tags.filter((tag) => tag.containsCi(model.query)),
+              children: jsx(Text, { children: "Has matching tags" }),
+            }),
+            // Unhoisted <For each={list.filter(...)}> on strings -> zero-clone `item`
+            jsx(For, {
+              each: model.tags.filter((tag) => tag.isEmpty().not()),
+              children: (tag: StrExpr) => jsx(Text, { children: tag }),
+            }),
+            // Mixed read-only + owned -> falls back to owned `draki_ops::filter`
+            jsx(Text, { children: ownedMixed.len() }),
+            jsx(Button, {
+              onPress: submitTasks(ownedMixed),
+              children: jsx(Text, { children: "Submit" }),
+            }),
+            // Temporary source: <For> falls back to owned `filter`, .len() uses `filter_ref`
+            jsx(For, {
+              each: tempForEach,
+              children: (s: StrExpr) => jsx(Text, { children: s }),
+            }),
+            jsx(Text, { children: tempForLen.len() }),
+            // Chained .filter().filter() (both on hoisted __draki_c0 and unhoisted) + .any() / .all() / .count()
+            jsx(Text, { children: chained.len() }),
+            jsx(Show, {
+              when: chained.any((t) => t.urgent),
+              children: jsx(Text, { children: "Any urgent" }),
+            }),
+            jsx(Text, {
+              children: model.tags
+                .filter((tag) => tag.isEmpty().not())
+                .filter((tag) => tag.containsCi("x"))
+                .len(),
+            }),
+            jsx(Show, {
+              when: model.flags.filter((f) => f).all((f) => f),
+              children: jsx(Text, { children: "All filtered flags true" }),
+            }),
+            jsx(Text, { children: model.flags.filter((f) => f).count((f) => f) }),
+            // Nested loop_item and op_var filter sources
+            jsx(For, {
+              each: model.groups,
+              children: (g: GroupExpr) =>
+                jsx(Text, { children: g.items.filter((s) => s.containsCi(model.query)).len() }),
+            }),
+            jsx(Show, {
+              when: model.groups.any((g) => g.items.filter((s) => s.containsCi("a")).len().gt(0)),
+              children: jsx(Text, { children: "Has matching group" }),
+            }),
+            // Scoped local state (`&[String]`, empty AND seeded LazyLock) passed to `filter_ref` without redundant `&`
+            jsx(For, {
+              each: model.tags,
+              children: (_tag: StrExpr) => {
+                const [rowTags] = useUiState([] as string[], "row_tags");
+                const [seededTags] = useUiState(["seed-a", "seed-b"], "seeded_tags");
+                return jsx(Column, {
+                  children: [
+                    jsx(Text, {
+                      children: rowTags.filter((s) => s.isEmpty().not()).len(),
+                    }),
+                    jsx(Text, {
+                      children: seededTags.filter((s) => s.contains("a")).len(),
+                    }),
+                    jsx(For, {
+                      each: seededTags.filter((s) => s.contains("b")),
+                      children: (s: StrExpr) => jsx(Text, { children: s }),
+                    }),
+                  ],
+                });
+              },
+            }),
+          ],
+        }),
+      );
+      return { root, decls: ctx.localStates.decls };
+    });
+    } finally {
+      setActiveStylePlugin(null);
+    }
+
+    const contract: RustContractSpec = {
+      rsPath: "app/page.rs",
+      genTsPath: "app/.draki/page.gen.ts",
+      structName: "FilterState",
+      messageName: "FilterMsg",
+      enums: [],
+      fields: [],
+      methods: [
+        { name: "visible_items", kind: "getter", params: [], returnRustType: "Vec<String>" },
+        { name: "extra_items", kind: "getter", params: [], returnRustType: "Vec<String>" },
+        { name: "submit_tasks", kind: "action", params: [{ name: "tasks", rustType: "Vec<Task>", tsType: "Task[]" }] },
+      ],
+    };
+
+    const code = emitSinglePageApp(
+      {
+        version: 1,
+        kind: "page",
+        source: "app/page.tsx",
+        local_states: evalRes.decls,
+        root: evalRes.root,
+      },
+      contract,
+    );
+    assertValidRustSyntax(code);
+
+    // 1. CSE hoisted borrowed filter: `let __draki_cN = draki_ops::filter_ref(...)` + data_styles + BOOL_ARG_OPS + `.iter().copied()`
+    const activeMatch = code.match(
+      /let (__draki_c\d+) = draki_ops::filter_ref\(&state\.data\.tasks, \|(__u\d+)\| draki_ops::not\(\2\.done\)\);/,
+    );
+    assert.ok(activeMatch, `expected hoisted filter_ref for activeTasks:\n${code}`);
+    const activeIdent = activeMatch![1]!;
+    assert.ok(code.includes(`draki_ops::len(&${activeIdent})`));
+    assert.ok(code.includes(`draki_ops::is_empty(&${activeIdent})`));
+    assert.ok(code.includes(`!${activeIdent}.is_empty()`));
+    assert.match(
+      code,
+      new RegExp(`draki_ops::and\\([^;]+,\\s*!${activeIdent}\\.is_empty\\(\\),?\\s*\\)`),
+    );
+    assert.match(
+      code,
+      new RegExp(
+        `${activeIdent}\\s*\\.iter\\(\\)\\s*\\.copied\\(\\)\\s*\\.map\\(\\|item\\| iced::Element::from\\(iced::widget::text\\(&item\\.title\\)\\)\\)`,
+      ),
+    );
+
+    // 2. Unhoisted `<Show when={list.filter(...)}>` and `<For each={tags.filter(...)}>` use `filter_ref` with zero clones
+    assert.match(
+      code,
+      /if !draki_ops::filter_ref\(&state\.data\.tags, \|(__u\d+)\| \{?\s*draki_ops::str_contains_ci\(\1, &state\.data\.query\)\s*\}?\)\s*\.is_empty\(\)/,
+    );
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(&state\.data\.tags, \|(__u\d+)\| \{?\s*draki_ops::not\(draki_ops::str_is_empty\(\1\)\)\s*\}?\)\s*\.into_iter\(\)\s*\.map\(\|item\| iced::Element::from\(iced::widget::text\(item\)\)\)/,
+    );
+
+    // 3. Mixed read-only + owned falls back to owned `draki_ops::filter` (NOT `filter_ref`)
+    assert.match(
+      code,
+      /let __draki_c\d+ = draki_ops::filter\(&state\.data\.tasks, \|(__u\d+)\| \1\.urgent\);/,
+    );
+
+    // 4. Temporary `visible_items().filter(...)` / `extra_items().filter(...)`:
+    //    - `<For>` falls back to owned `draki_ops::filter(state.data.visible_items(), ...)`
+    //    - `.len()` borrows temporary via `draki_ops::filter_ref(&(state.data.extra_items()), ...)`
+    assert.match(
+      code,
+      /draki_ops::filter\(state\.data\.visible_items\(\), \|(__u\d+)\| \{?\s*draki_ops::str_contains_ci\(\1, "a"\)\s*\}?\)\s*\.into_iter\(\)\s*\.map\(\|item\| iced::Element::from\(iced::widget::text\(item\.clone\(\)\)\)\)/,
+    );
+    assert.match(
+      code,
+      /draki_ops::len\(draki_ops::filter_ref\(\s*&\(?state\.data\.extra_items\(\)\)?,\s*\|(__u\d+)\|\s*\{?\s*draki_ops::str_contains_ci\(\1, "b"\)\s*\}?,?\s*\)\)/,
+    );
+
+    // 5. Chained `.filter().filter()` reuses hoisted borrowed filter + unhoisted `.into_iter().filter(|&__uN| ...)` and `.any`/`.all`/`.count`
+    const chainedMatch = code.match(
+      new RegExp(
+        `let (__draki_c\\d+) = ${activeIdent}\\s*\\.iter\\(\\)\\s*\\.copied\\(\\)\\s*\\.filter\\(\\|&(__u\\d+)\\|\\s*\\{?\\s*draki_ops::str_contains_ci\\(&\\2\\.title, &state\\.data\\.query\\)\\s*\\}?\\)\\s*\\.collect::<Vec<_>>\\(\\);`,
+      ),
+    );
+    assert.ok(chainedMatch, `expected hoisted chained filter_ref:\n${code}`);
+    const chainedIdent = chainedMatch![1]!;
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(&state\.data\.tags, \|(__u\d+)\|\s*\{?\s*draki_ops::not\(draki_ops::str_is_empty\(\1\)\)\s*\}?\)\s*\.into_iter\(\)\s*\.filter\(\|&(__u\d+)\|\s*\{?\s*draki_ops::str_contains_ci\(\2, "x"\)\s*\}?\)\s*\.collect::<Vec<_>>\(\)/,
+    );
+    assert.match(
+      code,
+      new RegExp(`${chainedIdent}\\s*\\.iter\\(\\)\\s*\\.copied\\(\\)\\s*\\.any\\(\\|(__u\\d+)\\| \\1\\.urgent\\)`),
+    );
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\s*\.into_iter\(\)\s*\.all\(\|(__u\d+)\| \*\2\)/,
+    );
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\s*\.into_iter\(\)\s*\.filter\(\|&(__u\d+)\| \*\2\)\s*\.count\(\)/,
+    );
+
+    // 6. Nested `loop_item` and `op_var` filter sources borrow via `filter_ref`
+    assert.match(code, /draki_ops::filter_ref\(&item\.items, \|(__u\d+)\|/);
+    assert.match(code, /draki_ops::filter_ref\(&(__u\d+)\.items, \|(__u\d+)\|/);
+
+    // 7. Scoped `&[String]` (empty and seeded LazyLock) passed directly to `filter_ref` without redundant `&`
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(\s*state\s*\.ui\s*\.row_tags\s*\.get\(&index\)\s*\.map\(Vec::as_slice\)\s*\.unwrap_or\(&\[\]\),/,
+    );
+    assert.match(
+      code,
+      /draki_ops::filter_ref\(\s*\{\s*static __DRAKI_DEFAULT[\s\S]*?state\s*\.ui\s*\.seeded_tags/,
     );
   });
 });

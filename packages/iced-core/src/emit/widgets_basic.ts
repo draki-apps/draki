@@ -25,9 +25,11 @@ import {
 } from "./dynamic_style.ts";
 import {
   emitIrExpr,
+  emitReadOnlyFilterExpr,
   emitStateReadExpr,
   exprUsesLoopIndex,
   exprUsesLoopItem,
+  isFilterOpCall,
 } from "./expr.ts";
 import {
   emitPayloadMessageClosure,
@@ -262,7 +264,27 @@ export function emitForIterExpr(
   let itemOwned = false;
   let itemLocalBorrow = false;
 
-  if (each.kind === "expr") {
+  if (each.kind === "expr" && isFilterOpCall(each.expr)) {
+    // Read-only iteration: borrow matching elements (`Vec<&'a T>`) instead of
+    // cloning them, unless the source is an unhoisted temporary (E0716 risk).
+    const filtered = emitReadOnlyFilterExpr(each.expr, ctx, false);
+    const exprCode = filtered.code;
+    if (filtered.borrowed && filtered.hoisted && ctx.hoistPool?.isBorrowedFilterIdent(exprCode)) {
+      iterPrefix = `${exprCode}.iter().copied()`;
+      itemOwned = false;
+      itemLocalBorrow = ctx.hoistPool.isLocalBorrowFilterIdent(exprCode);
+    } else if (filtered.borrowed && !filtered.hoisted) {
+      iterPrefix = `${exprCode}.into_iter()`;
+      itemOwned = false;
+      itemLocalBorrow = filtered.sourceKind === "local_ref" || filtered.localBorrow;
+    } else if (filtered.hoisted) {
+      iterPrefix = `${exprCode}.iter()`;
+      itemLocalBorrow = true;
+    } else {
+      iterPrefix = `${exprCode}.into_iter()`;
+      itemOwned = true;
+    }
+  } else if (each.kind === "expr") {
     const exprCode = emitIrExpr(each.expr, ctx);
     const isHoisted = Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
     iterPrefix = isHoisted

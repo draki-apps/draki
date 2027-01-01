@@ -87,6 +87,21 @@ export interface OpEmitCallbacks {
     ctx: EmitViewContext,
     source?: StateSource,
   ) => readonly LocalStructField[] | undefined;
+  isScopedTempState?: (
+    expr: Extract<IrExpr, { kind: "state" }>,
+    ctx: EmitViewContext,
+  ) => boolean;
+  isScopedSliceState?: (
+    expr: Extract<IrExpr, { kind: "state" }>,
+    ctx: EmitViewContext,
+  ) => boolean;
+}
+
+export interface BorrowedFilterResult {
+  code: string;
+  isBorrowed: boolean;
+  isHoisted: boolean;
+  localBorrow: boolean;
 }
 
 export function emitOpVarExpr(
@@ -181,6 +196,18 @@ function emitPredLambdaArg(
     return `|${params.join(", ")}| ${cb.emitBool(arg.body, ctx)}`;
   }
   return cb.emitExpr(arg, ctx);
+}
+
+function emitBorrowedFilterPredLambda(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_lambda") {
+    const params = arg.params.map((p) => `&${assertIdent(p, "op lambda param")}`);
+    return `|${params.join(", ")}| ${cb.emitBool(arg.body, ctx)}`;
+  }
+  return `|&__draki_p| (${cb.emitExpr(arg, ctx)})(__draki_p)`;
 }
 
 function emitMapLambdaArg(
@@ -326,6 +353,155 @@ function emitOpCallArgs(
   }
 }
 
+function buildBorrowedFilterInit(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): { init: string; localBorrow: boolean } | null {
+  const source = expr.args[0]!;
+  const pred = expr.args[1]!;
+
+  if (source.kind === "op_call" && source.op === "filter") {
+    const inner = emitReadOnlyFilter(source, ctx, cb, allowTemp);
+    if (inner.isBorrowed) {
+      const predCode = emitBorrowedFilterPredLambda(pred, ctx, cb);
+      const iterPrefix = inner.isHoisted
+        ? `${inner.code}.iter().copied()`
+        : `${inner.code}.into_iter()`;
+      return {
+        init: `${iterPrefix}.filter(${predCode}).collect::<Vec<_>>()`,
+        localBorrow: inner.localBorrow,
+      };
+    }
+    if (inner.isHoisted) {
+      return {
+        init: `draki_ops::filter_ref(&${inner.code}, ${emitPredLambdaArg(pred, ctx, cb)})`,
+        localBorrow: true,
+      };
+    }
+    return null;
+  }
+
+  if (source.kind === "state") {
+    const isTemp = Boolean(cb.isScopedTempState?.(source, ctx));
+    if (isTemp) {
+      if (!allowTemp) return null;
+      const stateCode = cb.emitStatePath(
+        source.path,
+        ctx,
+        source.source,
+        source.index_var,
+        source.key_expr,
+      );
+      return {
+        init: `draki_ops::filter_ref(&(${stateCode}), ${emitPredLambdaArg(pred, ctx, cb)})`,
+        localBorrow: true,
+      };
+    }
+    const stateCode = cb.emitStatePath(
+      source.path,
+      ctx,
+      source.source,
+      source.index_var,
+      source.key_expr,
+    );
+    const listRef = cb.isScopedSliceState?.(source, ctx) ? stateCode : `&${stateCode}`;
+    return {
+      init: `draki_ops::filter_ref(${listRef}, ${emitPredLambdaArg(pred, ctx, cb)})`,
+      localBorrow: false,
+    };
+  }
+
+  if (source.kind === "loop_item") {
+    const owned = isLoopItemOwned(source.var_name, ctx);
+    const localBorrow = owned || Boolean(ctx.loopItemLocalBorrow);
+    return {
+      init: `draki_ops::filter_ref(${emitRefArg(source, ctx, cb)}, ${emitPredLambdaArg(pred, ctx, cb)})`,
+      localBorrow,
+    };
+  }
+
+  if (source.kind === "op_var") {
+    return {
+      init: `draki_ops::filter_ref(${emitOpVarExpr(source, true)}, ${emitPredLambdaArg(pred, ctx, cb)})`,
+      localBorrow: true,
+    };
+  }
+
+  if (
+    (source.kind === "method_call" || source.kind === "op_call") &&
+    ctx.hoistPool?.isEligible(source)
+  ) {
+    const code = cb.emitExpr(source, ctx);
+    if (ctx.hoistPool.isHoistedIdent(code)) {
+      return {
+        init: `draki_ops::filter_ref(&${code}, ${emitPredLambdaArg(pred, ctx, cb)})`,
+        localBorrow: true,
+      };
+    }
+  }
+
+  if (!allowTemp) return null;
+  const code = cb.emitExpr(source, ctx);
+  return {
+    init: `draki_ops::filter_ref(&(${code}), ${emitPredLambdaArg(pred, ctx, cb)})`,
+    localBorrow: true,
+  };
+}
+
+export function emitReadOnlyFilter(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  allowTemp: boolean,
+): BorrowedFilterResult {
+  if (ctx.hoistPool?.isEligible(expr)) {
+    if (!ctx.hoistPool.isReadOnlyEligible(expr)) {
+      const code = emitOpCall(expr, ctx, cb);
+      return { code, isBorrowed: false, isHoisted: true, localBorrow: true };
+    }
+    const existing = ctx.hoistPool.lookup(expr);
+    if (existing) {
+      const isBorrowed = ctx.hoistPool.isBorrowedFilterIdent(existing);
+      return {
+        code: existing,
+        isBorrowed,
+        isHoisted: true,
+        localBorrow: isBorrowed
+          ? ctx.hoistPool.isLocalBorrowFilterIdent(existing)
+          : true,
+      };
+    }
+    const built = buildBorrowedFilterInit(expr, ctx, cb, false);
+    if (built) {
+      const name = ctx.hoistPool.intern(expr, () => built.init, {
+        localBorrow: built.localBorrow,
+      });
+      return {
+        code: name,
+        isBorrowed: true,
+        isHoisted: true,
+        localBorrow: built.localBorrow,
+      };
+    }
+    const code = emitOpCall(expr, ctx, cb);
+    return { code, isBorrowed: false, isHoisted: true, localBorrow: true };
+  }
+
+  const built = buildBorrowedFilterInit(expr, ctx, cb, allowTemp);
+  if (built) {
+    return {
+      code: built.init,
+      isBorrowed: true,
+      isHoisted: false,
+      localBorrow: built.localBorrow,
+    };
+  }
+  const code = emitOpCall(expr, ctx, cb);
+  return { code, isBorrowed: false, isHoisted: false, localBorrow: false };
+}
+
 export function emitOpCall(
   expr: Extract<IrExpr, { kind: "op_call" }>,
   ctx: EmitViewContext,
@@ -333,10 +509,43 @@ export function emitOpCall(
 ): string {
   const opIdent = assertIdent(expr.op, "draki_ops operator");
   const build = () => {
+    if (
+      (opIdent === "len" || opIdent === "is_empty") &&
+      expr.args[0]?.kind === "op_call" &&
+      expr.args[0].op === "filter"
+    ) {
+      const res = emitReadOnlyFilter(expr.args[0], ctx, cb, true);
+      const listArg = res.isHoisted ? `&${res.code}` : res.code;
+      return `draki_ops::${opIdent}(${listArg})`;
+    }
+    if (
+      (opIdent === "any" || opIdent === "all" || opIdent === "count") &&
+      expr.args[0]?.kind === "op_call" &&
+      expr.args[0].op === "filter"
+    ) {
+      const res = emitReadOnlyFilter(expr.args[0], ctx, cb, true);
+      if (res.isBorrowed) {
+        const iterPrefix = res.isHoisted
+          ? `${res.code}.iter().copied()`
+          : `${res.code}.into_iter()`;
+        if (opIdent === "count") {
+          return `${iterPrefix}.filter(${emitBorrowedFilterPredLambda(expr.args[1]!, ctx, cb)}).count()`;
+        }
+        return `${iterPrefix}.${opIdent}(${emitPredLambdaArg(expr.args[1]!, ctx, cb)})`;
+      }
+      const listArg = res.isHoisted ? `&${res.code}` : res.code;
+      return `draki_ops::${opIdent}(${listArg}, ${emitPredLambdaArg(expr.args[1]!, ctx, cb)})`;
+    }
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;
   };
-  return ctx.hoistPool?.isEligible(expr) ? ctx.hoistPool.intern(expr, build) : build();
+  const pool = ctx.hoistPool;
+  if (!pool?.isEligible(expr)) return build();
+  const name = pool.intern(expr, build);
+  if (opIdent === "filter" && pool.isBorrowedFilterIdent(name)) {
+    return `${name}.iter().copied().cloned().collect::<Vec<_>>()`;
+  }
+  return name;
 }
 
 export function exprUsesLoopIndex(expr: IrExpr): boolean {

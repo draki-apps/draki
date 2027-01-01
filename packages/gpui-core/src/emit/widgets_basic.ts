@@ -30,8 +30,10 @@ import {
 } from "./context.ts";
 import {
   emitIrExpr,
+  emitIrReadOnlyFilter,
   emitKeyStringExpr,
   emitStatePathExpr,
+  resolveUiStateField,
 } from "./expr.ts";
 import {
   emitBoolExpr,
@@ -97,18 +99,51 @@ export function emitForVecExpr(
     throw new StaticEvalError(`<For> requires a body widget node.`);
   }
 
-  const isOwned = each.kind === "expr";
-  const exprCode = isOwned ? emitIrExpr(each.expr, ctx) : "";
-  const isHoisted = isOwned && Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
-  const iterExpr = isOwned
-    ? isHoisted
-      ? `${exprCode}.iter()`
-      : each.expr.kind === "method_call" || each.expr.kind === "op_call"
-        ? `${exprCode}.into_iter()`
-        : `(${exprCode}).into_iter()`
-    : each.kind === "loop_item"
-      ? `${loopItemExpr(each.var_name, each.path)}.iter()`
-      : `${emitStatePathExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
+  let iterExpr: string;
+  let ownedThisLoop: boolean;
+  let loopItemLocalBorrow: boolean;
+
+  if (each.kind === "expr") {
+    if (each.expr.kind === "op_call" && each.expr.op === "filter") {
+      const res = emitIrReadOnlyFilter(each.expr, ctx, false);
+      if (res.isBorrowed) {
+        iterExpr = res.isHoisted ? `${res.code}.iter().copied()` : `${res.code}.into_iter()`;
+        ownedThisLoop = false;
+        loopItemLocalBorrow = res.isHoisted
+          ? Boolean(ctx.hoistPool?.isLocalBorrowFilterIdent(res.code))
+          : res.localBorrow;
+      } else {
+        iterExpr = res.isHoisted ? `${res.code}.iter()` : `${res.code}.into_iter()`;
+        ownedThisLoop = !res.isHoisted;
+        loopItemLocalBorrow = res.isHoisted;
+      }
+    } else {
+      const exprCode = emitIrExpr(each.expr, ctx);
+      const isHoisted = Boolean(ctx.hoistPool?.isHoistedIdent(exprCode));
+      iterExpr = isHoisted
+        ? `${exprCode}.iter()`
+        : each.expr.kind === "method_call" || each.expr.kind === "op_call"
+          ? `${exprCode}.into_iter()`
+          : `(${exprCode}).into_iter()`;
+      ownedThisLoop = !isHoisted;
+      loopItemLocalBorrow = isHoisted;
+    }
+  } else if (each.kind === "loop_item") {
+    iterExpr = `${loopItemExpr(each.var_name, each.path)}.iter()`;
+    ownedThisLoop = false;
+    loopItemLocalBorrow = isLoopItemOwned(each.var_name, ctx) || Boolean(ctx.loopItemLocalBorrow);
+  } else {
+    iterExpr = `${emitStatePathExpr(each.path, ctx, each.source, each.index_var, each.key_expr)}.iter()`;
+    ownedThisLoop = false;
+    const stateInfo = resolveUiStateField(
+      each.path,
+      ctx,
+      each.source,
+      each.index_var,
+      each.key_expr,
+    );
+    loopItemLocalBorrow = Boolean(stateInfo?.isScoped && !stateInfo.isEmptyListInitial);
+  }
 
   const depth = ctx.loopIndexVars?.length ?? 0;
   const itemVar = assertIdent(
@@ -129,7 +164,6 @@ export function emitForVecExpr(
     }
   }
   const keyVar = keyIrExpr ? `__draki_key_${depth}` : undefined;
-  const ownedThisLoop = isOwned && !isHoisted;
   const nextOwnedVars = new Map(ctx.loopItemOwnedVars ?? []);
   nextOwnedVars.set(itemVar, ownedThisLoop);
   const elemRustType =
@@ -152,7 +186,7 @@ export function emitForVecExpr(
     loopKeyVars: [...(ctx.loopKeyVars ?? []), keyVar],
     loopItemVars: [...(ctx.loopItemVars ?? []), itemVar],
     loopItemOwned: ownedThisLoop,
-    loopItemLocalBorrow: isOwned && isHoisted,
+    loopItemLocalBorrow,
     loopItemOwnedVars: nextOwnedVars,
     loopItemTypes: nextItemTypes,
   };

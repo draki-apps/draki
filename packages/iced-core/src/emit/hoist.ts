@@ -8,22 +8,61 @@ export interface HoistedBinding {
 
 type HoistableExpr = Extract<IrExpr, { kind: "method_call" | "op_call" }>;
 
+/** Metadata recorded for a hoisted `draki_ops::filter_ref` (`Vec<&'a T>`) binding. */
+export interface BorrowedFilterMeta {
+  /**
+   * True when the borrowed elements point into a view-local owned binding
+   * (e.g. `filter_ref(&__draki_c0, ...)`), so loop items must be cloned before
+   * escaping into the returned `Element<'a>`.
+   */
+  localBorrow: boolean;
+}
+
+/** Ops whose first argument is only read (never moved / cloned into the result). */
+const READ_ONLY_ARG0_OPS: ReadonlySet<string> = new Set([
+  "len",
+  "is_empty",
+  "any",
+  "all",
+  "count",
+]);
+
+/** Ops whose every argument is emitted through boolean coercion (`emitIrBoolExpr`). */
+const BOOL_ARG_OPS: ReadonlySet<string> = new Set(["not", "and", "or"]);
+
+/** List-returning `draki_ops` operators (truthy when non-empty). */
+const LIST_RETURN_OPS: ReadonlySet<string> = new Set(["filter", "map", "reverse"]);
+
 function hoistKey(expr: HoistableExpr): string {
   return JSON.stringify(expr);
+}
+
+function isListExpr(expr: IrExpr): boolean {
+  if (expr.kind === "method_call") return expr.is_list === true;
+  if (expr.kind === "op_call") return expr.is_list === true || LIST_RETURN_OPS.has(expr.op);
+  return false;
 }
 
 /**
  * Tracks repeated non-loop contract getter (`method_call`) and `draki_ops` (`op_call`)
  * expressions within a single view function so each identical computation runs once
  * per `view()` via hoisted `let __draki_cN = ...;` bindings.
+ *
+ * Also tracks which hoistable keys ever appear in an *owned* position (`ownedKeys`).
+ * A `filter` whose every occurrence is read-only (`<For each>`, `len`, `is_empty`,
+ * `any`/`all`/`count`, boolean truthiness, or the source of another read-only
+ * `filter`) may be hoisted as a borrowed `draki_ops::filter_ref` (`Vec<&'a T>`).
  */
 export class ViewHoistPool {
   private readonly eligibleKeys: Set<string>;
+  private readonly ownedKeys: Set<string>;
   private readonly keyToVar = new Map<string, string>();
+  private readonly borrowedFilters = new Map<string, BorrowedFilterMeta>();
   public readonly bindings: HoistedBinding[] = [];
 
-  constructor(eligibleKeys: Set<string>) {
+  constructor(eligibleKeys: Set<string>, ownedKeys: Set<string> = new Set()) {
     this.eligibleKeys = eligibleKeys;
+    this.ownedKeys = ownedKeys;
   }
 
   public isEligible(expr: HoistableExpr): boolean {
@@ -33,19 +72,45 @@ export class ViewHoistPool {
     return this.eligibleKeys.has(hoistKey(expr));
   }
 
-  public intern(expr: HoistableExpr, buildInit: () => string): string {
+  /** True when no occurrence of `expr` in this view sits in an owned position. */
+  public isReadOnlyEligible(expr: HoistableExpr): boolean {
+    return !this.ownedKeys.has(hoistKey(expr));
+  }
+
+  /** Returns the hoisted binding name for `expr` if it was already interned. */
+  public lookup(expr: HoistableExpr): string | undefined {
+    return this.keyToVar.get(hoistKey(expr));
+  }
+
+  public intern(
+    expr: HoistableExpr,
+    buildInit: () => string,
+    borrowedFilter?: BorrowedFilterMeta,
+  ): string {
     const key = hoistKey(expr);
     const existing = this.keyToVar.get(key);
     if (existing) return existing;
     const init = buildInit();
+    // `buildInit` may intern nested expressions first; claim the next free index now.
     const name = `__draki_c${this.bindings.length}`;
     this.bindings.push({ name, init });
     this.keyToVar.set(key, name);
+    if (borrowedFilter) this.borrowedFilters.set(name, { ...borrowedFilter });
     return name;
   }
 
   public isHoistedIdent(code: string): boolean {
     return /^__draki_c\d+$/.test(code);
+  }
+
+  /** True when `code` names a hoisted borrowed `Vec<&'a T>` (`filter_ref`) binding. */
+  public isBorrowedFilterIdent(code: string): boolean {
+    return this.borrowedFilters.has(code);
+  }
+
+  /** True when `code` is a hoisted borrowed filter whose elements borrow a view-local. */
+  public isLocalBorrowFilterIdent(code: string): boolean {
+    return this.borrowedFilters.get(code)?.localBorrow === true;
   }
 
   public emitLetStatements(indent: string): string[] {
@@ -56,30 +121,41 @@ export class ViewHoistPool {
 export function createViewHoistPool(root: IrNode): ViewHoistPool {
   const counts = new Map<string, number>();
   const unconditionalKeys = new Set<string>();
+  const ownedKeys = new Set<string>();
 
-  function visitExpr(expr: IrExpr, guarded: boolean): void {
+  function visitExpr(expr: IrExpr, guarded: boolean, readOnly: boolean): void {
     switch (expr.kind) {
       case "state":
-        if (expr.key_expr) visitExpr(expr.key_expr, guarded);
+        if (expr.key_expr) visitExpr(expr.key_expr, guarded, false);
         break;
       case "method_call":
-      case "op_call":
-        for (const a of expr.args) visitExpr(a, guarded);
+      case "op_call": {
+        expr.args.forEach((a, idx) => {
+          let argReadOnly = false;
+          if (expr.kind === "op_call") {
+            if (idx === 0 && READ_ONLY_ARG0_OPS.has(expr.op)) argReadOnly = true;
+            else if (idx === 0 && expr.op === "filter") argReadOnly = readOnly;
+            else if (BOOL_ARG_OPS.has(expr.op)) argReadOnly = isListExpr(a);
+          }
+          visitExpr(a, guarded, argReadOnly);
+        });
         if (!exprUsesLoopItem(expr) && !exprUsesLoopIndex(expr) && !exprUsesOpVar(expr)) {
           const key = hoistKey(expr);
           counts.set(key, (counts.get(key) ?? 0) + 1);
           if (!guarded) unconditionalKeys.add(key);
+          if (!readOnly) ownedKeys.add(key);
         }
         break;
+      }
       case "op_lambda":
-        visitExpr(expr.body, guarded);
+        visitExpr(expr.body, guarded, false);
         break;
       case "literal_struct":
-        for (const v of Object.values(expr.fields)) visitExpr(v, guarded);
+        for (const v of Object.values(expr.fields)) visitExpr(v, guarded, false);
         break;
       case "literal_struct_list":
         for (const row of expr.items) {
-          for (const v of Object.values(row)) visitExpr(v, guarded);
+          for (const v of Object.values(row)) visitExpr(v, guarded, false);
         }
         break;
       default:
@@ -87,66 +163,75 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
+  function visitOwnedExpr(expr: IrExpr, guarded: boolean): void {
+    visitExpr(expr, guarded, false);
+  }
+
   function visitLocalOp(op: LocalStateOp, guarded: boolean): void {
-    if ("key_expr" in op && op.key_expr) visitExpr(op.key_expr, guarded);
-    if (op.op === "push_from" && op.source_key_expr) visitExpr(op.source_key_expr, guarded);
-    if (op.op === "set_expr") visitExpr(op.expr, guarded);
-    if (op.op === "remove_at" && op.index_expr) visitExpr(op.index_expr, guarded);
-    if (op.op === "set_struct") visitExpr(op.value, guarded);
-    if (op.op === "set_struct_field") visitExpr(op.value, guarded);
+    if ("key_expr" in op && op.key_expr) visitOwnedExpr(op.key_expr, guarded);
+    if (op.op === "push_from" && op.source_key_expr) visitOwnedExpr(op.source_key_expr, guarded);
+    if (op.op === "set_expr") visitOwnedExpr(op.expr, guarded);
+    if (op.op === "remove_at" && op.index_expr) visitOwnedExpr(op.index_expr, guarded);
+    if (op.op === "set_struct") visitOwnedExpr(op.value, guarded);
+    if (op.op === "set_struct_field") visitOwnedExpr(op.value, guarded);
     if (op.op === "push_struct") {
-      for (const v of Object.values(op.fields)) visitExpr(v, guarded);
+      for (const v of Object.values(op.fields)) visitOwnedExpr(v, guarded);
     }
     if (op.op === "update_struct_at") {
-      visitExpr(op.index, guarded);
-      for (const v of Object.values(op.fields)) visitExpr(v, guarded);
-      for (const nf of op.nested_fields ?? []) visitExpr(nf.value, guarded);
+      visitOwnedExpr(op.index, guarded);
+      for (const v of Object.values(op.fields)) visitOwnedExpr(v, guarded);
+      for (const nf of op.nested_fields ?? []) visitOwnedExpr(nf.value, guarded);
     }
-    if (op.op === "toggle_struct_at") visitExpr(op.index, guarded);
+    if (op.op === "toggle_struct_at") visitOwnedExpr(op.index, guarded);
     if (op.op === "clipboard_write" && op.value.kind === "state" && op.value.key_expr) {
-      visitExpr(op.value.key_expr, guarded);
+      visitOwnedExpr(op.value.key_expr, guarded);
     }
     if (op.op === "clipboard_read" && op.target_key_expr) {
-      visitExpr(op.target_key_expr, guarded);
+      visitOwnedExpr(op.target_key_expr, guarded);
     }
     if (op.op === "plugin_effect") {
       for (const a of op.args) {
-        if (a.kind === "state" && a.key_expr) visitExpr(a.key_expr, guarded);
+        if (a.kind === "state" && a.key_expr) visitOwnedExpr(a.key_expr, guarded);
       }
-      if (op.target_key_expr) visitExpr(op.target_key_expr, guarded);
+      if (op.target_key_expr) visitOwnedExpr(op.target_key_expr, guarded);
     }
   }
 
-  function visitValue(val: IrValue, guarded: boolean): void {
+  /**
+   * `readOnly` marks a read-only *position* (`<For each>`, `<Show when>`, data-style
+   * conditions). Only list-valued expressions (and `<For each>` sources) actually
+   * benefit; everything else is visited as owned.
+   */
+  function visitValue(val: IrValue, guarded: boolean, readOnly = false): void {
     if (val.kind === "expr") {
-      visitExpr(val.expr, guarded);
+      visitExpr(val.expr, guarded, readOnly);
     } else if (val.kind === "state") {
-      if (val.key_expr) visitExpr(val.key_expr, guarded);
+      if (val.key_expr) visitOwnedExpr(val.key_expr, guarded);
     } else if (val.kind === "local_setter") {
-      if (val.key_expr) visitExpr(val.key_expr, guarded);
+      if (val.key_expr) visitOwnedExpr(val.key_expr, guarded);
     } else if (val.kind === "node") {
       visitNode(val.node, guarded);
     } else if (val.kind === "local_action") {
       for (const op of val.ops) visitLocalOp(op, guarded);
     } else if (val.kind === "contract_action") {
       if (val.args) {
-        for (const a of val.args) visitExpr(a, guarded);
+        for (const a of val.args) visitOwnedExpr(a, guarded);
       }
     } else if (val.kind === "combined_action") {
       for (const act of val.actions) {
         if (act.kind === "contract_action" && act.args) {
-          for (const a of act.args) visitExpr(a, guarded);
+          for (const a of act.args) visitOwnedExpr(a, guarded);
         } else if (act.kind === "local_action") {
           for (const op of act.ops) visitLocalOp(op, guarded);
         }
       }
     } else if (val.kind === "chart_spec") {
-      if (val.data_expr) visitExpr(val.data_expr, guarded);
-      if (val.labels_expr) visitExpr(val.labels_expr, guarded);
+      if (val.data_expr) visitOwnedExpr(val.data_expr, guarded);
+      if (val.labels_expr) visitOwnedExpr(val.labels_expr, guarded);
       for (const s of val.series) {
-        if (s.values_expr) visitExpr(s.values_expr, guarded);
-        if (s.x_values_expr) visitExpr(s.x_values_expr, guarded);
-        if (s.size_values_expr) visitExpr(s.size_values_expr, guarded);
+        if (s.values_expr) visitOwnedExpr(s.values_expr, guarded);
+        if (s.x_values_expr) visitOwnedExpr(s.x_values_expr, guarded);
+        if (s.size_values_expr) visitOwnedExpr(s.size_values_expr, guarded);
       }
     } else if (val.kind === "table_spec") {
       for (const col of val.columns) {
@@ -161,20 +246,32 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
   }
 
+  /** Boolean-coerced position: only `is_list` expressions are read there. */
+  function visitBoolValue(val: IrValue, guarded: boolean): void {
+    visitValue(val, guarded, val.kind === "expr" && isListExpr(val.expr));
+  }
+
   function visitNode(n: IrNode, guarded: boolean): void {
     const isShow = n.tag === "Show";
+    const isFor = n.tag === "For";
     for (const [k, val] of Object.entries(n.props)) {
-      visitValue(val, isShow && k === "fallback" ? true : guarded);
+      const propGuarded = isShow && k === "fallback" ? true : guarded;
+      if (isFor && k === "each") visitValue(val, propGuarded, true);
+      else if (isShow && k === "when") visitBoolValue(val, propGuarded);
+      else visitValue(val, propGuarded);
     }
+    const dataStyleAttrKeys = n.data_styles
+      ? new Set(n.data_styles.map((rule) => `data-${rule.attr}`))
+      : undefined;
     if (n.attrs) {
       for (const [k, val] of Object.entries(n.attrs)) {
-        if (k in n.props) continue;
+        if (k in n.props || dataStyleAttrKeys?.has(k)) continue;
         visitValue(val, guarded);
       }
     }
     if (n.data_styles) {
       for (const rule of n.data_styles) {
-        visitValue(rule.cond, guarded);
+        visitBoolValue(rule.cond, guarded);
       }
     }
     if (n.dynamic_styles) {
@@ -195,8 +292,8 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
     }
     const childGuarded = guarded || isShow;
     for (const child of n.children) {
-      if (child.kind === "expr") visitExpr(child.expr, childGuarded);
-      else if (child.kind === "state" && child.key_expr) visitExpr(child.key_expr, childGuarded);
+      if (child.kind === "expr") visitOwnedExpr(child.expr, childGuarded);
+      else if (child.kind === "state" && child.key_expr) visitOwnedExpr(child.key_expr, childGuarded);
       else if (child.kind === "node") visitNode(child.node, childGuarded);
     }
   }
@@ -207,5 +304,5 @@ export function createViewHoistPool(root: IrNode): ViewHoistPool {
   for (const [key, count] of counts.entries()) {
     if (count >= 2 && unconditionalKeys.has(key)) eligible.add(key);
   }
-  return new ViewHoistPool(eligible);
+  return new ViewHoistPool(eligible, ownedKeys);
 }

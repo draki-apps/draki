@@ -12,9 +12,12 @@ import {
   STRING_RETURN_OPS,
   emitOpCall,
   emitOpVarExpr,
+  emitReadOnlyFilter,
   exprUsesLoopIndex,
   exprUsesLoopItem,
   exprUsesOpVar,
+  type BorrowedFilterResult,
+  type OpEmitCallbacks,
 } from "../ops_emit.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import {
@@ -237,6 +240,43 @@ function emitRouteExpr(
   }
 }
 
+const gpuiOpEmitCallbacks: OpEmitCallbacks = {
+  emitExpr: emitIrExpr,
+  emitBool: emitIrBoolExpr,
+  emitStatePath: emitStatePathExpr,
+  lookupDecl: lookupStateDecl,
+  lookupFieldKind: (path, c, src) => resolveUiStateField(path, c, src)?.fieldKind,
+  lookupStructFields: (path, c, src) => resolveUiStateField(path, c, src)?.structFields,
+  isScopedTempState: (stateExpr, c) => {
+    const info = resolveUiStateField(
+      stateExpr.path,
+      c,
+      stateExpr.source,
+      stateExpr.index_var,
+      stateExpr.key_expr,
+    );
+    return Boolean(info?.isScoped && !info.isEmptyListInitial);
+  },
+  isScopedSliceState: (stateExpr, c) => {
+    const info = resolveUiStateField(
+      stateExpr.path,
+      c,
+      stateExpr.source,
+      stateExpr.index_var,
+      stateExpr.key_expr,
+    );
+    return Boolean(info?.isScoped && info.isEmptyListInitial);
+  },
+};
+
+export function emitIrReadOnlyFilter(
+  expr: Extract<IrExpr, { kind: "op_call" }>,
+  ctx: EmitViewContext,
+  allowTemp: boolean,
+): BorrowedFilterResult {
+  return emitReadOnlyFilter(expr, ctx, gpuiOpEmitCallbacks, allowTemp);
+}
+
 export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
   switch (expr.kind) {
     case "state":
@@ -292,14 +332,7 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return `|${params.join(", ")}| ${emitIrExpr(expr.body, ctx)}`;
     }
     case "op_call":
-      return emitOpCall(expr, ctx, {
-        emitExpr: emitIrExpr,
-        emitBool: emitIrBoolExpr,
-        emitStatePath: emitStatePathExpr,
-        lookupDecl: lookupStateDecl,
-        lookupFieldKind: (path, c, src) => resolveUiStateField(path, c, src)?.fieldKind,
-        lookupStructFields: (path, c, src) => resolveUiStateField(path, c, src)?.structFields,
-      });
+      return emitOpCall(expr, ctx, gpuiOpEmitCallbacks);
   }
 }
 
@@ -549,6 +582,20 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
     case "loop_item": {
       const code = loopItemExpr(expr.var_name, expr.path);
       return !isLoopItemOwned(expr.var_name, ctx) && expr.path.length === 0 ? `*${code}` : code;
+    }
+    case "op_call": {
+      if (expr.is_list || expr.op === "filter") {
+        const code =
+          expr.op === "filter"
+            ? emitIrReadOnlyFilter(expr, ctx, true).code
+            : emitIrExpr(expr, ctx);
+        return `!${code}.is_empty()`;
+      }
+      return emitIrExpr(expr, ctx);
+    }
+    case "method_call": {
+      const code = emitIrExpr(expr, ctx);
+      return expr.is_list ? `!${code}.is_empty()` : code;
     }
     default:
       return emitIrExpr(expr, ctx);

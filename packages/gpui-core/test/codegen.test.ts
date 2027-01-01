@@ -347,7 +347,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     // Semantic verification of widgets, routing, batch actions, and draki_ops
-    assert.ok(rawCode.includes("draki_ops::filter("));
+    assert.ok(rawCode.includes("draki_ops::filter_ref("));
     assert.ok(rawCode.includes("self.count += 1;"));
     assert.ok(rawCode.includes("self.query.clear();"));
     assert.ok(rawCode.includes('RouterMessage::Push(Location::parse("/settings"))'));
@@ -5878,8 +5878,8 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("self.tasks.clear();"));
     assert.match(code, /if v < self\.tasks\.len\(\) \{\s*self\.tasks\.remove\(v\);\s*\}/);
 
-    // List derivations (.filter, .map with non-Copy clone & Copy direct, .count, .any, .all, .find, .get, .len)
-    assert.ok(code.includes("draki_ops::filter(&state.tasks, |"));
+    // List derivations (.filter -> filter_ref on read-only <For>, .map with non-Copy clone & Copy direct, .count, .any, .all, .find, .get, .len)
+    assert.ok(code.includes("draki_ops::filter_ref(&state.tasks, |"));
     assert.ok(code.includes(".title.clone())"));
     assert.match(code, /draki_ops::map\(&state\.tasks, \|(__u\d+)\| \1\.weight\)/);
     assert.ok(code.includes("draki_ops::count(&state.tasks, |"));
@@ -7607,5 +7607,348 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(viewSection.includes(".when(!__draki_scroll_disabled, |d| d.overflow_y_scroll())"));
     assert.ok(viewSection.includes(".when(__draki_scroll_disabled, |d| d.overflow_hidden())"));
     assert.ok(viewSection.includes(".on_scroll(|_ev, _window, cx| cx.stop_propagation())"));
+  });
+
+  test("emits borrowed draki_ops::filter_ref on read-only chains and preserves owned filter on owned/temp consumers", () => {
+    const contract: RustContractSpec = {
+      rsPath: "/tmp/draki-gpui-filter-ref/app/page.rs",
+      genTsPath: "/tmp/draki-gpui-filter-ref/app/.draki/page.gen.ts",
+      structName: "FilterModel",
+      messageName: "FilterMsg",
+      hasNewConstructor: false,
+      fields: [
+        { name: "items", rustType: "Vec<String>", tsType: "string[]", autoSet: false, autoToggle: false },
+        { name: "flags", rustType: "Vec<bool>", tsType: "boolean[]", autoSet: false, autoToggle: false },
+        { name: "groups", rustType: "Vec<Group>", tsType: "Group[]", autoSet: false, autoToggle: false },
+      ],
+      methods: [
+        {
+          name: "get_temp_for",
+          kind: "getter",
+          params: [],
+          returnRustType: "Vec<String>",
+          returnTsType: "string[]",
+          onMount: false,
+        },
+        {
+          name: "get_temp_len",
+          kind: "getter",
+          params: [],
+          returnRustType: "Vec<String>",
+          returnTsType: "string[]",
+          onMount: false,
+        },
+        {
+          name: "get_hoisted_items",
+          kind: "getter",
+          params: [],
+          returnRustType: "Vec<String>",
+          returnTsType: "string[]",
+          onMount: false,
+        },
+        {
+          name: "save_list",
+          kind: "action",
+          params: [{ name: "items", rustType: "Vec<String>", tsType: "string[]" }],
+          onMount: false,
+        },
+      ],
+      enums: [],
+    };
+
+    const pageIr = runWithEvalContext({}, (ctx) => {
+      const model = createContractModelProxy<any>({
+        structs: { Group: { items: "list_str" } },
+        fields: { items: "list_str", flags: "list_bool", groups: { listStruct: "Group" } },
+        getters: {
+          get_temp_for: { kind: "list_str" },
+          get_temp_len: { kind: "list_str" },
+          get_hoisted_items: { kind: "list_str" },
+        },
+      });
+      const saveList = createContractAction<any>("SaveList");
+      const [localItems, setLocalItems] = useUiState(["alpha", "beta", "gamma"], "localItems");
+      const [query] = useUiState("a", "query");
+
+      // 1. Unhoisted read-only <For> on state
+      const unhoistedFor = model.flags.filter((f: any) => f);
+      // 2. Unhoisted .len() and .isEmpty()
+      const unhoistedLen = localItems.filter((s) => s.contains("b")).len();
+      const unhoistedEmpty = localItems.filter((s) => s.contains("z")).isEmpty();
+      // 3. CSE hoisted read-only filter shared across .len(), .isEmpty(), <Show when={...}>, and <For>
+      const sharedReadOnly = localItems.filter((s) => s.containsCi(query));
+      // 4. Mixed read-only + owned usage -> MUST stay owned `draki_ops::filter`
+      const mixedOwned = model.items.filter((s: any) => s.contains("keep"));
+      // 5a. Unhoisted temp source (method_call) in <For> -> falls back to owned `draki_ops::filter`,
+      //     while immediate scalar .len() uses `draki_ops::filter_ref(&(...), ...)`
+      const tempFor = model.get_temp_for().filter((s: any) => s.contains("x"));
+      const tempLen = model.get_temp_len().filter((s: any) => s.contains("y")).len();
+      // 5b. Hoisted method_call (`local_ref`) filtered in <For> -> uses `filter_ref(&__draki_cN, ...)`
+      const hoistedSrc = model.get_hoisted_items();
+      const localRefFor = hoistedSrc.filter((s: any) => s.contains("h"));
+      // 6a. Hoisted base: chained .filter().filter() and .filter().any/.all/.count
+      const baseA = localItems.filter((s) => s.contains("a"));
+      const chainedLen = baseA.filter((s) => s.contains("l")).len();
+      const filterAny = baseA.any((s) => s.eq("alpha"));
+      const filterAll = baseA.all((s) => s.contains("a"));
+      const filterCount = baseA.count((s) => s.contains("g"));
+      // 6b. Unhoisted base: chained .filter().filter() and .filter().any/.all/.count
+      const unhoistedChainedLen = localItems
+        .filter((s) => s.contains("p"))
+        .filter((s) => s.contains("h"))
+        .len();
+      const unhoistedAny = localItems.filter((s) => s.contains("m")).any((s) => s.eq("gamma"));
+      const unhoistedAll = localItems.filter((s) => s.contains("e")).all((s) => s.contains("t"));
+      const unhoistedCount = localItems.filter((s) => s.contains("t")).count((s) => s.eq("beta"));
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          children: [
+            jsx(Text, {
+              children: [
+                unhoistedLen,
+                "|",
+                unhoistedEmpty,
+                "|",
+                sharedReadOnly.len(),
+                "|",
+                sharedReadOnly.isEmpty(),
+                "|",
+                mixedOwned.len(),
+                "|",
+                tempLen,
+                "|",
+                hoistedSrc.len(),
+                "|",
+                chainedLen,
+                "|",
+                filterAny,
+                "|",
+                filterAll,
+                "|",
+                filterCount,
+                "|",
+                unhoistedChainedLen,
+                "|",
+                unhoistedAny,
+                "|",
+                unhoistedAll,
+                "|",
+                unhoistedCount,
+              ],
+            }),
+            jsx(Container, {
+              "data-active": sharedReadOnly,
+              class: "data-[active]:bg-blue-600",
+              children: jsx(Show, {
+                when: model.flags.any((f: any) => f).and(sharedReadOnly),
+                children: jsx(Text, { children: "FlagAndShared" }),
+              }),
+            }),
+            jsx(Show, {
+              when: sharedReadOnly,
+              children: jsx(For, {
+                each: sharedReadOnly,
+                children: (item: any) => jsx(Text, { children: item }),
+              }),
+            }),
+            // 7. Nested `loop_item` and `op_var` filter sources
+            jsx(For, {
+              each: model.groups,
+              children: (g: any) =>
+                jsx(Text, { children: g.items.filter((s: any) => s.contains("a")).len() }),
+            }),
+            jsx(Show, {
+              when: model.groups.any((g: any) => g.items.filter((s: any) => s.contains("b")).len().gt(0)),
+              children: jsx(Text, { children: "GroupHasB" }),
+            }),
+            // 8. Scoped local state: empty-initial slice (no extra `&`) vs seeded temp (`&(...)` in .len(), owned `filter` in <For>)
+            jsx(For, {
+              each: localItems,
+              children: () => {
+                const [emptyScoped] = useUiState([] as string[], "emptyScoped");
+                const [seededScoped] = useUiState(["seed-a", "seed-b"], "seededScoped");
+                return jsxs(Column, {
+                  children: [
+                    jsx(Text, { children: emptyScoped.filter((s) => s.contains("a")).len() }),
+                    jsx(Text, { children: seededScoped.filter((s) => s.contains("a")).len() }),
+                    jsx(For, {
+                      each: seededScoped.filter((s) => s.contains("b")),
+                      children: (x: any) => jsx(Text, { children: x }),
+                    }),
+                  ],
+                });
+              },
+            }),
+            jsx(For, {
+              each: unhoistedFor,
+              children: (flag: any) =>
+                jsx(Show, { when: flag, children: jsx(Text, { children: "On" }) }),
+            }),
+            jsx(For, {
+              each: tempFor,
+              children: (item: any) => jsx(Text, { children: item }),
+            }),
+            jsx(For, {
+              each: localRefFor,
+              children: (item: any) => jsx(Text, { children: item }),
+            }),
+            jsx(Button, {
+              onClick: saveList(mixedOwned),
+              children: "SaveMixed",
+            }),
+            jsx(Button, {
+              onClick: setLocalItems.clear,
+              children: "Reset",
+            }),
+          ],
+        }),
+      );
+
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+
+    const code = generateGpuiAppRs(
+      {
+        appDir: "/tmp/draki-gpui-filter-ref/app",
+        layouts: [],
+        parallelSlots: [],
+        pages: [
+          {
+            segments: [],
+            tsxPath: "/tmp/draki-gpui-filter-ref/app/page.tsx",
+            rsPath: contract.rsPath,
+            variantName: "Home",
+            moduleName: "page_home",
+            appMsgVariant: "PageHome",
+            viewFnName: "view_page_home",
+            params: [],
+            layoutIndices: [],
+            contract,
+            ir: pageIr,
+          },
+        ],
+      },
+      "/tmp/draki-gpui-filter-ref/src/generated",
+    );
+
+    assertValidRustSyntax(code);
+    const viewSection = sliceRustFrom(code, "fn view_page_home(");
+
+    // 1. Unhoisted <For each={model.flags.filter(...)}> uses filter_ref(...).into_iter() with borrowed `*item`
+    assert.match(
+      viewSection,
+      /for \(index, item\) in \(draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)\)\.enumerate\(\) \{ __draki_items\.push\(\(if \*item \{/,
+    );
+    // 2. Unhoisted .len() and .isEmpty() use filter_ref
+    assert.match(
+      viewSection,
+      /draki_ops::len\(draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "b"\)\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::is_empty\(draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "z"\)\)\)/,
+    );
+    // 3. CSE hoisted read-only filter shared across .len(), .isEmpty(), <Show>, and <For>
+    const hoistedRefMatch = viewSection.match(
+      /let (__draki_c\d+) = draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains_ci\(\2, &state\.ui\.query\)\);/,
+    );
+    assert.ok(hoistedRefMatch, `expected hoisted filter_ref binding:\n${viewSection}`);
+    const refIdent = hoistedRefMatch![1]!;
+    assert.ok(viewSection.includes(`draki_ops::len(&${refIdent})`));
+    assert.ok(viewSection.includes(`draki_ops::is_empty(&${refIdent})`));
+    assert.ok(viewSection.includes(`if !${refIdent}.is_empty()`));
+    assert.ok(viewSection.includes(`(${refIdent}.iter().copied()).enumerate()`));
+    // 4. Mixed read-only + owned usage stays owned `draki_ops::filter`
+    assert.match(
+      viewSection,
+      /let (__draki_c\d+) = draki_ops::filter\(&state\.data\.items, \|(__u\d+)\| draki_ops::str_contains\(\2, "keep"\)\);/,
+    );
+    // 5a. Unhoisted temp source in <For> falls back to owned `draki_ops::filter`, while .len() uses `filter_ref(&(...))`
+    assert.match(
+      viewSection,
+      /draki_ops::filter\(state\.data\.get_temp_for\(\), \|(__u\d+)\| draki_ops::str_contains\(\1, "x"\)\)\.into_iter\(\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::len\(draki_ops::filter_ref\(&\(state\.data\.get_temp_len\(\)\), \|(__u\d+)\| draki_ops::str_contains\(\1, "y"\)\)\)/,
+    );
+    // 5b. Hoisted method_call (`local_ref`) uses `filter_ref(&__draki_cN, ...)`
+    const hoistedSrcMatch = viewSection.match(/let (__draki_c\d+) = state\.data\.get_hoisted_items\(\);/);
+    assert.ok(hoistedSrcMatch, `expected hoisted get_hoisted_items:\n${viewSection}`);
+    assert.match(
+      viewSection,
+      new RegExp(
+        `draki_ops::filter_ref\\(&${hoistedSrcMatch![1]!}, \\|(__u\\d+)\\| draki_ops::str_contains\\(\\1, "h"\\)\\)\\.into_iter\\(\\)`,
+      ),
+    );
+    // 6a. Hoisted base: chained .filter().filter() and .filter().any/.all/.count
+    const chainedBaseMatch = viewSection.match(
+      /let (__draki_c\d+) = draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\2, "a"\)\);/,
+    );
+    assert.ok(chainedBaseMatch, `expected hoisted base filter_ref:\n${viewSection}`);
+    const baseIdent = chainedBaseMatch![1]!;
+    assert.match(
+      viewSection,
+      new RegExp(
+        `draki_ops::len\\(${baseIdent}\\.iter\\(\\)\\.copied\\(\\)\\.filter\\(\\|&(__u\\d+)\\| draki_ops::str_contains\\(\\1, "l"\\)\\)\\.collect::<Vec<_>>\\(\\)\\)`,
+      ),
+    );
+    assert.match(
+      viewSection,
+      new RegExp(`${baseIdent}\\.iter\\(\\)\\.copied\\(\\)\\.any\\(\\|(__u\\d+)\\| draki_ops::str_eq\\(\\1, "alpha"\\)\\)`),
+    );
+    assert.match(
+      viewSection,
+      new RegExp(`${baseIdent}\\.iter\\(\\)\\.copied\\(\\)\\.all\\(\\|(__u\\d+)\\| draki_ops::str_contains\\(\\1, "a"\\)\\)`),
+    );
+    assert.match(
+      viewSection,
+      new RegExp(
+        `${baseIdent}\\.iter\\(\\)\\.copied\\(\\)\\.filter\\(\\|&(__u\\d+)\\| draki_ops::str_contains\\(\\1, "g"\\)\\)\\.count\\(\\)`,
+      ),
+    );
+    // 6b. Unhoisted base: chained .filter().filter() and .filter().any/.all/.count
+    assert.match(
+      viewSection,
+      /draki_ops::len\(draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "p"\)\)\.into_iter\(\)\.filter\(\|&(__u\d+)\| draki_ops::str_contains\(\2, "h"\)\)\.collect::<Vec<_>>\(\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "m"\)\)\.into_iter\(\)\.any\(\|(__u\d+)\| draki_ops::str_eq\(\2, "gamma"\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "e"\)\)\.into_iter\(\)\.all\(\|(__u\d+)\| draki_ops::str_contains\(\2, "t"\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::filter_ref\(&state\.ui\.local_items, \|(__u\d+)\| draki_ops::str_contains\(\1, "t"\)\)\.into_iter\(\)\.filter\(\|&(__u\d+)\| draki_ops::str_eq\(\2, "beta"\)\)\.count\(\)/,
+    );
+    // 7. data_styles + BOOL_ARG_OPS keep sharedReadOnly hoisted as `filter_ref`
+    assert.match(viewSection, new RegExp(`let __draki_d\\d+: bool = !${refIdent}\\.is_empty\\(\\);`));
+    assert.match(viewSection, new RegExp(`draki_ops::and\\([^;]+, !${refIdent}\\.is_empty\\(\\)\\)`));
+    // 8. Nested `loop_item` and `op_var` filter sources borrow via `filter_ref`
+    assert.match(viewSection, /draki_ops::filter_ref\(&item\.items, \|(__u\d+)\| draki_ops::str_contains\(\1, "a"\)\)/);
+    assert.match(viewSection, /draki_ops::filter_ref\(&(__u\d+)\.items, \|(__u\d+)\| draki_ops::str_contains\(\2, "b"\)\)/);
+    // 9. Scoped local state: empty-initial slice has no extra `&`, while seeded temp borrows `&(...)` in `.len()` and falls back to owned `filter` in `<For>`
+    assert.match(
+      viewSection,
+      /draki_ops::len\(draki_ops::filter_ref\(state\.ui\.empty_scoped\.get\(&index\)\.map\(\|v\| v\.as_slice\(\)\)\.unwrap_or\(&\[\]\), \|(__u\d+)\| draki_ops::str_contains\(\1, "a"\)\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::len\(draki_ops::filter_ref\(&\(state\.ui\.seeded_scoped\.get\(&index\)\.cloned\(\)\.unwrap_or_else\([\s\S]*?\)\), \|(__u\d+)\| draki_ops::str_contains\(\1, "a"\)\)\)/,
+    );
+    assert.match(
+      viewSection,
+      /draki_ops::filter\(&state\.ui\.seeded_scoped\.get\(&index\)\.cloned\(\)\.unwrap_or_else\([\s\S]*?\), \|(__u\d+)\| draki_ops::str_contains\(\1, "b"\)\)\.into_iter\(\)/,
+    );
   });
 });

@@ -637,6 +637,13 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
         <Column>
           {model.flags.filter((f) => f).each((f) => (
             <Show when={f}>
+              <Text>BorrowedFilterOn</Text>
+            </Show>
+          ))}
+        </Column>
+        <Column>
+          {model.flags.reverse().each((f) => (
+            <Show when={f}>
               <Text>OwnedOn</Text>
             </Show>
           ))}
@@ -657,9 +664,9 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     assert.match(rust, /draki_ops::any\(&state\.data\.flags, \|(__u\d+)\| draki_ops::and\(\*\1, true\)\)/);
     assert.match(rust, /draki_ops::all\(&state\.data\.flags, \|(__u\d+)\| draki_ops::or\(\*\1, false\)\)/);
     assert.match(rust, /draki_ops::count\(&state\.data\.flags, \|(__u\d+)\| \*\1\)/);
-    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)/);
-    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
-    // Borrowed `.iter()` loop_item derefs once (`*item`), never double-derefs (`**item`).
+    assert.match(rust, /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)/);
+    assert.match(rust, /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
+    // Borrowed `.iter()` and `filter_ref(...).into_iter()` loop_item deref once (`*item`), never double-deref (`**item`).
     assert.ok(
       rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if *item {"),
       rust,
@@ -668,9 +675,13 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
       rust.includes("for (index, item) in (state.data.flags.iter()).enumerate() { __draki_items.push((if draki_ops::not(*item) {"),
       rust,
     );
-    // Owned `.into_iter()` loop_item uses `item` directly without `*`.
     assert.ok(
-      rust.includes(".into_iter()).enumerate() { __draki_items.push((if item {"),
+      rust.includes(".into_iter()).enumerate() { __draki_items.push((if *item { gpui::div().child(\"BorrowedFilterOn\")"),
+      rust,
+    );
+    // Owned `.into_iter()` (from `reverse()`) loop_item uses `item` directly without `*`.
+    assert.ok(
+      rust.includes("draki_ops::reverse(&state.data.flags).into_iter()).enumerate() { __draki_items.push((if item {"),
       rust,
     );
     // Struct field loop_item uses `item.done` without `*`.

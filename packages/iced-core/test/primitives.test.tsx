@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import {
   Column,
@@ -23,7 +24,9 @@ import {
   setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
+  type BoolExpr,
   type ListExpr,
+  type StrExpr,
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
 import { Float, Pin, VerticalSlider, emitNode, formatRustCode } from "../src/index.ts";
@@ -713,6 +716,13 @@ describe("@draki/iced-core Iced-specific primitives", () => {
         <Column>
           {model.flags.filter((f) => f).each((f) => (
             <Show when={f}>
+              <Text>BorrowedFilterOn</Text>
+            </Show>
+          ))}
+        </Column>
+        <Column>
+          {model.flags.reverse().each((f) => (
+            <Show when={f}>
               <Text>OwnedOn</Text>
             </Show>
           ))}
@@ -733,16 +743,27 @@ describe("@draki/iced-core Iced-specific primitives", () => {
     assert.match(rust, /draki_ops::any\(&state\.data\.flags, \|(__u\d+)\| draki_ops::and\(\*\1, true\)\)/);
     assert.match(rust, /draki_ops::all\(&state\.data\.flags, \|(__u\d+)\| draki_ops::or\(\*\1, false\)\)/);
     assert.match(rust, /draki_ops::count\(&state\.data\.flags, \|(__u\d+)\| \*\1\)/);
-    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)/);
-    assert.match(rust, /draki_ops::filter\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
+    // Read-only `.filter(...).len()` / `<For each={filter}>` borrow via `filter_ref`.
+    assert.match(rust, /draki_ops::len\(draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)\)/);
+    assert.match(rust, /draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| \*\1\)\.into_iter\(\)/);
+    assert.doesNotMatch(rust, /draki_ops::filter\(/);
     // Borrowed `.iter()` loop_item derefs once (`*item`), never double-derefs (`**item`).
     assert.ok(rust.includes("state.data.flags.iter().map(|item| iced::Element::from(if *item {"), rust);
     assert.ok(
       rust.includes("state.data.flags.iter().map(|item| iced::Element::from(if draki_ops::not(*item) {"),
       rust,
     );
-    // Owned `.into_iter()` loop_item uses `item` directly without `*`.
-    assert.ok(rust.includes(".into_iter().map(|item| iced::Element::from(if item {"), rust);
+    // Borrowed `filter_ref(...).into_iter()` yields `&bool`: derefs exactly once (`*item`).
+    assert.ok(
+      rust.includes('.into_iter().map(|item| iced::Element::from(if *item { iced::Element::from(iced::widget::text("BorrowedFilterOn"))'),
+      rust,
+    );
+    // Owned `reverse(...).into_iter()` yields `bool` by value: no `*` deref.
+    assert.ok(
+      rust.includes('draki_ops::reverse(&state.data.flags).into_iter().map(|item| iced::Element::from(if item {'),
+      rust,
+    );
+    assert.ok(!rust.includes("**item"), rust);
     // Struct field loop_item uses `item.done` without `*`.
     assert.ok(rust.includes("if item.done {"), rust);
     assert.ok(!rust.includes("**"), `unexpected double-deref in emitted Rust:\n${rust}`);
@@ -1292,5 +1313,216 @@ describe("@draki/iced-core Iced-specific primitives", () => {
       ),
       "true",
     );
+  });
+
+  test("emitted filter_ref expressions type-check and borrow-check with rustc against draki-ops", (t) => {
+    const rustcProbe = spawnSync("rustc", ["--version"], { encoding: "utf8" });
+    if (rustcProbe.error && (rustcProbe.error as NodeJS.ErrnoException).code === "ENOENT") {
+      t.skip("rustc not installed; skipped borrow-check validation");
+      return;
+    }
+    assert.ifError(rustcProbe.error);
+    assert.equal(
+      rustcProbe.status,
+      0,
+      `rustc --version failed (status ${rustcProbe.status}): ${rustcProbe.stderr}`,
+    );
+
+    const model = createContractModelProxy<{
+      readonly tasks: ListExpr<{ readonly title: StrExpr; readonly done: BoolExpr; readonly urgent: BoolExpr }>;
+      readonly groups: ListExpr<{ readonly items: ListExpr<string> }>;
+      readonly flags: ListExpr<boolean>;
+      readonly query: StrExpr;
+      visible_items(): ListExpr<string>;
+      fresh_items(): ListExpr<string>;
+      extra_items(): ListExpr<string>;
+    }>({
+      structs: {
+        Task: { title: "str", done: "bool", urgent: "bool" },
+        Group: { items: "list_str" },
+      },
+      fields: {
+        tasks: { listStruct: "Task" },
+        groups: { listStruct: "Group" },
+        flags: "list_bool",
+        query: "str",
+      },
+      getters: {
+        visible_items: { kind: "list_str", isList: true },
+        fresh_items: { kind: "list_str", isList: true },
+        extra_items: { kind: "list_str", isList: true },
+      },
+    });
+
+    const active = model.tasks.filter((t) => t.done.not());
+    const chained = active.filter((t) => t.title.containsCi(model.query));
+
+    const root = validateAndLowerNode(
+      <Column>
+        <Text>{active.len()}</Text>
+        <Show when={active.isEmpty()}>
+          <Text>Empty</Text>
+        </Show>
+        <Show when={model.flags.any((f) => f).and(active as unknown as BoolExpr)}>
+          <Text>FlagAndActive</Text>
+        </Show>
+        <For each={active}>{(t) => <Text>{t.title}</Text>}</For>
+        <Text>{chained.len()}</Text>
+        <Show when={chained.any((t) => t.urgent)}>
+          <Text>Urgent</Text>
+        </Show>
+        <Show when={model.flags.filter((f) => f).all((f) => f)}>
+          <Text>AllTrue</Text>
+        </Show>
+        <Text>{model.flags.filter((f) => f).count((f) => f)}</Text>
+        {/* Nested loop_item and op_var filter sources on non-Clone Group */}
+        <For each={model.groups}>
+          {(g) => <Text>{g.items.filter((s) => s.containsCi(model.query)).len()}</Text>}
+        </For>
+        <Show when={model.groups.any((g) => g.items.filter((s) => s.containsCi("a")).len().gt(0))}>
+          <Text>GroupMatch</Text>
+        </Show>
+        {/* Hoisted getter (used twice) -> localBorrow filter_ref(&__draki_cN, ...) */}
+        <Text>{model.visible_items().filter((s) => s.containsCi("a")).len()}</Text>
+        <For each={model.visible_items().filter((s) => s.containsCi("b"))}>
+          {(s) => <Text>{s}</Text>}
+        </For>
+        {/* Unhoisted temporary getters -> filter_ref on .len(), owned filter fallback in <For> */}
+        <Text>{model.extra_items().filter((s) => s.containsCi("a")).len()}</Text>
+        <For each={model.fresh_items().filter((s) => s.containsCi("b"))}>
+          {(s) => <Text>{s}</Text>}
+        </For>
+      </Column>,
+    );
+
+    const hoistPool = createViewHoistPool(root);
+    const ctx = {
+      mode: { kind: "routed_page" as const, pages: [] },
+      dataReceiver: "state",
+      hoistPool,
+    };
+    const bodyExpr = emitNode(root, ctx);
+    const lets = hoistPool.emitLetStatements("    ").join("\n");
+    const generated = `${lets}\n${bodyExpr}`;
+
+    // Verify Clone-able paths genuinely emit `filter_ref` (not silently cloning via `filter`).
+    assert.match(generated, /draki_ops::filter_ref\(&state\.flags,/);
+    const hoistedVis = generated.match(/let (__draki_c\d+) = state\.visible_items\(\);/);
+    assert.ok(hoistedVis, `expected visible_items() to hoist:\n${generated}`);
+    assert.match(
+      generated,
+      new RegExp(`draki_ops::filter_ref\\(&${hoistedVis![1]!},`),
+      `expected hoisted visible_items() to borrow via filter_ref:\n${generated}`,
+    );
+    assert.match(generated, /draki_ops::len\(draki_ops::filter_ref\(&\(state\.extra_items\(\)\),/);
+    assert.match(generated, /draki_ops::filter\(state\.fresh_items\(\),/);
+    assert.match(generated, /draki_ops::filter_ref\(&item\.items,/);
+    assert.match(generated, /draki_ops::filter_ref\(&__u\d+\.items,/);
+
+    const dir = mkdtempSync(join(tmpdir(), "draki-filter-ref-check-"));
+    try {
+      const opsLib = fileURLToPath(new URL("../../../crates/draki-ops/src/lib.rs", import.meta.url));
+      const rlibPath = join(dir, "libdraki_ops.rlib");
+      const buildOps = spawnSync(
+        "rustc",
+        ["--edition", "2024", "--crate-type", "lib", "--crate-name", "draki_ops", opsLib, "-o", rlibPath],
+        { encoding: "utf8" },
+      );
+      assert.equal(buildOps.status, 0, `failed to compile draki_ops:\n${buildOps.stderr}`);
+
+      // Minimal stub for `iced::Element<'a, M>` + `iced::widget::{Column, text}` so we
+      // verify real Rust lifetime/borrow-checking on non-`Clone` `Task` structs.
+      const harnessPath = join(dir, "check.rs");
+      const harness = `
+#![deny(warnings)]
+use std::marker::PhantomData;
+
+pub mod iced {
+    use std::marker::PhantomData;
+    pub struct Element<'a, M>(PhantomData<(&'a (), M)>);
+    impl<'a, M> Element<'a, M> {
+        pub fn from<T: Into<Element<'a, M>>>(v: T) -> Self { v.into() }
+    }
+    pub mod widget {
+        use super::Element;
+        use std::marker::PhantomData;
+        pub struct Text<'a>(PhantomData<&'a ()>);
+        impl<'a, M> From<Text<'a>> for Element<'a, M> {
+            fn from(_: Text<'a>) -> Self { Element(PhantomData) }
+        }
+        pub fn text<'a>(_s: impl Into<std::borrow::Cow<'a, str>>) -> Text<'a> { Text(PhantomData) }
+        pub struct Column<'a, M>(PhantomData<(&'a (), M)>);
+        impl<'a, M> Column<'a, M> {
+            pub fn new() -> Self { Self(PhantomData) }
+            pub fn push(self, _e: impl Into<Element<'a, M>>) -> Self { self }
+            pub fn extend(self, _it: impl IntoIterator<Item = Element<'a, M>>) -> Self { self }
+        }
+        impl<'a, M> From<Column<'a, M>> for Element<'a, M> {
+            fn from(_: Column<'a, M>) -> Self { Element(PhantomData) }
+        }
+    }
+}
+
+// Deliberately NOT Clone: proves filter_ref + hoisted .iter().copied() + chained filters
+// never require Clone on read-only paths.
+pub struct Task {
+    pub title: String,
+    pub done: bool,
+    pub urgent: bool,
+}
+
+pub struct Group {
+    pub items: Vec<String>,
+}
+
+pub struct State {
+    pub tasks: Vec<Task>,
+    pub groups: Vec<Group>,
+    pub flags: Vec<bool>,
+    pub query: String,
+}
+
+impl State {
+    pub fn visible_items(&self) -> Vec<String> {
+        vec!["alpha".into(), "beta".into()]
+    }
+    pub fn fresh_items(&self) -> Vec<String> {
+        vec!["gamma".into()]
+    }
+    pub fn extra_items(&self) -> Vec<String> {
+        vec!["delta".into()]
+    }
+}
+
+pub fn view<'a>(state: &'a State) -> iced::Element<'a, ()> {
+    let _ = PhantomData::<&'a ()>;
+${lets}
+    (${bodyExpr}).into()
+}
+`;
+      writeFileSync(harnessPath, harness, "utf8");
+      const check = spawnSync(
+        "rustc",
+        [
+          "--edition",
+          "2024",
+          "--crate-type",
+          "lib",
+          "--extern",
+          `draki_ops=${rlibPath}`,
+          harnessPath,
+          "-o",
+          join(dir, "libcheck.rlib"),
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(
+        check.status,
+        0,
+        `Generated filter_ref Rust failed rustc borrow/type check:\n${check.stderr}\n\n--- Generated ---\n${lets}\n${bodyExpr}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

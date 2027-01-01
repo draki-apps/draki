@@ -328,10 +328,258 @@ export function emitOpCall(
 ): string {
   const opIdent = assertIdent(expr.op, "draki_ops operator");
   const build = () => {
+    const readOnly = emitReadOnlyFilterConsumer(opIdent, expr.args, ctx, cb);
+    if (readOnly !== undefined) return readOnly;
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;
   };
-  return ctx.hoistPool?.isEligible(expr) ? ctx.hoistPool.intern(expr, build) : build();
+  const pool = ctx.hoistPool;
+  if (!pool?.isEligible(expr)) return build();
+  const name = pool.intern(expr, build);
+  if (opIdent === "filter" && pool.isBorrowedFilterIdent(name)) {
+    // Safety net: an owned position reached a binding hoisted as borrowed
+    // `Vec<&T>` (hoist visitor / emitter position mismatch). Re-own the elements.
+    return `${name}.iter().copied().cloned().collect::<Vec<_>>()`;
+  }
+  return name;
+}
+
+export type FilterOpCall = Extract<IrExpr, { kind: "op_call" }> & { op: "filter" };
+
+/**
+ * Where a read-only `filter`'s source list (`args[0]`) lives:
+ * - `view_ref`: borrows view-lifetime (`'a`) state (unscoped state, scoped state
+ *   returning `&[T]`, or a non-owned / non-local loop item).
+ * - `local_ref`: borrows a view-local owned binding (hoisted owned `__draki_cN`
+ *   or an owned / locally borrowed loop item).
+ * - `borrowed_filter`: another read-only `filter` yielding `Vec<&T>` (chained).
+ * - `temp`: an unhoisted temporary owned `Vec<T>`; only borrowable by immediate
+ *   scalar consumers (borrowing it for hoisting or `<For>` would dangle, E0716).
+ */
+export type FilterSourceKind = "view_ref" | "local_ref" | "borrowed_filter" | "temp";
+
+export interface ReadOnlyFilterResult {
+  /** Rust expression: `Vec<&T>` when `borrowed`, owned `Vec<T>` otherwise. */
+  code: string;
+  borrowed: boolean;
+  /** `code` is a hoisted `__draki_cN` binding ident. */
+  hoisted: boolean;
+  /** Source classification (unhoisted borrowed results only). */
+  sourceKind?: FilterSourceKind;
+  /** Borrowed elements point into a view-local (must be cloned to escape). */
+  localBorrow: boolean;
+}
+
+interface FilterSourcePlan {
+  kind: FilterSourceKind;
+  /** `&[T]`-coercible reference, or the `Vec<&T>` expression for `borrowed_filter`. */
+  code: string;
+  hoisted: boolean;
+  localBorrow: boolean;
+}
+
+const READ_ONLY_FILTER_CONSUMERS: ReadonlySet<string> = new Set([
+  "len",
+  "is_empty",
+  "any",
+  "all",
+  "count",
+]);
+
+export function isFilterOpCall(expr: IrExpr | undefined): expr is FilterOpCall {
+  return expr?.kind === "op_call" && expr.op === "filter" && expr.args.length === 2;
+}
+
+function planFilterSource(
+  src: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  scalar: boolean,
+): FilterSourcePlan {
+  const temp = (code: string): FilterSourcePlan => ({
+    kind: "temp",
+    code: `&(${code})`,
+    hoisted: false,
+    localBorrow: true,
+  });
+  const pool = ctx.hoistPool;
+  switch (src.kind) {
+    case "state": {
+      const scoped = isScopedLocalStateInfo(
+        src.path,
+        ctx,
+        src.source,
+        src.index_var,
+        src.key_expr,
+      );
+      if (scoped) {
+        // Scoped `string_list` / `struct_list` reads return `&[T]` (see
+        // `emitScopedStateReadFromKeyRef`); any other shape is treated as owned.
+        const kind = scoped.structField ? scoped.structField.kind : scoped.decl.kind;
+        if (kind === "string_list" || kind === "struct_list") {
+          return {
+            kind: "view_ref",
+            code: emitRefArg(src, ctx, cb),
+            hoisted: false,
+            localBorrow: false,
+          };
+        }
+        return temp(cb.emitExpr(src, ctx));
+      }
+      if (cb.lookupDecl(src.path, ctx, src.source)?.kind === "text_editor") {
+        return temp(cb.emitExpr(src, ctx));
+      }
+      return { kind: "view_ref", code: emitRefArg(src, ctx, cb), hoisted: false, localBorrow: false };
+    }
+    case "loop_item": {
+      const info = getLoopVarInfo(src.var_name, ctx);
+      const local = info.owned || info.localBorrow;
+      return {
+        kind: local ? "local_ref" : "view_ref",
+        code: emitRefArg(src, ctx, cb),
+        hoisted: false,
+        localBorrow: local,
+      };
+    }
+    case "op_var":
+      return {
+        kind: "local_ref",
+        code: emitOpVarExpr(src, true),
+        hoisted: false,
+        localBorrow: true,
+      };
+    case "op_call":
+      if (isFilterOpCall(src)) {
+        const inner = emitReadOnlyFilter(src, ctx, cb, scalar);
+        if (inner.borrowed) {
+          return {
+            kind: "borrowed_filter",
+            code: inner.code,
+            hoisted: inner.hoisted,
+            localBorrow: inner.localBorrow,
+          };
+        }
+        if (inner.hoisted) {
+          return { kind: "local_ref", code: `&${inner.code}`, hoisted: true, localBorrow: true };
+        }
+        return temp(inner.code);
+      }
+      break;
+    default:
+      break;
+  }
+  const code = cb.emitExpr(src, ctx);
+  if (pool?.isBorrowedFilterIdent(code)) {
+    return {
+      kind: "borrowed_filter",
+      code,
+      hoisted: true,
+      localBorrow: pool.isLocalBorrowFilterIdent(code),
+    };
+  }
+  if (pool?.isHoistedIdent(code)) {
+    return { kind: "local_ref", code: `&${code}`, hoisted: true, localBorrow: true };
+  }
+  return temp(code);
+}
+
+/** Predicate over `Iterator<Item = &&T>` (e.g. `Iterator::filter` on `&T` items) as `|&p| ...`. */
+function emitDerefPredLambdaArg(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (arg.kind === "op_lambda" && arg.params.length === 1) {
+    const param = assertIdent(arg.params[0]!, "op lambda param");
+    return `|&${param}| ${cb.emitBool(arg.body, ctx)}`;
+  }
+  return `|__draki_p| (${emitPredLambdaArg(arg, ctx, cb)})(*__draki_p)`;
+}
+
+function buildBorrowedFilter(
+  plan: FilterSourcePlan,
+  pred: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string {
+  if (plan.kind === "borrowed_filter") {
+    const iter = plan.hoisted ? `${plan.code}.iter().copied()` : `${plan.code}.into_iter()`;
+    return `${iter}.filter(${emitDerefPredLambdaArg(pred, ctx, cb)}).collect::<Vec<_>>()`;
+  }
+  return `draki_ops::filter_ref(${plan.code}, ${emitPredLambdaArg(pred, ctx, cb)})`;
+}
+
+/**
+ * Emits a `filter` sitting in a read-only position. Yields a borrowed
+ * `Vec<&T>` (`draki_ops::filter_ref` or a chained `Iterator::filter`) whenever
+ * the borrow cannot dangle, otherwise falls back to owned `draki_ops::filter`.
+ *
+ * `scalar` = the result is consumed immediately by a scalar consumer (`len`,
+ * `is_empty`, `any`, `all`, `count`, truthiness) within the same expression, so
+ * temporaries may be borrowed. Hoisting and `<For each>` always pass `false`.
+ */
+export function emitReadOnlyFilter(
+  expr: FilterOpCall,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+  scalar: boolean,
+): ReadOnlyFilterResult {
+  const pool = ctx.hoistPool;
+  const hoistedResult = (name: string): ReadOnlyFilterResult => {
+    const borrowed = Boolean(pool?.isBorrowedFilterIdent(name));
+    return {
+      code: name,
+      borrowed,
+      hoisted: true,
+      localBorrow: borrowed ? Boolean(pool?.isLocalBorrowFilterIdent(name)) : true,
+    };
+  };
+  if (pool?.isEligible(expr)) {
+    const existing = pool.lookup(expr);
+    if (existing) return hoistedResult(existing);
+    if (pool.isReadOnlyEligible(expr)) {
+      const plan = planFilterSource(expr.args[0]!, ctx, cb, false);
+      if (plan.kind !== "temp") {
+        const name = pool.intern(expr, () => buildBorrowedFilter(plan, expr.args[1]!, ctx, cb), {
+          localBorrow: plan.localBorrow,
+        });
+        return hoistedResult(name);
+      }
+    }
+    return hoistedResult(emitOpCall(expr, ctx, cb));
+  }
+  const plan = planFilterSource(expr.args[0]!, ctx, cb, scalar);
+  if (plan.kind === "temp" && !scalar) {
+    return { code: emitOpCall(expr, ctx, cb), borrowed: false, hoisted: false, localBorrow: true };
+  }
+  return {
+    code: buildBorrowedFilter(plan, expr.args[1]!, ctx, cb),
+    borrowed: true,
+    hoisted: false,
+    sourceKind: plan.kind,
+    localBorrow: plan.localBorrow,
+  };
+}
+
+/** `len` / `is_empty` / `any` / `all` / `count` over a read-only `filter`. */
+function emitReadOnlyFilterConsumer(
+  op: string,
+  args: readonly IrExpr[],
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string | undefined {
+  const src = args[0];
+  if (!READ_ONLY_FILTER_CONSUMERS.has(op) || !isFilterOpCall(src)) return undefined;
+  const r = emitReadOnlyFilter(src, ctx, cb, true);
+  const listArg = r.hoisted ? `&${r.code}` : r.code;
+  if (op === "len" || op === "is_empty") return `draki_ops::${op}(${listArg})`;
+  const pred = args[1]!;
+  if (!r.borrowed) return `draki_ops::${op}(${listArg}, ${emitPredLambdaArg(pred, ctx, cb)})`;
+  // `Vec<&T>` -> iterate `&T` so the lambda param stays one reference deep,
+  // exactly like `draki_ops::any(&Vec<T>, |p: &T| ...)`.
+  const iter = r.hoisted ? `${r.code}.iter().copied()` : `${r.code}.into_iter()`;
+  if (op === "count") return `${iter}.filter(${emitDerefPredLambdaArg(pred, ctx, cb)}).count()`;
+  return `${iter}.${op}(${emitPredLambdaArg(pred, ctx, cb)})`;
 }
 
 export function exprUsesLoopIndex(expr: IrExpr, targetVar?: string): boolean {

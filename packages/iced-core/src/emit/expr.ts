@@ -11,10 +11,15 @@ import type { EmitViewContext } from "./context.ts";
 import {
   emitOpCall,
   emitOpVarExpr,
+  emitReadOnlyFilter,
   exprUsesLoopIndex,
   exprUsesLoopItem,
   exprUsesOpVar,
+  isFilterOpCall,
   STRING_RETURN_OPS,
+  type FilterOpCall,
+  type OpEmitCallbacks,
+  type ReadOnlyFilterResult,
 } from "./ops.ts";
 import {
   assertIdent,
@@ -31,7 +36,8 @@ import {
   type StateSource,
 } from "./primitives.ts";
 
-export { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar };
+export { exprUsesLoopIndex, exprUsesLoopItem, exprUsesOpVar, isFilterOpCall };
+export type { FilterOpCall, ReadOnlyFilterResult };
 
 function lookupStateDecl(
   path: string[],
@@ -319,14 +325,33 @@ export function emitIrExpr(expr: IrExpr, ctx: EmitViewContext): string {
       return `|${params.join(", ")}| ${emitIrExpr(expr.body, ctx)}`;
     }
     case "op_call":
-      return emitOpCall(expr, ctx, {
-        emitExpr: emitIrExpr,
-        emitBool: emitIrBoolExpr,
-        emitStateRead: emitStateReadExpr,
-        lookupDecl: lookupStateDecl,
-      });
+      return emitOpCall(expr, ctx, opEmitCallbacks());
   }
 }
+
+function opEmitCallbacks(): OpEmitCallbacks {
+  return {
+    emitExpr: emitIrExpr,
+    emitBool: emitIrBoolExpr,
+    emitStateRead: emitStateReadExpr,
+    lookupDecl: lookupStateDecl,
+  };
+}
+
+/**
+ * Emits a `filter` op in a read-only position (`<For each>`, truthiness, ...) as a
+ * borrowed `draki_ops::filter_ref` when safe; see `emitReadOnlyFilter` in `ops.ts`.
+ */
+export function emitReadOnlyFilterExpr(
+  expr: FilterOpCall,
+  ctx: EmitViewContext,
+  scalar: boolean,
+): ReadOnlyFilterResult {
+  return emitReadOnlyFilter(expr, ctx, opEmitCallbacks(), scalar);
+}
+
+/** List-returning `draki_ops` operators (truthy when non-empty). */
+const LIST_RETURN_OPS: ReadonlySet<string> = new Set(["filter", "map", "reverse"]);
 
 function emitCallArg(arg: IrExpr, ctx: EmitViewContext): string {
   if (arg.kind === "state") {
@@ -402,6 +427,17 @@ export function emitIrBoolExpr(expr: IrExpr, ctx: EmitViewContext): string {
         ? `*${code}`
         : code;
     }
+    case "op_call":
+      if (isFilterOpCall(expr)) {
+        // List truthiness only reads the filter result: borrow, never clone.
+        return `!${emitReadOnlyFilterExpr(expr, ctx, true).code}.is_empty()`;
+      }
+      if (expr.is_list || LIST_RETURN_OPS.has(expr.op)) {
+        return `!${emitIrExpr(expr, ctx)}.is_empty()`;
+      }
+      return emitIrExpr(expr, ctx);
+    case "method_call":
+      return expr.is_list ? `!${emitIrExpr(expr, ctx)}.is_empty()` : emitIrExpr(expr, ctx);
     default:
       return emitIrExpr(expr, ctx);
   }
