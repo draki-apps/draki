@@ -1205,32 +1205,59 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "page:Home#0"));
     assert.ok(parsedManifest.elements.some((el: { id: string }) => el.id === "layout:Root#0"));
 
-    // Runtime bridge, poller, sync, and action recording
-    assert.ok(code.includes("devtools: Option<draki_gpui_core::devtools::GpuiDevTools>,"));
+    // Runtime bridge, poller, sync, and action recording (attached on ALL windows)
+    assert.ok(code.includes("devtools: draki_gpui_core::devtools::GpuiDevTools,"));
     assert.ok(
       code.includes(
         "draki_gpui_core::devtools::GpuiDevTools::new(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
       ),
     );
+    assert.ok(
+      code.includes(
+        "draki_gpui_core::devtools::GpuiDevTools::attach_shared(&last_title, DRAKI_DEVTOOLS_MANIFEST_JSON)",
+      ),
+    );
     assert.ok(code.includes("fn sync_devtools(&self)"));
+    assert.ok(code.includes("fn sync_devtools_window(&self, window: &gpui::Window)"));
     assert.ok(code.includes("fn start_devtools_poller("));
     assert.ok(code.includes("std::time::Duration::from_millis(50)"));
     assert.ok(code.includes("app.devtools_hub.drain_commands_for_window(&app.window_label)"));
-    assert.ok(code.includes("draki_gpui_core::devtools::shared_http_hub()"));
+    assert.ok(code.includes("self.devtools_hub.register_live_poller()"));
     assert.ok(code.includes("app.start_devtools_poller(window, cx);"));
     assert.ok(!code.includes("if app.devtools.is_some()"));
-    assert.ok(code.includes("devtools.sync_recorder(&app.last_title)"));
+    assert.ok(
+      code.includes(
+        "app.devtools.sync_recorder_for_window(window, &app.window_label, &app.last_title)",
+      ),
+    );
+    assert.ok(
+      code.includes(
+        "app.devtools.capture_gpu_frame_for_window_if_due(window, &app.window_label)",
+      ),
+    );
+    assert.ok(
+      code.includes(
+        "app.devtools.fulfill_screenshot_requests(window, &app.window_label, &app.last_title)",
+      ),
+    );
     assert.ok(code.includes("draki_gpui_core::devtools::map_command(cmd)"));
+    assert.ok(code.includes("draki_gpui_core::recorder::inject_input(window, cx, input_ev)"));
+    assert.ok(code.includes("draki_gpui_core::recorder::inject_click_node("));
+    assert.ok(code.includes("draki_gpui_core::recorder::inject_type_into_node("));
+    assert.ok(code.includes("GpuiDevToolsAction::FocusWindow"));
+    assert.ok(code.includes("GpuiDevToolsAction::CloseWindow"));
+    assert.ok(code.includes("GpuiDevToolsAction::FocusInput(id)"));
     assert.ok(
       code.includes(
         "draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
       ),
     );
     assert.ok(code.includes("std::time::Instant::now()"));
-    assert.ok(code.includes("devtools.hub().record_action("));
-    assert.ok(code.includes("devtools.hub().update_router("));
-    assert.ok(code.includes("devtools.hub().update_theme("));
-    assert.ok(code.includes("devtools.hub().update_state("));
+    assert.ok(code.includes("self.devtools.hub().record_action("));
+    assert.ok(code.includes("self.devtools_hub.upsert_window_info("));
+    assert.ok(code.includes("self.devtools_hub.update_router("));
+    assert.ok(code.includes("self.devtools_hub.update_theme("));
+    assert.ok(code.includes("self.devtools_hub.update_state("));
     assert.ok(
       code.includes("RouterMessage::Jump(index) => self.router.jump_to_checked(index).did_navigate()"),
     );
@@ -4436,9 +4463,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.match(dtBody, /\}\s*else\s*\{\s*\(None, Vec::new\(\), Vec::new\(\)\)\s*\};/);
     assert.ok(
       dtBody.includes(
-        "devtools.hub().update_router(&self.state.router, matched, active_layouts, active_slots);",
+        "self.devtools_hub.update_router(&self.state.router, matched, active_layouts, active_slots);",
       ),
     );
+    assert.ok(dtBody.includes("self.devtools_hub.upsert_window_info("));
   });
 
   test("handles static Table local actions across rows, rejects parameterized boundary constructors, and simplifies orphan dynamic layout resolvers", () => {

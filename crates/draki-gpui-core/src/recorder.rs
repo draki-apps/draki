@@ -1,6 +1,7 @@
 //! GPUI test recorder bridge: passive input capture, real-time pointer trail & click ripple
 //! overlay canvas, keypress HUD pills, and lazy cross-platform window frame capture.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,13 +18,16 @@ use draki_devtools::{
 use draki_plugin_screenshot::WebCanvasCaptureBackend;
 use draki_plugin_screenshot::{CaptureBackend, WindowCaptureInfo};
 #[cfg(not(target_arch = "wasm32"))]
-use draki_plugin_screenshot::{ScreenshotClient, ScreenshotError, XcapBackend};
+use draki_plugin_screenshot::{
+    CapturedImage, MonitorInfo, ScreenshotClient, ScreenshotError, XcapBackend,
+};
+use draki_runtime::PRIMARY_WINDOW_LABEL;
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, FontWeight,
     InteractiveElement as _, IntoElement as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder,
-    Pixels, ScrollEvent, SharedString, Styled as _, TextAlign, Window, canvas, div, point,
-    prelude::FluentBuilder as _, px, quad, size,
+    Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Styled as _,
+    TextAlign, TouchPhase, Window, canvas, div, point, prelude::FluentBuilder as _, px, quad, size,
 };
 
 use crate::color::{rgb_u8, rgba_f32};
@@ -544,6 +548,152 @@ pub fn select_target_window(windows: &[WindowCaptureInfo], expected_title: &str)
     None
 }
 
+/// Selects the best target desktop window ID to capture for `expected_title`, matching an
+/// optional native OS window ID (e.g. X11 window ID) first before falling back to title matching.
+pub fn select_target_window_with_id(
+    windows: &[WindowCaptureInfo],
+    native_window_id: Option<u32>,
+    expected_title: &str,
+) -> Option<u32> {
+    if let Some(id) = native_window_id
+        && id != 0
+        && let Some(found) = windows
+            .iter()
+            .find(|w| w.id == id && w.width > 0 && w.height > 0)
+            .or_else(|| windows.iter().find(|w| w.id == id))
+    {
+        return Some(found.id);
+    }
+    select_target_window(windows, expected_title)
+}
+
+/// Physical-pixel screen rectangle of a window used for Linux Xvfb monitor-crop fallback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowCaptureRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Extracts the native X11 window ID (`Xcb` / `Xlib`) from a GPUI window when running on X11.
+pub fn extract_native_window_id(window: &Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok().filter(|&id| id != 0),
+        _ => None,
+    }
+}
+
+/// Extracts the window's physical-pixel bounds on desktop displays for monitor-crop fallback.
+pub fn extract_window_capture_rect(window: &Window) -> Option<WindowCaptureRect> {
+    let bounds = window.bounds();
+    let raw_scale = window.scale_factor();
+    let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+        raw_scale
+    } else {
+        1.0
+    };
+    let width = (f32::from(bounds.size.width) * scale).round();
+    let height = (f32::from(bounds.size.height) * scale).round();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = (f32::from(bounds.origin.x) * scale).round();
+    let y = (f32::from(bounds.origin.y) * scale).round();
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some(WindowCaptureRect {
+        x: x as i32,
+        y: y as i32,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// Crops a captured monitor image to the overlapping physical-pixel bounds of `rect`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn crop_monitor_to_window_bounds(
+    monitor_img: &CapturedImage,
+    monitor: &MonitorInfo,
+    rect: WindowCaptureRect,
+) -> Option<CapturedImage> {
+    if rect.width == 0 || rect.height == 0 || monitor_img.width == 0 || monitor_img.height == 0 {
+        return None;
+    }
+    let img_w = i64::from(monitor_img.width);
+    let img_h = i64::from(monitor_img.height);
+    let mon_x = i64::from(monitor.x);
+    let mon_y = i64::from(monitor.y);
+    let rx0 = (i64::from(rect.x) - mon_x).clamp(0, img_w);
+    let ry0 = (i64::from(rect.y) - mon_y).clamp(0, img_h);
+    let rx1 = (i64::from(rect.x) + i64::from(rect.width) - mon_x).clamp(0, img_w);
+    let ry1 = (i64::from(rect.y) + i64::from(rect.height) - mon_y).clamp(0, img_h);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    monitor_img
+        .crop(
+            rx0 as u32,
+            ry0 as u32,
+            (rx1 - rx0) as u32,
+            (ry1 - ry0) as u32,
+        )
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_monitor_for_rect(
+    monitors: &[MonitorInfo],
+    rect: WindowCaptureRect,
+) -> Option<&MonitorInfo> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let r_left = i64::from(rect.x);
+    let r_top = i64::from(rect.y);
+    let r_right = r_left + i64::from(rect.width);
+    let r_bottom = r_top + i64::from(rect.height);
+
+    let mut best: Option<(i64, &MonitorInfo)> = None;
+    for mon in monitors {
+        let m_left = i64::from(mon.x);
+        let m_top = i64::from(mon.y);
+        let m_right = m_left + i64::from(mon.width);
+        let m_bottom = m_top + i64::from(mon.height);
+        let ox = (r_right.min(m_right) - r_left.max(m_left)).max(0);
+        let oy = (r_bottom.min(m_bottom) - r_top.max(m_top)).max(0);
+        let area = ox.saturating_mul(oy);
+        if area > 0 && best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+            best = Some((area, mon));
+        }
+    }
+    best.map(|(_, m)| m)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_monitor_crop_fallback(
+    client: &ScreenshotClient,
+    rect: WindowCaptureRect,
+) -> Option<CapturedImage> {
+    let monitors = client.list_monitors().ok()?;
+    let monitor = select_monitor_for_rect(&monitors, rect)?;
+    let monitor_img = client.capture_monitor(monitor.id).ok()?;
+    crop_monitor_to_window_bounds(&monitor_img, monitor, rect)
+}
+
+struct CaptureTargetState {
+    label: String,
+    title: String,
+    native_window_id: Option<u32>,
+    bounds: Option<WindowCaptureRect>,
+}
+
 struct StopSignal {
     stopped: AtomicBool,
     lock: Mutex<bool>,
@@ -634,6 +784,7 @@ struct WorkerSlot {
     any(target_os = "macos", target_os = "windows")
 ))]
 struct RawGpuFrame {
+    window_label: String,
     width: u32,
     height: u32,
     scale_factor: f32,
@@ -663,24 +814,16 @@ impl GpuFrameEncoder {
                     if !hub.is_recording() {
                         continue;
                     }
-                    if frame.scale_factor.is_finite() && frame.scale_factor > 1.01 {
-                        let dst_w =
-                            ((frame.width as f32) / frame.scale_factor).round().max(1.0) as u32;
-                        let dst_h = ((frame.height as f32) / frame.scale_factor)
-                            .round()
-                            .max(1.0) as u32;
-                        if let Ok(scaled) = draki_devtools::downsample_rgba(
-                            frame.width,
-                            frame.height,
-                            &frame.rgba,
-                            dst_w,
-                            dst_h,
-                        ) {
-                            hub.record_frame_rgba(dst_w, dst_h, &scaled);
-                            continue;
-                        }
+                    let (dst_w, dst_h, rgba) = downsample_gpu_rgba(
+                        frame.width,
+                        frame.height,
+                        frame.scale_factor,
+                        frame.rgba,
+                    );
+                    if let Ok(png) = draki_devtools::encode_rgba_to_png(dst_w, dst_h, &rgba) {
+                        hub.set_window_screenshot_png(&frame.window_label, png.clone());
+                        hub.record_frame_png(dst_w, dst_h, &png);
                     }
-                    hub.record_frame_rgba(frame.width, frame.height, &frame.rgba);
                 }
             })
             .ok();
@@ -701,6 +844,26 @@ impl GpuFrameEncoder {
     feature = "devtools-capture",
     any(target_os = "macos", target_os = "windows")
 ))]
+fn downsample_gpu_rgba(
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    rgba: Vec<u8>,
+) -> (u32, u32, Vec<u8>) {
+    if scale_factor.is_finite() && scale_factor > 1.01 {
+        let dst_w = ((width as f32) / scale_factor).round().max(1.0) as u32;
+        let dst_h = ((height as f32) / scale_factor).round().max(1.0) as u32;
+        if let Ok(scaled) = draki_devtools::downsample_rgba(width, height, &rgba, dst_w, dst_h) {
+            return (dst_w, dst_h, scaled);
+        }
+    }
+    (width, height, rgba)
+}
+
+#[cfg(all(
+    feature = "devtools-capture",
+    any(target_os = "macos", target_os = "windows")
+))]
 impl Drop for GpuFrameEncoder {
     fn drop(&mut self) {
         self.tx.take();
@@ -710,28 +873,494 @@ impl Drop for GpuFrameEncoder {
     }
 }
 
-/// Dispatches a synthetic [`DevToolsInputEvent`] to our own GPUI window on macOS via sanctioned
-/// in-process AppKit `NSView` delivery (zero Accessibility TCC required, async on main queue to
-/// avoid re-entering GPUI's `App`/`Window` borrows).
-#[cfg(target_os = "macos")]
-pub fn inject_input(window: &Window, event: DevToolsInputEvent) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
-    {
-        // SAFETY: `appkit.ns_view` is our own live GPUI NSView on the main thread.
-        unsafe {
-            draki_devtools::macos_input::dispatch_input_to_ns_view_async(
-                appkit.ns_view.as_ptr(),
-                event,
+thread_local! {
+    static SYNTHETIC_PRESSED_BUTTON: RefCell<Option<MouseButton>> = const { RefCell::new(None) };
+}
+
+/// Maps a [`draki_devtools::PointerButton`] to a GPUI [`MouseButton`].
+#[inline]
+pub fn map_pointer_button_to_gpui(button: PointerButton) -> MouseButton {
+    match button {
+        PointerButton::Left | PointerButton::Other => MouseButton::Left,
+        PointerButton::Right => MouseButton::Right,
+        PointerButton::Middle => MouseButton::Middle,
+    }
+}
+
+/// Parses modifier names (`"ctrl"`, `"alt"`, `"shift"`, `"cmd"`, `"meta"`, `"platform"`, `"fn"`,
+/// `"secondary"`) into GPUI [`Modifiers`].
+pub fn parse_gpui_modifiers(modifiers: &[String]) -> Modifiers {
+    let mut out = Modifiers::none();
+    for raw in modifiers {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => out.control = true,
+            "alt" | "opt" | "option" => out.alt = true,
+            "shift" => out.shift = true,
+            "cmd" | "command" | "meta" | "super" | "win" | "logo" | "platform" => {
+                out.platform = true;
+            }
+            "fn" | "function" => out.function = true,
+            "secondary" => {
+                if cfg!(target_os = "macos") {
+                    out.platform = true;
+                } else {
+                    out.control = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_named_function_key(lower: &str) -> bool {
+    lower
+        .strip_prefix('f')
+        .and_then(|digits| digits.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+fn normalize_named_key(lower: &str) -> Option<(&'static str, bool)> {
+    match lower {
+        "enter" | "return" | "kp_enter" => Some(("enter", false)),
+        "escape" | "esc" => Some(("escape", false)),
+        "tab" => Some(("tab", false)),
+        "backspace" | "back_space" => Some(("backspace", false)),
+        "delete" | "del" => Some(("delete", false)),
+        "insert" | "ins" => Some(("insert", false)),
+        "space" | "spacebar" => Some(("space", true)),
+        "up" | "arrowup" | "arrow_up" => Some(("up", false)),
+        "down" | "arrowdown" | "arrow_down" => Some(("down", false)),
+        "left" | "arrowleft" | "arrow_left" => Some(("left", false)),
+        "right" | "arrowright" | "arrow_right" => Some(("right", false)),
+        "home" => Some(("home", false)),
+        "end" => Some(("end", false)),
+        "pageup" | "page_up" | "prior" => Some(("pageup", false)),
+        "pagedown" | "page_down" | "next" => Some(("pagedown", false)),
+        "shift" => Some(("shift", false)),
+        "ctrl" | "control" => Some(("control", false)),
+        "alt" | "opt" | "option" => Some(("alt", false)),
+        "cmd" | "command" | "meta" | "super" | "win" | "logo" | "platform" => {
+            Some(("platform", false))
+        }
+        "fn" | "function" => Some(("function", false)),
+        _ => None,
+    }
+}
+
+/// Normalizes a DevTools key name, modifier list, and optional typed text into a cross-platform
+/// GPUI [`Keystroke`] and a boolean indicating whether character input should be forwarded to the
+/// active `EntityInputHandler` if no keybinding stops propagation.
+pub fn normalize_gpui_keystroke(
+    key: &str,
+    modifiers: &[String],
+    text: Option<&str>,
+) -> Option<(Keystroke, bool)> {
+    let mut mods = parse_gpui_modifiers(modifiers);
+    let explicit_text = text.filter(|s| !s.is_empty()).map(str::to_string);
+
+    // Handle literal single space before trimming whitespace.
+    if key == " " {
+        let has_shortcut_mod = mods.control || mods.platform || mods.alt || mods.function;
+        let key_char = explicit_text.or_else(|| (!has_shortcut_mod).then(|| " ".to_string()));
+        let dispatch_text = key_char.is_some();
+        return Some((
+            Keystroke {
+                modifiers: mods,
+                key: "space".to_string(),
+                key_char,
+            },
+            dispatch_text,
+        ));
+    }
+
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        let text_val = explicit_text?;
+        return Some((
+            Keystroke {
+                modifiers: mods,
+                key: String::new(),
+                key_char: Some(text_val),
+            },
+            true,
+        ));
+    }
+
+    let has_shortcut_mod = mods.control || mods.platform || mods.alt || mods.function;
+    let lower = trimmed.to_ascii_lowercase();
+
+    if let Some((canonical, is_space)) = normalize_named_key(&lower) {
+        let key_char = if is_space {
+            explicit_text.or_else(|| (!has_shortcut_mod).then(|| " ".to_string()))
+        } else {
+            explicit_text
+        };
+        let dispatch_text = key_char.is_some();
+        return Some((
+            Keystroke {
+                modifiers: mods,
+                key: canonical.to_string(),
+                key_char,
+            },
+            dispatch_text,
+        ));
+    }
+
+    if is_named_function_key(&lower) {
+        let dispatch_text = explicit_text.is_some();
+        return Some((
+            Keystroke {
+                modifiers: mods,
+                key: lower,
+                key_char: explicit_text,
+            },
+            dispatch_text,
+        ));
+    }
+
+    // Single Unicode scalar value (ASCII letter, digit, punctuation, CJK, emoji, etc.).
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii_uppercase() {
+            mods.shift = true;
+            let key_char = explicit_text.or_else(|| (!has_shortcut_mod).then(|| ch.to_string()));
+            let dispatch_text = key_char.is_some();
+            return Some((
+                Keystroke {
+                    modifiers: mods,
+                    key: ch.to_ascii_lowercase().to_string(),
+                    key_char,
+                },
+                dispatch_text,
+            ));
+        }
+
+        let norm_key = ch.to_string();
+        let default_char = if ch.is_ascii_lowercase() && mods.shift {
+            ch.to_ascii_uppercase().to_string()
+        } else {
+            norm_key.clone()
+        };
+        let key_char = explicit_text.or_else(|| (!has_shortcut_mod).then_some(default_char));
+        let dispatch_text = key_char.is_some();
+        return Some((
+            Keystroke {
+                modifiers: mods,
+                key: norm_key,
+                key_char,
+            },
+            dispatch_text,
+        ));
+    }
+
+    // Fallback for multi-character key strings (e.g. "cmd+k" when modifiers list is empty).
+    if modifiers.is_empty() && trimmed.contains('+') {
+        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        if parts.len() >= 2
+            && let Some((last, prefix)) = parts.split_last()
+        {
+            let prefix_mods: Vec<String> = prefix.iter().map(|p| (*p).to_string()).collect();
+            let parsed_prefix = parse_gpui_modifiers(&prefix_mods);
+            if usize::from(parsed_prefix.number_of_modifiers()) == prefix.len() {
+                return normalize_gpui_keystroke(last, &prefix_mods, text);
+            }
+        }
+    }
+
+    let key_char = explicit_text.or_else(|| (!has_shortcut_mod).then(|| trimmed.to_string()));
+    let dispatch_text = key_char.is_some();
+    Some((
+        Keystroke {
+            modifiers: mods,
+            key: lower,
+            key_char,
+        },
+        dispatch_text,
+    ))
+}
+
+fn activate_window_if_needed(window: &Window) {
+    if !window.is_window_active() {
+        window.activate_window();
+    }
+}
+
+/// Synchronously dispatches a cross-platform synthetic [`DevToolsInputEvent`] directly into
+/// GPUI's in-process event/input pipeline on macOS, Linux, and Windows.
+///
+/// Must NOT be called while an entity update lease that an event listener may re-enter is held;
+/// prefer [`inject_input`] from inside `entity.update_in` or `render`.
+pub fn inject_input_now(window: &mut Window, cx: &mut App, event: DevToolsInputEvent) {
+    activate_window_if_needed(window);
+
+    match event {
+        DevToolsInputEvent::MouseMove { x, y } => {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            let pressed_button = SYNTHETIC_PRESSED_BUTTON.with(|slot| *slot.borrow());
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button,
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
             );
+        }
+        DevToolsInputEvent::MouseDown { x, y, button } => {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            let gpui_btn = map_pointer_button_to_gpui(button);
+            SYNTHETIC_PRESSED_BUTTON.with(|slot| {
+                *slot.borrow_mut() = Some(gpui_btn);
+            });
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: gpui_btn,
+                    position: point(px(x), px(y)),
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        }
+        DevToolsInputEvent::MouseUp { x, y, button } => {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            let gpui_btn = map_pointer_button_to_gpui(button);
+            SYNTHETIC_PRESSED_BUTTON.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if *guard == Some(gpui_btn) {
+                    *guard = None;
+                }
+            });
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: gpui_btn,
+                    position: point(px(x), px(y)),
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        }
+        DevToolsInputEvent::Scroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
+                return;
+            }
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(x), px(y)),
+                    delta: ScrollDelta::Pixels(point(px(delta_x), px(delta_y))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }),
+                cx,
+            );
+        }
+        DevToolsInputEvent::KeyDown {
+            key,
+            modifiers,
+            text,
+        } => {
+            let Some((keystroke, should_dispatch_text)) =
+                normalize_gpui_keystroke(&key, &modifiers, text.as_deref())
+            else {
+                return;
+            };
+            if should_dispatch_text {
+                let _ = window.dispatch_keystroke(keystroke, cx);
+            } else {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            }
+        }
+        DevToolsInputEvent::KeyUp { key, modifiers } => {
+            let Some((keystroke, _)) = normalize_gpui_keystroke(&key, &modifiers, None) else {
+                return;
+            };
+            let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        }
+        DevToolsInputEvent::InsertText { text } => {
+            if text.is_empty() {
+                return;
+            }
+            // Deliver full UTF-8 / CJK / Emoji directly through GPUI's keystroke + active
+            // `EntityInputHandler::replace_text_in_range` pipeline on all 3 OSes.
+            let keystroke = Keystroke {
+                modifiers: Modifiers::none(),
+                key: String::new(),
+                key_char: Some(text),
+            };
+            let _ = window.dispatch_keystroke(keystroke, cx);
         }
     }
 }
 
-/// No-op input injector on non-macOS targets (Linux uses X11 xdotool; Windows uses Win32 SendInput).
-#[cfg(not(target_os = "macos"))]
-pub fn inject_input(_window: &Window, _event: DevToolsInputEvent) {}
+/// Defers a cross-platform synthetic [`DevToolsInputEvent`] onto `window` via `window.defer`,
+/// ensuring safe in-process GPUI dispatch on macOS, Linux, and Windows without re-entering
+/// active entity update borrows.
+pub fn inject_input(window: &mut Window, cx: &mut App, event: DevToolsInputEvent) {
+    window.defer(cx, move |window, cx| {
+        inject_input_now(window, cx, event);
+        window.refresh();
+    });
+}
+
+/// Atomically dispatches `MouseMove -> MouseDown -> MouseUp` at logical coordinates `(x, y)`.
+pub fn inject_click(window: &mut Window, cx: &mut App, x: f32, y: f32, button: PointerButton) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    window.defer(cx, move |window, cx| {
+        inject_input_now(window, cx, DevToolsInputEvent::MouseMove { x, y });
+        inject_input_now(window, cx, DevToolsInputEvent::MouseDown { x, y, button });
+        inject_input_now(window, cx, DevToolsInputEvent::MouseUp { x, y, button });
+        window.refresh();
+    });
+}
+
+/// Resolves `test_id` within `window_label` from `hub` and atomically clicks its center.
+pub fn inject_click_node(
+    window: &mut Window,
+    cx: &mut App,
+    hub: &DevToolsHub,
+    window_label: &str,
+    test_id: &str,
+    button: PointerButton,
+) -> bool {
+    let Some((_, x, y)) = hub.resolve_click_node(test_id, Some(window_label)) else {
+        return false;
+    };
+    inject_click(window, cx, x, y, button);
+    true
+}
+
+/// Synchronously clicks `click_pos` (if supplied), refreshes layout/input handler registration,
+/// optionally clears existing text via Select-All + Backspace, and inserts UTF-8 `text`.
+pub fn inject_type_into_now(
+    window: &mut Window,
+    cx: &mut App,
+    click_pos: Option<(f32, f32)>,
+    text: String,
+    clear: bool,
+) {
+    activate_window_if_needed(window);
+    if let Some((x, y)) = click_pos
+        && x.is_finite()
+        && y.is_finite()
+    {
+        inject_input_now(window, cx, DevToolsInputEvent::MouseMove { x, y });
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::MouseDown {
+                x,
+                y,
+                button: PointerButton::Left,
+            },
+        );
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::MouseUp {
+                x,
+                y,
+                button: PointerButton::Left,
+            },
+        );
+    }
+    // Marking the window dirty ensures GPUI's next `dispatch_key_event` redraws synchronously
+    // and registers the newly focused `EntityInputHandler` with the platform window.
+    window.refresh();
+
+    if clear {
+        let select_all_mod = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::KeyDown {
+                key: "a".to_string(),
+                modifiers: vec![select_all_mod.to_string()],
+                text: None,
+            },
+        );
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::KeyUp {
+                key: "a".to_string(),
+                modifiers: vec![select_all_mod.to_string()],
+            },
+        );
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::KeyDown {
+                key: "backspace".to_string(),
+                modifiers: Vec::new(),
+                text: None,
+            },
+        );
+        inject_input_now(
+            window,
+            cx,
+            DevToolsInputEvent::KeyUp {
+                key: "backspace".to_string(),
+                modifiers: Vec::new(),
+            },
+        );
+    }
+
+    if !text.is_empty() {
+        inject_input_now(window, cx, DevToolsInputEvent::InsertText { text });
+    }
+    window.refresh();
+}
+
+/// Defers a high-level `TypeInto` interaction targeting `test_id` within `window_label`.
+#[allow(clippy::too_many_arguments)]
+pub fn inject_type_into_node(
+    window: &mut Window,
+    cx: &mut App,
+    hub: &DevToolsHub,
+    window_label: &str,
+    test_id: &str,
+    text: String,
+    clear: bool,
+    click_if_available: bool,
+) {
+    let click_pos = if click_if_available {
+        hub.resolve_click_node(test_id, Some(window_label))
+            .map(|(_, x, y)| (x, y))
+    } else {
+        None
+    };
+    window.defer(cx, move |window, cx| {
+        inject_type_into_now(window, cx, click_pos, text, clear);
+    });
+}
 
 /// Lazy, RAII cross-platform background window capturer feeding RGBA frames into [`DevToolsHub`].
 ///
@@ -740,11 +1369,13 @@ pub fn inject_input(_window: &Window, _event: DevToolsInputEvent) {}
 pub struct GpuiFrameCapturer {
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,
-    target_title: Arc<RwLock<String>>,
+    target: Arc<RwLock<CaptureTargetState>>,
+    monitor_crop_fallback: Arc<AtomicBool>,
     missed_window_matches: Arc<AtomicU64>,
     worker: Mutex<WorkerSlot>,
     use_gpu_capture: bool,
     last_gpu_capture: Mutex<Option<Instant>>,
+    last_pump_tick: Mutex<Option<Instant>>,
     #[cfg(all(
         feature = "devtools-capture",
         any(target_os = "macos", target_os = "windows")
@@ -767,6 +1398,9 @@ impl GpuiFrameCapturer {
             any(target_os = "macos", target_os = "windows")
         ));
         capturer
+            .monitor_crop_fallback
+            .store(cfg!(target_os = "linux"), Ordering::Release);
+        capturer
     }
 
     /// Creates a frame capturer with a custom [`CaptureBackend`] (useful for deterministic tests).
@@ -778,11 +1412,18 @@ impl GpuiFrameCapturer {
         Self {
             hub,
             backend,
-            target_title: Arc::new(RwLock::new(initial_title.into())),
+            target: Arc::new(RwLock::new(CaptureTargetState {
+                label: PRIMARY_WINDOW_LABEL.to_string(),
+                title: initial_title.into(),
+                native_window_id: None,
+                bounds: None,
+            })),
+            monitor_crop_fallback: Arc::new(AtomicBool::new(false)),
             missed_window_matches: Arc::new(AtomicU64::new(0)),
             worker: Mutex::new(WorkerSlot::default()),
             use_gpu_capture: false,
             last_gpu_capture: Mutex::new(None),
+            last_pump_tick: Mutex::new(None),
             #[cfg(all(
                 feature = "devtools-capture",
                 any(target_os = "macos", target_os = "windows")
@@ -791,18 +1432,65 @@ impl GpuiFrameCapturer {
         }
     }
 
-    /// Captures one in-process GPU framebuffer frame from `window` if recording is active and the
-    /// configured FPS interval has elapsed. Returns `true` when a frame was queued for encoding.
-    #[cfg(all(
-        feature = "devtools-capture",
-        any(target_os = "macos", target_os = "windows")
-    ))]
-    pub fn capture_window_frame_if_due(&self, window: &Window) -> bool {
+    /// Enables or disables cropping the primary monitor to the active window's bounds when
+    /// OS window enumeration fails (enabled by default on Linux for bare `Xvfb`).
+    pub fn set_monitor_crop_fallback(&self, enabled: bool) {
+        self.monitor_crop_fallback.store(enabled, Ordering::Release);
+    }
+
+    /// Updates the live capture target (label, title, optional native X11 window ID, and bounds).
+    pub fn update_capture_target(
+        &self,
+        label: &str,
+        title: &str,
+        native_window_id: Option<u32>,
+        bounds: Option<WindowCaptureRect>,
+    ) {
+        let mut guard = self.target.write().expect("capturer target lock poisoned");
+        let norm_label = if label.trim().is_empty() {
+            PRIMARY_WINDOW_LABEL
+        } else {
+            label.trim()
+        };
+        if guard.label != norm_label {
+            guard.label.clear();
+            guard.label.push_str(norm_label);
+        }
+        if guard.title != title {
+            guard.title.clear();
+            guard.title.push_str(title);
+        }
+        guard.native_window_id = native_window_id;
+        guard.bounds = bounds;
+    }
+
+    /// Updates the live capture target directly from a GPUI [`Window`].
+    pub fn update_capture_target_from_window(&self, window: &Window, label: &str, title: &str) {
+        self.update_capture_target(
+            label,
+            title,
+            extract_native_window_id(window),
+            extract_window_capture_rect(window),
+        );
+    }
+
+    /// Pumps frame redraws at the configured recording FPS across macOS, Linux, and Windows
+    /// so occluded, headless, or Xvfb CI windows continue producing frames during recording.
+    pub fn pump_occluded_frame_if_due(&self, window: &mut Window) -> bool {
+        let recording = self.hub.is_recording();
+        let overlay = self.hub.is_overlay_enabled();
+        if !recording && !overlay {
+            *self
+                .last_pump_tick
+                .lock()
+                .expect("capturer last_pump_tick lock poisoned") = None;
+            return false;
+        }
+
         #[cfg(target_os = "macos")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if (self.hub.is_recording() || self.hub.is_overlay_enabled())
-                && let Ok(handle) = HasWindowHandle::window_handle(window)
+            if let Ok(handle) = HasWindowHandle::window_handle(window)
                 && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
             {
                 // SAFETY: `appkit.ns_view` is our own live GPUI NSView on the main thread.
@@ -811,6 +1499,52 @@ impl GpuiFrameCapturer {
                 }
             }
         }
+
+        if !recording {
+            return false;
+        }
+
+        let fps = self.hub.recorder_fps().clamp(1, 60);
+        let interval = Duration::from_millis((1000 / u64::from(fps)).max(1));
+        let now = Instant::now();
+        let due = {
+            let mut last = self
+                .last_pump_tick
+                .lock()
+                .expect("capturer last_pump_tick lock poisoned");
+            if let Some(prev) = *last
+                && now.saturating_duration_since(prev) < interval
+            {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if due {
+            window.refresh();
+        }
+        due
+    }
+
+    /// Captures one in-process GPU framebuffer frame from `window` if recording is active and the
+    /// configured FPS interval has elapsed, and pumps occluded frames across all 3 OSes.
+    /// Returns `true` when a frame was queued for encoding.
+    pub fn capture_window_frame_if_due(&self, window: &mut Window) -> bool {
+        self.capture_window_frame_for_label_if_due(window, PRIMARY_WINDOW_LABEL)
+    }
+
+    /// Same as [`Self::capture_window_frame_if_due`], tagging cached screenshot frames with `window_label`.
+    #[cfg(all(
+        feature = "devtools-capture",
+        any(target_os = "macos", target_os = "windows")
+    ))]
+    pub fn capture_window_frame_for_label_if_due(
+        &self,
+        window: &mut Window,
+        window_label: &str,
+    ) -> bool {
+        let _ = self.pump_occluded_frame_if_due(window);
 
         if !self.use_gpu_capture || !self.hub.is_recording() {
             *self
@@ -846,6 +1580,11 @@ impl GpuiFrameCapturer {
         }
         let scale_factor = window.scale_factor();
         let frame = RawGpuFrame {
+            window_label: if window_label.trim().is_empty() {
+                PRIMARY_WINDOW_LABEL.to_string()
+            } else {
+                window_label.trim().to_string()
+            },
             width,
             height,
             scale_factor,
@@ -861,33 +1600,106 @@ impl GpuiFrameCapturer {
         encoder.try_send(frame)
     }
 
-    /// No-op when `devtools-capture` is disabled or on platforms using `XcapBackend`.
+    /// Pumps occluded frames during recording on platforms using `XcapBackend` (Linux) or when
+    /// `devtools-capture` is disabled.
     #[cfg(not(all(
         feature = "devtools-capture",
         any(target_os = "macos", target_os = "windows")
     )))]
-    pub fn capture_window_frame_if_due(&self, _window: &Window) -> bool {
+    pub fn capture_window_frame_for_label_if_due(
+        &self,
+        window: &mut Window,
+        _window_label: &str,
+    ) -> bool {
         let _ = &self.last_gpu_capture;
-        false
+        self.pump_occluded_frame_if_due(window)
+    }
+
+    /// Captures a single on-demand PNG screenshot for `window` (`GET /api/screenshot`).
+    ///
+    /// Uses GPUI's native GPU `window.render_to_image()` on macOS/Windows when `devtools-capture`
+    /// is enabled, and falls back to `CaptureBackend` (matching exact native window ID, then
+    /// title, then monitor crop on Linux Xvfb) otherwise.
+    pub fn capture_window_png_now(
+        &self,
+        window: &Window,
+        _window_label: &str,
+        title: &str,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(all(
+            feature = "devtools-capture",
+            any(target_os = "macos", target_os = "windows")
+        ))]
+        if self.use_gpu_capture {
+            let img = window
+                .render_to_image()
+                .map_err(|err| format!("gpu render_to_image failed: {err}"))?;
+            let width = img.width();
+            let height = img.height();
+            if width == 0 || height == 0 {
+                return Err("gpu render_to_image returned empty image".to_string());
+            }
+            let (dst_w, dst_h, rgba) =
+                downsample_gpu_rgba(width, height, window.scale_factor(), img.into_raw());
+            return draki_devtools::encode_rgba_to_png(dst_w, dst_h, &rgba)
+                .map_err(|err| format!("png encode failed: {err}"));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.capture_backend_png_now(
+                extract_native_window_id(window),
+                title,
+                extract_window_capture_rect(window),
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = title;
+            Err("screenshot capture is unsupported on wasm32".to_string())
+        }
+    }
+
+    /// Captures a single PNG via the configured [`CaptureBackend`] (matching native ID -> title ->
+    /// optional Linux Xvfb monitor crop fallback).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_backend_png_now(
+        &self,
+        native_window_id: Option<u32>,
+        expected_title: &str,
+        bounds: Option<WindowCaptureRect>,
+    ) -> Result<Vec<u8>, String> {
+        let client = ScreenshotClient::new(Arc::clone(&self.backend));
+        if !client.has_screen_permission() {
+            return Err("screen capture permission denied".to_string());
+        }
+        let img = capture_once_with_fallback(
+            &client,
+            native_window_id,
+            expected_title,
+            bounds,
+            self.monitor_crop_fallback.load(Ordering::Acquire),
+        )
+        .ok_or_else(|| format!("no matching window found for `{expected_title}`"))?;
+        draki_devtools::encode_rgba_to_png(img.width, img.height, &img.rgba)
+            .map_err(|err| format!("png encode failed: {err}"))
     }
 
     /// Updates the target window title matched when enumerating desktop windows.
     pub fn set_window_title(&self, title: &str) {
-        let mut guard = self
-            .target_title
-            .write()
-            .expect("capturer target_title lock poisoned");
-        if guard.as_str() != title {
-            guard.clear();
-            guard.push_str(title);
+        let mut guard = self.target.write().expect("capturer target lock poisoned");
+        if guard.title.as_str() != title {
+            guard.title.clear();
+            guard.title.push_str(title);
         }
     }
 
     /// Returns the currently configured target window title.
     pub fn window_title(&self) -> String {
-        self.target_title
+        self.target
             .read()
-            .expect("capturer target_title lock poisoned")
+            .expect("capturer target lock poisoned")
+            .title
             .clone()
     }
 
@@ -1027,7 +1839,8 @@ impl GpuiFrameCapturer {
         let worker_stop = Arc::clone(&stop_signal);
         let hub = Arc::clone(&self.hub);
         let backend = Arc::clone(&self.backend);
-        let target_title = Arc::clone(&self.target_title);
+        let target = Arc::clone(&self.target);
+        let monitor_crop_fallback = Arc::clone(&self.monitor_crop_fallback);
         let missed_window_matches = Arc::clone(&self.missed_window_matches);
 
         let join_handle = thread::Builder::new()
@@ -1036,7 +1849,8 @@ impl GpuiFrameCapturer {
                 run_capture_loop(
                     hub,
                     backend,
-                    target_title,
+                    target,
+                    monitor_crop_fallback,
                     missed_window_matches,
                     session_id,
                     worker_stop,
@@ -1053,7 +1867,7 @@ impl GpuiFrameCapturer {
 
     #[cfg(target_arch = "wasm32")]
     fn spawn_worker(&self, _session_id: u64) -> Option<CapturerWorker> {
-        let _ = (&self.backend, &self.target_title);
+        let _ = (&self.backend, &self.target);
         None
     }
 }
@@ -1065,10 +1879,32 @@ impl Drop for GpuiFrameCapturer {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn capture_once_with_fallback(
+    client: &ScreenshotClient,
+    native_window_id: Option<u32>,
+    expected_title: &str,
+    bounds: Option<WindowCaptureRect>,
+    allow_monitor_crop: bool,
+) -> Option<CapturedImage> {
+    if let Ok(windows) = client.list_windows()
+        && let Some(window_id) =
+            select_target_window_with_id(&windows, native_window_id, expected_title)
+        && let Ok(img) = client.capture_window_by_id(window_id)
+    {
+        return Some(img);
+    }
+    if allow_monitor_crop && let Some(rect) = bounds {
+        return capture_monitor_crop_fallback(client, rect);
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_capture_loop(
     hub: Arc<DevToolsHub>,
     backend: Arc<dyn CaptureBackend>,
-    target_title: Arc<RwLock<String>>,
+    target: Arc<RwLock<CaptureTargetState>>,
+    monitor_crop_fallback: Arc<AtomicBool>,
     missed_window_matches: Arc<AtomicU64>,
     session_id: u64,
     stop_signal: Arc<StopSignal>,
@@ -1084,40 +1920,76 @@ fn run_capture_loop(
         && hub.is_recording()
         && hub.recording_session_id() == session_id
     {
-        let expected_title = target_title
-            .read()
-            .expect("capturer target_title lock poisoned")
-            .clone();
+        let (target_label, expected_title, native_window_id, bounds) = {
+            let guard = target.read().expect("capturer target lock poisoned");
+            (
+                guard.label.clone(),
+                guard.title.clone(),
+                guard.native_window_id,
+                guard.bounds,
+            )
+        };
+        let allow_monitor_crop = monitor_crop_fallback.load(Ordering::Acquire);
+
+        let mut push_captured = |img: CapturedImage| {
+            consecutive_errors = 0;
+            if let Ok(png) = draki_devtools::encode_rgba_to_png(img.width, img.height, &img.rgba) {
+                hub.set_window_screenshot_png(&target_label, png.clone());
+                hub.record_frame_png(img.width, img.height, &png);
+            } else {
+                hub.record_frame_rgba(img.width, img.height, &img.rgba);
+            }
+        };
 
         match client.list_windows() {
-            Ok(windows) => match select_target_window(&windows, &expected_title) {
-                Some(window_id) => match client.capture_window_by_id(window_id) {
-                    Ok(img) => {
-                        consecutive_errors = 0;
-                        hub.record_frame_rgba(img.width, img.height, &img.rgba);
-                    }
-                    Err(ScreenshotError::PermissionDenied | ScreenshotError::NoMonitors) => {
-                        break;
-                    }
-                    Err(_) => {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+            Ok(windows) => {
+                match select_target_window_with_id(&windows, native_window_id, &expected_title) {
+                    Some(window_id) => match client.capture_window_by_id(window_id) {
+                        Ok(img) => push_captured(img),
+                        Err(ScreenshotError::PermissionDenied | ScreenshotError::NoMonitors) => {
                             break;
                         }
+                        Err(_) => {
+                            if allow_monitor_crop
+                                && let Some(rect) = bounds
+                                && let Some(cropped) = capture_monitor_crop_fallback(&client, rect)
+                            {
+                                push_captured(cropped);
+                            } else {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    None => {
+                        if allow_monitor_crop
+                            && let Some(rect) = bounds
+                            && let Some(cropped) = capture_monitor_crop_fallback(&client, rect)
+                        {
+                            push_captured(cropped);
+                        } else {
+                            // Never fall back to foreign windows or uncropped desktop capture.
+                            missed_window_matches.fetch_add(1, Ordering::Release);
+                        }
                     }
-                },
-                None => {
-                    // Never fall back to foreign windows or full-desktop capture.
-                    missed_window_matches.fetch_add(1, Ordering::Release);
                 }
-            },
+            }
             Err(ScreenshotError::PermissionDenied | ScreenshotError::NoMonitors) => {
                 break;
             }
             Err(_) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
-                    break;
+                if allow_monitor_crop
+                    && let Some(rect) = bounds
+                    && let Some(cropped) = capture_monitor_crop_fallback(&client, rect)
+                {
+                    push_captured(cropped);
+                } else {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                        break;
+                    }
                 }
             }
         }
@@ -1736,5 +2608,392 @@ mod tests {
             "expected exactly 2 session-start permission checks (1 denied + 1 restarted)"
         );
         assert!(hub.recorder_status().frame_count >= 1);
+    }
+
+    #[test]
+    fn normalize_gpui_keystroke_covers_named_function_punctuation_modifiers_and_unicode() {
+        let (ks, disp) = normalize_gpui_keystroke("Return", &[], None).expect("return");
+        assert_eq!(ks.key, "enter");
+        assert_eq!(ks.key_char, None);
+        assert!(!disp);
+
+        let (ks, disp) = normalize_gpui_keystroke("Esc", &[], None).expect("esc");
+        assert_eq!(ks.key, "escape");
+        assert!(!disp);
+
+        let (ks, disp) =
+            normalize_gpui_keystroke("Tab", &["shift".into()], None).expect("shift-tab");
+        assert_eq!(ks.key, "tab");
+        assert!(ks.modifiers.shift);
+        assert!(!disp);
+
+        for n in 1..=12u8 {
+            let name = format!("F{n}");
+            let (ks, disp) = normalize_gpui_keystroke(&name, &[], None).expect("f-key");
+            assert_eq!(ks.key, format!("f{n}"));
+            assert!(!disp);
+        }
+
+        let (ks, disp) = normalize_gpui_keystroke("k", &["cmd".into()], None).expect("cmd+k");
+        assert_eq!(ks.key, "k");
+        assert!(ks.modifiers.platform);
+        assert_eq!(ks.key_char, None);
+        assert!(!disp);
+
+        let (ks, disp) = normalize_gpui_keystroke("1", &["alt".into()], None).expect("alt+1");
+        assert_eq!(ks.key, "1");
+        assert!(ks.modifiers.alt);
+        assert_eq!(ks.key_char, None);
+        assert!(!disp);
+
+        let (ks, disp) = normalize_gpui_keystroke("j", &[], None).expect("j");
+        assert_eq!(ks.key, "j");
+        assert_eq!(ks.key_char.as_deref(), Some("j"));
+        assert!(disp);
+
+        let (ks, disp) = normalize_gpui_keystroke("A", &[], None).expect("A");
+        assert_eq!(ks.key, "a");
+        assert!(ks.modifiers.shift);
+        assert_eq!(ks.key_char.as_deref(), Some("A"));
+        assert!(disp);
+
+        let (ks, disp) = normalize_gpui_keystroke(" ", &[], None).expect("space");
+        assert_eq!(ks.key, "space");
+        assert_eq!(ks.key_char.as_deref(), Some(" "));
+        assert!(disp);
+
+        let (ks, disp) = normalize_gpui_keystroke("简", &[], None).expect("cjk");
+        assert_eq!(ks.key, "简");
+        assert_eq!(ks.key_char.as_deref(), Some("简"));
+        assert!(disp);
+
+        assert!(normalize_gpui_keystroke("", &[], None).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn select_target_window_with_id_and_monitor_crop_fallback_handle_linux_xvfb_and_multi_window() {
+        let windows = vec![
+            WindowCaptureInfo {
+                id: 1001,
+                title: "Main Window".to_string(),
+                app_name: "draki".to_string(),
+                width: 800,
+                height: 600,
+            },
+            WindowCaptureInfo {
+                id: 1002,
+                title: "Settings".to_string(),
+                app_name: "draki".to_string(),
+                width: 500,
+                height: 400,
+            },
+        ];
+        // Exact native X11 window ID wins even if title differs.
+        assert_eq!(
+            select_target_window_with_id(&windows, Some(1002), "Main Window"),
+            Some(1002)
+        );
+        // Falls back to title matching when native ID is absent or stale.
+        assert_eq!(
+            select_target_window_with_id(&windows, Some(9999), "Settings"),
+            Some(1002)
+        );
+
+        // Monitor crop extracts exact window sub-rectangle relative to monitor origin.
+        let monitor = MonitorInfo {
+            id: 1,
+            name: "Xvfb :99".to_string(),
+            x: 100,
+            y: 50,
+            width: 16,
+            height: 12,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mon_img = sample_rgba_frame(16, 12);
+        let cropped = crop_monitor_to_window_bounds(
+            &mon_img,
+            &monitor,
+            WindowCaptureRect {
+                x: 104,
+                y: 52,
+                width: 8,
+                height: 6,
+            },
+        )
+        .expect("cropped monitor frame");
+        assert_eq!((cropped.width, cropped.height), (8, 6));
+
+        // When window enumeration is empty (bare Xvfb) and monitor_crop_fallback is enabled,
+        // GpuiFrameCapturer crops the primary monitor to the window's bounds cleanly.
+        let hub = DevToolsHub::new("gpui", "Xvfb App", "{}");
+        let monitor_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(MockCaptureBackend {
+            permission_granted: Arc::new(AtomicBool::new(true)),
+            monitors: vec![monitor],
+            windows: Vec::new(),
+            frame: Some(mon_img),
+            capture_calls: Arc::new(AtomicUsize::new(0)),
+            monitor_capture_calls: Arc::clone(&monitor_calls),
+            permission_checks: Arc::new(AtomicUsize::new(0)),
+            on_list_windows: None,
+            on_capture: None,
+            on_permission_check: None,
+        });
+        let capturer = GpuiFrameCapturer::with_backend(Arc::clone(&hub), "Xvfb App", backend);
+        capturer.set_monitor_crop_fallback(true);
+        capturer.update_capture_target(
+            "settings",
+            "Settings",
+            Some(1002),
+            Some(WindowCaptureRect {
+                x: 104,
+                y: 52,
+                width: 8,
+                height: 6,
+            }),
+        );
+        let png = capturer
+            .capture_backend_png_now(
+                Some(1002),
+                "Settings",
+                Some(WindowCaptureRect {
+                    x: 104,
+                    y: 52,
+                    width: 8,
+                    height: 6,
+                }),
+            )
+            .expect("xvfb monitor crop png");
+        let (w, h, _) = draki_devtools::decode_png_to_rgba(&png).expect("decode cropped png");
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(monitor_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn inject_input_writes_utf8_cjk_into_focused_input_clicks_nodes_and_triggers_keybindings() {
+        use gpui::{
+            Action, AppContext as _, Context, Entity, FocusHandle, Focusable as _, KeyBinding,
+            Render, StatefulInteractiveElement as _, TestAppContext,
+        };
+        use gpui_component::input::{Input, InputState};
+
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestEsc;
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestTab;
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestCmdK;
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestAlt1;
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestKeyJ;
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = draki_recorder_test, no_json)]
+        struct TestKeyK;
+
+        struct HarnessView {
+            hub: Arc<DevToolsHub>,
+            root_focus: FocusHandle,
+            input: Entity<InputState>,
+            clicks: usize,
+            triggered: Vec<&'static str>,
+            scroll_deltas: Vec<(f32, f32)>,
+        }
+
+        impl Render for HarnessView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let root = div()
+                    .id("harness-root")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .key_context("RecorderTestRoot")
+                    .track_focus(&self.root_focus)
+                    .on_action(cx.listener(|this, _: &TestEsc, _, _| this.triggered.push("esc")))
+                    .on_action(cx.listener(|this, _: &TestTab, _, _| this.triggered.push("tab")))
+                    .on_action(cx.listener(|this, _: &TestCmdK, _, _| this.triggered.push("cmd-k")))
+                    .on_action(cx.listener(|this, _: &TestAlt1, _, _| this.triggered.push("alt-1")))
+                    .on_action(cx.listener(|this, _: &TestKeyJ, _, _| this.triggered.push("j")))
+                    .on_action(cx.listener(|this, _: &TestKeyK, _, _| this.triggered.push("k")))
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, _| {
+                        let d = ev.delta.pixel_delta(window.line_height());
+                        this.scroll_deltas.push((f32::from(d.x), f32::from(d.y)));
+                    }))
+                    .child(crate::devtools::track_node_bounds_with_hub(
+                        div()
+                            .id("action-btn")
+                            .w(px(140.0))
+                            .h(px(36.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clicks += 1;
+                                cx.notify();
+                            }))
+                            .child("Click Me")
+                            .into_any_element(),
+                        "page:Test#btn",
+                        Some("action-btn"),
+                        "Button",
+                        Some("Click Me".into()),
+                        Arc::clone(&self.hub),
+                    ))
+                    .child(crate::devtools::track_node_bounds_with_hub(
+                        div()
+                            .w(px(240.0))
+                            .h(px(36.0))
+                            .child(Input::new(&self.input))
+                            .into_any_element(),
+                        "page:Test#input",
+                        Some("text-input"),
+                        "Input",
+                        None,
+                        Arc::clone(&self.hub),
+                    ))
+                    .into_any_element();
+
+                wrap_root_with_recorder_for_window(root, Arc::clone(&self.hub), "main")
+            }
+        }
+
+        let hub = DevToolsHub::new("gpui", "Input Harness", "{}");
+        let mut cx = TestAppContext::single();
+        cx.update(|app| {
+            gpui_component::init(app);
+            app.bind_keys([
+                KeyBinding::new("escape", TestEsc, Some("RecorderTestRoot")),
+                KeyBinding::new("tab", TestTab, Some("RecorderTestRoot")),
+                KeyBinding::new("cmd-k", TestCmdK, Some("RecorderTestRoot")),
+                KeyBinding::new("alt-1", TestAlt1, Some("RecorderTestRoot")),
+                KeyBinding::new("j", TestKeyJ, Some("RecorderTestRoot")),
+                KeyBinding::new("k", TestKeyK, Some("RecorderTestRoot")),
+            ]);
+        });
+
+        let view_hub = Arc::clone(&hub);
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            let root_focus = cx.focus_handle();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value("seed"));
+            window.focus(&root_focus, cx);
+            HarnessView {
+                hub: view_hub,
+                root_focus,
+                input,
+                clicks: 0,
+                triggered: Vec::new(),
+                scroll_deltas: Vec::new(),
+            }
+        });
+        visual_cx.run_until_parked();
+
+        // 1. Shortcuts (Escape, Tab, Cmd+K, Alt+1, j, k) fire GPUI keybindings when root is focused.
+        visual_cx.update(|window, app| {
+            for (key, mods) in [
+                ("Escape", vec![]),
+                ("Tab", vec![]),
+                ("k", vec!["cmd".to_string()]),
+                ("1", vec!["alt".to_string()]),
+                ("j", vec![]),
+                ("k", vec![]),
+            ] {
+                inject_input(
+                    window,
+                    app,
+                    DevToolsInputEvent::KeyDown {
+                        key: key.to_string(),
+                        modifiers: mods,
+                        text: None,
+                    },
+                );
+            }
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).triggered,
+                vec!["esc", "tab", "cmd-k", "alt-1", "j", "k"]
+            );
+        });
+
+        // 2. ClickNode resolves button bounds in DevToolsHub and clicks the GPUI button.
+        visual_cx.update(|window, app| {
+            let clicked =
+                inject_click_node(window, app, &hub, "main", "action-btn", PointerButton::Left);
+            assert!(clicked, "expected action-btn bounds to resolve");
+            inject_input(
+                window,
+                app,
+                DevToolsInputEvent::Scroll {
+                    x: 40.0,
+                    y: 40.0,
+                    delta_x: 0.0,
+                    delta_y: -48.0,
+                },
+            );
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            assert_eq!(view.read(app).clicks, 1);
+            assert_eq!(view.read(app).scroll_deltas, vec![(0.0, -48.0)]);
+        });
+
+        // 3. Direct InsertText writes full UTF-8 + CJK + Emoji into a focused InputState.
+        visual_cx.update(|window, app| {
+            let input_entity = view.read(app).input.clone();
+            let focus = input_entity.read(app).focus_handle(app);
+            window.focus(&focus, app);
+            window.refresh();
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, app| {
+            inject_input(
+                window,
+                app,
+                DevToolsInputEvent::InsertText {
+                    text: "简体中文 rust! 🎉 ".to_string(),
+                },
+            );
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            let val = view.read(app).input.read(app).value().to_string();
+            assert_eq!(val, "简体中文 rust! 🎉 seed");
+        });
+
+        // 4. High-level TypeInto clicks an UNFOCUSED input, clears existing value, and inserts CJK.
+        visual_cx.update(|window, app| {
+            let root_focus = view.read(app).root_focus.clone();
+            window.focus(&root_focus, app);
+            window.refresh();
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, app| {
+            inject_type_into_node(
+                window,
+                app,
+                &hub,
+                "main",
+                "text-input",
+                "简体中文 rust!".to_string(),
+                true,
+                true,
+            );
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            let val = view.read(app).input.read(app).value().to_string();
+            assert_eq!(val, "简体中文 rust!");
+        });
     }
 }

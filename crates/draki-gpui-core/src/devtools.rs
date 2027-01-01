@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draki_devtools::{
     DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession, LiveNodeBounds,
-    parse_hex_rgba,
+    PointerButton, parse_hex_rgba, parse_pointer_button,
 };
-use draki_runtime::{Location, RouterMessage, ThemeMessage};
+use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, Pixels, Stateful, Styled, Window, px,
@@ -109,6 +109,7 @@ struct ActiveDevToolsSlot {
 
 static ACTIVE_DEVTOOLS: OnceLock<RwLock<Vec<ActiveDevToolsSlot>>> = OnceLock::new();
 static SHARED_HTTP_HUB: Mutex<Weak<DevToolsHub>> = Mutex::new(Weak::new());
+static SHARED_CAPTURER: Mutex<Weak<crate::recorder::GpuiFrameCapturer>> = Mutex::new(Weak::new());
 
 /// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
 pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
@@ -125,6 +126,25 @@ pub fn shared_http_hub() -> Option<Arc<DevToolsHub>> {
         .expect("SHARED_HTTP_HUB lock poisoned")
         .upgrade();
     upgraded.or_else(active_hub)
+}
+
+/// Alias for [`shared_http_hub`] returning the process-wide shared [`DevToolsHub`].
+pub fn global_hub() -> Option<Arc<DevToolsHub>> {
+    shared_http_hub()
+}
+
+fn register_shared_capturer(capturer: &Arc<crate::recorder::GpuiFrameCapturer>) {
+    let mut guard = SHARED_CAPTURER
+        .lock()
+        .expect("SHARED_CAPTURER lock poisoned");
+    *guard = Arc::downgrade(capturer);
+}
+
+fn shared_capturer() -> Option<Arc<crate::recorder::GpuiFrameCapturer>> {
+    SHARED_CAPTURER
+        .lock()
+        .expect("SHARED_CAPTURER lock poisoned")
+        .upgrade()
 }
 
 /// Removes one window's live nodes from the shared hub when that window closes.
@@ -380,7 +400,8 @@ pub struct GpuiDevTools {
     session: Option<DevToolsSession>,
     active_hub: Arc<DevToolsHub>,
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
-    capturer: crate::recorder::GpuiFrameCapturer,
+    capturer: Arc<crate::recorder::GpuiFrameCapturer>,
+    owns_hub: bool,
 }
 
 impl GpuiDevTools {
@@ -396,12 +417,17 @@ impl GpuiDevTools {
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
         register_shared_http_hub(&active_hub);
-        let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
+        let capturer = Arc::new(crate::recorder::GpuiFrameCapturer::new(
+            Arc::clone(&active_hub),
+            app_title,
+        ));
+        register_shared_capturer(&capturer);
         Self {
             session,
             active_hub,
             node_index,
             capturer,
+            owns_hub: true,
         }
     }
 
@@ -413,13 +439,55 @@ impl GpuiDevTools {
         let node_index = Arc::new(parse_node_debug_index(&active_hub.manifest()));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
         register_shared_http_hub(&active_hub);
-        let capturer = crate::recorder::GpuiFrameCapturer::new(Arc::clone(&active_hub), app_title);
+        let capturer = Arc::new(crate::recorder::GpuiFrameCapturer::new(
+            Arc::clone(&active_hub),
+            app_title,
+        ));
+        register_shared_capturer(&capturer);
         Ok(Self {
             session: Some(session),
             active_hub,
             node_index,
             capturer,
+            owns_hub: true,
         })
+    }
+
+    /// Attaches a secondary window to the process-wide shared [`DevToolsHub`] and
+    /// [`crate::recorder::GpuiFrameCapturer`] without starting a duplicate HTTP/WebSocket server.
+    ///
+    /// Dropping an attached secondary handle never stops the shared capturer or unregisters the
+    /// primary hub from the inspector stack.
+    pub fn attach_shared(app_title: &str, manifest_json: &str) -> Self {
+        let active_hub =
+            shared_http_hub().unwrap_or_else(|| DevToolsHub::new("gpui", app_title, manifest_json));
+        let node_index = active_node_index()
+            .unwrap_or_else(|| Arc::new(parse_node_debug_index(&active_hub.manifest())));
+        let capturer = shared_capturer().unwrap_or_else(|| {
+            Arc::new(crate::recorder::GpuiFrameCapturer::new(
+                Arc::clone(&active_hub),
+                app_title,
+            ))
+        });
+        Self {
+            session: None,
+            active_hub,
+            node_index,
+            capturer,
+            owns_hub: false,
+        }
+    }
+
+    /// Returns `true` when `window_label` should drive the shared video recorder (either it is
+    /// currently focused/active, or it is the primary window while no window reports focus).
+    pub fn should_capture_window(&self, window: &Window, window_label: &str) -> bool {
+        if window.is_window_active() {
+            return true;
+        }
+        match self.active_hub.focused_window_label() {
+            Some(focused) => focused == window_label,
+            None => window_label == PRIMARY_WINDOW_LABEL,
+        }
     }
 
     /// Synchronizes the background window frame capturer with the current recording state and
@@ -429,10 +497,67 @@ impl GpuiDevTools {
         self.capturer.sync();
     }
 
+    /// Updates the shared capture target (label, title, X11 window ID, bounds) when this window
+    /// is the active capture target and synchronizes the background capture worker.
+    pub fn sync_recorder_for_window(
+        &self,
+        window: &Window,
+        window_label: &str,
+        window_title: &str,
+    ) {
+        if self.should_capture_window(window, window_label) {
+            self.capturer
+                .update_capture_target_from_window(window, window_label, window_title);
+        }
+        self.capturer.sync();
+    }
+
     /// Captures a zero-permission GPU framebuffer frame directly from GPUI's Metal/D3D11 scene
-    /// when `devtools-capture` is enabled on macOS/Windows and recording is active.
-    pub fn capture_gpu_frame_if_due(&self, window: &Window) -> bool {
+    /// when `devtools-capture` is enabled on macOS/Windows and recording is active, and pumps
+    /// occluded frames on all 3 OSes.
+    pub fn capture_gpu_frame_if_due(&self, window: &mut Window) -> bool {
         self.capturer.capture_window_frame_if_due(window)
+    }
+
+    /// Multi-window counterpart to [`Self::capture_gpu_frame_if_due`]: captures frames from
+    /// whichever window is currently active/focused (or primary if none focused) into the shared
+    /// recording session, and pumps occluded frames across all 3 OSes.
+    pub fn capture_gpu_frame_for_window_if_due(
+        &self,
+        window: &mut Window,
+        window_label: &str,
+    ) -> bool {
+        if !self.should_capture_window(window, window_label) {
+            return false;
+        }
+        self.capturer
+            .capture_window_frame_for_label_if_due(window, window_label)
+    }
+
+    /// Drains and fulfills any pending on-demand `GET /api/screenshot` requests targeting
+    /// `window_label` using GPU capture on macOS/Windows or backend capture on Linux.
+    pub fn fulfill_screenshot_requests(
+        &self,
+        window: &Window,
+        window_label: &str,
+        window_title: &str,
+    ) {
+        let requests = self
+            .active_hub
+            .drain_screenshot_requests_for_window(window_label);
+        if requests.is_empty() {
+            return;
+        }
+        let result = self
+            .capturer
+            .capture_window_png_now(window, window_label, window_title);
+        if let Ok(ref png) = result {
+            self.active_hub
+                .set_window_screenshot_png(window_label, png.clone());
+        }
+        for req in requests {
+            req.respond(result.clone());
+        }
     }
 
     /// Returns the shared [`DevToolsHub`] used by both Web DevTools and the native GPUI Inspector.
@@ -468,6 +593,9 @@ impl GpuiDevTools {
 
 impl Drop for GpuiDevTools {
     fn drop(&mut self) {
+        if !self.owns_hub {
+            return;
+        }
         self.capturer.stop();
         if std::thread::panicking() {
             return;
@@ -739,6 +867,7 @@ impl Element for TrackedBoundsElement {
             test_id: self.test_id.map(str::to_string),
             tag: Some(self.tag.to_string()),
             text: self.text.clone(),
+            window_label: String::new(),
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
@@ -754,6 +883,18 @@ pub enum GpuiDevToolsAction {
     Router(RouterMessage),
     Theme(ThemeMessage),
     Input(DevToolsInputEvent),
+    FocusWindow,
+    CloseWindow,
+    FocusInput(String),
+    ClickNode {
+        test_id: String,
+        button: PointerButton,
+    },
+    TypeInto {
+        test_id: String,
+        text: String,
+        clear: bool,
+    },
     Refresh,
 }
 
@@ -779,6 +920,25 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
             _ => GpuiDevToolsAction::Refresh,
         },
         DevToolsCommand::InjectInput { event, .. } => GpuiDevToolsAction::Input(event),
+        DevToolsCommand::FocusWindow { .. } => GpuiDevToolsAction::FocusWindow,
+        DevToolsCommand::CloseWindow { .. } => GpuiDevToolsAction::CloseWindow,
+        DevToolsCommand::FocusInput { id, .. } => GpuiDevToolsAction::FocusInput(id),
+        DevToolsCommand::ClickNode {
+            test_id, button, ..
+        } => GpuiDevToolsAction::ClickNode {
+            test_id,
+            button: parse_pointer_button(button.as_deref()),
+        },
+        DevToolsCommand::TypeInto {
+            test_id,
+            text,
+            clear,
+            ..
+        } => GpuiDevToolsAction::TypeInto {
+            test_id,
+            text,
+            clear: clear.unwrap_or(false),
+        },
         DevToolsCommand::SetStyleOverride { .. }
         | DevToolsCommand::ClearStyleOverride { .. }
         | DevToolsCommand::SelectElement { .. }
@@ -1056,6 +1216,49 @@ mod tests {
             }),
             GpuiDevToolsAction::Refresh
         );
+        assert_eq!(
+            map_command(DevToolsCommand::FocusWindow {
+                label: "settings".into(),
+            }),
+            GpuiDevToolsAction::FocusWindow
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::CloseWindow {
+                label: "settings".into(),
+            }),
+            GpuiDevToolsAction::CloseWindow
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::FocusInput {
+                id: "email".into(),
+                window_label: None,
+            }),
+            GpuiDevToolsAction::FocusInput("email".into())
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::ClickNode {
+                test_id: "save-btn".into(),
+                button: Some("right".into()),
+                window_label: None,
+            }),
+            GpuiDevToolsAction::ClickNode {
+                test_id: "save-btn".into(),
+                button: PointerButton::Right,
+            }
+        );
+        assert_eq!(
+            map_command(DevToolsCommand::TypeInto {
+                test_id: "search".into(),
+                text: "简体中文".into(),
+                clear: Some(true),
+                window_label: None,
+            }),
+            GpuiDevToolsAction::TypeInto {
+                test_id: "search".into(),
+                text: "简体中文".into(),
+                clear: true,
+            }
+        );
     }
 
     #[test]
@@ -1178,6 +1381,7 @@ mod tests {
             test_id: Some(test_id.to_string()),
             tag: Some("Button".to_string()),
             text: Some(test_id.to_string()),
+            window_label: String::new(),
             x: 8.0,
             y: 8.0,
             width: 40.0,
@@ -1250,5 +1454,26 @@ mod tests {
                 ..
             } if test_id == "main-btn"
         ));
+    }
+
+    #[test]
+    fn attach_shared_shares_hub_and_capturer_and_dropping_secondary_keeps_primary_active() {
+        let _guard = ActiveHubGuard::acquire();
+        let primary = GpuiDevTools::start_on_port(0, "Primary Studio", SAMPLE_MANIFEST)
+            .expect("primary devtools");
+        assert!(global_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
+
+        {
+            let secondary = GpuiDevTools::attach_shared("Settings", SAMPLE_MANIFEST);
+            assert!(secondary.session().is_none());
+            assert!(Arc::ptr_eq(secondary.hub(), primary.hub()));
+            assert!(Arc::ptr_eq(&secondary.capturer, &primary.capturer));
+        }
+
+        // Dropping secondary must keep primary registered and active.
+        assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
+        assert!(global_hub().is_some_and(|h| Arc::ptr_eq(&h, primary.hub())));
+        drop(primary);
+        assert!(active_hub().is_none());
     }
 }
