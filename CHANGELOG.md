@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.3.0](https://github.com/draki-apps/draki/compare/v0.2.3...v0.3.0) (2027-01-01)
+
+
+### Features
+
+* **bundler:** add sidecar codemap packaging and bundle resource denylist ([baf3d6f](https://github.com/draki-apps/draki/commit/baf3d6f96c8800a7490781fb6306fd68950d78f7))
+* **cli:** add draki inspect, draki codemap verify, bundle devtools flags, and object devtools config ([9a60521](https://github.com/draki-apps/draki/commit/9a605214afbfd32994dff722255068fcf50ffa65))
+* **devtools,bdd:** unify cross-backend devtools protocol and add OOP BDD drivers ([5c21972](https://github.com/draki-apps/draki/commit/5c219725fb3fbde0f685cc90e8ae044d72bd6fa8))
+* **devtools:** add external sidecar codemap, StateApi.inspect, and dormant fast path ([f70d4c8](https://github.com/draki-apps/draki/commit/f70d4c8522137ff96adc11ea49ebe70859581d0b))
+* **devtools:** harden release security, discovery registry, crash isolation, and diagnostics ([532714e](https://github.com/draki-apps/draki/commit/532714e0070639428242a73bdb4653f04c96f966))
+* **devtools:** migrate embedded server from HTTP/WS to JSON-RPC 2.0 IPC ([b90459a](https://github.com/draki-apps/draki/commit/b90459ad4ee56eb8224ad6988698c83108353dd9))
+* **devtools:** pin hardened xidl-jsonrpc, evolve OpenRPC protocol with diagnostics and watch_inspect, and add feature flags ([67a12d9](https://github.com/draki-apps/draki/commit/67a12d98f0c19e954f504a037c64b6c3c21a45af))
+* **ops,codegen:** add zero-alloc unicode case-folding ops and borrowed filter_ref hoisting ([21990e5](https://github.com/draki-apps/draki/commit/21990e5e299e04c1c33acd83e530b32a0d2a15d5))
+* **runtime,plugins:** add deterministic MockIoHub and wire all 19 plugins ([bfa7157](https://github.com/draki-apps/draki/commit/bfa7157b23b2673b28db808725902270e19c4a31))
+* **showcase,bdd:** unify dual-engine showcase parity and add mock IO BDD suite ([d422956](https://github.com/draki-apps/draki/commit/d4229568f03bde6e95f08b711a42eef4e94d7d0c))
+
+
+### Bug Fixes
+
+* **bundler:** fix macOS DMG error -192, inside-out Mach-O signing, and AppleDouble hygiene ([4e41072](https://github.com/draki-apps/draki/commit/4e41072666304b9d6eae54525557907abafa5745))
+* **codegen,runtime:** eliminate debug stack overflows via view outlining, compact svg builder, and boxed large states ([1001cdc](https://github.com/draki-apps/draki/commit/1001cdc87ce6a618fd83ed9384b019178f07ead9))
+* **core,iced,gpui:** unify cross-engine runtime, router, shortcut, and widget parity ([5b04567](https://github.com/draki-apps/draki/commit/5b0456754e9fa81cbb0cad2a7865466b366631df))
+* **devtools,codegen:** eliminate dormant leaks, decouple xcap, fix multi-window sync, and harden release codegen ([1026fe2](https://github.com/draki-apps/draki/commit/1026fe204563c4edbe0744c1e1a68d4181327e72))
+* **devtools:** resolve cross-platform ci and bdd showcase failures ([17dba8e](https://github.com/draki-apps/draki/commit/17dba8e49b2b5790f9b639d8a7bbb0549167affe))
+* **iced,ui,motion:** eliminate offscreen layout-race flash, blank modal frame, and sidebar cutoff ([7c69cb9](https://github.com/draki-apps/draki/commit/7c69cb963da57d1a0099a48cbaa0cd5315cc789f))
+* **iced:** dispatch win32 synthetic window wakeup via existing helper ([19d2c9d](https://github.com/draki-apps/draki/commit/19d2c9d7e12c03cc84aa976855a5ba619762a26e))
+* **iced:** translate scrollable devtools bounds and wake unfocused windows ([56657b2](https://github.com/draki-apps/draki/commit/56657b29b07907502a3473963858ff2a6b6c4573))
+
+
+### Performance Improvements
+
+* **codegen:** eliminate per-frame view allocations, iced markdown leaks, and debug stack blowup ([62d0145](https://github.com/draki-apps/draki/commit/62d0145bedb629c1d295f8f3225adee31c1f4b33))
+* **compiler,cli:** accelerate tailwind, mdx, source guard, incremental writes, and file watcher ([0e5c74b](https://github.com/draki-apps/draki/commit/0e5c74bcf0213e44687e5fe7de364d5d544e5f88))
+* **runtime,virtual,chart,motion:** optimize rust hot paths and add allocation budgets ([5981fce](https://github.com/draki-apps/draki/commit/5981fceaf931e5b7361320b66d4ddfebef5c2122))
+
+
+### Miscellaneous Chores
+
+* **repo:** ignore python egg-info build artifacts ([fba41eb](https://github.com/draki-apps/draki/commit/fba41eb639f0a9522a5a5745ebe4e6d5dbb637a6))
+
 ## [0.2.3](https://github.com/draki-apps/draki/compare/v0.2.2...v0.2.3) (2027-01-01)
 
 
