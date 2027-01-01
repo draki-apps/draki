@@ -36,6 +36,7 @@ export {
 
 const VALID_POSITIONS = new Set(["top", "bottom", "left", "right", "follow"]);
 const VALID_CONTENT_FITS = new Set(["contain", "cover", "fill", "none", "scale-down"]);
+const VALID_WINDOW_CONTROL_AREAS = new Set(["drag", "close", "max", "min"]);
 
 function normalizeSemanticPadding(
   value: unknown,
@@ -183,6 +184,22 @@ export function lowerExplicitProp(
         );
       }
       return { kind: "string", value };
+    case "window_control_area":
+      if (typeof value !== "string" || !VALID_WINDOW_CONTROL_AREAS.has(value)) {
+        throw new StaticEvalError(
+          `Expected windowControlArea ("drag" | "close" | "max" | "min") for <${tag} ${rawKey}={...}>, got ${describeInvalidValue(value)}.`,
+          { tag, prop: rawKey },
+        );
+      }
+      return { kind: "string", value };
+    case "window_drag":
+      if (typeof value !== "boolean") {
+        throw new StaticEvalError(
+          `Expected boolean literal for <${tag} ${rawKey}={...}>, got ${describeInvalidValue(value)}.`,
+          { tag, prop: rawKey },
+        );
+      }
+      return { kind: "boolean", value };
     case "src":
       return lowerSrcProp(tag, rawKey, value);
     case "handle": {

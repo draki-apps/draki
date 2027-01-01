@@ -260,6 +260,8 @@ export {
   type SpacerProps,
   type StackProps,
   type TextProps,
+  type WindowControlArea,
+  type WindowControlRegionProps,
 } from "./primitives/layout.ts";
 export {
   Checkbox,

@@ -741,6 +741,35 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     if (tag === "Chart") props.chart_spec = lowerChartSpec(rawProps);
   }
 
+  if ("window_drag" in props) {
+    const dragVal = props.window_drag;
+    delete props.window_drag;
+    if (dragVal?.kind === "boolean" && dragVal.value) {
+      if (
+        props.window_control_area !== undefined &&
+        (props.window_control_area.kind !== "string" || props.window_control_area.value !== "drag")
+      ) {
+        throw new StaticEvalError(
+          `Conflicting windowControlArea and windowDrag props on <${tag}>.`,
+          { tag, prop: "windowDrag" },
+        );
+      }
+      props.window_control_area = { kind: "string", value: "drag" };
+    }
+  } else if (
+    spec.allowedProps.has("window_control_area") &&
+    props.window_control_area === undefined &&
+    dataAttrs["window-drag"] !== undefined
+  ) {
+    const dw = dataAttrs["window-drag"];
+    if (
+      (dw.kind === "boolean" && dw.value) ||
+      (dw.kind === "string" && (dw.value === "" || dw.value === "true" || dw.value === "drag"))
+    ) {
+      props.window_control_area = { kind: "string", value: "drag" };
+    }
+  }
+
   // 4. Core primitive invariants & compiler-managed widget internal state.
   applyAutoWidgetStateAndInvariants(tag, props);
 

@@ -810,6 +810,44 @@ function emitDynamicStateParts(
   return { preLets, bodyStmts };
 }
 
+function resolveWindowControlAreaVariant(raw: string, tag: PrimitiveTag): string {
+  switch (raw) {
+    case "drag":
+      return "gpui::WindowControlArea::Drag";
+    case "close":
+      return "gpui::WindowControlArea::Close";
+    case "max":
+      return "gpui::WindowControlArea::Max";
+    case "min":
+      return "gpui::WindowControlArea::Min";
+    default:
+      throw new StaticEvalError(
+        `Unsupported window_control_area "${raw}" on <${tag}>.`,
+        { tag, prop: "windowControlArea" },
+      );
+  }
+}
+
+function emitWindowControlAreaChain(node: IrNode): string {
+  const explicit = readString(node.props, "window_control_area", node.tag);
+  if (explicit) {
+    return `.window_control_area(${resolveWindowControlAreaVariant(explicit, node.tag)})`;
+  }
+  if (
+    (node.tag === "Container" || node.tag === "Row" || node.tag === "Column") &&
+    node.attrs?.["data-window-drag"]
+  ) {
+    const dw = node.attrs["data-window-drag"];
+    if (
+      (dw.kind === "boolean" && dw.value) ||
+      (dw.kind === "string" && (dw.value === "" || dw.value === "true" || dw.value === "drag"))
+    ) {
+      return ".window_control_area(gpui::WindowControlArea::Drag)";
+    }
+  }
+  return "";
+}
+
 /**
  * Applies all layout, typography, visual, `dark:`, `data-[...]:`, dynamic inline `style={{ ... }}`,
  * `darkStyle={{ ... }}`, `hoverStyle={{ ... }}`, `hover:`, `active:`, and `disabled:` styles
@@ -821,12 +859,13 @@ export function applyGpuiStyles(
   ctx: EmitViewContext,
   opts: StyleEmitOptions = {},
 ): string {
-  const layoutChain = emitLayoutAndTextMethods(
-    node.props,
-    node.tag,
-    opts.axisMode,
-    Boolean(ctx.inAppCx),
-  ).join("");
+  const layoutChain =
+    emitLayoutAndTextMethods(
+      node.props,
+      node.tag,
+      opts.axisMode,
+      Boolean(ctx.inAppCx),
+    ).join("") + emitWindowControlAreaChain(node);
   const lightVisual = emitVisualMethods(node.props, node.tag).join("");
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
   const darkVisual = emitVisualMethods(darkDiff, node.tag).join("");

@@ -2330,3 +2330,91 @@ describe("Image disk paths and ScrollArea padding", () => {
     assert.deepEqual(nodes[3]!.props.id, { kind: "string", value: "results" });
   });
 });
+
+describe("Native CSD window control & drag region lowering", () => {
+  test("lowers windowControlArea, windowDrag, and data-window-drag on Container, Row, and Column and rejects invalid targets/values", () => {
+    const ir = validateAndLowerNode(
+      <Column windowControlArea="drag">
+        <Row windowDrag>
+          <Container data-window-drag>
+            <Text>Titlebar</Text>
+          </Container>
+          <Container windowControlArea="min" />
+          <Container windowControlArea="max" />
+          <Container windowControlArea="close" />
+        </Row>
+        <Row windowDrag={false} data-window-drag="false">
+          <Container data-window-drag={false} />
+        </Row>
+      </Column>,
+    );
+
+    assert.equal(ir.tag, "Column");
+    assert.deepEqual(ir.props.window_control_area, { kind: "string", value: "drag" });
+    assert.equal("window_drag" in ir.props, false);
+
+    const dragRow = ir.children[0];
+    assert.equal(dragRow?.kind, "node");
+    if (dragRow?.kind === "node") {
+      assert.deepEqual(dragRow.node.props.window_control_area, { kind: "string", value: "drag" });
+      assert.equal("window_drag" in dragRow.node.props, false);
+
+      const children = dragRow.node.children.map((c) => {
+        assert.equal(c.kind, "node");
+        return c.node;
+      });
+      assert.deepEqual(children[0]!.props.window_control_area, { kind: "string", value: "drag" });
+      // Preserves `data-window-drag` in `attrs` for Web targets while canonicalizing IR prop.
+      assert.deepEqual(children[0]!.attrs?.["data-window-drag"], { kind: "boolean", value: true });
+      assert.deepEqual(children[1]!.props.window_control_area, { kind: "string", value: "min" });
+      assert.deepEqual(children[2]!.props.window_control_area, { kind: "string", value: "max" });
+      assert.deepEqual(children[3]!.props.window_control_area, { kind: "string", value: "close" });
+    }
+
+    const nonDragRow = ir.children[1];
+    assert.equal(nonDragRow?.kind, "node");
+    if (nonDragRow?.kind === "node") {
+      assert.equal(nonDragRow.node.props.window_control_area, undefined);
+      const inner = nonDragRow.node.children[0];
+      assert.equal(inner?.kind, "node");
+      if (inner?.kind === "node") {
+        assert.equal(inner.node.props.window_control_area, undefined);
+      }
+    }
+
+    // Rejects invalid area names, non-boolean windowDrag, conflicting props, and non-layout primitives
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error testing invalid windowControlArea value
+          <Row windowControlArea="resize" />,
+        ),
+      (err) => err instanceof StaticEvalError && /Expected windowControlArea/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error testing non-boolean windowDrag
+          <Container windowDrag="yes" />,
+        ),
+      (err) => err instanceof StaticEvalError && /Expected boolean literal/.test(err.message),
+    );
+    assert.throws(
+      () => validateAndLowerNode(<Row windowControlArea="close" windowDrag />),
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Conflicting windowControlArea and windowDrag/.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateAndLowerNode(
+          // @ts-expect-error windowControlArea is only supported on Container, Row, and Column
+          <Text windowControlArea="drag">No</Text>,
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        /Unsupported prop "windowControlArea" on <Text>/.test(err.message),
+    );
+  });
+});
+

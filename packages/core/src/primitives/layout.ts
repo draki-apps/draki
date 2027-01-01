@@ -30,6 +30,8 @@ export type EventHandler =
   | StringSetter;
 
 const CONTAINER_ALLOWED_PROPS = [
+  "window_control_area",
+  "window_drag",
   "padding",
   "width",
   "height",
@@ -61,6 +63,8 @@ const CONTAINER_ALLOWED_PROPS = [
 ] as const;
 
 const COLUMN_ALLOWED_PROPS = [
+  "window_control_area",
+  "window_drag",
   "spacing",
   "padding",
   "width",
@@ -76,6 +80,8 @@ const COLUMN_ALLOWED_PROPS = [
 ] as const;
 
 const ROW_ALLOWED_PROPS = [
+  "window_control_area",
+  "window_drag",
   "spacing",
   "padding",
   "width",
@@ -207,14 +213,28 @@ const GRID_ALLOWED_PROPS = [
 
 const OPAQUE_ALLOWED_PROPS = [] as const;
 
+export type WindowControlArea = "drag" | "close" | "max" | "min";
+
+export interface WindowControlRegionProps {
+  /** Native CSD window control hit-test region (e.g. `"drag"` for borderless titlebars). */
+  windowControlArea?: WindowControlArea;
+  /** Shorthand for `windowControlArea="drag"` on native CSD windows. */
+  windowDrag?: boolean;
+  /** HTML/Tauri-style data attribute shorthand for `windowControlArea="drag"`. */
+  "data-window-drag"?: boolean | "" | "true" | "false" | "drag";
+}
+
 export interface ContainerProps
-  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CONTAINER_ALLOWED_PROPS>, "align_x"> {}
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof CONTAINER_ALLOWED_PROPS>, "align_x">,
+    WindowControlRegionProps {}
 
 export interface ColumnProps
-  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof COLUMN_ALLOWED_PROPS>, "align_x"> {}
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof COLUMN_ALLOWED_PROPS>, "align_x">,
+    WindowControlRegionProps {}
 
 export interface RowProps
-  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof ROW_ALLOWED_PROPS>, "align_y"> {}
+  extends BaseStyleSugarProps<AllowedStyleIrProps<typeof ROW_ALLOWED_PROPS>, "align_y">,
+    WindowControlRegionProps {}
 
 export interface TextProps
   extends BaseStyleSugarProps<AllowedStyleIrProps<typeof TEXT_ALLOWED_PROPS>> {}

@@ -64,6 +64,8 @@ export const PROP_ALIASES: Record<string, string> = {
   highlightTheme: "highlight_theme",
   syncPreview: "sync_preview",
   dirtyFlag: "dirty_flag",
+  windowControlArea: "window_control_area",
+  windowDrag: "window_drag",
 };
 
 export const DARK_VISUAL_PROPS: ReadonlySet<string> = new Set(DARK_VISUAL_PROP_NAMES);
