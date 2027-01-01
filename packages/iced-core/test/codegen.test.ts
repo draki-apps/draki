@@ -2698,7 +2698,7 @@ describe("@draki/iced-core codegen", () => {
     assert.doesNotMatch(code, /DevToolsFrame/);
     assert.doesNotMatch(code, /wrap_with_pointer_overlay/);
     assert.doesNotMatch(code, /record_iced_event/);
-    assert.doesNotMatch(code, /capture_frame_task/);
+    assert.doesNotMatch(code, /capture_(?:checked_)?frame_task/);
     assert.doesNotMatch(code, /with_debug_id/);
     assert.doesNotMatch(code, /wrap_element/);
     assert.doesNotMatch(code, /maybe_explain/);
@@ -2895,12 +2895,13 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /AppMessage::DevToolsPoll/);
     assert.match(code, /DevToolsInput\(iced::Event\)/);
     assert.match(code, /DevToolsFrame\(iced::window::Screenshot\)/);
+    assert.match(code, /DevToolsFrameSkipped/);
     assert.match(code, /self\.devtools\.poll_subscription\(\|\| AppMessage::DevToolsPoll\)/);
     assert.match(code, /draki_runtime::anim_debug::anim_scrub_secs\(\)\.is_some\(\)/);
     assert.match(code, /draki_iced_core::recorder::needs_overlay_redraw\(/);
     assert.match(code, /draki_iced_core::recorder::record_iced_event\(/);
     assert.match(code, /draki_iced_core::recorder::record_screenshot\(/);
-    assert.match(code, /draki_iced_core::recorder::capture_frame_task\(/);
+    assert.match(code, /draki_iced_core::recorder::capture_checked_frame_task\(/);
     assert.match(code, /draki_iced_core::recorder::should_capture_next_frame\(/);
     assert.match(code, /draki_iced_core::recorder::wrap_with_pointer_overlay\(/);
     assert.match(code, /self\.devtools\.hub\(\)\.drain_commands\(\)/);
@@ -8375,18 +8376,65 @@ describe("@draki/iced-core codegen", () => {
       /iced::Font\s*\{\s*family:\s*iced::font::Family::Name\("JetBrains Mono"\),\s*weight:\s*iced::font::Weight::Semibold,\s*\.\.iced::Font::DEFAULT,?\s*\}/,
     );
 
-    // 4. DevToolsPoll defers maybe_capture_devtools_frame() to the idle `else` branch when `!cmds.is_empty()`.
-    const pollStart = code.indexOf("AppMessage::DevToolsPoll =>");
+    // 4. Zero-jitter recorder draw-epoch sync: clean_token + capture_checked_frame_task +
+    //    DevToolsFrameSkipped (preserving last_frame_at) + mark_dirty() on all mutating paths
+    //    + outermost wrap_frame_bounds_scope_synced.
+    const captureStart = code.indexOf("fn maybe_capture_devtools_frame(");
+    assert.ok(captureStart > 0);
+    const captureBody = extractBraceBlock(code, code.indexOf("{", captureStart)).body;
+    assert.match(
+      captureBody,
+      /let Some\(token\) = self\.devtools\.surface_sync\(\)\.clean_token\(hub\) else \{\s*return iced::Task::none\(\);\s*\};/,
+    );
+    assert.ok(
+      !captureBody.includes("self.devtools_last_frame_at = Some("),
+      "maybe_capture_devtools_frame must not advance devtools_last_frame_at before clean capture completes",
+    );
+    assert.ok(captureBody.includes("self.devtools_in_flight_since = Some(now);"));
+    assert.ok(captureBody.includes("draki_iced_core::recorder::capture_checked_frame_task("));
+
+    const updateStart = code.indexOf("pub fn update(&mut self, message: AppMessage)");
+    assert.ok(updateStart > 0);
+    const updateBody = extractBraceBlock(code, code.indexOf("{", updateStart)).body;
+    assert.match(updateBody, /AppMessage::Noop\s*=>\s*iced::Task::none\(\),/);
+    assert.match(updateBody, /other\s*=>\s*\{\s*self\.devtools\.surface_sync\(\)\.mark_dirty\(\);/);
+
+    const frameStart = updateBody.indexOf("AppMessage::DevToolsFrame(shot) =>");
+    assert.ok(frameStart > 0);
+    const frameBody = extractBraceBlock(updateBody, updateBody.indexOf("{", frameStart)).body;
+    assert.ok(frameBody.includes("self.devtools_last_frame_at = Some(std::time::Instant::now());"));
+    assert.ok(frameBody.includes("self.devtools_in_flight_since = None;"));
+
+    const skippedStart = updateBody.indexOf("AppMessage::DevToolsFrameSkipped =>");
+    assert.ok(skippedStart > 0);
+    const skippedBody = extractBraceBlock(updateBody, updateBody.indexOf("{", skippedStart)).body;
+    assert.ok(skippedBody.includes("self.devtools_frame_in_flight = false;"));
+    assert.ok(skippedBody.includes("self.devtools_in_flight_since = None;"));
+    assert.ok(
+      !skippedBody.includes("devtools_last_frame_at"),
+      "DevToolsFrameSkipped must preserve devtools_last_frame_at so the next clean redraw captures immediately",
+    );
+
+    const pollStart = updateBody.indexOf("AppMessage::DevToolsPoll =>");
     assert.ok(pollStart > 0);
-    const pollBody = extractBraceBlock(code, code.indexOf("{", pollStart)).body;
+    const pollBody = extractBraceBlock(updateBody, updateBody.indexOf("{", pollStart)).body;
     const nonEmptyIfIdx = pollBody.indexOf("if !cmds.is_empty()");
     assert.ok(nonEmptyIfIdx >= 0);
     const nonEmptyBlock = extractBraceBlock(pollBody, pollBody.indexOf("{", nonEmptyIfIdx));
+    assert.ok(nonEmptyBlock.body.includes("self.devtools.surface_sync().mark_dirty();"));
     assert.ok(
       !nonEmptyBlock.body.includes("maybe_capture_devtools_frame"),
       "DevToolsPoll must not capture a screenshot before view()/layout() rebuilds Paragraph Arcs after draining commands",
     );
     const elseTail = pollBody.slice(nonEmptyBlock.endIdx);
     assert.match(elseTail, /else\s*\{\s*self\.maybe_capture_devtools_frame\(\)\s*\}/);
+
+    const viewStart = code.indexOf("pub fn view(&self)");
+    assert.ok(viewStart > 0);
+    const viewBody = extractBraceBlock(code, code.indexOf("{", viewStart)).body;
+    assert.match(
+      viewBody,
+      /draki_iced_core::devtools::wrap_frame_bounds_scope_synced\(\s*draki_iced_core::recorder::wrap_with_pointer_overlay\([\s\S]*?self\.devtools\.surface_sync\(\)\.as_ref\(\),?\s*\)/,
+    );
   });
 });

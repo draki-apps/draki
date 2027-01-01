@@ -183,6 +183,7 @@ pub struct DevToolsHub {
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     has_visual_state: AtomicBool,
+    visual_generation: AtomicU64,
     recording_session_id: AtomicU64,
     next_cmd_id: AtomicU64,
     cmd_tx: flume::Sender<(u64, DevToolsCommand)>,
@@ -248,6 +249,7 @@ impl DevToolsHub {
                 recording_active: AtomicBool::new(false),
                 overlay_active: AtomicBool::new(false),
                 has_visual_state: AtomicBool::new(false),
+                visual_generation: AtomicU64::new(0),
                 recording_session_id: AtomicU64::new(0),
                 next_cmd_id: AtomicU64::new(1),
                 cmd_tx,
@@ -1022,24 +1024,31 @@ impl DevToolsHub {
             }
             DevToolsCommand::AnimSetPaused { paused } => {
                 anim_debug::set_anim_paused(*paused);
+                self.bump_visual_generation();
             }
             DevToolsCommand::AnimSetTimeScale { scale } => {
                 anim_debug::set_anim_time_scale(*scale);
+                self.bump_visual_generation();
             }
             DevToolsCommand::AnimSetScrub { secs } => {
                 anim_debug::set_anim_scrub_secs(*secs);
+                self.bump_visual_generation();
             }
             DevToolsCommand::AnimReplay => {
                 anim_debug::trigger_anim_replay();
+                self.bump_visual_generation();
             }
             DevToolsCommand::AnimReset => {
                 anim_debug::reset_anim_debug();
+                self.bump_visual_generation();
             }
             DevToolsCommand::ChartSetOverride { chart_id, patch } => {
                 chart_debug::set_chart_override(chart_id.clone(), patch.clone());
+                self.bump_visual_generation();
             }
             DevToolsCommand::ChartClearOverride { chart_id } => {
                 chart_debug::clear_chart_override(chart_id.as_deref());
+                self.bump_visual_generation();
             }
             DevToolsCommand::RecordStart { fps, show_overlay } => {
                 let mut cfg = self.lock_recorder().config();
@@ -1161,6 +1170,12 @@ impl DevToolsHub {
                 };
             }
         }
+    }
+
+    /// Returns `true` when at least one host command is queued and has not yet been drained by
+    /// the UI engine.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.cmd_rx.is_empty() || !self.lock_pending_commands().is_empty()
     }
 
     pub fn drain_commands(&self) -> Vec<DevToolsCommand> {
@@ -1326,12 +1341,26 @@ impl DevToolsHub {
         self.read_state().hovered_node.clone()
     }
 
+    #[inline]
+    fn bump_visual_generation(&self) {
+        self.visual_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Monotonically increasing generation counter bumped whenever any DevTools visual override,
+    /// highlight, layout wireframe, animation/chart debug state, or recorder overlay/recording
+    /// mode changes.
+    #[inline]
+    pub fn visual_generation(&self) -> u64 {
+        self.visual_generation.load(Ordering::Acquire)
+    }
+
     fn sync_visual_state_flag(&self, state: &HubState) {
         let active = !state.style_overrides.is_empty()
             || state.selected_node.is_some()
             || state.hovered_node.is_some()
             || state.layout_explain;
         self.has_visual_state.store(active, Ordering::Release);
+        self.bump_visual_generation();
     }
 
     /// Lock-free check indicating whether any style override, highlight, or layout-explain flag is active.
@@ -1360,6 +1389,7 @@ impl DevToolsHub {
         self.recording_session_id.fetch_add(1, Ordering::AcqRel);
         self.recording_active.store(true, Ordering::Release);
         self.overlay_active.store(show_overlay, Ordering::Release);
+        self.bump_visual_generation();
     }
 
     pub fn stop_recording(&self) -> DrakiTraceBundle {
@@ -1373,6 +1403,7 @@ impl DevToolsHub {
         let mut rec = self.lock_recorder();
         rec.stop();
         self.recording_active.store(false, Ordering::Release);
+        self.bump_visual_generation();
     }
 
     pub(crate) fn stop_and_clear_recording(&self) {
@@ -1381,6 +1412,7 @@ impl DevToolsHub {
             rec.stop();
             rec.clear();
             self.recording_active.store(false, Ordering::Release);
+            self.bump_visual_generation();
         }
         self.notify_subscribers();
     }
@@ -1403,6 +1435,7 @@ impl DevToolsHub {
         let mut rec = self.lock_recorder();
         rec.set_overlay_enabled(enabled);
         self.overlay_active.store(enabled, Ordering::Release);
+        self.bump_visual_generation();
     }
 
     pub fn is_recording(&self) -> bool {
@@ -2545,5 +2578,34 @@ mod tests {
         let after_close = hub.live_windows();
         assert_eq!(after_close.windows.len(), 1);
         assert_eq!(after_close.windows[0].label, "main");
+    }
+
+    #[test]
+    fn hub_tracks_visual_generation_and_pending_commands() {
+        let hub = DevToolsHub::new("iced", "Visual Gen", "{}");
+        assert_eq!(hub.visual_generation(), 0);
+        assert!(!hub.has_pending_commands());
+
+        hub.apply_command(DevToolsCommand::SetStyleOverride {
+            node_id: "page:Home#0".into(),
+            patch: StyleOverride {
+                bg: Some("#112233".into()),
+                ..StyleOverride::default()
+            },
+        });
+        assert_eq!(hub.visual_generation(), 1);
+        assert!(hub.has_pending_commands());
+        assert_eq!(hub.drain_commands().len(), 1);
+        assert!(!hub.has_pending_commands());
+
+        hub.start_recording(RecorderConfig::default());
+        assert_eq!(hub.visual_generation(), 2);
+        assert!(!hub.has_pending_commands());
+
+        hub.set_pointer_overlay(false);
+        assert_eq!(hub.visual_generation(), 3);
+
+        let _ = hub.stop_recording();
+        assert_eq!(hub.visual_generation(), 4);
     }
 }

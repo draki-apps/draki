@@ -1,6 +1,7 @@
 //! Iced 0.14 test recorder integration: input event tracking, non-blocking GPU pointer trail
 //! and click ripple overlay canvas, and zero-permission GPU framebuffer screenshot capture.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use draki_devtools::{DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PointerButton};
@@ -557,6 +558,70 @@ pub fn capture_frame_task<M: Send + 'static>(
         None => iced::window::oldest().then(move |opt| match opt {
             Some(id) => iced::window::screenshot(id).map(map),
             None => iced::Task::none(),
+        }),
+    }
+}
+
+fn checked_window_screenshot_task<M: Send + 'static>(
+    id: iced::window::Id,
+    hub: Arc<DevToolsHub>,
+    sync: Arc<crate::devtools::IcedSurfaceSync>,
+    token: crate::devtools::SurfaceCleanToken,
+    on_captured: fn(iced::window::Screenshot) -> M,
+    on_skipped: fn() -> M,
+) -> iced::Task<M> {
+    let (clean_tx, clean_rx) = iced::futures::channel::oneshot::channel::<bool>();
+    let verify_task = iced::window::run(id, move |_win| {
+        let _ = clean_tx.send(sync.is_clean_at(&hub, token));
+    })
+    .discard();
+    let mut rx_slot = Some(clean_rx);
+    let shot_task = iced::window::screenshot(id).then(move |shot| {
+        let Some(rx) = rx_slot.take() else {
+            return iced::Task::done(on_skipped());
+        };
+        iced::Task::perform(rx, move |res| {
+            if matches!(res, Ok(true)) {
+                on_captured(shot)
+            } else {
+                on_skipped()
+            }
+        })
+    });
+    iced::Task::batch([verify_task, shot_task])
+}
+
+/// Captures a GPU framebuffer screenshot only if `sync` remains draw-clean at `token` through
+/// `iced_winit`'s `AboutToWait` view/layout rebuild right up to `compositor.screenshot`.
+///
+/// When a same-batch message, widget invalidation, window resize, or [`DevToolsHub`] visual
+/// mutation dirties the surface before `compositor.screenshot` runs, emits `on_skipped()` so the
+/// caller drops the stale capture and retries immediately after the next `RedrawRequested`.
+pub fn capture_checked_frame_task<M: Send + 'static>(
+    primary_window: Option<iced::window::Id>,
+    hub: Arc<DevToolsHub>,
+    sync: Arc<crate::devtools::IcedSurfaceSync>,
+    token: crate::devtools::SurfaceCleanToken,
+    on_captured: fn(iced::window::Screenshot) -> M,
+    on_skipped: fn() -> M,
+) -> iced::Task<M> {
+    match primary_window {
+        Some(id) => checked_window_screenshot_task(id, hub, sync, token, on_captured, on_skipped),
+        None => iced::window::oldest().then(move |opt| match opt {
+            Some(id) => {
+                if !sync.is_clean_at(&hub, token) {
+                    return iced::Task::done(on_skipped());
+                }
+                checked_window_screenshot_task(
+                    id,
+                    Arc::clone(&hub),
+                    Arc::clone(&sync),
+                    token,
+                    on_captured,
+                    on_skipped,
+                )
+            }
+            None => iced::Task::done(on_skipped()),
         }),
     }
 }
@@ -1217,7 +1282,8 @@ mod tests {
             (1, 1, vec![10, 20, 30, 255])
         );
 
-        // Verify capture_frame_task and inject_input_task build cleanly for both Some(id) and None.
+        // Verify capture_frame_task, capture_checked_frame_task, and inject_input_task build cleanly
+        // for both Some(id) and None.
         let task_some: iced::Task<iced::window::Screenshot> =
             capture_frame_task(Some(iced::window::Id::unique()), |s| s);
         let task_none: iced::Task<iced::window::Screenshot> = capture_frame_task(None, |s| s);
@@ -1228,6 +1294,36 @@ mod tests {
         assert!(
             task_none.units() >= 1,
             "capture_frame_task(None) should produce an active oldest()-fallback task unit"
+        );
+
+        let sync = Arc::new(crate::devtools::IcedSurfaceSync::new());
+        sync.mark_drawn(&hub);
+        let token = sync
+            .clean_token(&hub)
+            .expect("clean token after mark_drawn");
+        let checked_some: iced::Task<Option<iced::window::Screenshot>> = capture_checked_frame_task(
+            Some(iced::window::Id::unique()),
+            Arc::clone(&hub),
+            Arc::clone(&sync),
+            token,
+            Some,
+            || None,
+        );
+        let checked_none: iced::Task<Option<iced::window::Screenshot>> = capture_checked_frame_task(
+            None,
+            Arc::clone(&hub),
+            Arc::clone(&sync),
+            token,
+            Some,
+            || None,
+        );
+        assert!(
+            checked_some.units() >= 2,
+            "capture_checked_frame_task(Some(id)) must batch main-thread run verifier + screenshot"
+        );
+        assert!(
+            checked_none.units() >= 1,
+            "capture_checked_frame_task(None) must produce an active oldest()-fallback task"
         );
 
         let inject_task = inject_input_task(

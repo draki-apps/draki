@@ -133,6 +133,7 @@ export function emitRouterAndThemeRuntime({
           "    DevToolsPoll,",
           "    DevToolsInput(iced::Event),",
           "    DevToolsFrame(iced::window::Screenshot),",
+          "    DevToolsFrameSkipped,",
         ]
       : []),
     ...appMsgVariants,

@@ -1,9 +1,10 @@
 //! Iced 0.14 bridge to the embedded [`draki_devtools`] server, live element overrides,
-//! layout explain overlay, and command subscription polling.
+//! layout explain overlay, surface draw-epoch tracking, and command subscription polling.
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use draki_devtools::{
@@ -14,11 +15,104 @@ use draki_runtime::{Location, RouterMessage, ThemeMessage};
 
 const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// High-level Iced DevTools handle owning an optional live HTTP/WS [`DevToolsSession`]
-/// and an always-available shared [`DevToolsHub`].
+/// Snapshot token proving that [`IcedSurfaceSync`] and [`DevToolsHub`] were both draw-clean at a
+/// specific `(mutation_seq, hub_gen)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceCleanToken {
+    mutation_seq: u64,
+    hub_gen: u64,
+}
+
+/// Lock-free draw-epoch synchronizer preventing offscreen `iced::window::screenshot` captures
+/// from sampling `iced_wgpu` renderer layers whose `Weak` text paragraphs or editors were dropped
+/// by an intervening `AboutToWait` view/layout rebuild before `RedrawRequested` repopulated them.
+#[derive(Debug)]
+pub struct IcedSurfaceSync {
+    mutation_seq: AtomicU64,
+    drawn_seq: AtomicU64,
+    drawn_hub_gen: AtomicU64,
+}
+
+impl Default for IcedSurfaceSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IcedSurfaceSync {
+    /// Creates a synchronizer initially marked dirty (`mutation_seq = 1`, `drawn_seq = 0`) so no
+    /// offscreen capture runs before the window's very first `Widget::draw` pass.
+    pub const fn new() -> Self {
+        Self {
+            mutation_seq: AtomicU64::new(1),
+            drawn_seq: AtomicU64::new(0),
+            drawn_hub_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Marks the window surface dirty before or during a state, widget, or viewport-size mutation.
+    #[inline]
+    pub fn mark_dirty(&self) {
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks the window surface drawn for a view constructed at `view_hub_gen`.
+    #[inline]
+    pub fn mark_drawn_generation(&self, view_hub_gen: u64) {
+        let seq = self.mutation_seq.load(Ordering::Acquire);
+        self.drawn_hub_gen.store(view_hub_gen, Ordering::Release);
+        self.drawn_seq.store(seq, Ordering::Release);
+    }
+
+    /// Marks the window surface drawn against `hub`'s current [`DevToolsHub::visual_generation`].
+    #[inline]
+    pub fn mark_drawn(&self, hub: &DevToolsHub) {
+        self.mark_drawn_generation(hub.visual_generation());
+    }
+
+    /// Returns `Some(token)` iff the window has completed at least one `draw()` pass, zero state
+    /// or layout mutations have occurred since that `draw()`, no [`DevToolsHub`] commands are
+    /// queued, and `hub`'s visual generation matches the drawn view.
+    #[inline]
+    pub fn clean_token(&self, hub: &DevToolsHub) -> Option<SurfaceCleanToken> {
+        if hub.has_pending_commands() {
+            return None;
+        }
+        let drawn_seq = self.drawn_seq.load(Ordering::Acquire);
+        let mutation_seq = self.mutation_seq.load(Ordering::Acquire);
+        if drawn_seq == 0 || drawn_seq != mutation_seq {
+            return None;
+        }
+        let hub_gen = hub.visual_generation();
+        if self.drawn_hub_gen.load(Ordering::Acquire) != hub_gen {
+            return None;
+        }
+        Some(SurfaceCleanToken {
+            mutation_seq: drawn_seq,
+            hub_gen,
+        })
+    }
+
+    /// Verifies on the main thread right alongside `compositor.screenshot` that no batched
+    /// message, widget invalidation, viewport resize, or background [`DevToolsHub`] mutation
+    /// dirtied the surface after `token` was issued.
+    #[inline]
+    pub fn is_clean_at(&self, hub: &DevToolsHub, token: SurfaceCleanToken) -> bool {
+        token.mutation_seq != 0
+            && !hub.has_pending_commands()
+            && self.mutation_seq.load(Ordering::Acquire) == token.mutation_seq
+            && self.drawn_seq.load(Ordering::Acquire) == token.mutation_seq
+            && hub.visual_generation() == token.hub_gen
+            && self.drawn_hub_gen.load(Ordering::Acquire) == token.hub_gen
+    }
+}
+
+/// High-level Iced DevTools handle owning an optional live HTTP/WS [`DevToolsSession`],
+/// an always-available shared [`DevToolsHub`], and an [`IcedSurfaceSync`] draw tracker.
 pub struct IcedDevTools {
     session: Option<DevToolsSession>,
     hub: Arc<DevToolsHub>,
+    surface_sync: Arc<IcedSurfaceSync>,
 }
 
 impl std::fmt::Debug for IcedDevTools {
@@ -35,15 +129,21 @@ impl IcedDevTools {
     /// in the environment; otherwise keeps a lightweight in-process [`DevToolsHub`] with zero
     /// sockets or background threads.
     pub fn new(app_title: &str, manifest_json: &str) -> Self {
+        let surface_sync = Arc::new(IcedSurfaceSync::new());
         if let Some(session) = DevToolsSession::start_from_env("iced", app_title, manifest_json) {
             let hub = Arc::clone(session.hub());
             Self {
                 session: Some(session),
                 hub,
+                surface_sync,
             }
         } else {
             let hub = DevToolsHub::new("iced", app_title, manifest_json);
-            Self { session: None, hub }
+            Self {
+                session: None,
+                hub,
+                surface_sync,
+            }
         }
     }
 
@@ -54,6 +154,7 @@ impl IcedDevTools {
         Ok(Self {
             session: Some(session),
             hub,
+            surface_sync: Arc::new(IcedSurfaceSync::new()),
         })
     }
 
@@ -71,6 +172,10 @@ impl IcedDevTools {
 
     pub fn hub(&self) -> &Arc<DevToolsHub> {
         &self.hub
+    }
+
+    pub fn surface_sync(&self) -> &Arc<IcedSurfaceSync> {
+        &self.surface_sync
     }
 
     /// Returns a 25ms polling [`iced::Subscription`] that triggers `make()` while the embedded
@@ -434,15 +539,47 @@ pub fn wrap_frame_bounds_scope<'a, M: 'a>(
     iced::Element::new(FrameBoundsScope {
         content: element,
         hub,
+        sync: None,
+        view_hub_gen: hub.visual_generation(),
     })
+}
+
+/// Scopes atomic per-frame live node-bounds reporting (`GET /api/nodes`) AND [`IcedSurfaceSync`]
+/// draw-epoch synchronization around an Iced root view.
+pub fn wrap_frame_bounds_scope_synced<'a, M: 'a>(
+    element: iced::Element<'a, M>,
+    hub: &'a DevToolsHub,
+    sync: &'a IcedSurfaceSync,
+) -> iced::Element<'a, M> {
+    iced::Element::new(FrameBoundsScope {
+        content: element,
+        hub,
+        sync: Some(sync),
+        view_hub_gen: hub.visual_generation(),
+    })
+}
+
+#[derive(Debug, Default)]
+struct FrameBoundsScopeState {
+    last_max_size: Option<iced::Size>,
 }
 
 struct FrameBoundsScope<'a, M> {
     content: iced::Element<'a, M>,
     hub: &'a DevToolsHub,
+    sync: Option<&'a IcedSurfaceSync>,
+    view_hub_gen: u64,
 }
 
 impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsScope<'_, M> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<FrameBoundsScopeState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(FrameBoundsScopeState::default())
+    }
+
     fn size(&self) -> iced::Size<iced::Length> {
         self.content.as_widget().size()
     }
@@ -465,6 +602,14 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
         renderer: &iced::Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
+        let state = tree.state.downcast_mut::<FrameBoundsScopeState>();
+        let max_size = limits.max();
+        if state.last_max_size != Some(max_size) {
+            let had_previous = state.last_max_size.replace(max_size).is_some();
+            if had_previous && let Some(sync) = self.sync {
+                sync.mark_dirty();
+            }
+        }
         self.content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits)
@@ -503,6 +648,15 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             shell,
             viewport,
         );
+        if let Some(sync) = self.sync
+            && !matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+            && (shell.is_layout_invalid() || shell.are_widgets_invalid())
+        {
+            sync.mark_dirty();
+        }
     }
 
     fn mouse_interaction(
@@ -544,6 +698,9 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             viewport,
         );
         self.hub.commit_frame_nodes();
+        if let Some(sync) = self.sync {
+            sync.mark_drawn_generation(self.view_hub_gen);
+        }
     }
 
     fn overlay<'b>(
@@ -1212,5 +1369,205 @@ mod tests {
         assert_eq!(snap3.frame_seq, 3);
         assert_eq!(snap3.nodes.len(), 1);
         assert_eq!((snap3.nodes[0].width, snap3.nodes[0].height), (0.0, 0.0));
+    }
+
+    #[test]
+    fn surface_sync_tracks_first_draw_mutations_resizes_widget_invalidation_and_hub_generations() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+
+        struct InvalidatingLeaf {
+            invalidate_on_click: bool,
+        }
+        impl iced::advanced::Widget<(), iced::Theme, iced::Renderer> for InvalidatingLeaf {
+            fn size(&self) -> iced::Size<iced::Length> {
+                iced::Size::new(iced::Length::Fixed(40.0), iced::Length::Fixed(20.0))
+            }
+            fn layout(
+                &mut self,
+                _tree: &mut Tree,
+                _renderer: &iced::Renderer,
+                _limits: &iced::advanced::layout::Limits,
+            ) -> iced::advanced::layout::Node {
+                iced::advanced::layout::Node::new(iced::Size::new(40.0, 20.0))
+            }
+            fn update(
+                &mut self,
+                _tree: &mut Tree,
+                event: &iced::Event,
+                _layout: iced::advanced::Layout<'_>,
+                _cursor: iced::mouse::Cursor,
+                _renderer: &iced::Renderer,
+                _clipboard: &mut dyn iced::advanced::Clipboard,
+                shell: &mut iced::advanced::Shell<'_, ()>,
+                _viewport: &iced::Rectangle,
+            ) {
+                if self.invalidate_on_click {
+                    match event {
+                        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => {
+                            shell.invalidate_layout();
+                        }
+                        iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                            shell.invalidate_layout();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn draw(
+                &self,
+                _tree: &Tree,
+                _renderer: &mut iced::Renderer,
+                _theme: &iced::Theme,
+                _style: &iced::advanced::renderer::Style,
+                _layout: iced::advanced::Layout<'_>,
+                _cursor: iced::mouse::Cursor,
+                _viewport: &iced::Rectangle,
+            ) {
+            }
+        }
+
+        let hub = DevToolsHub::new("iced", "Surface Sync Test", "{}");
+        let sync = IcedSurfaceSync::default();
+        // Before first draw, surface is dirty so pre-paint screenshots are rejected.
+        assert_eq!(sync.clean_token(&hub), None);
+
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 300.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+
+        let mut root: iced::Element<'_, ()> = wrap_frame_bounds_scope_synced(
+            iced::Element::new(InvalidatingLeaf {
+                invalidate_on_click: true,
+            }),
+            &hub,
+            &sync,
+        );
+        let mut tree = Tree::new(&root);
+        let node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(sync.clean_token(&hub), None);
+
+        // First draw marks the surface clean.
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let tok1 = sync.clean_token(&hub).expect("clean after draw");
+        assert!(sync.is_clean_at(&hub, tok1));
+
+        // Re-layout at the exact same viewport limits keeps the surface clean.
+        let _ = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert!(sync.is_clean_at(&hub, tok1));
+
+        // RedrawRequested layout invalidation (e.g. DrakiMotion spring tick right before draw)
+        // must NOT spuriously poison the draw epoch.
+        let mut msgs = Vec::new();
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let mut redraw_shell = iced::advanced::Shell::new(&mut msgs);
+        root.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut redraw_shell,
+            &viewport,
+        );
+        assert!(sync.is_clean_at(&hub, tok1));
+
+        // Non-RedrawRequested widget invalidation (e.g. internal TextInput / Scrollable update)
+        // marks the surface dirty immediately before screenshot.
+        let mut click_shell = iced::advanced::Shell::new(&mut msgs);
+        root.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut click_shell,
+            &viewport,
+        );
+        assert_eq!(sync.clean_token(&hub), None);
+        assert!(!sync.is_clean_at(&hub, tok1));
+
+        // Drawing again restores clean state at a strictly newer token.
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let tok2 = sync.clean_token(&hub).expect("clean after second draw");
+        assert_ne!(tok2, tok1);
+
+        // Viewport resize during layout marks surface dirty before draw.
+        let resized_limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(500.0, 320.0));
+        let node_resized = root
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &resized_limits);
+        assert_eq!(sync.clean_token(&hub), None);
+        assert!(!sync.is_clean_at(&hub, tok2));
+
+        // Background DevToolsHub command / visual generation change occurring AFTER view() built
+        // `root` keeps surface dirty even if an old cached view is redrawn before view() rebuilds.
+        hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: true });
+        root.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node_resized),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        assert_eq!(sync.clean_token(&hub), None);
+
+        // Draining the command, rebuilding the view with the new hub generation, and drawing
+        // makes the surface clean again.
+        let _ = hub.drain_commands();
+        assert_eq!(sync.clean_token(&hub), None);
+        let mut root_rebuilt: iced::Element<'_, ()> = wrap_frame_bounds_scope_synced(
+            iced::Element::new(InvalidatingLeaf {
+                invalidate_on_click: false,
+            }),
+            &hub,
+            &sync,
+        );
+        tree.diff(root_rebuilt.as_widget());
+        let node_rebuilt =
+            root_rebuilt
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &resized_limits);
+        root_rebuilt.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced::advanced::renderer::Style::default(),
+            iced::advanced::Layout::new(&node_rebuilt),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let tok3 = sync
+            .clean_token(&hub)
+            .expect("clean after draining command, rebuilding view, and drawing");
+        assert!(sync.is_clean_at(&hub, tok3));
     }
 }
