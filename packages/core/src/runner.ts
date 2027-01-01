@@ -125,6 +125,7 @@ function parseWindowConfig(raw: unknown, absConfig: string): DrakiWindowConfig |
     "transparentTitlebar",
     "blurredBackground",
     "accessory",
+    "excludeFromSwitcher",
   ] as const) {
     const val = w[key];
     if (val !== undefined) {

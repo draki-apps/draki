@@ -1501,7 +1501,7 @@ export function emitAppStructAndImpl(p: AppEmitParams): string[] {
     "                    })",
     "                })",
     "            }",
-    "            WindowCommand::PreviewFile { .. } | WindowCommand::FocusInput { .. } => iced::Task::none(),",
+    "            WindowCommand::PreviewFile { .. } | WindowCommand::DismissPreviewFile | WindowCommand::FocusInput { .. } | WindowCommand::BlurInput | WindowCommand::ScrollToItem { .. } => iced::Task::none(),",
     "        }",
     "    }",
     "",

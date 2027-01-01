@@ -144,6 +144,8 @@ export interface DrakiWindowConfig {
   blurredBackground?: boolean;
   /** macOS accessory activation (no Dock icon). Ignored by non-GPUI targets. */
   accessory?: boolean;
+  /** Exclude window from macOS Cmd+Tab/window switcher and Windows menu. */
+  excludeFromSwitcher?: boolean;
 }
 
 export interface DrakiMdxConfig {

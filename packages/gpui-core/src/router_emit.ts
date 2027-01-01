@@ -1476,6 +1476,19 @@ const FOCUS_INPUT_COMMAND_LINES = [
   "                    cx.notify();",
   "                }",
   "            }",
+  "            AppCommand::Window(WindowCommand::ScrollToItem { id, index }) => {",
+  "                self.inputs.scroll_to_item(&id, index);",
+  "                cx.notify();",
+  "            }",
+  "            AppCommand::Window(WindowCommand::Target { label, command })",
+  "                if label == self.window_label",
+  "                    && matches!(command.as_ref(), WindowCommand::ScrollToItem { .. }) =>",
+  "            {",
+  "                if let WindowCommand::ScrollToItem { id, index } = *command {",
+  "                    self.inputs.scroll_to_item(&id, index);",
+  "                    cx.notify();",
+  "                }",
+  "            }",
 ];
 
 /** Generates a complete, compiling GPUI 0.3 + `gpui-component 1.1` Rust application module (`mod.rs`). */
@@ -1499,6 +1512,7 @@ export function generateGpuiAppRs(
   const transparentTitlebar = win?.transparentTitlebar ?? config.transparentTitlebar ?? true;
   const blurredBackground = win?.blurredBackground ?? config.blurredBackground ?? true;
   const accessory = win?.accessory ?? false;
+  const excludeFromSwitcher = win?.excludeFromSwitcher ?? false;
   const devtools = config.devtools ?? false;
 
   let devtoolsManifest: DevToolsManifest | undefined;
@@ -3201,6 +3215,7 @@ export function generateGpuiAppRs(
     "pub struct AppBuilder {",
     "    lifecycle: std::sync::Mutex<__DrakiGpuiPendingLifecycle>,",
     "    window: HostWindowConfig,",
+    "    exclude_from_switcher: bool,",
     "    guards: Vec<std::sync::Arc<dyn RouteGuard>>,",
     "}",
     "",
@@ -3209,6 +3224,7 @@ export function generateGpuiAppRs(
     "    fn default() -> Self {",
     "        Self {",
     "            lifecycle: std::sync::Mutex::new(__DrakiGpuiPendingLifecycle::new()),",
+    `            exclude_from_switcher: ${excludeFromSwitcher},`,
     "            guards: Vec::new(),",
     "            window: HostWindowConfig {",
     ...(windowTitle !== undefined
@@ -3294,6 +3310,11 @@ export function generateGpuiAppRs(
     "",
     "    pub fn blurred_background(mut self, enabled: bool) -> Self {",
     "        self.window.blurred_background = enabled;",
+    "        self",
+    "    }",
+    "",
+    "    pub fn exclude_from_switcher(mut self, enabled: bool) -> Self {",
+    "        self.exclude_from_switcher = enabled;",
     "        self",
     "    }",
     "",
@@ -3485,6 +3506,7 @@ export function generateGpuiAppRs(
           "            .app_id(app_id)",
           `            .default_theme(${initThemeMode})`,
           `            .accessory(${accessory})`,
+          "            .exclude_from_switcher(self.exclude_from_switcher)",
           ...(fontIncludeLines.length > 0
             ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
             : []),
@@ -3561,6 +3583,7 @@ export function generateGpuiAppRs(
           "            .app_id(app_id)",
           `            .default_theme(${initThemeMode})`,
           `            .accessory(${accessory})`,
+          "            .exclude_from_switcher(self.exclude_from_switcher)",
           ...(fontIncludeLines.length > 0
             ? ["            .embedded_fonts(vec![", ...fontIncludeLines, "            ])"]
             : []),
