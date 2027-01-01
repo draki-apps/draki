@@ -7,6 +7,11 @@
 
 pub mod lifecycle;
 
+pub use lifecycle::{dispatch_plugin_event_hooks, register_plugin_event_hook};
+
+#[cfg(feature = "host")]
+pub use lifecycle::unfocus_all;
+
 #[cfg(feature = "motion")]
 pub mod motion;
 

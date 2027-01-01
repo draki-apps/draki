@@ -776,23 +776,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // All 6 declarative plugin_effect emissions & correlation-ID result matching (no `let _ = on_result;`)
     assert.ok(code.includes("GpuiEffect::PluginEffect {"));
     assert.ok(!code.includes("let _ = on_result;"));
-    assert.ok(code.includes("next_plugin_request_id: u64,"));
+    assert.ok(code.includes("static __DRAKI_NEXT_PLUGIN_REQUEST_ID: std::sync::atomic::AtomicU64"));
     assert.ok(code.includes("struct __DrakiPendingPluginResult"));
 
     const extractCorrBody = sliceRustSection(
       code,
-      "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64>",
+      "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<String>",
       "fn __draki_match_pending_plugin_result(",
     );
-    assert.ok(
-      extractCorrBody.includes(
-        'Some("correlation_id" | "correlationId" | "request_id" | "requestId")',
-      ),
-    );
-    assert.ok(extractCorrBody.includes("b'\\\\'"));
-    assert.ok(extractCorrBody.includes("depth == 1"));
-    assert.ok(extractCorrBody.includes("b',' | b'}' | b']'"));
-    assert.ok(extractCorrBody.includes("is_ascii_whitespace()"));
+    assert.ok(extractCorrBody.includes("draki_runtime::extract_plugin_correlation_id(payload)"));
 
     const matchPendingBody = sliceRustSection(
       code,
@@ -803,12 +795,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       matchPendingBody,
       /if let Some\(req_id\) = __draki_extract_plugin_correlation_id\(&reply\.payload\)\s*\{\s*return pending\s*\.iter\(\)\s*\.position\(\|entry\| entry\.id == req_id && entry\.plugin == reply\.plugin\);\s*\}/,
     );
-    assert.match(
-      matchPendingBody,
-      /if let Some\(cmd\) = reply\s*\.kind\s*\.strip_suffix\("_result"\)\s*\.or_else\(\|\| reply\.kind\.strip_suffix\("_error"\)\)\s*\.filter\(\|c\| !c\.is_empty\(\)\)\s*\{\s*return pending\s*\.iter\(\)\s*\.position\(\|entry\| entry\.plugin == reply\.plugin && entry\.command == cmd\);\s*\}/,
-    );
     assert.ok(
-      matchPendingBody.includes("pending.iter().position(|entry| entry.plugin == reply.plugin)"),
+      matchPendingBody.includes(
+        "draki_runtime::plugin_event_matches_command(&reply.kind, &entry.command)",
+      ),
     );
 
     const handleCmdBody = sliceRustSection(code, "pub fn handle_host_command(", "pub fn dispatch(");
@@ -818,12 +808,12 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     const newInnerBody = sliceRustSection(code, "fn new_inner(", "pub fn window_label(");
-    assert.ok(newInnerBody.includes("next_plugin_request_id: 1,"));
+    assert.ok(newInnerBody.includes("pending_plugin_results: Vec::new(),"));
 
     const runEffectBody = sliceRustSection(code, "fn run_effect(", "pub fn run()");
     assert.match(
       runEffectBody,
-      /let req_id = __draki_extract_plugin_correlation_id\(&event\.payload\)\.unwrap_or_else\(\|\|\s*\{\s*let id = self\.next_plugin_request_id;\s*self\.next_plugin_request_id = self\.next_plugin_request_id\.wrapping_add\(1\)\.max\(1\);\s*id\s*\}\);/,
+      /let req_id = draki_runtime::extract_plugin_correlation_id\(&event\.payload\)\s*\.unwrap_or_else\(__draki_next_plugin_request_id\);/,
     );
     assert.match(
       runEffectBody,
@@ -857,7 +847,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       code,
-      /draki_gpui_core::PluginEvent::new\(\s*"custom",\s*"ping",\s*format!\("\{\}\\n\{\}",\s*"123"\.to_string\(\),\s*"true"\.to_string\(\)\),?\s*\)/,
+      /draki_gpui_core::PluginEvent::new\(\s*"custom",\s*"ping",\s*format!\("\{\}\\n\{\}",\s*"123",\s*"true"\),?\s*\)/,
     );
     assert.ok(code.includes("PluginResultFilePath(Option<String>)"));
     assert.ok(code.includes("PluginResultShotPath(Option<String>)"));
@@ -960,15 +950,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assertValidRustSyntax(punctuatedAndExhaustiveRaw);
     assert.ok(punctuatedAndExhaustiveRaw.includes("PluginFsFileRead"));
     assert.ok(punctuatedAndExhaustiveRaw.includes("PluginRpcNsCall"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.md.clone()"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.qr.clone()"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ed.text().to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("&self.md"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("&self.qr"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ed.text()"));
     assert.ok(punctuatedAndExhaustiveRaw.includes('self.tags.join(",")'));
     assert.ok(punctuatedAndExhaustiveRaw.includes('self.opts.join(",")'));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ratio.to_string()"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flag.to_string()"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.num.to_string()"));
-    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flt.to_string()"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.ratio"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flag"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.num"));
+    assert.ok(punctuatedAndExhaustiveRaw.includes("self.flt"));
 
     // Stateless page with plugin_effect still emits valid Rust auto-state module
     const statelessRaw = generateGpuiAppRs(
@@ -3026,14 +3016,20 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // Exact shortcut fields on struct App
     const appStructBlock = sliceRustSection(code, "pub struct App {", "impl App {");
     assert.ok(appStructBlock.includes("shortcut_focus: gpui::FocusHandle,"));
-    assert.ok(appStructBlock.includes("held_shortcut_keys: std::collections::HashMap<draki_gpui_core::KeyCode, bool>,"));
+    assert.ok(
+      appStructBlock.includes(
+        "held_shortcut_keys: std::collections::HashMap<draki_gpui_core::KeyCode, draki_gpui_core::ShortcutModifiers>,",
+      ),
+    );
     assert.ok(appStructBlock.includes("shortcut_consumed_keydown: bool,"));
+    assert.ok(appStructBlock.includes("pending_bubble_shortcut: Option<AppMessage>,"));
     assert.ok(appStructBlock.includes("_shortcut_sub: gpui::Subscription,"));
+    assert.ok(appStructBlock.includes("_shortcut_bubble_sub: gpui::Subscription,"));
     assert.ok(appStructBlock.includes("_shortcut_activation_sub: gpui::Subscription,"));
     assert.ok(appStructBlock.includes("_shortcut_focus_sub: gpui::Subscription,"));
     assert.ok(appStructBlock.includes("_shortcut_focus_out_sub: gpui::Subscription,"));
 
-    // Accurate is_repeat tracking, within_app_focus guard, unmapped-key reset, and safe focus restoration in App::new_inner
+    // Accurate (KeyCode, ShortcutModifiers) repeat tracking, capture vs bubble split, and safe focus restoration in App::new_inner
     const newInnerBlock = sliceRustSection(code, "fn new_inner(", "pub fn window_label(");
     assert.match(
       newInnerBlock,
@@ -3042,21 +3038,29 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     const interceptBlock = sliceRustSection(
       newInnerBlock,
       "cx.intercept_keystrokes(",
-      "let _shortcut_activation_sub =",
+      "let _shortcut_bubble_sub =",
     );
     assert.match(
       interceptBlock,
-      /let Some\(mut key_event\) = draki_gpui_core::shortcut::keystroke_to_shortcut_event\(&ev\.keystroke, false\) else \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*\}\);\s*return;\s*\};/,
+      /let Some\(mut key_event\) = draki_gpui_core::shortcut::keystroke_to_shortcut_event\(&ev\.keystroke, false\) else \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*app\.pending_bubble_shortcut = None;\s*\}\);\s*return;\s*\};/,
     );
     assert.match(
       interceptBlock,
-      /let within_app_focus = app\.shortcut_focus\.contains_focused\(window, cx\);\s*let is_repeat = if within_app_focus \{\s*app\.held_shortcut_keys\s*\.insert\(key_event\.shortcut\.key\(\), ev\.keystroke\.modifiers\.platform\)\s*\.is_some\(\)\s*\} else \{\s*false\s*\};\s*key_event\.repeat = is_repeat;\s*let input_focused = app\.inputs\.has_focused_input\(window, cx\);\s*let matched = app\.state\.match_shortcut\(key_event, input_focused\);\s*app\.shortcut_consumed_keydown = within_app_focus && matched\.is_some\(\);/,
+      /let prev_mods = app\s*\.held_shortcut_keys\s*\.insert\(key_event\.shortcut\.key\(\), key_event\.shortcut\.modifiers\(\)\);\s*let is_repeat = prev_mods == Some\(key_event\.shortcut\.modifiers\(\)\);\s*key_event\.repeat = is_repeat;\s*let input_focused = app\.inputs\.has_focused_input\(window, cx\);\s*let matched = app\.state\.match_shortcut\(key_event, input_focused\);\s*let should_capture = matched\.is_some\(\)\s*&& app\.state\.should_capture_shortcut\(key_event, input_focused\);\s*app\.shortcut_consumed_keydown = should_capture;/,
     );
-
-    // Window deactivation, safe focus_lost restoration, and focus_out clear held keys & consumed flag
+    assert.match(
+      interceptBlock,
+      /if let Some\(msg\) = matched \{\s*if should_capture \{\s*cx\.stop_propagation\(\);[\s\S]*?\} else \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.pending_bubble_shortcut = Some\(msg\);\s*\}\);\s*\}\s*\}/,
+    );
     assert.match(
       newInnerBlock,
-      /cx\.observe_window_activation\(window,\s*\|this,\s*window,\s*_cx\|\s*\{\s*if !window\.is_window_active\(\)\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*\}\s*\}\)/,
+      /let _shortcut_bubble_sub = cx\.observe_keystrokes\(move \|this, ev, window, cx\| \{\s*if window\.window_handle\(\)\.window_id\(\) != __shortcut_window_id \{\s*return;\s*\}\s*if let Some\(msg\) = this\.pending_bubble_shortcut\.take\(\)\s*&& ev\.action\.is_none\(\)/,
+    );
+
+    // Window deactivation clears held keys; focus_lost preserves held keys across transient focus loss; focus_out only clears on external portal focus
+    assert.match(
+      newInnerBlock,
+      /cx\.observe_window_activation\(window,\s*\|this,\s*window,\s*_cx\|\s*\{\s*if !window\.is_window_active\(\)\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*this\.pending_bubble_shortcut = None;\s*\}\s*\}\)/,
     );
     const focusLostBlock = sliceRustSection(
       newInnerBlock,
@@ -3065,12 +3069,13 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       focusLostBlock,
-      /this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*if window\.focused\(cx\)\.is_none\(\)\s*&& let Some\(target\) = window\.focus_lost_restore_target\(cx\)\s*&& this\.shortcut_focus\.contains\(&target, window\)\s*\{\s*window\.focus\(&target, cx\);\s*window\.defer\(cx, \|window, _\| window\.refresh\(\)\);\s*\}/,
+      /this\.shortcut_consumed_keydown = false;\s*this\.pending_bubble_shortcut = None;\s*if window\.focused\(cx\)\.is_none\(\)\s*&& let Some\(target\) = window\.focus_lost_restore_target\(cx\)\s*&& this\.shortcut_focus\.contains\(&target, window\)\s*\{\s*window\.focus\(&target, cx\);\s*window\.defer\(cx, \|window, _\| window\.refresh\(\)\);\s*\}/,
     );
+    assert.ok(!focusLostBlock.includes("this.held_shortcut_keys.clear()"));
     assert.ok(!focusLostBlock.includes("window.focus(&this.shortcut_focus, cx)"));
     assert.match(
       newInnerBlock,
-      /cx\.on_focus_out\(&shortcut_focus,\s*window,\s*\|this,\s*_ev,\s*_window,\s*_cx\|\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*this\.shortcut_consumed_keydown = false;\s*\}\)/,
+      /cx\.on_focus_out\(&shortcut_focus,\s*window,\s*\|this,\s*_ev,\s*window,\s*cx\|\s*\{\s*this\.shortcut_consumed_keydown = false;\s*this\.pending_bubble_shortcut = None;\s*if window\.focused\(cx\)\.is_some\(\) && !this\.shortcut_focus\.contains_focused\(window, cx\)\s*\{\s*this\.held_shortcut_keys\.clear\(\);\s*\}\s*\}\)/,
     );
 
     // DevTools enabled: focus handle sits INSIDE the per-window recorder while capture handlers sit OUTSIDE it.
@@ -3097,12 +3102,12 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     const captureUpBlock = sliceRustSection(renderBlock, ".capture_key_up(", ".on_modifiers_changed(");
     assert.match(
       captureUpBlock,
-      /KeyCode::parse_token\(raw\)[\s\S]*?KeyCode::from_shifted_symbol\(raw\)[\s\S]*?this\.held_shortcut_keys\.remove\(&code\);/,
+      /draki_gpui_core::shortcut::keystroke_shortcut_key\(&ev\.keystroke\)[\s\S]*?this\.held_shortcut_keys\.remove\(&code\);/,
     );
     const modsChangedBlock = sliceRustSection(renderBlock, ".on_modifiers_changed(", ".child(root_el)");
     assert.match(
       modsChangedBlock,
-      /if !ev\.modifiers\.platform\s*\{\s*this\.held_shortcut_keys\.retain\(\|_, with_platform\| !\*with_platform\);\s*\}/,
+      /this\.held_shortcut_keys\s*\.retain\(\|_, held_mods\| active_mods\.contains\(\*held_mods\)\);/,
     );
 
     // DevTools disabled: single .track_focus on outer div right before .capture_key_down, no wrap_root_with_recorder
@@ -4474,7 +4479,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       dynNewInnerBody,
-      /if let Some\(mut prebuilt\) = prebuilt_state\s*\{\s*let effect = prebuilt\.mount\(\);\s*\(prebuilt, effect\)\s*\}/,
+      /let mut state = if let Some\(prebuilt\) = prebuilt_state\s*\{\s*prebuilt\s*\}\s*else\s*\{\s*AppState::new_unmounted_with_url\(initial_route\.unwrap_or\("\/default"\)\)\s*\};\s*for guard in route_guards\s*\{\s*state\.router\.add_guard\(std::sync::Arc::clone\(guard\)\);\s*\}\s*let effect = state\.mount\(\);/,
     );
 
     // 3. sync_route preserves PageState on query/hash/trailing-slash nav (with else branch) and AppState::apply captures pre-mutation prev_route

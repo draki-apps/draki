@@ -11,6 +11,51 @@ pub use draki_runtime::{
     WindowOpenOptions,
 };
 
+type PluginEventHook = fn(&str, &str, &str) -> bool;
+
+static PLUGIN_EVENT_HOOKS: Mutex<Vec<PluginEventHook>> = Mutex::new(Vec::new());
+
+/// Registers a callback for host plugin events that are not command results or errors.
+///
+/// Returning `true` indicates that external state observed by the application changed.
+pub fn register_plugin_event_hook(hook: PluginEventHook) {
+    PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("iced plugin event hook mutex poisoned")
+        .push(hook);
+}
+
+/// Invokes every hook registered with [`register_plugin_event_hook`].
+///
+/// Returns `true` when any hook reports an update.
+pub fn dispatch_plugin_event_hooks(plugin: &str, kind: &str, payload: &str) -> bool {
+    let hooks = PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("iced plugin event hook mutex poisoned")
+        .clone();
+    let mut updated = false;
+    for hook in hooks {
+        if hook(plugin, kind, payload) {
+            updated = true;
+        }
+    }
+    updated
+}
+
+#[cfg(test)]
+pub(crate) fn reset_plugin_event_hooks_for_test() {
+    PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("iced plugin event hook mutex poisoned")
+        .clear();
+}
+
+/// Unfocuses all focusable widgets in the active Iced widget tree.
+#[cfg(feature = "host")]
+pub fn unfocus_all<M: Send + 'static>() -> iced::Task<M> {
+    iced::widget::operation::focus(iced::widget::Id::new("\0__draki_unfocus_all__\0"))
+}
+
 #[derive(Debug, Clone)]
 struct TrackedWindow {
     #[cfg(feature = "host")]
@@ -29,6 +74,7 @@ pub struct IcedWindowState {
     decorations_enabled: bool,
     #[cfg(feature = "host")]
     primary_window: Option<iced::window::Id>,
+    primary_window_closed: bool,
     window_ready_notified: bool,
     secondary_windows: BTreeMap<String, TrackedWindow>,
 }
@@ -41,9 +87,15 @@ impl IcedWindowState {
             decorations_enabled: config.decorations,
             #[cfg(feature = "host")]
             primary_window: None,
+            primary_window_closed: false,
             window_ready_notified: false,
             secondary_windows: BTreeMap::new(),
         }
+    }
+
+    /// Returns whether the primary `"main"` window has been closed and not reopened.
+    pub fn is_primary_window_closed(&self) -> bool {
+        self.primary_window_closed
     }
 
     /// Returns the explicit window title override, if set.
@@ -111,6 +163,7 @@ impl IcedWindowState {
     #[cfg(feature = "host")]
     pub fn set_primary_window(&mut self, id: iced::window::Id) {
         self.primary_window = Some(id);
+        self.primary_window_closed = false;
     }
 
     /// Registers a secondary Iced window under `label`.
@@ -273,13 +326,22 @@ pub fn window_command_to_task<M: Send + 'static>(
 }
 
 #[cfg(feature = "host")]
-fn dispatch_for_label<M, F>(label: &str, target: Option<iced::window::Id>, f: F) -> iced::Task<M>
+fn dispatch_for_label<M, F>(
+    label: &str,
+    primary_closed: bool,
+    target: Option<iced::window::Id>,
+    f: F,
+) -> iced::Task<M>
 where
     M: Send + 'static,
     F: Fn(iced::window::Id) -> iced::Task<M> + Send + 'static,
 {
     if label == PRIMARY_WINDOW_LABEL {
-        for_target_window(target, f)
+        if primary_closed && target.is_none() {
+            iced::Task::none()
+        } else {
+            for_target_window(target, f)
+        }
     } else if let Some(id) = target {
         f(id)
     } else {
@@ -295,48 +357,77 @@ fn window_command_for_label_to_task<M: Send + 'static>(
     on_screenshot: Option<fn(u64, iced::window::Screenshot) -> M>,
 ) -> iced::Task<M> {
     let target = state.window_id_for(label);
+    let primary_closed = state.primary_window_closed;
     match command {
         WindowCommand::Target {
             label: inner_label,
             command: inner_cmd,
         } => window_command_for_label_to_task(state, &inner_label, *inner_cmd, on_screenshot),
         WindowCommand::Open(options) => {
-            if options.focus_if_exists
-                && let Some(existing) = state.window_id_for(&options.label)
-            {
-                return iced::window::gain_focus(existing);
+            if let Some(existing) = state.window_id_for(&options.label) {
+                return if options.focus_if_exists {
+                    iced::window::gain_focus(existing)
+                } else {
+                    iced::Task::none()
+                };
+            }
+            if options.label == PRIMARY_WINDOW_LABEL && !state.primary_window_closed {
+                return if options.focus_if_exists {
+                    dispatch_for_label(PRIMARY_WINDOW_LABEL, false, state.primary_window, iced::window::gain_focus)
+                } else {
+                    iced::Task::none()
+                };
             }
             let settings = window_settings_from_open_options(&options);
             let (id, open_task) = iced::window::open(settings);
-            state.register_secondary_window(options.label.clone(), id, &options);
+            if options.label == PRIMARY_WINDOW_LABEL {
+                state.set_primary_window(id);
+                state.title_override = options.title.clone();
+                state.decorations_enabled = options.decorations;
+                state.window_ready_notified = false;
+            } else {
+                state.register_secondary_window(options.label.clone(), id, &options);
+            }
             open_task.discard()
         }
         WindowCommand::NavigateWindow { .. } => iced::Task::none(),
         WindowCommand::SetTitle(title) => {
-            state.set_title_for(label, title);
+            if !(label == PRIMARY_WINDOW_LABEL && primary_closed && target.is_none()) {
+                state.set_title_for(label, title);
+            }
             iced::Task::none()
         }
         WindowCommand::SetSize { width, height } => {
             let sz = iced::Size::new(width, height);
-            dispatch_for_label(label, target, move |id| iced::window::resize(id, sz))
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::resize(id, sz)
+            })
         }
         WindowCommand::SetPosition { x, y } => {
             let pt = iced::Point::new(x, y);
-            dispatch_for_label(label, target, move |id| iced::window::move_to(id, pt))
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::move_to(id, pt)
+            })
         }
-        WindowCommand::SetMinimized(minimized) => dispatch_for_label(label, target, move |id| {
-            iced::window::minimize(id, minimized)
-        }),
-        WindowCommand::SetMaximized(maximized) => dispatch_for_label(label, target, move |id| {
-            iced::window::maximize(id, maximized)
-        }),
+        WindowCommand::SetMinimized(minimized) => {
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::minimize(id, minimized)
+            })
+        }
+        WindowCommand::SetMaximized(maximized) => {
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::maximize(id, maximized)
+            })
+        }
         WindowCommand::SetVisible(visible) => {
             let mode = if visible {
                 iced::window::Mode::Windowed
             } else {
                 iced::window::Mode::Hidden
             };
-            dispatch_for_label(label, target, move |id| iced::window::set_mode(id, mode))
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::set_mode(id, mode)
+            })
         }
         WindowCommand::SetAlwaysOnTop(on_top) => {
             let level = if on_top {
@@ -344,30 +435,50 @@ fn window_command_for_label_to_task<M: Send + 'static>(
             } else {
                 iced::window::Level::Normal
             };
-            dispatch_for_label(label, target, move |id| iced::window::set_level(id, level))
+            dispatch_for_label(label, primary_closed, target, move |id| {
+                iced::window::set_level(id, level)
+            })
         }
         WindowCommand::SetDecorations(desired) => {
-            if state.apply_decorations_for(label, desired) {
-                dispatch_for_label(label, target, iced::window::toggle_decorations)
+            if label == PRIMARY_WINDOW_LABEL && primary_closed && target.is_none() {
+                iced::Task::none()
+            } else if state.apply_decorations_for(label, desired) {
+                dispatch_for_label(label, primary_closed, target, iced::window::toggle_decorations)
             } else {
                 iced::Task::none()
             }
         }
-        WindowCommand::Focus => dispatch_for_label(label, target, iced::window::gain_focus),
-        WindowCommand::Close => dispatch_for_label(label, target, iced::window::close),
+        WindowCommand::Focus => {
+            dispatch_for_label(label, primary_closed, target, iced::window::gain_focus)
+        }
+        WindowCommand::Close => {
+            dispatch_for_label(label, primary_closed, target, iced::window::close)
+        }
         WindowCommand::RequestScreenshot { request_id } => {
             if let Some(callback) = on_screenshot {
-                dispatch_for_label(label, target, move |id| {
+                dispatch_for_label(label, primary_closed, target, move |id| {
                     iced::window::screenshot(id).map(move |shot| callback(request_id, shot))
                 })
             } else {
                 iced::Task::none()
             }
         }
+        WindowCommand::FocusInput { id } => {
+            if target.is_some() || (label == PRIMARY_WINDOW_LABEL && !primary_closed) {
+                iced::widget::operation::focus(iced::widget::Id::from(id))
+            } else {
+                iced::Task::none()
+            }
+        }
+        WindowCommand::BlurInput => {
+            if target.is_some() || (label == PRIMARY_WINDOW_LABEL && !primary_closed) {
+                unfocus_all()
+            } else {
+                iced::Task::none()
+            }
+        }
         WindowCommand::PreviewFile { .. }
         | WindowCommand::DismissPreviewFile
-        | WindowCommand::FocusInput { .. }
-        | WindowCommand::BlurInput
         | WindowCommand::ScrollToItem { .. } => iced::Task::none(),
     }
 }
@@ -518,6 +629,12 @@ impl IcedLifecycleHost {
             .lock()
             .expect("iced lifecycle mutex poisoned")
             .dispatch_event(event);
+        if let SystemEvent::Plugin(reply) = event
+            && !draki_runtime::is_plugin_result_kind(&reply.kind)
+            && !draki_runtime::is_plugin_error_kind(&reply.kind)
+        {
+            let _ = dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload);
+        }
     }
 
     /// Triggers idempotent graceful shutdown across hooks and plugins.
@@ -617,6 +734,7 @@ fn note_tracked_window_closed(
         let label = state.label_for_window(id)?.to_string();
         if label == PRIMARY_WINDOW_LABEL {
             state.primary_window = None;
+            state.primary_window_closed = true;
             state.window_ready_notified = false;
         } else {
             state.remove_secondary_window(&label);
@@ -1089,5 +1207,186 @@ mod tests {
             panic!("primary failure");
         });
         assert!(result.is_err());
+    }
+
+    static PLUGIN_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static PLUGIN_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TRAILING_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn sample_refresh_hook(plugin: &str, kind: &str, payload: &str) -> bool {
+        PLUGIN_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        plugin == "multi-window" && kind == "broadcast" && payload == r#"{"ok":true}"#
+    }
+
+    fn trailing_observer_hook(_plugin: &str, _kind: &str, _payload: &str) -> bool {
+        TRAILING_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    struct ResetPluginHooksOnDrop;
+
+    impl Drop for ResetPluginHooksOnDrop {
+        fn drop(&mut self) {
+            super::reset_plugin_event_hooks_for_test();
+            PLUGIN_HOOK_CALLS.store(0, Ordering::SeqCst);
+            TRAILING_HOOK_CALLS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn plugin_event_hooks_fire_for_live_events_and_skip_command_results_or_errors() {
+        let _serial = PLUGIN_HOOK_TEST_LOCK
+            .lock()
+            .expect("hook test mutex poisoned");
+        super::reset_plugin_event_hooks_for_test();
+        PLUGIN_HOOK_CALLS.store(0, Ordering::SeqCst);
+        TRAILING_HOOK_CALLS.store(0, Ordering::SeqCst);
+        let _cleanup = ResetPluginHooksOnDrop;
+
+        register_plugin_event_hook(sample_refresh_hook);
+        register_plugin_event_hook(trailing_observer_hook);
+        assert!(!dispatch_plugin_event_hooks("updater", "progress", "50"));
+        assert!(dispatch_plugin_event_hooks(
+            "multi-window",
+            "broadcast",
+            r#"{"ok":true}"#
+        ));
+        assert_eq!(PLUGIN_HOOK_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(TRAILING_HOOK_CALLS.load(Ordering::SeqCst), 2);
+
+        let lc = AppLifecycle::with_target_and_capacity(
+            "HookHost",
+            "dev.draki.hookhost",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        let host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "multi-window",
+            "broadcast",
+            r#"{"ok":true}"#,
+        )));
+        assert_eq!(PLUGIN_HOOK_CALLS.load(Ordering::SeqCst), 3);
+        assert_eq!(TRAILING_HOOK_CALLS.load(Ordering::SeqCst), 3);
+
+        for (plugin, suppressed_kind, payload) in [
+            ("secret-store", "get_result", r#""tok""#),
+            ("autostart", "result", "true"),
+            ("dialog", "picked", "/tmp/a.txt"),
+            ("dialog", "saved", "/tmp/b.txt"),
+            ("screenshot", "captured", "/tmp/c.png"),
+            ("updater", "error", "network down"),
+            ("secret-store", "failed", "denied"),
+            ("secret-store", "get_error", "missing"),
+            ("updater", "check_error", "timeout"),
+        ] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                plugin,
+                suppressed_kind,
+                payload,
+            )));
+        }
+        assert_eq!(PLUGIN_HOOK_CALLS.load(Ordering::SeqCst), 3);
+        assert_eq!(TRAILING_HOOK_CALLS.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn closed_primary_window_rejects_stale_primary_mutations_and_duplicate_open_without_focus_keeps_existing_id() {
+        let lc = AppLifecycle::with_target_and_capacity(
+            "ClosedPrimary",
+            "dev.draki.closedprimary",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        let mut host = IcedLifecycleHost::new(lc, HostWindowConfig::default());
+        host.boot().unwrap();
+
+        let main_id = iced::window::Id::unique();
+        let _ = host.notify_window_ready_task(main_id, ());
+        assert!(!host.window_state().is_primary_window_closed());
+
+        let sec_opts = WindowOpenOptions::new("inspector").focus_if_exists(false);
+        let open_sec: iced::Task<()> =
+            host.handle_window_command(WindowCommand::Open(sec_opts), None);
+        assert!(open_sec.units() > 0);
+        let sec_id = host
+            .window_state()
+            .window_id_for("inspector")
+            .expect("secondary opened");
+
+        // Duplicate Open with focus_if_exists = false must NOT overwrite or leak the existing window ID.
+        let dup_opts = WindowOpenOptions::new("inspector")
+            .title("Should Not Replace")
+            .focus_if_exists(false);
+        let dup_task: iced::Task<()> =
+            host.handle_window_command(WindowCommand::Open(dup_opts), None);
+        assert_eq!(dup_task.units(), 0);
+        assert_eq!(host.window_state().window_id_for("inspector"), Some(sec_id));
+        assert_eq!(host.window_state().title_override_for("inspector"), None);
+
+        // Closing "main" marks primary_window_closed and blocks stale commands targeting "main".
+        let closed_ev = host.note_window_closed(main_id);
+        assert_eq!(
+            closed_ev,
+            Some(SystemEvent::WindowClosed {
+                window_id: PRIMARY_WINDOW_LABEL.to_string(),
+            })
+        );
+        assert!(host.window_state().is_primary_window_closed());
+        let prev_dec = host.window_state().decorations_enabled();
+        let stale_title: iced::Task<()> = host.handle_window_command(
+            WindowCommand::SetTitle("Ghost Main".to_string()),
+            None,
+        );
+        let stale_dec: iced::Task<()> =
+            host.handle_window_command(WindowCommand::SetDecorations(!prev_dec), None);
+        let stale_blur: iced::Task<()> =
+            host.handle_window_command(WindowCommand::BlurInput, None);
+        let stale_focus_input: iced::Task<()> = host.handle_window_command(
+            WindowCommand::FocusInput {
+                id: "q".to_string(),
+            },
+            None,
+        );
+        let stale_close: iced::Task<()> =
+            host.handle_window_command(WindowCommand::Close, None);
+        assert_eq!(stale_title.units(), 0);
+        assert_eq!(stale_dec.units(), 0);
+        assert_eq!(stale_blur.units(), 0);
+        assert_eq!(stale_focus_input.units(), 0);
+        assert_eq!(stale_close.units(), 0);
+        assert_eq!(host.window_state().title_override(), None);
+        assert_eq!(host.window_state().decorations_enabled(), prev_dec);
+
+        // Surviving secondary window still executes FocusInput / BlurInput operations normally.
+        let sec_blur: iced::Task<()> = host.handle_window_command(
+            WindowCommand::for_window("inspector", WindowCommand::BlurInput),
+            None,
+        );
+        let sec_focus_input: iced::Task<()> = host.handle_window_command(
+            WindowCommand::for_window(
+                "inspector",
+                WindowCommand::FocusInput {
+                    id: "search".to_string(),
+                },
+            ),
+            None,
+        );
+        assert_eq!(sec_blur.units(), 1);
+        assert_eq!(sec_focus_input.units(), 1);
+
+        // Reopening "main" via WindowCommand::Open restores primary_window and clears primary_window_closed.
+        let reopen_main = WindowOpenOptions::new(PRIMARY_WINDOW_LABEL).title("Reopened Main");
+        let reopen_task: iced::Task<()> =
+            host.handle_window_command(WindowCommand::Open(reopen_main), None);
+        assert!(reopen_task.units() > 0);
+        assert!(!host.window_state().is_primary_window_closed());
+        assert!(host.window_state().primary_window().is_some());
+        assert_eq!(host.window_state().title_override(), Some("Reopened Main"));
     }
 }

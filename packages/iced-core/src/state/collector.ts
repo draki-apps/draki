@@ -929,10 +929,20 @@ export class AutoMessageCollector {
         this.hasAsyncOps = true;
       },
     };
+    let prevWasClipboard = false;
     for (const op of ops) {
       const emitted = emitSingleLocalOp(op, cb);
       bodyLines.push(...emitted.bodyLines);
-      if (emitted.taskExpr) taskExprs.push(emitted.taskExpr);
+      const isClipboard = op.op === "clipboard_write" || op.op === "clipboard_read";
+      if (emitted.taskExpr) {
+        if (isClipboard && prevWasClipboard && taskExprs.length > 0) {
+          const prevTask = taskExprs[taskExprs.length - 1]!;
+          taskExprs[taskExprs.length - 1] = `(${prevTask}).chain(${emitted.taskExpr})`;
+        } else {
+          taskExprs.push(emitted.taskExpr);
+        }
+        prevWasClipboard = isClipboard;
+      }
     }
     this.variants.push({
       variantName,

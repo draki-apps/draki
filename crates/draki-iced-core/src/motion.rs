@@ -1,11 +1,48 @@
 //! Thin Iced 0.14 `advanced::Widget` adapter powered by the engine-agnostic
 //! [`draki_motion`] physics & animation kernel.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 pub use draki_motion::{
     DecayParams, LINEAR_CURVE, LayoutDelta, LayoutRect, LayoutTracker, MotionConfig,
     MotionController, MotionPhase, MotionPose, MotionVelocity, SharedLayoutRegistry, SpringParams,
     TransitionDriver, evaluate_cubic_bezier, sample_curve, sample_track, spring_from_bounce,
 };
+
+thread_local! {
+    static ACTIVE_UNMOUNT_MOTIONS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// Returns `true` when an `unmount_on_exit` [`DrakiMotion`] identified by `key` should be
+/// mounted in its parent flex container — either because `active_when` is `true`, or because
+/// a previously mounted instance is still playing its exit transition.
+pub fn should_mount_unmount_on_exit(key: &str, active_when: bool) -> bool {
+    if active_when {
+        return true;
+    }
+    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow().contains(key))
+}
+
+fn sync_unmount_key(key: Option<&str>, mounted: bool) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    ACTIVE_UNMOUNT_MOTIONS.with(|set| {
+        let mut set = set.borrow_mut();
+        if mounted {
+            set.insert(key.to_string());
+            false
+        } else {
+            set.remove(key)
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_active_unmount_motions_for_test() {
+    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow_mut().clear());
+}
 
 /// Backwards-compatible alias for [`MotionPose`].
 pub type DrakiMotionPose = MotionPose;
@@ -96,6 +133,7 @@ pub struct DrakiMotion<'a, Message> {
     child: iced::Element<'a, Message>,
     config: MotionConfig,
     active_when: bool,
+    unmount_key: Option<String>,
 }
 
 impl<'a, Message> DrakiMotion<'a, Message> {
@@ -108,7 +146,15 @@ impl<'a, Message> DrakiMotion<'a, Message> {
             child: child.into(),
             config,
             active_when,
+            unmount_key: None,
         }
+    }
+
+    /// Associates a stable key for `unmount_on_exit` flex-gap suppression via
+    /// [`should_mount_unmount_on_exit`].
+    pub fn with_unmount_key(mut self, key: impl Into<String>) -> Self {
+        self.unmount_key = Some(key.into());
+        self
     }
 
     fn animates_width(&self) -> bool {
@@ -200,7 +246,11 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         if state.controller.set_active_when(self.config, self.active_when) {
             state.pending_retarget = true;
         }
-        if !state.controller.is_mounted(self.config) {
+        let mounted = state.controller.is_mounted(self.config);
+        if self.config.unmount_on_exit {
+            let _ = sync_unmount_key(self.unmount_key.as_deref(), mounted);
+        }
+        if !mounted {
             return iced::advanced::layout::Node::new(iced::Size::ZERO);
         }
 
@@ -311,10 +361,18 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         match event {
             iced::Event::Window(iced::window::Event::RedrawRequested(redraw_now)) => {
                 let (still_running, layout_changed) = state.tick(self.config, *redraw_now);
-                if layout_changed {
+                let unmounted_now = if self.config.unmount_on_exit {
+                    sync_unmount_key(
+                        self.unmount_key.as_deref(),
+                        state.controller.is_mounted(self.config),
+                    )
+                } else {
+                    false
+                };
+                if layout_changed || unmounted_now {
                     shell.invalidate_layout();
                 }
-                if still_running || layout_changed {
+                if still_running || layout_changed || unmounted_now {
                     shell.request_redraw();
                 }
             }
@@ -1126,5 +1184,107 @@ mod tests {
             ),
             iced::mouse::Interaction::None
         );
+    }
+
+    #[test]
+    fn unmount_on_exit_key_mounts_while_active_or_exiting_and_unmounts_on_finish() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell};
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        reset_active_unmount_motions_for_test();
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Tween {
+                duration: 0.1,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: true,
+            ..MotionConfig::default()
+        };
+        let key = "page_home_toast_0";
+        assert!(!should_mount_unmount_on_exit(key, false));
+        assert!(should_mount_unmount_on_exit(key, true));
+
+        let mut el: iced::Element<'static, ()> =
+            DrakiMotion::new(iced::widget::Space::new().width(20).height(20), cfg, true)
+                .with_unmount_key(key)
+                .into();
+        let mut tree = Tree::new(&el);
+        let limits = iced::advanced::layout::Limits::NONE;
+        let node_enter = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert!(should_mount_unmount_on_exit(key, false));
+
+        // Settle entrance animation to opacity=1.0 before dismissing.
+        let t0 = iced::time::Instant::now();
+        let mut msgs = Vec::new();
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let viewport = iced::Rectangle::with_size(iced::Size::new(200.0, 200.0));
+        for ms in [0u64, 16, 150] {
+            let ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                t0 + Duration::from_millis(ms),
+            ));
+            let mut shell = Shell::new(&mut msgs);
+            el.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node_enter),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+
+        // Switch to exiting: remains mounted during exit animation.
+        let mut exiting_el: iced::Element<'static, ()> =
+            DrakiMotion::new(iced::widget::Space::new().width(20).height(20), cfg, false)
+                .with_unmount_key(key)
+                .into();
+        tree.diff(exiting_el.as_widget());
+        let node = exiting_el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(should_mount_unmount_on_exit(key, false));
+
+        // Advance past exit duration -> unmounts and removes key from active set.
+        let t_exit = t0 + Duration::from_millis(200);
+        for ms in [0u64, 16, 150] {
+            let ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                t_exit + Duration::from_millis(ms),
+            ));
+            let mut shell = Shell::new(&mut msgs);
+            exiting_el.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+        assert!(!should_mount_unmount_on_exit(key, false));
     }
 }

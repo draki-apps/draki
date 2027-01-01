@@ -58,7 +58,10 @@ import {
   emitGpuiMotionCurveConstants,
   emitGpuiMotionTrackConstants,
 } from "./motion_emit.ts";
-import { emitGpuiUnitShortcutCheckBlocks } from "./shortcuts_emit.ts";
+import {
+  emitGpuiUnitShortcutCaptureChecks,
+  emitGpuiUnitShortcutCheckBlocks,
+} from "./shortcuts_emit.ts";
 import { emitDynamicHexColorHelper, emitDynamicTransformHelper } from "./style_emit.ts";
 
 function toPosixPath(p: string): string {
@@ -499,10 +502,12 @@ interface EmittedUnit {
   updateNeedsPathname: boolean;
   shortcutCheckLines: string[];
   shortcutCheckBlocks: string[][];
+  shortcutCaptureCheckLines: string[];
 }
 
 interface EmittedLayoutShortcutHelper {
   fnName: string;
+  captureFnName: string;
   paramsType?: string;
   params: readonly string[];
 }
@@ -540,14 +545,17 @@ interface Collector {
   boundaryStateFields: string[];
   boundaryMountExprs: string[];
   boundaryShortcutHelperDefs: string[];
+  boundaryShortcutCaptureHelperDefs: string[];
   layoutShortcutHelpers: Array<EmittedLayoutShortcutHelper | undefined>;
   layoutShortcutHelperDefs: string[];
+  layoutShortcutCaptureHelperDefs: string[];
   pageShortcutHelperDefs: string[];
   pageStateVariants: string[];
   fromRouteArms: string[];
   pageMountArms: string[];
   devtoolsRouteMetaArms: string[];
   shortcutMatchArms: string[];
+  shortcutCaptureMatchArms: string[];
   updateArms: string[];
   viewArms: string[];
   titleArms: string[];
@@ -662,6 +670,11 @@ function emitUnit(
     "                ",
   );
   const shortcutCheckLines = shortcutCheckBlocks.flat();
+  const shortcutCaptureCheckLines = emitGpuiUnitShortcutCaptureChecks(
+    ir.shortcuts,
+    { ...viewCtx, hoistPool: undefined, outliner: undefined },
+    "                ",
+  );
 
   let stateModName = moduleName;
   let stateType = contract?.structName;
@@ -736,6 +749,7 @@ function emitUnit(
     updateNeedsPathname,
     shortcutCheckLines,
     shortcutCheckBlocks,
+    shortcutCaptureCheckLines,
   };
 }
 
@@ -747,6 +761,8 @@ interface EmittedSlot {
   renderFnDef: string;
   shortcutMatcherFnName?: string;
   shortcutMatcherDef?: string;
+  shortcutCaptureMatcherFnName?: string;
+  shortcutCaptureMatcherDef?: string;
 }
 
 function emitParallelSlot(
@@ -762,6 +778,7 @@ function emitParallelSlot(
   const viewArms: string[] = [];
   const mountArms: string[] = [];
   const shortcutArms: string[] = [];
+  const shortcutCaptureArms: string[] = [];
 
   const sortedSlotPages = [...slot.pages].sort((a, b) =>
     compareRouteSpecificity(a.segments, b.segments),
@@ -959,12 +976,21 @@ function emitParallelSlot(
       shortcutArms.push(
         [`        ${pat} => {`, ...paramBind, ...bodyLines, "        }"].join("\n"),
       );
+      const captureLines = unit.shortcutCaptureCheckLines.map((line) =>
+        line.startsWith("    ") ? line.slice(4) : line,
+      );
+      shortcutCaptureArms.push(
+        [`        ${pat} => {`, ...paramBind, ...captureLines, "        }"].join("\n"),
+      );
     }
   }
 
   let fallbackConstruct = "Self::Default";
   if (slot.fallback) {
     const fb = slot.fallback;
+    const baseSegments = slot.baseSegments ?? [];
+    const baseParams = baseSegments.filter(isParamSegment).map((s) => s.name);
+    validateRouteParams(baseParams);
     const unit = emitUnit(
       {
         moduleName: fb.moduleName,
@@ -973,49 +999,129 @@ function emitParallelSlot(
         ir: fb.ir,
         modeKind: "routed_page",
         appMsgVariant: fb.appMsgVariant,
+        ...(baseParams.length > 0 ? { routeParams: baseParams } : {}),
         pages: tree.pages,
       },
       col,
     );
+    const allowedBaseParams = new Set(baseParams);
+    for (const paramName of unit.updateParams) {
+      if (!allowedBaseParams.has(paramName)) {
+        throw new StaticEvalError(
+          `Slot fallback "${fb.tsxPath}" binds unknown route param "${paramName}" in stateful effects; available base params: ${baseParams.join(", ") || "(none)"}.`,
+        );
+      }
+    }
+    const fbParamsType =
+      baseParams.length > 0 ? `${slot.pascalId}DefaultParams` : undefined;
+    if (fbParamsType) {
+      col.paramsStructs.push(
+        [
+          "#[derive(Debug, Clone, Copy)]",
+          "#[allow(dead_code)]",
+          `pub struct ${fbParamsType}<'a> {`,
+          ...baseParams.map((p) => `    pub ${p}: &'a str,`),
+          "}",
+        ].join("\n"),
+      );
+    }
     if (unit.hasMsg) {
       col.appMsgVariants.push(`    ${fb.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`);
     }
-    if (unit.hasState) {
-      variants.push(`    Default(${unit.stateModName}::${unit.stateType}),`);
-      keyArms.push(`            Self::Default(_) => "Default".to_string(),`);
-      fallbackConstruct = `Self::Default(${unit.stateModName}::${unit.stateType}::default())`;
-      if (unit.hasMsg) {
-        const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
-        const bodyLines =
-          slot.pages.length === 0
-            ? [
-                `                let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName};`,
-                `                state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
-              ]
-            : [
-                `                if let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName} {`,
-                `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
-                "                } else {",
-                "                    GpuiEffect::None",
-                "                }",
-              ];
-        col.updateArms.push(
-          [`            AppMessage::${fb.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
-            "\n",
-          ),
-        );
-        if (unit.hasOnMount) {
-          mountArms.push(
-            `            Self::Default(state) => state.on_mount().into_gpui_effect(AppMessage::${fb.appMsgVariant}),`,
+    if (baseParams.length === 0) {
+      if (unit.hasState) {
+        variants.push(`    Default(${unit.stateModName}::${unit.stateType}),`);
+        keyArms.push(`            Self::Default(_) => "Default".to_string(),`);
+        fallbackConstruct = `Self::Default(${unit.stateModName}::${unit.stateType}::default())`;
+        if (unit.hasMsg) {
+          const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
+          const bodyLines =
+            slot.pages.length === 0
+              ? [
+                  `                let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName};`,
+                  `                state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
+                ]
+              : [
+                  `                if let ${enumName}::Default(state) = &mut self.slots.${slot.fieldName} {`,
+                  `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
+                  "                } else {",
+                  "                    GpuiEffect::None",
+                  "                }",
+                ];
+          col.updateArms.push(
+            [`            AppMessage::${fb.appMsgVariant}(msg) => {`, ...bodyLines, "            }"].join(
+              "\n",
+            ),
           );
+          if (unit.hasOnMount) {
+            mountArms.push(
+              `            Self::Default(state) => state.on_mount().into_gpui_effect(AppMessage::${fb.appMsgVariant}),`,
+            );
+          }
         }
+      } else {
+        variants.push("    Default,");
+        keyArms.push(`            Self::Default => "Default".to_string(),`);
       }
     } else {
-      variants.push("    Default,");
-      keyArms.push(`            Self::Default => "Default".to_string(),`);
+      variants.push("    Inactive,");
+      keyArms.push(`            Self::Inactive => "__inactive__".to_string(),`);
+      viewArms.push(`        ${enumName}::Inactive => gpui::div().into_any_element(),`);
+      const fields = baseParams.map((p) => `__param_${p}: String`).join(", ");
+      const patBindings = baseParams.map((p) => `__param_${p}: __draki_param_${p}`).join(", ");
+      const fmtArgs = baseParams.map((p) => `__draki_param_${p}`).join(", ");
+      const keyFmt = JSON.stringify(`Default:${baseParams.map(() => "{}").join("/")}`);
+      if (unit.hasState) {
+        variants.push(`    Default { state: ${unit.stateModName}::${unit.stateType}, ${fields} },`);
+        keyArms.push(
+          `            Self::Default { ${patBindings}, .. } => format!(${keyFmt}, ${fmtArgs}),`,
+        );
+        if (unit.hasMsg) {
+          const uPat = formatDynamicStatePattern(baseParams, unit.updateParams);
+          const uArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
+          col.updateArms.push(
+            [
+              `            AppMessage::${fb.appMsgVariant}(msg) => {`,
+              `                if let ${enumName}::Default ${uPat} = &mut self.slots.${slot.fieldName} {`,
+              `                    state.update(${uArgs}).into_gpui_effect(AppMessage::${fb.appMsgVariant})`,
+              "                } else {",
+              "                    GpuiEffect::None",
+              "                }",
+              "            }",
+            ].join("\n"),
+          );
+          if (unit.hasOnMount) {
+            const mPat = formatDynamicStatePattern(baseParams, []);
+            mountArms.push(
+              `            Self::Default ${mPat} => state.on_mount().into_gpui_effect(AppMessage::${fb.appMsgVariant}),`,
+            );
+          }
+        }
+      } else {
+        variants.push(`    Default { ${fields} },`);
+        keyArms.push(
+          `            Self::Default { ${patBindings} } => format!(${keyFmt}, ${fmtArgs}),`,
+        );
+      }
+      const { cond, paramBindings } = emitPrefixMatchCondition(baseSegments);
+      const paramAssigns = baseParams
+        .map((p) => `__param_${p}: __draki_param_${p}.to_string()`)
+        .join(", ");
+      const defaultCtor = unit.hasState
+        ? (() => {
+            const stateInit = unit.hasNewConstructor
+              ? `${unit.stateModName}::${unit.stateType}::new(${baseParams.map((p) => `__draki_param_${p}.to_string()`).join(", ")})`
+              : `${unit.stateModName}::${unit.stateType}::default()`;
+            return `Self::Default { state: ${stateInit}, ${paramAssigns} }`;
+          })()
+        : `Self::Default { ${paramAssigns} }`;
+      fallbackConstruct = cond
+        ? `{ let __draki_segments = &segments; if ${cond} { ${paramBindings.join(" ")} ${defaultCtor} } else { Self::Inactive } }`
+        : `{ let __draki_segments = &segments; ${paramBindings.join(" ")} ${defaultCtor} }`;
     }
     const fnParams: string[] = [];
     if (unit.hasState) fnParams.push(`    state: &${unit.stateModName}::${unit.stateType},`);
+    if (fbParamsType) fnParams.push(`    params: ${fbParamsType}<'_>,`);
     fnParams.push(
       "    router: &Router,",
       "    theme_mode: ThemeContext,",
@@ -1046,22 +1152,71 @@ function emitParallelSlot(
     if (unit.outliner) {
       col.viewFns.push(...unit.outliner.materializeHelperFns(fnParams));
     }
-    const pat = unit.hasState ? `${enumName}::Default(state)` : `${enumName}::Default`;
-    const callArgs = [
-      ...(unit.hasState ? ["state"] : []),
-      "router",
-      "theme_mode",
-      "inputs",
-      "window",
-      "cx",
-      ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
-    ].join(", ");
-    viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
-    if (unit.shortcutCheckLines.length > 0) {
-      const bodyLines = unit.shortcutCheckLines.map((line) =>
-        line.startsWith("    ") ? line.slice(4) : line,
-      );
-      shortcutArms.push([`        ${pat} => {`, ...bodyLines, "        }"].join("\n"));
+    if (baseParams.length === 0) {
+      const pat = unit.hasState ? `${enumName}::Default(state)` : `${enumName}::Default`;
+      const callArgs = [
+        ...(unit.hasState ? ["state"] : []),
+        "router",
+        "theme_mode",
+        "inputs",
+        "window",
+        "cx",
+        ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
+      ].join(", ");
+      viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
+      if (unit.shortcutCheckLines.length > 0) {
+        const bodyLines = unit.shortcutCheckLines.map((line) =>
+          line.startsWith("    ") ? line.slice(4) : line,
+        );
+        shortcutArms.push([`        ${pat} => {`, ...bodyLines, "        }"].join("\n"));
+        const captureLines = unit.shortcutCaptureCheckLines.map((line) =>
+          line.startsWith("    ") ? line.slice(4) : line,
+        );
+        shortcutCaptureArms.push([`        ${pat} => {`, ...captureLines, "        }"].join("\n"));
+      }
+    } else {
+      const patBindings = baseParams.map((p) => `__param_${p}: __draki_param_${p}`).join(", ");
+      const ownedParamFields = baseParams
+        .map((p) => `${p}: __draki_param_${p}.as_str()`)
+        .join(", ");
+      const pat = unit.hasState
+        ? `${enumName}::Default { state, ${patBindings} }`
+        : `${enumName}::Default { ${patBindings} }`;
+      const callArgs = [
+        ...(unit.hasState ? ["state"] : []),
+        `${fbParamsType!} { ${ownedParamFields} }`,
+        "router",
+        "theme_mode",
+        "inputs",
+        "window",
+        "cx",
+        ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
+      ].join(", ");
+      viewArms.push(`        ${pat} => ${fb.viewFnName}(${callArgs}),`);
+      if (unit.shortcutCheckLines.length > 0) {
+        const bodyLines = unit.shortcutCheckLines.map((line) =>
+          line.startsWith("    ") ? line.slice(4) : line,
+        );
+        shortcutArms.push(
+          [
+            `        ${pat} => {`,
+            `            let params = ${fbParamsType!} { ${ownedParamFields} };`,
+            ...bodyLines,
+            "        }",
+          ].join("\n"),
+        );
+        const captureLines = unit.shortcutCaptureCheckLines.map((line) =>
+          line.startsWith("    ") ? line.slice(4) : line,
+        );
+        shortcutCaptureArms.push(
+          [
+            `        ${pat} => {`,
+            `            let params = ${fbParamsType!} { ${ownedParamFields} };`,
+            ...captureLines,
+            "        }",
+          ].join("\n"),
+        );
+      }
     }
   } else {
     variants.push("    Default,");
@@ -1126,6 +1281,8 @@ function emitParallelSlot(
 
   let shortcutMatcherFnName: string | undefined;
   let shortcutMatcherDef: string | undefined;
+  let shortcutCaptureMatcherFnName: string | undefined;
+  let shortcutCaptureMatcherDef: string | undefined;
   if (shortcutArms.length > 0) {
     shortcutMatcherFnName = `match_slot_${slot.fieldName}_shortcut`;
     shortcutMatcherDef = [
@@ -1133,6 +1290,17 @@ function emitParallelSlot(
       `fn ${shortcutMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
       "    match slot {",
       ...shortcutArms,
+      "        _ => {}",
+      "    }",
+      "    None",
+      "}",
+    ].join("\n");
+    shortcutCaptureMatcherFnName = `should_capture_slot_${slot.fieldName}_shortcut`;
+    shortcutCaptureMatcherDef = [
+      "#[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args, clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]",
+      `fn ${shortcutCaptureMatcherFnName}(slot: &${enumName}, router: &Router, theme_mode: ThemeContext, event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<bool> {`,
+      "    match slot {",
+      ...shortcutCaptureArms,
       "        _ => {}",
       "    }",
       "    None",
@@ -1147,6 +1315,9 @@ function emitParallelSlot(
     renderFnName,
     renderFnDef,
     ...(shortcutMatcherFnName ? { shortcutMatcherFnName, shortcutMatcherDef } : {}),
+    ...(shortcutCaptureMatcherFnName
+      ? { shortcutCaptureMatcherFnName, shortcutCaptureMatcherDef }
+      : {}),
   };
 }
 
@@ -1157,6 +1328,7 @@ interface EmittedGpuiBoundaryMeta {
   autoMessages?: AutoMessageCollector;
   paramsType?: string;
   shortcutHelperFnName?: string;
+  shortcutCaptureHelperFnName?: string;
 }
 
 function emitGpuiBoundaryUnit(
@@ -1209,8 +1381,10 @@ function emitGpuiBoundaryUnit(
   }
 
   let shortcutHelperFnName: string | undefined;
+  let shortcutCaptureHelperFnName: string | undefined;
   if (unit.shortcutCheckLines.length > 0) {
     shortcutHelperFnName = `match_boundary_${entry.fieldName}_shortcut`;
+    shortcutCaptureHelperFnName = `should_capture_boundary_${entry.fieldName}_shortcut`;
     const stateBind = unit.hasState
       ? [`        let state = &self.boundaries.${entry.fieldName};`]
       : [];
@@ -1226,6 +1400,21 @@ function emitGpuiBoundaryUnit(
         "        let theme_mode = self.theme_context();",
         ...stateBind,
         ...bodyLines,
+        "        None",
+        "    }",
+      ].join("\n"),
+    );
+    const captureBodyLines = unit.shortcutCaptureCheckLines.map((line) =>
+      line.startsWith("        ") ? line.slice(8) : line,
+    );
+    col.boundaryShortcutCaptureHelperDefs.push(
+      [
+        "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+        `    fn ${shortcutCaptureHelperFnName}(&self, ${paramsSig}event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<bool> {`,
+        "        let router = &self.router;",
+        "        let theme_mode = self.theme_context();",
+        ...stateBind,
+        ...captureBodyLines,
         "        None",
         "    }",
       ].join("\n"),
@@ -1293,14 +1482,17 @@ function emitGpuiBoundaryUnit(
     autoMessages: unit.autoMessages,
     paramsType,
     shortcutHelperFnName,
+    shortcutCaptureHelperFnName,
   };
 }
 
 function emitGpuiBoundaryShortcutCallExpr(
   meta: EmittedGpuiBoundaryMeta,
   paramRefMode: "owned" | "borrowed",
+  captureMode = false,
 ): string | undefined {
-  if (!meta.shortcutHelperFnName) return undefined;
+  const fnName = captureMode ? meta.shortcutCaptureHelperFnName : meta.shortcutHelperFnName;
+  if (!fnName) return undefined;
   const args: string[] = [];
   if (meta.paramsType) {
     const fields = meta.entry.params
@@ -1313,7 +1505,7 @@ function emitGpuiBoundaryShortcutCallExpr(
     args.push(`${meta.paramsType} { ${fields} }`);
   }
   args.push("event", "input_focused");
-  return `self.${meta.shortcutHelperFnName}(${args.join(", ")})`;
+  return `self.${fnName}(${args.join(", ")})`;
 }
 
 function emitGpuiLayoutAndSlotShortcutChecks(
@@ -1323,16 +1515,19 @@ function emitGpuiLayoutAndSlotShortcutChecks(
   col: Collector,
   paramRefMode: "owned" | "borrowed",
   indent: string,
+  captureMode = false,
 ): string[] {
   const lines: string[] = [];
+  const bindVar = captureMode ? "cap" : "msg";
   for (let i = layoutIndices.length - 1; i >= 0; i--) {
     const layoutIdx = layoutIndices[i]!;
     const layout = tree.layouts[layoutIdx]!;
     for (const slotIdx of layout.parallelSlotIndices) {
       const sm = slotMeta[slotIdx]!;
-      if (sm.shortcutMatcherFnName) {
+      const slotFn = captureMode ? sm.shortcutCaptureMatcherFnName : sm.shortcutMatcherFnName;
+      if (slotFn) {
         lines.push(
-          `${indent}if let Some(msg) = ${sm.shortcutMatcherFnName}(&self.slots.${sm.fieldName}, router, theme_mode, event, input_focused) { return Some(msg); }`,
+          `${indent}if let Some(${bindVar}) = ${slotFn}(&self.slots.${sm.fieldName}, router, theme_mode, event, input_focused) { return Some(${bindVar}); }`,
         );
       }
     }
@@ -1350,8 +1545,9 @@ function emitGpuiLayoutAndSlotShortcutChecks(
         args.push(`${layoutHelper.paramsType} { ${fields} }`);
       }
       args.push("event", "input_focused");
+      const helperFn = captureMode ? layoutHelper.captureFnName : layoutHelper.fnName;
       lines.push(
-        `${indent}if let Some(msg) = self.${layoutHelper.fnName}(${args.join(", ")}) { return Some(msg); }`,
+        `${indent}if let Some(${bindVar}) = self.${helperFn}(${args.join(", ")}) { return Some(${bindVar}); }`,
       );
     }
   }
@@ -1544,8 +1740,8 @@ function emitVisiblePagePluginEventLines(pages: readonly PluginEventPageMeta[]):
 
   if (groups.length === 0) {
     return [
-      "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
-      "                    && !__draki_is_plugin_error_kind(&reply.kind)",
+      "                } else if !draki_runtime::is_plugin_result_kind(&reply.kind)",
+      "                    && !draki_runtime::is_plugin_error_kind(&reply.kind)",
       "                    && draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
       "                {",
       "                    cx.notify();",
@@ -1554,25 +1750,28 @@ function emitVisiblePagePluginEventLines(pages: readonly PluginEventPageMeta[]):
   }
 
   const lines = [
-    "                } else if !__draki_is_plugin_result_kind(&reply.kind)",
-    "                    && !__draki_is_plugin_error_kind(&reply.kind)",
-    "                {",
-    "                    let handled = match (&self.state.page, reply.plugin.as_str(), reply.kind.as_str()) {",
+    "                } else if !draki_runtime::is_plugin_result_kind(&reply.kind) {",
+    "                    let handled = if self.state.router.current_route::<Route>().is_some() {",
+    "                        match (&self.state.page, reply.plugin.as_str(), reply.kind.as_str()) {",
   ];
   for (const group of groups) {
     lines.push(
-      `                        (${group.pat}, ${escapeRustString(group.plugin)}, ${escapeRustString(group.kind)}) => {`,
+      `                            (${group.pat}, ${escapeRustString(group.plugin)}, ${escapeRustString(group.kind)}) => {`,
     );
     for (const dispatch of group.dispatches) {
-      lines.push(`                            ${dispatch}`);
+      lines.push(`                                ${dispatch}`);
     }
-    lines.push("                            true");
-    lines.push("                        }");
+    lines.push("                                true");
+    lines.push("                            }");
   }
   lines.push(
-    "                        _ => false,",
+    "                            _ => false,",
+    "                        }",
+    "                    } else {",
+    "                        false",
     "                    };",
-    "                    if draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
+    "                    if !draki_runtime::is_plugin_error_kind(&reply.kind)",
+    "                        && draki_gpui_core::dispatch_plugin_event_hooks(&reply.plugin, &reply.kind, &reply.payload)",
     "                        && !handled",
     "                    {",
     "                        cx.notify();",
@@ -1582,34 +1781,47 @@ function emitVisiblePagePluginEventLines(pages: readonly PluginEventPageMeta[]):
   return lines;
 }
 
-const FOCUS_INPUT_COMMAND_LINES = [
-  "            AppCommand::Window(WindowCommand::FocusInput { id }) => {",
-  "                self.inputs.focus_by_id(&id, window, cx);",
-  "                cx.notify();",
-  "            }",
-  "            AppCommand::Window(WindowCommand::Target { label, command })",
-  "                if label == self.window_label",
-  "                    && matches!(command.as_ref(), WindowCommand::FocusInput { .. }) =>",
-  "            {",
-  "                if let WindowCommand::FocusInput { id } = *command {",
-  "                    self.inputs.focus_by_id(&id, window, cx);",
-  "                    cx.notify();",
-  "                }",
-  "            }",
-  "            AppCommand::Window(WindowCommand::ScrollToItem { id, index }) => {",
-  "                self.inputs.scroll_to_item(&id, index);",
-  "                cx.notify();",
-  "            }",
-  "            AppCommand::Window(WindowCommand::Target { label, command })",
-  "                if label == self.window_label",
-  "                    && matches!(command.as_ref(), WindowCommand::ScrollToItem { .. }) =>",
-  "            {",
-  "                if let WindowCommand::ScrollToItem { id, index } = *command {",
-  "                    self.inputs.scroll_to_item(&id, index);",
-  "                    cx.notify();",
-  "                }",
-  "            }",
-];
+function emitFocusInputCommandLines(focusField: string): string[] {
+  return [
+    "            AppCommand::Window(WindowCommand::FocusInput { id }) => {",
+    "                self.inputs.focus_by_id(&id, window, cx);",
+    "                cx.notify();",
+    "            }",
+    "            AppCommand::Window(WindowCommand::Target { label, command })",
+    "                if label == self.window_label",
+    "                    && matches!(command.as_ref(), WindowCommand::FocusInput { .. }) =>",
+    "            {",
+    "                if let WindowCommand::FocusInput { id } = *command {",
+    "                    self.inputs.focus_by_id(&id, window, cx);",
+    "                    cx.notify();",
+    "                }",
+    "            }",
+    "            AppCommand::Window(WindowCommand::BlurInput) => {",
+    `                window.focus(&self.${focusField}, cx);`,
+    "                cx.notify();",
+    "            }",
+    "            AppCommand::Window(WindowCommand::Target { label, command })",
+    "                if label == self.window_label",
+    "                    && matches!(command.as_ref(), WindowCommand::BlurInput) =>",
+    "            {",
+    `                window.focus(&self.${focusField}, cx);`,
+    "                cx.notify();",
+    "            }",
+    "            AppCommand::Window(WindowCommand::ScrollToItem { id, index }) => {",
+    "                self.inputs.scroll_to_item(&id, index);",
+    "                cx.notify();",
+    "            }",
+    "            AppCommand::Window(WindowCommand::Target { label, command })",
+    "                if label == self.window_label",
+    "                    && matches!(command.as_ref(), WindowCommand::ScrollToItem { .. }) =>",
+    "            {",
+    "                if let WindowCommand::ScrollToItem { id, index } = *command {",
+    "                    self.inputs.scroll_to_item(&id, index);",
+    "                    cx.notify();",
+    "                }",
+    "            }",
+  ];
+}
 
 /** Generates a complete, compiling GPUI 0.3 + `gpui-component 1.1` Rust application module (`mod.rs`). */
 export function generateGpuiAppRs(
@@ -1661,6 +1873,7 @@ export function generateGpuiAppRs(
     errorEntries.some((b) => (b.ir.shortcuts?.length ?? 0) > 0);
   const hasBlurFocus = appTreeHasWidgetBlur(tree);
   const hasShortcutFocus = hasAnyShortcuts || hasBlurFocus;
+  const focusField = hasShortcutFocus ? "shortcut_focus" : "nav_focus";
 
   const col: Collector = {
     outDir,
@@ -1681,14 +1894,17 @@ export function generateGpuiAppRs(
     boundaryStateFields: [],
     boundaryMountExprs: [],
     boundaryShortcutHelperDefs: [],
+    boundaryShortcutCaptureHelperDefs: [],
     layoutShortcutHelpers: [],
     layoutShortcutHelperDefs: [],
+    layoutShortcutCaptureHelperDefs: [],
     pageShortcutHelperDefs: [],
     pageStateVariants: [],
     fromRouteArms: [],
     pageMountArms: [],
     devtoolsRouteMetaArms: [],
     shortcutMatchArms: [],
+    shortcutCaptureMatchArms: [],
     updateArms: [],
     viewArms: [],
     titleArms: [],
@@ -1774,8 +1990,10 @@ export function generateGpuiAppRs(
 
     if (unit.shortcutCheckLines.length > 0) {
       const helperName = `match_layout_${layout.fieldName}_shortcut`;
+      const captureHelperName = `should_capture_layout_${layout.fieldName}_shortcut`;
       col.layoutShortcutHelpers.push({
         fnName: helperName,
+        captureFnName: captureHelperName,
         paramsType: layoutParamsType,
         params: layout.params,
       });
@@ -1805,6 +2023,21 @@ export function generateGpuiAppRs(
           "    }",
         ].join("\n"),
       );
+      const captureBodyLines = unit.shortcutCaptureCheckLines.map((line) =>
+        line.startsWith("        ") ? line.slice(8) : line,
+      );
+      col.layoutShortcutCaptureHelperDefs.push(
+        [
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          `    fn ${captureHelperName}(&self, ${paramsSig}event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<bool> {`,
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...stateBind,
+          ...captureBodyLines,
+          "        None",
+          "    }",
+        ].join("\n"),
+      );
     } else {
       col.layoutShortcutHelpers.push(undefined);
     }
@@ -1828,6 +2061,16 @@ export function generateGpuiAppRs(
       col.appMsgVariants.push(
         `    ${layout.appMsgVariant}(${unit.msgModName}::${unit.messageType}),`,
       );
+      if (unit.hasState) {
+        const allowedLayoutParams = new Set(layout.params);
+        for (const paramName of unit.updateParams) {
+          if (!allowedLayoutParams.has(paramName)) {
+            throw new StaticEvalError(
+              `Layout "${layout.tsxPath}" binds unknown route param "${paramName}" in stateful effects; available layout params: ${layout.params.join(", ") || "(none)"}.`,
+            );
+          }
+        }
+      }
       if (isDynamicState) {
         const uArgs = [
           "msg",
@@ -1996,74 +2239,88 @@ export function generateGpuiAppRs(
   }
 
   const notFoundShortcutBody: string[] = [];
+  const notFoundShortcutCaptureBody: string[] = [];
   if (hasAnyShortcuts) {
-    if (scopedNotFounds.length > 0) {
-      notFoundShortcutBody.push(
-        "        let __draki_trimmed = router.pathname().trim_matches('/');",
-        "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
-      );
-      for (const meta of scopedNotFounds) {
-        const { cond, paramBindings } = emitPrefixMatchCondition(meta.entry.segments);
-        const nfCall = emitGpuiBoundaryShortcutCallExpr(meta, "borrowed");
-        const layoutLines = emitGpuiLayoutAndSlotShortcutChecks(
-          meta.entry.layoutIndices,
-          tree,
-          slotMeta,
-          col,
-          "borrowed",
-          cond ? "            " : "        ",
+    const buildNotFoundShortcutLines = (captureMode: boolean): string[] => {
+      const out: string[] = [];
+      const bindVar = captureMode ? "cap" : "msg";
+      if (scopedNotFounds.length > 0) {
+        out.push(
+          "        let __draki_trimmed = router.pathname().trim_matches('/');",
+          "        let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
         );
-        if (cond) {
-          notFoundShortcutBody.push(`        if ${cond} {`);
-          for (const b of paramBindings) {
-            notFoundShortcutBody.push(`            ${b}`);
+        for (const meta of scopedNotFounds) {
+          const { cond, paramBindings } = emitPrefixMatchCondition(meta.entry.segments);
+          const nfCall = emitGpuiBoundaryShortcutCallExpr(meta, "borrowed", captureMode);
+          const layoutLines = emitGpuiLayoutAndSlotShortcutChecks(
+            meta.entry.layoutIndices,
+            tree,
+            slotMeta,
+            col,
+            "borrowed",
+            cond ? "            " : "        ",
+            captureMode,
+          );
+          if (cond) {
+            out.push(`        if ${cond} {`);
+            for (const b of paramBindings) {
+              out.push(`            ${b}`);
+            }
+            if (nfCall) {
+              out.push(
+                `            if let Some(${bindVar}) = ${nfCall} { return Some(${bindVar}); }`,
+              );
+            }
+            out.push(...layoutLines);
+            out.push("            return None;");
+            out.push("        }");
+          } else {
+            for (const b of paramBindings) {
+              out.push(`        ${b}`);
+            }
+            if (nfCall) {
+              out.push(`        if let Some(${bindVar}) = ${nfCall} { return Some(${bindVar}); }`);
+            }
+            out.push(...layoutLines);
+            out.push("        return None;");
           }
-          if (nfCall) {
-            notFoundShortcutBody.push(`            if let Some(msg) = ${nfCall} { return Some(msg); }`);
-          }
-          notFoundShortcutBody.push(...layoutLines);
-          notFoundShortcutBody.push("            return None;");
-          notFoundShortcutBody.push("        }");
-        } else {
-          for (const b of paramBindings) {
-            notFoundShortcutBody.push(`        ${b}`);
-          }
-          if (nfCall) {
-            notFoundShortcutBody.push(`        if let Some(msg) = ${nfCall} { return Some(msg); }`);
-          }
-          notFoundShortcutBody.push(...layoutLines);
-          notFoundShortcutBody.push("        return None;");
         }
       }
-    }
 
-    if (rootNotFound) {
-      const nfCall = emitGpuiBoundaryShortcutCallExpr(rootNotFound, "borrowed");
-      if (nfCall) {
-        notFoundShortcutBody.push(`        if let Some(msg) = ${nfCall} { return Some(msg); }`);
+      if (rootNotFound) {
+        const nfCall = emitGpuiBoundaryShortcutCallExpr(rootNotFound, "borrowed", captureMode);
+        if (nfCall) {
+          out.push(`        if let Some(${bindVar}) = ${nfCall} { return Some(${bindVar}); }`);
+        }
+        out.push(
+          ...emitGpuiLayoutAndSlotShortcutChecks(
+            rootNotFound.entry.layoutIndices,
+            tree,
+            slotMeta,
+            col,
+            "borrowed",
+            "        ",
+            captureMode,
+          ),
+        );
+      } else if (rootLayoutIdx >= 0) {
+        out.push(
+          ...emitGpuiLayoutAndSlotShortcutChecks(
+            [rootLayoutIdx],
+            tree,
+            slotMeta,
+            col,
+            "borrowed",
+            "        ",
+            captureMode,
+          ),
+        );
       }
-      notFoundShortcutBody.push(
-        ...emitGpuiLayoutAndSlotShortcutChecks(
-          rootNotFound.entry.layoutIndices,
-          tree,
-          slotMeta,
-          col,
-          "borrowed",
-          "        ",
-        ),
-      );
-    } else if (rootLayoutIdx >= 0) {
-      notFoundShortcutBody.push(
-        ...emitGpuiLayoutAndSlotShortcutChecks(
-          [rootLayoutIdx],
-          tree,
-          slotMeta,
-          col,
-          "borrowed",
-          "        ",
-        ),
-      );
-    }
+      return out;
+    };
+
+    notFoundShortcutBody.push(...buildNotFoundShortcutLines(false));
+    notFoundShortcutCaptureBody.push(...buildNotFoundShortcutLines(true));
   }
 
   // 3. Pages
@@ -2332,130 +2589,156 @@ export function generateGpuiAppRs(
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
 
     if (col.hasAnyShortcuts) {
-      const armBody: string[] = [];
-      const errShortcutCall = errorMeta
-        ? emitGpuiBoundaryShortcutCallExpr(errorMeta, "owned")
-        : undefined;
-      const loadShortcutCall = loadingMeta
-        ? emitGpuiBoundaryShortcutCallExpr(loadingMeta, "owned")
-        : undefined;
-      const pageShortcutLines: string[] = [];
-      const shouldOutlinePageShortcuts =
-        unit.shortcutCheckBlocks.length >= SHORTCUT_OUTLINE_THRESHOLD ||
-        (totalPageShortcuts >= SHORTCUT_OUTLINE_THRESHOLD && unit.shortcutCheckBlocks.length > 0);
-      if (shouldOutlinePageShortcuts) {
-        if (pageParamsType) {
-          pageShortcutLines.push(
-            `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: __draki_param_${p}.as_str()`).join(", ")} };`,
-          );
-        }
-        const stateSig = unit.hasState
-          ? `state: &${unit.stateModName}::${unit.stateType}, `
-          : "";
-        const paramsSig = pageParamsType ? `params: ${pageParamsType}<'_>, ` : "";
-        const callPrefix = [
-          ...(unit.hasState ? ["state"] : []),
-          ...(pageParamsType ? ["params"] : []),
-          "event",
-          "input_focused",
-        ].join(", ");
-        for (let ci = 0; ci < unit.shortcutCheckBlocks.length; ci += SHORTCUT_OUTLINE_CHUNK_SIZE) {
-          const chunkIdx = Math.floor(ci / SHORTCUT_OUTLINE_CHUNK_SIZE);
-          const chunkFn = `match_page_${page.moduleName}_shortcut_${chunkIdx}`;
-          const chunkBody = unit.shortcutCheckBlocks
-            .slice(ci, ci + SHORTCUT_OUTLINE_CHUNK_SIZE)
-            .flat()
-            .map((line) => (line.startsWith("        ") ? line.slice(8) : line));
-          col.pageShortcutHelperDefs.push(
-            [
-              "    #[inline(never)]",
-              "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
-              `    fn ${chunkFn}(&self, ${stateSig}${paramsSig}event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
-              "        let router = &self.router;",
-              "        let theme_mode = self.theme_context();",
-              ...chunkBody,
-              "        None",
-              "    }",
-            ].join("\n"),
-          );
-          pageShortcutLines.push(
-            `                if let Some(msg) = self.${chunkFn}(${callPrefix}) { return Some(msg); }`,
-          );
-        }
-      } else {
-        if (pageParamsType && unit.shortcutCheckLines.length > 0) {
-          pageShortcutLines.push(
-            `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: __draki_param_${p}.as_str()`).join(", ")} };`,
-          );
-        }
-        pageShortcutLines.push(...unit.shortcutCheckLines);
-      }
-
-      const indentPageLines = (lines: readonly string[]): string[] =>
-        lines.map((line) => `    ${line}`);
-
-      if (errShortcutCall || loadShortcutCall || pageShortcutLines.length > 0) {
-        if (errorMeta && loadingMeta) {
-          armBody.push("                if router.error().is_some() {");
-          if (errShortcutCall) {
-            armBody.push(
-              `                    if let Some(msg) = ${errShortcutCall} { return Some(msg); }`,
+      const buildPageShortcutArmBody = (captureMode: boolean): {
+        armBody: string[];
+        needsPageOrParamBindings: boolean;
+      } => {
+        const armBody: string[] = [];
+        const bindVar = captureMode ? "cap" : "msg";
+        const checkLines = captureMode
+          ? unit.shortcutCaptureCheckLines
+          : unit.shortcutCheckLines;
+        const errShortcutCall = errorMeta
+          ? emitGpuiBoundaryShortcutCallExpr(errorMeta, "owned", captureMode)
+          : undefined;
+        const loadShortcutCall = loadingMeta
+          ? emitGpuiBoundaryShortcutCallExpr(loadingMeta, "owned", captureMode)
+          : undefined;
+        const pageShortcutLines: string[] = [];
+        const shouldOutlinePageShortcuts =
+          !captureMode &&
+          (unit.shortcutCheckBlocks.length >= SHORTCUT_OUTLINE_THRESHOLD ||
+            (totalPageShortcuts >= SHORTCUT_OUTLINE_THRESHOLD &&
+              unit.shortcutCheckBlocks.length > 0));
+        if (shouldOutlinePageShortcuts) {
+          if (pageParamsType) {
+            pageShortcutLines.push(
+              `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: __draki_param_${p}.as_str()`).join(", ")} };`,
             );
           }
-          armBody.push("                } else if router.is_loading() {");
-          if (loadShortcutCall) {
-            armBody.push(
-              `                    if let Some(msg) = ${loadShortcutCall} { return Some(msg); }`,
+          const stateSig = unit.hasState
+            ? `state: &${unit.stateModName}::${unit.stateType}, `
+            : "";
+          const paramsSig = pageParamsType ? `params: ${pageParamsType}<'_>, ` : "";
+          const callPrefix = [
+            ...(unit.hasState ? ["state"] : []),
+            ...(pageParamsType ? ["params"] : []),
+            "event",
+            "input_focused",
+          ].join(", ");
+          for (
+            let ci = 0;
+            ci < unit.shortcutCheckBlocks.length;
+            ci += SHORTCUT_OUTLINE_CHUNK_SIZE
+          ) {
+            const chunkIdx = Math.floor(ci / SHORTCUT_OUTLINE_CHUNK_SIZE);
+            const chunkFn = `match_page_${page.moduleName}_shortcut_${chunkIdx}`;
+            const chunkBody = unit.shortcutCheckBlocks
+              .slice(ci, ci + SHORTCUT_OUTLINE_CHUNK_SIZE)
+              .flat()
+              .map((line) => (line.startsWith("        ") ? line.slice(8) : line));
+            col.pageShortcutHelperDefs.push(
+              [
+                "    #[inline(never)]",
+                "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
+                `    fn ${chunkFn}(&self, ${stateSig}${paramsSig}event: draki_runtime::shortcut::ShortcutKeyEvent, input_focused: bool) -> Option<AppMessage> {`,
+                "        let router = &self.router;",
+                "        let theme_mode = self.theme_context();",
+                ...chunkBody,
+                "        None",
+                "    }",
+              ].join("\n"),
+            );
+            pageShortcutLines.push(
+              `                if let Some(msg) = self.${chunkFn}(${callPrefix}) { return Some(msg); }`,
             );
           }
-          armBody.push("                } else {");
-          armBody.push(...indentPageLines(pageShortcutLines));
-          armBody.push("                }");
-        } else if (errorMeta) {
-          armBody.push("                if router.error().is_some() {");
-          if (errShortcutCall) {
-            armBody.push(
-              `                    if let Some(msg) = ${errShortcutCall} { return Some(msg); }`,
-            );
-          }
-          armBody.push("                } else {");
-          armBody.push(...indentPageLines(pageShortcutLines));
-          armBody.push("                }");
-        } else if (loadingMeta) {
-          armBody.push("                if router.is_loading() {");
-          if (loadShortcutCall) {
-            armBody.push(
-              `                    if let Some(msg) = ${loadShortcutCall} { return Some(msg); }`,
-            );
-          }
-          armBody.push("                } else {");
-          armBody.push(...indentPageLines(pageShortcutLines));
-          armBody.push("                }");
         } else {
-          armBody.push(...pageShortcutLines);
+          if (pageParamsType && checkLines.length > 0) {
+            pageShortcutLines.push(
+              `                let params = ${pageParamsType} { ${page.params.map((p) => `${p}: __draki_param_${p}.as_str()`).join(", ")} };`,
+            );
+          }
+          pageShortcutLines.push(...checkLines);
         }
-      }
 
-      armBody.push(
-        ...emitGpuiLayoutAndSlotShortcutChecks(
-          page.layoutIndices,
-          tree,
-          slotMeta,
-          col,
-          "owned",
-          "                ",
-        ),
-      );
+        const indentPageLines = (lines: readonly string[]): string[] =>
+          lines.map((line) => `    ${line}`);
 
-      if (armBody.length > 0) {
+        if (errShortcutCall || loadShortcutCall || pageShortcutLines.length > 0) {
+          if (errorMeta && loadingMeta) {
+            armBody.push("                if router.error().is_some() {");
+            if (errShortcutCall) {
+              armBody.push(
+                `                    if let Some(${bindVar}) = ${errShortcutCall} { return Some(${bindVar}); }`,
+              );
+            }
+            armBody.push("                } else if router.is_loading() {");
+            if (loadShortcutCall) {
+              armBody.push(
+                `                    if let Some(${bindVar}) = ${loadShortcutCall} { return Some(${bindVar}); }`,
+              );
+            }
+            armBody.push("                } else {");
+            armBody.push(...indentPageLines(pageShortcutLines));
+            armBody.push("                }");
+          } else if (errorMeta) {
+            armBody.push("                if router.error().is_some() {");
+            if (errShortcutCall) {
+              armBody.push(
+                `                    if let Some(${bindVar}) = ${errShortcutCall} { return Some(${bindVar}); }`,
+              );
+            }
+            armBody.push("                } else {");
+            armBody.push(...indentPageLines(pageShortcutLines));
+            armBody.push("                }");
+          } else if (loadingMeta) {
+            armBody.push("                if router.is_loading() {");
+            if (loadShortcutCall) {
+              armBody.push(
+                `                    if let Some(${bindVar}) = ${loadShortcutCall} { return Some(${bindVar}); }`,
+              );
+            }
+            armBody.push("                } else {");
+            armBody.push(...indentPageLines(pageShortcutLines));
+            armBody.push("                }");
+          } else {
+            armBody.push(...pageShortcutLines);
+          }
+        }
+
+        armBody.push(
+          ...emitGpuiLayoutAndSlotShortcutChecks(
+            page.layoutIndices,
+            tree,
+            slotMeta,
+            col,
+            "owned",
+            "                ",
+            captureMode,
+          ),
+        );
+
         const needsPageOrParamBindings =
-          unit.shortcutCheckLines.length > 0 ||
+          checkLines.length > 0 ||
           Boolean(errShortcutCall && errorMeta?.paramsType) ||
           Boolean(loadShortcutCall && loadingMeta?.paramsType) ||
           page.layoutIndices.some((idx) => Boolean(col.layoutShortcutHelpers[idx]?.paramsType));
+        return { armBody, needsPageOrParamBindings };
+      };
+
+      const { armBody, needsPageOrParamBindings } = buildPageShortcutArmBody(false);
+      if (armBody.length > 0) {
         const matchPat = needsPageOrParamBindings ? pat : wildPat;
         col.shortcutMatchArms.push(
           [`            ${matchPat} => {`, ...armBody, "            }"].join("\n"),
+        );
+      }
+      const captureBuilt = buildPageShortcutArmBody(true);
+      if (captureBuilt.armBody.length > 0) {
+        const matchPat = captureBuilt.needsPageOrParamBindings ? pat : wildPat;
+        col.shortcutCaptureMatchArms.push(
+          [`            ${matchPat} => {`, ...captureBuilt.armBody, "            }"].join("\n"),
         );
       }
     }
@@ -2673,28 +2956,78 @@ export function generateGpuiAppRs(
       ? `${JSON.stringify(windowTitle)}.to_string()`
       : '"Draki App".to_string()';
   const defaultTitleExpr = col.defaultTitleExpr ?? fallbackTitleExpr;
-  // Without per-page title arms, `title()` always yields `defaultTitleExpr`; when that is a plain
-  // string literal, `render()` compares against it directly instead of allocating a `String`.
+  const emitBoundaryTitleExpr = (meta: EmittedGpuiBoundaryMeta): string | undefined => {
+    if (!meta.entry.ir.window_title || meta.entry.ir.window_title.length === 0) {
+      return undefined;
+    }
+    const boundaryRecv = `self.boundaries.${meta.entry.fieldName}`;
+    const raw = emitOwnedTextChildren(meta.entry.ir.window_title, "Text", {
+      ...(meta.hasState
+        ? meta.isCombined
+          ? { dataReceiver: `${boundaryRecv}.data`, uiReceiver: `${boundaryRecv}.ui` }
+          : { dataReceiver: boundaryRecv, uiReceiver: boundaryRecv }
+        : {}),
+      mode: { kind: "routed_page", pages: tree.pages },
+      autoMessages: meta.autoMessages,
+    });
+    return raw.startsWith("format!(") ? raw : `(${raw}).to_string()`;
+  };
+  const anyNotFoundHasTitle = sortedNotFounds.some((m) =>
+    Boolean(m.entry.ir.window_title && m.entry.ir.window_title.length > 0),
+  );
+  // Without per-page or not-found title arms, `title()` always yields `defaultTitleExpr`; when
+  // that is a plain string literal, `render()` compares against it directly without allocating.
   const staticTitleLiteral =
-    col.titleArms.length === 0
+    col.titleArms.length === 0 && !anyNotFoundHasTitle
       ? /^\(?("(?:[^"\\]|\\.)*")\)?\.to_string\(\)$/.exec(defaultTitleExpr)?.[1]
       : undefined;
-  const notFoundTitleExpr =
-    rootNotFound?.entry.ir.window_title && rootNotFound.entry.ir.window_title.length > 0
-      ? (() => {
-          const boundaryRecv = `self.boundaries.${rootNotFound.entry.fieldName}`;
-          const raw = emitOwnedTextChildren(rootNotFound.entry.ir.window_title, "Text", {
-            ...(rootNotFound.hasState
-              ? rootNotFound.isCombined
-                ? { dataReceiver: `${boundaryRecv}.data`, uiReceiver: `${boundaryRecv}.ui` }
-                : { dataReceiver: boundaryRecv, uiReceiver: boundaryRecv }
-              : {}),
-            mode: { kind: "routed_page", pages: tree.pages },
-            autoMessages: rootNotFound.autoMessages,
-          });
-          return raw.startsWith("format!(") ? raw : `(${raw}).to_string()`;
-        })()
-      : defaultTitleExpr;
+  const notFoundTitleLines: string[] = [];
+  if (anyNotFoundHasTitle) {
+    let unconditionalScopedNfTitle = false;
+    if (scopedNotFounds.length > 0) {
+      notFoundTitleLines.push(
+        "            let __draki_trimmed = router.pathname().trim_matches('/');",
+        "            let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() { Vec::new() } else { __draki_trimmed.split('/').collect() };",
+      );
+      for (const meta of scopedNotFounds) {
+        const nfTitle = emitBoundaryTitleExpr(meta);
+        const { cond, paramBindings } = emitPrefixMatchCondition(meta.entry.segments);
+        const retLines: string[] = [];
+        if (nfTitle !== undefined) {
+          if (meta.paramsType) {
+            const fields = meta.entry.params
+              .map((p) => `${p}: __draki_param_${p}`)
+              .join(", ");
+            retLines.push(`let params = ${meta.paramsType} { ${fields} };`);
+          }
+          retLines.push(`return ${nfTitle};`);
+        } else {
+          retLines.push(`return ${defaultTitleExpr};`);
+        }
+        if (cond) {
+          notFoundTitleLines.push(`            if ${cond} {`);
+          if (nfTitle !== undefined && meta.paramsType) {
+            for (const b of paramBindings) notFoundTitleLines.push(`                ${b}`);
+          }
+          for (const r of retLines) notFoundTitleLines.push(`                ${r}`);
+          notFoundTitleLines.push("            }");
+        } else {
+          if (nfTitle !== undefined && meta.paramsType) {
+            for (const b of paramBindings) notFoundTitleLines.push(`            ${b}`);
+          }
+          for (const r of retLines) notFoundTitleLines.push(`            ${r}`);
+          unconditionalScopedNfTitle = true;
+          break;
+        }
+      }
+    }
+    if (!unconditionalScopedNfTitle) {
+      const rootNfTitle = rootNotFound ? emitBoundaryTitleExpr(rootNotFound) : undefined;
+      notFoundTitleLines.push(`            return ${rootNfTitle ?? defaultTitleExpr};`);
+    }
+  } else {
+    notFoundTitleLines.push(`            return ${defaultTitleExpr};`);
+  }
   const rootLayoutEntry = rootLayoutIdx >= 0 ? tree.layouts[rootLayoutIdx] : undefined;
   const initialPageHasTitle = Boolean(initialPage.ir.window_title?.length);
   const staticInitialPageTitle = extractStaticWindowTitle(initialPage.ir.window_title);
@@ -2938,6 +3271,7 @@ export function generateGpuiAppRs(
     "    pub router: Router,",
     "    pub theme_pref: ThemePreference,",
     "    pub theme_mode: ThemeMode,",
+    "    pub system_theme: ThemeMode,",
     "    pub layouts: LayoutStates,",
     ...(hasBoundaryState ? ["    pub boundaries: BoundaryStates,"] : []),
     "    pub slots: ParallelSlotStates,",
@@ -2964,6 +3298,7 @@ export function generateGpuiAppRs(
     "            router,",
     `            theme_pref: ${initThemePref},`,
     `            theme_mode: ${initThemeMode},`,
+    `            system_theme: ${initThemeMode},`,
     "            layouts,",
     ...(hasBoundaryState ? ["            boundaries,"] : []),
     "            slots,",
@@ -3062,19 +3397,70 @@ export function generateGpuiAppRs(
     "    pub fn title(&self) -> String {",
     "        let router = &self.router;",
     "        let theme_mode = self.theme_context();",
-    ...(col.titleArms.length > 0
+    ...(col.titleArms.length > 0 || anyNotFoundHasTitle
       ? [
           "        if !Route::is_known_pathname(router.pathname()) {",
-          `            return ${notFoundTitleExpr};`,
+          ...notFoundTitleLines,
           "        }",
-          "        match &self.page {",
-          ...col.titleArms,
-          ...(hasExhaustiveTitleArms ? [] : [`            _ => ${defaultTitleExpr},`]),
-          "        }",
+          ...(col.titleArms.length > 0
+            ? [
+                "        match &self.page {",
+                ...col.titleArms,
+                ...(hasExhaustiveTitleArms ? [] : [`            _ => ${defaultTitleExpr},`]),
+                "        }",
+              ]
+            : [`        ${defaultTitleExpr}`]),
         ]
       : [`        ${defaultTitleExpr}`]),
     "    }",
     "",
+    ...(hasAnyShortcuts
+      ? [
+          ...col.boundaryShortcutCaptureHelperDefs,
+          ...(col.boundaryShortcutCaptureHelperDefs.length > 0 ? [""] : []),
+          ...col.layoutShortcutCaptureHelperDefs,
+          ...(col.layoutShortcutCaptureHelperDefs.length > 0 ? [""] : []),
+          "    #[allow(unused_variables, clippy::needless_borrows_for_generic_args)]",
+          "    fn should_capture_not_found_shortcut(",
+          "        &self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        input_focused: bool,",
+          "    ) -> Option<bool> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          ...notFoundShortcutCaptureBody,
+          "        None",
+          "    }",
+          "",
+          "    #[allow(unused_variables, unreachable_patterns, clippy::needless_borrows_for_generic_args, clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]",
+          "    fn should_capture_shortcut_opt(",
+          "        &self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        input_focused: bool,",
+          "    ) -> Option<bool> {",
+          "        let router = &self.router;",
+          "        let theme_mode = self.theme_context();",
+          "        if router.current_route::<Route>().is_some() {",
+          "            match &self.page {",
+          ...col.shortcutCaptureMatchArms,
+          "                _ => {}",
+          "            }",
+          "        } else {",
+          "            return self.should_capture_not_found_shortcut(event, input_focused);",
+          "        }",
+          "        None",
+          "    }",
+          "",
+          "    pub fn should_capture_shortcut(",
+          "        &self,",
+          "        event: draki_runtime::shortcut::ShortcutKeyEvent,",
+          "        input_focused: bool,",
+          "    ) -> bool {",
+          "        self.should_capture_shortcut_opt(event, input_focused).unwrap_or(false)",
+          "    }",
+          "",
+        ]
+      : []),
     "    fn sync_route(&mut self, prev_route: Option<Route>) -> GpuiEffect<AppMessage> {",
     "        let pathname = self.router.pathname().to_string();",
     "        let layout_fx = self.layouts.sync_for_pathname(&pathname);",
@@ -3141,6 +3527,7 @@ export function generateGpuiAppRs(
     "                    }",
     "                    ThemeMessage::SetSystem => {",
     "                        self.theme_pref = ThemePreference::System;",
+    "                        self.theme_mode = self.system_theme;",
     "                    }",
     "                }",
     "                draki_gpui_core::set_current_theme_preference(self.theme_pref);",
@@ -3182,98 +3569,37 @@ export function generateGpuiAppRs(
     "const __DRAKI_MAX_PENDING_PLUGIN_RESULTS: usize = 256;",
     "",
     "#[allow(dead_code)]",
+    "static __DRAKI_NEXT_PLUGIN_REQUEST_ID: std::sync::atomic::AtomicU64 =",
+    "    std::sync::atomic::AtomicU64::new(1);",
+    "",
+    "#[allow(dead_code)]",
+    "fn __draki_next_plugin_request_id() -> String {",
+    "    __DRAKI_NEXT_PLUGIN_REQUEST_ID",
+    "        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)",
+    "        .to_string()",
+    "}",
+    "",
+    "#[allow(dead_code)]",
     "struct __DrakiPendingPluginResult {",
-    "    id: u64,",
+    "    id: String,",
     "    plugin: String,",
     "    command: String,",
     "    callback: __DrakiPluginResultCb,",
     "}",
     "",
     "#[allow(dead_code)]",
-    "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64> {",
-    "    let bytes = payload.trim().as_bytes();",
-    "    if bytes.first() != Some(&b'{') {",
-    "        return None;",
-    "    }",
-    "    let mut i = 1usize;",
-    "    let mut depth = 1usize;",
-    "    while i < bytes.len() {",
-    "        match bytes[i] {",
-    "            b' ' | b'\\t' | b'\\r' | b'\\n' | b',' => {",
-    "                i += 1;",
-    "            }",
-    "            b'{' | b'[' => {",
-    "                depth += 1;",
-    "                i += 1;",
-    "            }",
-    "            b'}' | b']' => {",
-    "                depth = depth.saturating_sub(1);",
-    "                i += 1;",
-    "                if depth == 0 {",
-    "                    break;",
-    "                }",
-    "            }",
-    "            b'\"' => {",
-    "                let key_start = i + 1;",
-    "                i += 1;",
-    "                let mut escaped = false;",
-    "                while i < bytes.len() {",
-    "                    let b = bytes[i];",
-    "                    if escaped {",
-    "                        escaped = false;",
-    "                    } else if b == b'\\\\' {",
-    "                        escaped = true;",
-    "                    } else if b == b'\"' {",
-    "                        break;",
-    "                    }",
-    "                    i += 1;",
-    "                }",
-    "                if i >= bytes.len() {",
-    "                    break;",
-    "                }",
-    "                let key_end = i;",
-    "                i += 1;",
-    "                let mut colon = i;",
-    "                while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {",
-    "                    colon += 1;",
-    "                }",
-    "                if depth == 1 && bytes.get(colon) == Some(&b':') {",
-    "                    let key = std::str::from_utf8(&bytes[key_start..key_end]).ok();",
-    "                    let is_corr_key = matches!(",
-    "                        key,",
-    '                        Some("correlation_id" | "correlationId" | "request_id" | "requestId")',
-    "                    );",
-    "                    if is_corr_key {",
-    "                        let mut val_idx = colon + 1;",
-    "                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_whitespace() {",
-    "                            val_idx += 1;",
-    "                        }",
-    "                        let num_start = val_idx;",
-    "                        while val_idx < bytes.len() && bytes[val_idx].is_ascii_digit() {",
-    "                            val_idx += 1;",
-    "                        }",
-    "                        let valid_delim = bytes.get(val_idx).is_some_and(|b| {",
-    "                            matches!(b, b',' | b'}' | b']') || b.is_ascii_whitespace()",
-    "                        });",
-    "                        if val_idx > num_start",
-    "                            && valid_delim",
-    "                            && let Ok(num_str) = std::str::from_utf8(&bytes[num_start..val_idx])",
-    "                            && let Ok(id) = num_str.parse::<u64>()",
-    "                        {",
-    "                            return Some(id);",
-    "                        }",
-    "                        i = val_idx;",
-    "                    } else {",
-    "                        i = colon + 1;",
-    "                    }",
-    "                }",
-    "            }",
-    "            _ => {",
-    "                i += 1;",
-    "            }",
-    "        }",
-    "    }",
-    "    None",
+    "fn __draki_is_plugin_result_kind(kind: &str) -> bool {",
+    "    draki_runtime::is_plugin_result_kind(kind)",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "fn __draki_is_plugin_error_kind(kind: &str) -> bool {",
+    "    draki_runtime::is_plugin_error_kind(kind)",
+    "}",
+    "",
+    "#[allow(dead_code)]",
+    "fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<String> {",
+    "    draki_runtime::extract_plugin_correlation_id(payload)",
     "}",
     "",
     "#[allow(dead_code)]",
@@ -3286,17 +3612,10 @@ export function generateGpuiAppRs(
     "            .iter()",
     "            .position(|entry| entry.id == req_id && entry.plugin == reply.plugin);",
     "    }",
-    "    if let Some(cmd) = reply",
-    "        .kind",
-    '        .strip_suffix("_result")',
-    '        .or_else(|| reply.kind.strip_suffix("_error"))',
-    "        .filter(|c| !c.is_empty())",
-    "    {",
-    "        return pending",
-    "            .iter()",
-    "            .position(|entry| entry.plugin == reply.plugin && entry.command == cmd);",
-    "    }",
-    "    pending.iter().position(|entry| entry.plugin == reply.plugin)",
+    "    pending.iter().position(|entry| {",
+    "        entry.plugin == reply.plugin",
+    "            && draki_runtime::plugin_event_matches_command(&reply.kind, &entry.command)",
+    "    })",
     "}",
     "",
     "#[allow(dead_code)]",
@@ -3322,67 +3641,12 @@ export function generateGpuiAppRs(
     "}",
     "",
     "#[allow(dead_code)]",
-    "fn __draki_is_plugin_result_kind(kind: &str) -> bool {",
-    '    matches!(kind, "result" | "picked" | "saved" | "captured") || kind.ends_with("_result")',
-    "}",
-    "",
-    "#[allow(dead_code)]",
-    "fn __draki_is_plugin_error_kind(kind: &str) -> bool {",
-    '    matches!(kind, "error" | "failed") || kind.ends_with("_error")',
-    "}",
-    "",
-    "#[allow(dead_code)]",
     "fn __draki_parse_plugin_result_payload(payload: &str) -> Option<String> {",
-    '    if payload.is_empty() || payload == "null" {',
+    "    let trimmed = payload.trim();",
+    '    if trimmed.is_empty() || trimmed == "null" {',
     "        return None;",
     "    }",
-    "    if payload.len() >= 2 && payload.starts_with('\"') && payload.ends_with('\"') {",
-    "        let mut out = String::with_capacity(payload.len() - 2);",
-    "        let mut chars = payload[1..payload.len() - 1].chars();",
-    "        while let Some(ch) = chars.next() {",
-    "            if ch == '\\\\' {",
-    "                match chars.next() {",
-    "                    Some('\"') => out.push('\"'),",
-    "                    Some('\\\\') => out.push('\\\\'),",
-    "                    Some('/') => out.push('/'),",
-    "                    Some('n') => out.push('\\n'),",
-    "                    Some('r') => out.push('\\r'),",
-    "                    Some('t') => out.push('\\t'),",
-    "                    Some('b') => out.push('\\u{0008}'),",
-    "                    Some('f') => out.push('\\u{000c}'),",
-    "                    Some('u') => {",
-    "                        let mut hex = String::new();",
-    "                        let mut ok = true;",
-    "                        for _ in 0..4 {",
-    "                            match chars.next() {",
-    "                                Some(h) if h.is_ascii_hexdigit() => hex.push(h),",
-    "                                _ => {",
-    "                                    ok = false;",
-    "                                    break;",
-    "                                }",
-    "                            }",
-    "                        }",
-    "                        if ok && let Ok(code) = u32::from_str_radix(&hex, 16) && let Some(decoded) = char::from_u32(code) {",
-    "                            out.push(decoded);",
-    "                        } else {",
-    "                            out.push('\\\\');",
-    "                            out.push('u');",
-    "                            out.push_str(&hex);",
-    "                        }",
-    "                    }",
-    "                    Some(other) => {",
-    "                        out.push('\\\\');",
-    "                        out.push(other);",
-    "                    }",
-    "                    None => out.push('\\\\'),",
-    "                }",
-    "            } else {",
-    "                out.push(ch);",
-    "            }",
-    "        }",
-    "        return Some(out);",
-    "    }",
-    "    Some(payload.to_string())",
+    "    Some(draki_runtime::parse_plugin_result_payload(trimmed))",
     "}",
     "",
     "#[allow(dead_code)]",
@@ -3768,19 +4032,16 @@ export function generateGpuiAppRs(
           "                } else {",
           "                    None",
           "                };",
-          "                let mut app = App::new_for_window(",
+          "                App::new_for_window(",
           "                    window,",
           "                    cx,",
           "                    std::sync::Arc::clone(&view_lifecycle),",
           "                    open_ctx.label,",
           "                    open_ctx.initial_route.as_deref(),",
           "                    title_override,",
+          "                    &route_guards,",
           "                    prebuilt_state,",
-          "                );",
-          "                for guard in route_guards.iter().cloned() {",
-          "                    app.state.router.add_guard(guard);",
-          "                }",
-          "                app",
+          "                )",
           "            },",
           "            App::handle_host_command,",
           "        );",
@@ -3820,18 +4081,15 @@ export function generateGpuiAppRs(
           "                } else {",
           "                    open_ctx.title_override",
           "                };",
-          "                let mut app = App::new_for_window(",
+          "                App::new_for_window(",
           "                    window,",
           "                    cx,",
           "                    std::sync::Arc::clone(&view_lifecycle),",
           "                    open_ctx.label,",
           "                    open_ctx.initial_route.as_deref(),",
           "                    title_override,",
-          "                );",
-          "                for guard in route_guards.iter().cloned() {",
-          "                    app.state.router.add_guard(guard);",
-          "                }",
-          "                app",
+          "                    &route_guards,",
+          "                )",
           "            },",
           "            App::handle_host_command,",
           "        );",
@@ -3847,21 +4105,22 @@ export function generateGpuiAppRs(
     "    last_title: String,",
     "    title_override: Option<String>,",
     "    lifecycle: Option<std::sync::Arc<std::sync::Mutex<AppLifecycle>>>,",
-    "    next_plugin_request_id: u64,",
     "    pending_plugin_results: Vec<__DrakiPendingPluginResult>,",
+    "    queued_follow_ups: std::collections::VecDeque<AppMessage>,",
+    "    is_dispatching: bool,",
     ...(hasAnyShortcuts
       ? [
           "    shortcut_focus: gpui::FocusHandle,",
-          "    held_shortcut_keys: std::collections::HashMap<draki_gpui_core::KeyCode, bool>,",
+          "    held_shortcut_keys: std::collections::HashMap<draki_gpui_core::KeyCode, draki_gpui_core::ShortcutModifiers>,",
           "    shortcut_consumed_keydown: bool,",
+          "    pending_bubble_shortcut: Option<AppMessage>,",
           "    _shortcut_sub: gpui::Subscription,",
+          "    _shortcut_bubble_sub: gpui::Subscription,",
           "    _shortcut_activation_sub: gpui::Subscription,",
           "    _shortcut_focus_sub: gpui::Subscription,",
           "    _shortcut_focus_out_sub: gpui::Subscription,",
         ]
-      : hasBlurFocus
-        ? ["    shortcut_focus: gpui::FocusHandle,"]
-        : []),
+      : [`    ${focusField}: gpui::FocusHandle,`]),
     ...(devtools
       ? [
           "    devtools: draki_gpui_core::devtools::GpuiDevTools,",
@@ -3879,8 +4138,12 @@ export function generateGpuiAppRs(
     "",
     "    pub fn new(window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> Self {",
     ...(hasDynamicInitialTitle
-      ? ["        Self::new_inner(window, cx, None, PRIMARY_WINDOW_LABEL.to_string(), None, None, None)"]
-      : ["        Self::new_inner(window, cx, None, PRIMARY_WINDOW_LABEL.to_string(), None, None)"]),
+      ? [
+          "        Self::new_inner(window, cx, None, PRIMARY_WINDOW_LABEL.to_string(), None, None, &[], None)",
+        ]
+      : [
+          "        Self::new_inner(window, cx, None, PRIMARY_WINDOW_LABEL.to_string(), None, None, &[])",
+        ]),
     "    }",
     "",
     "    fn new_for_window(",
@@ -3890,14 +4153,15 @@ export function generateGpuiAppRs(
     "        window_label: String,",
     "        initial_route: Option<&str>,",
     "        title_override: Option<String>,",
+    "        route_guards: &[std::sync::Arc<dyn RouteGuard>],",
     ...(hasDynamicInitialTitle ? ["        prebuilt_state: Option<AppState>,"] : []),
     "    ) -> Self {",
     ...(hasDynamicInitialTitle
       ? [
-          "        Self::new_inner(window, cx, Some(lifecycle), window_label, initial_route, title_override, prebuilt_state)",
+          "        Self::new_inner(window, cx, Some(lifecycle), window_label, initial_route, title_override, route_guards, prebuilt_state)",
         ]
       : [
-          "        Self::new_inner(window, cx, Some(lifecycle), window_label, initial_route, title_override)",
+          "        Self::new_inner(window, cx, Some(lifecycle), window_label, initial_route, title_override, route_guards)",
         ]),
     "    }",
     "",
@@ -3908,39 +4172,78 @@ export function generateGpuiAppRs(
     "        window_label: String,",
     "        initial_route: Option<&str>,",
     "        title_override: Option<String>,",
+    "        route_guards: &[std::sync::Arc<dyn RouteGuard>],",
     ...(hasDynamicInitialTitle ? ["        prebuilt_state: Option<AppState>,"] : []),
     "    ) -> Self {",
     ...(hasDynamicInitialTitle
       ? [
-          "        let (mut state, effect) = if let Some(mut prebuilt) = prebuilt_state {",
-          "            let effect = prebuilt.mount();",
-          "            (prebuilt, effect)",
+          "        let mut state = if let Some(prebuilt) = prebuilt_state {",
+          "            prebuilt",
           "        } else {",
-          "            match initial_route {",
-          "                Some(url) => AppState::new_with_url(url),",
-          "                None => AppState::new(),",
-          "            }",
+          `            AppState::new_unmounted_with_url(initial_route.unwrap_or(${JSON.stringify(initialUrl)}))`,
           "        };",
         ]
       : [
-          "        let (mut state, effect) = match initial_route {",
-          "            Some(url) => AppState::new_with_url(url),",
-          "            None => AppState::new(),",
-          "        };",
+          `        let mut state = AppState::new_unmounted_with_url(initial_route.unwrap_or(${JSON.stringify(initialUrl)}));`,
         ]),
+    "        for guard in route_guards {",
+    "            state.router.add_guard(std::sync::Arc::clone(guard));",
+    "        }",
+    "        let effect = state.mount();",
+    "        state.system_theme = draki_gpui_core::from_window_appearance(window.appearance());",
     "        if let Some(shared_pref) = draki_gpui_core::current_theme_preference() {",
     "            state.theme_pref = shared_pref;",
     "            match shared_pref {",
     "                ThemePreference::Light => state.theme_mode = ThemeMode::Light,",
     "                ThemePreference::Dark => state.theme_mode = ThemeMode::Dark,",
-    "                ThemePreference::System => {}",
+    "                ThemePreference::System => state.theme_mode = state.system_theme,",
     "            }",
     "        }",
     "        if matches!(state.theme_pref, ThemePreference::System) {",
     "            state.theme_mode = draki_gpui_core::sync_system_theme(Some(window), cx);",
+    "            state.system_theme = state.theme_mode;",
     "        } else {",
     "            draki_gpui_core::apply_theme(state.theme_mode, Some(window), cx);",
     "        }",
+    "        let __theme_window_id = window.window_handle().window_id();",
+    "        let __theme_weak = cx.weak_entity();",
+    "        draki_gpui_core::boot::register_window_theme_listener(",
+    "            __theme_window_id,",
+    "            move |pref, mode, sys_mode, cx| {",
+    "                if let Some(entity) = __theme_weak.upgrade() {",
+    "                    entity.update(cx, |app, cx| {",
+    "                        app.state.theme_pref = pref;",
+    "                        app.state.theme_mode = mode;",
+    "                        app.state.system_theme = sys_mode;",
+    ...(devtools ? ["                        app.sync_devtools();"] : []),
+    "                        cx.notify();",
+    "                    });",
+    "                }",
+    "            },",
+    "        );",
+    "        cx.observe_window_appearance(window, |this, window, cx| {",
+    "            let next_sys = draki_gpui_core::from_window_appearance(window.appearance());",
+    "            this.state.system_theme = next_sys;",
+    "            if matches!(this.state.theme_pref, ThemePreference::System) {",
+    "                let prev = this.state.theme_mode;",
+    "                let resolved = draki_gpui_core::sync_system_theme(Some(window), cx);",
+    "                this.state.theme_mode = resolved;",
+    "                this.state.system_theme = resolved;",
+    "                if resolved != prev {",
+    "                    draki_gpui_core::boot::broadcast_theme_to_other_windows(",
+    "                        Some(window.window_handle().window_id()),",
+    "                        this.state.theme_pref,",
+    "                        resolved,",
+    "                        resolved,",
+    "                        cx,",
+    "                    );",
+    "                    this.notify_lifecycle_event(&SystemEvent::ThemeChanged(resolved));",
+    "                }",
+    ...(devtools ? ["                this.sync_devtools_window(window);"] : []),
+    "                cx.notify();",
+    "            }",
+    "        })",
+    "        .detach();",
     "        let last_title = title_override.clone().unwrap_or_else(|| state.title());",
     "        window.set_window_title(&last_title);",
     ...(devtools
@@ -3971,41 +4274,59 @@ export function generateGpuiAppRs(
           "            let Some(mut key_event) = draki_gpui_core::shortcut::keystroke_to_shortcut_event(&ev.keystroke, false) else {",
           "                entity.update(cx, |app, _cx| {",
           "                    app.shortcut_consumed_keydown = false;",
+          "                    app.pending_bubble_shortcut = None;",
           "                });",
           "                return;",
           "            };",
-          "            let matched = entity.update(cx, |app, cx| {",
-          "                let within_app_focus = app.shortcut_focus.contains_focused(window, cx);",
-          "                let is_repeat = if within_app_focus {",
-          "                    app.held_shortcut_keys",
-          "                        .insert(key_event.shortcut.key(), ev.keystroke.modifiers.platform)",
-          "                        .is_some()",
-          "                } else {",
-          "                    false",
-          "                };",
+          "            let (matched, should_capture) = entity.update(cx, |app, cx| {",
+          "                let prev_mods = app",
+          "                    .held_shortcut_keys",
+          "                    .insert(key_event.shortcut.key(), key_event.shortcut.modifiers());",
+          "                let is_repeat = prev_mods == Some(key_event.shortcut.modifiers());",
           "                key_event.repeat = is_repeat;",
           "                let input_focused = app.inputs.has_focused_input(window, cx);",
           "                let matched = app.state.match_shortcut(key_event, input_focused);",
-          "                app.shortcut_consumed_keydown = within_app_focus && matched.is_some();",
-          "                matched",
+          "                let should_capture = matched.is_some()",
+          "                    && app.state.should_capture_shortcut(key_event, input_focused);",
+          "                app.shortcut_consumed_keydown = should_capture;",
+          "                app.pending_bubble_shortcut = None;",
+          "                (matched, should_capture)",
           "            });",
           "            if let Some(msg) = matched {",
-          "                cx.stop_propagation();",
+          "                if should_capture {",
+          "                    cx.stop_propagation();",
+          "                    window.prevent_default();",
+          "                    entity.update(cx, |app, cx| {",
+          "                        app.dispatch(msg, window, cx);",
+          "                    });",
+          "                } else {",
+          "                    entity.update(cx, |app, _cx| {",
+          "                        app.pending_bubble_shortcut = Some(msg);",
+          "                    });",
+          "                }",
+          "            }",
+          "        });",
+          "        let _shortcut_bubble_sub = cx.observe_keystrokes(move |this, ev, window, cx| {",
+          "            if window.window_handle().window_id() != __shortcut_window_id {",
+          "                return;",
+          "            }",
+          "            if let Some(msg) = this.pending_bubble_shortcut.take()",
+          "                && ev.action.is_none()",
+          "            {",
           "                window.prevent_default();",
-          "                entity.update(cx, |app, cx| {",
-          "                    app.dispatch(msg, window, cx);",
-          "                });",
+          "                this.dispatch(msg, window, cx);",
           "            }",
           "        });",
           "        let _shortcut_activation_sub = cx.observe_window_activation(window, |this, window, _cx| {",
           "            if !window.is_window_active() {",
           "                this.held_shortcut_keys.clear();",
           "                this.shortcut_consumed_keydown = false;",
+          "                this.pending_bubble_shortcut = None;",
           "            }",
           "        });",
           "        let _shortcut_focus_sub = cx.on_focus_lost(window, |this, window, cx| {",
-          "            this.held_shortcut_keys.clear();",
           "            this.shortcut_consumed_keydown = false;",
+          "            this.pending_bubble_shortcut = None;",
           "            if window.focused(cx).is_none()",
           "                && let Some(target) = window.focus_lost_restore_target(cx)",
           "                && this.shortcut_focus.contains(&target, window)",
@@ -4014,17 +4335,28 @@ export function generateGpuiAppRs(
           "                window.defer(cx, |window, _| window.refresh());",
           "            }",
           "        });",
-          "        let _shortcut_focus_out_sub = cx.on_focus_out(&shortcut_focus, window, |this, _ev, _window, _cx| {",
-          "            this.held_shortcut_keys.clear();",
+          "        let _shortcut_focus_out_sub = cx.on_focus_out(&shortcut_focus, window, |this, _ev, window, cx| {",
           "            this.shortcut_consumed_keydown = false;",
+          "            this.pending_bubble_shortcut = None;",
+          "            if window.focused(cx).is_some() && !this.shortcut_focus.contains_focused(window, cx) {",
+          "                this.held_shortcut_keys.clear();",
+          "            }",
           "        });",
         ]
-      : hasBlurFocus
-        ? [
-            "        let shortcut_focus = cx.focus_handle().tab_stop(false);",
-            "        window.focus(&shortcut_focus, cx);",
-          ]
-        : []),
+      : [
+          `        let ${focusField} = cx.focus_handle().tab_stop(false);`,
+          `        window.focus(&${focusField}, cx);`,
+          "        cx.on_focus_lost(window, |this, window, cx| {",
+          "            if window.focused(cx).is_none()",
+          "                && let Some(target) = window.focus_lost_restore_target(cx)",
+          `                && this.${focusField}.contains(&target, window)`,
+          "            {",
+          "                window.focus(&target, cx);",
+          "                window.defer(cx, |window, _| window.refresh());",
+          "            }",
+          "        })",
+          "        .detach();",
+        ]),
     "        let mut app = Self {",
     "            state,",
     "            inputs: draki_gpui_core::InputHost::new(),",
@@ -4032,21 +4364,22 @@ export function generateGpuiAppRs(
     "            last_title,",
     "            title_override,",
     "            lifecycle,",
-    "            next_plugin_request_id: 1,",
     "            pending_plugin_results: Vec::new(),",
+    "            queued_follow_ups: std::collections::VecDeque::new(),",
+    "            is_dispatching: false,",
     ...(hasAnyShortcuts
       ? [
           "            shortcut_focus,",
           "            held_shortcut_keys: std::collections::HashMap::new(),",
           "            shortcut_consumed_keydown: false,",
+          "            pending_bubble_shortcut: None,",
           "            _shortcut_sub,",
+          "            _shortcut_bubble_sub,",
           "            _shortcut_activation_sub,",
           "            _shortcut_focus_sub,",
           "            _shortcut_focus_out_sub,",
         ]
-      : hasBlurFocus
-        ? ["            shortcut_focus,"]
-        : []),
+      : [`            ${focusField},`]),
     ...(devtools
       ? [
           "            devtools,",
@@ -4057,6 +4390,9 @@ export function generateGpuiAppRs(
     "        };",
     ...(devtools ? ["        app.sync_devtools_window(window);"] : []),
     "        app.run_effect(effect, Some(window), cx);",
+    "        while let Some(follow_up) = app.queued_follow_ups.pop_front() {",
+    "            app.dispatch(follow_up, window, cx);",
+    "        }",
     ...(devtools
       ? [
           "        app.sync_devtools_window(window);",
@@ -4304,7 +4640,7 @@ export function generateGpuiAppRs(
     "                window.set_window_title(&title);",
     "                cx.notify();",
     "            }",
-    ...FOCUS_INPUT_COMMAND_LINES,
+    ...emitFocusInputCommandLines(focusField),
     "            AppCommand::Plugin(reply) => {",
     "                let result_msg = if __draki_is_plugin_result_kind(&reply.kind) {",
     "                    __draki_match_pending_plugin_result(&self.pending_plugin_results, &reply).map(|idx| {",
@@ -4328,98 +4664,132 @@ export function generateGpuiAppRs(
     "    }",
     "",
     "    pub fn dispatch(&mut self, msg: AppMessage, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {",
+    "        if self.is_dispatching {",
+    "            self.queued_follow_ups.push_back(msg);",
+    "            return;",
+    "        }",
+    "        self.is_dispatching = true;",
+    "        let mut current = Some(msg);",
+    "        while let Some(step_msg) = current.take().or_else(|| self.queued_follow_ups.pop_front()) {",
     ...(devtools
       ? [
-          "        let __dt_active = self.devtools_hub.is_active();",
-          "        let __dt_trace = if __dt_active {",
-          "            let __dt_kind = match &msg {",
-          "                AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
-          "                AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
-          "                _ => \"action\",",
+          "            let __dt_active = self.devtools_hub.is_active();",
+          "            let __dt_trace = if __dt_active {",
+          "                let __dt_kind = match &step_msg {",
+          "                    AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
+          "                    AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
+          "                    _ => \"action\",",
+          "                };",
+          "                Some((std::time::Instant::now(), __dt_kind, format!(\"{step_msg:?}\"), self.state.router.current().to_url()))",
+          "            } else {",
+          "                None",
           "            };",
-          "            Some((std::time::Instant::now(), __dt_kind, format!(\"{msg:?}\"), self.state.router.current().to_url()))",
-          "        } else {",
-          "            None",
-          "        };",
         ]
       : []),
-    "        let prev_path = self.state.router.pathname().to_string();",
-    "        let prev_theme = self.state.theme_mode;",
-    "        let is_theme_msg = msg.contains_theme_msg();",
-    "        let effect = self.state.apply(msg);",
-    "        if is_theme_msg {",
-    "            if matches!(self.state.theme_pref, ThemePreference::System) {",
-    "                self.state.theme_mode = draki_gpui_core::sync_system_theme(Some(window), cx);",
-    "            } else {",
-    "                draki_gpui_core::apply_theme(self.state.theme_mode, Some(window), cx);",
+    "            let prev_path = self.state.router.pathname().to_string();",
+    "            let prev_theme = self.state.theme_mode;",
+    "            let is_theme_msg = step_msg.contains_theme_msg();",
+    "            let effect = self.state.apply(step_msg);",
+    "            if is_theme_msg {",
+    "                if matches!(self.state.theme_pref, ThemePreference::System) {",
+    "                    self.state.theme_mode = draki_gpui_core::sync_system_theme(Some(window), cx);",
+    "                    self.state.system_theme = self.state.theme_mode;",
+    "                } else {",
+    "                    draki_gpui_core::apply_theme(self.state.theme_mode, Some(window), cx);",
+    "                }",
+    "                draki_gpui_core::boot::broadcast_theme_to_other_windows(",
+    "                    Some(window.window_handle().window_id()),",
+    "                    self.state.theme_pref,",
+    "                    self.state.theme_mode,",
+    "                    self.state.system_theme,",
+    "                    cx,",
+    "                );",
     "            }",
-    "        }",
-    "        let next_path = self.state.router.pathname().to_string();",
-    "        if next_path != prev_path {",
-    "            self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
-    "        }",
-    "        if self.state.theme_mode != prev_theme {",
-    "            self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
-    "        }",
+    "            let next_path = self.state.router.pathname().to_string();",
+    "            if next_path != prev_path {",
+    "                self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
+    "            }",
+    "            if self.state.theme_mode != prev_theme {",
+    "                self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
+    "            }",
     ...(devtools
       ? [
-          "        if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
-          "            let __dt_route_after = self.state.router.current().to_url();",
-          "            let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
-          "            self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
-          "            self.sync_devtools_window(window);",
-          "        }",
+          "            if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
+          "                let __dt_route_after = self.state.router.current().to_url();",
+          "                let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
+          "                self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
+          "                self.sync_devtools_window(window);",
+          "            }",
         ]
       : []),
-    "        self.run_effect(effect, Some(window), cx);",
+    "            self.run_effect(effect, Some(window), cx);",
+    "        }",
+    "        self.is_dispatching = false;",
     "        cx.notify();",
     "    }",
     "",
     "    fn dispatch_async(&mut self, msg: AppMessage, cx: &mut gpui::Context<Self>) {",
+    "        if self.is_dispatching {",
+    "            self.queued_follow_ups.push_back(msg);",
+    "            return;",
+    "        }",
+    "        self.is_dispatching = true;",
+    "        let mut current = Some(msg);",
+    "        while let Some(step_msg) = current.take().or_else(|| self.queued_follow_ups.pop_front()) {",
     ...(devtools
       ? [
-          "        let __dt_active = self.devtools_hub.is_active();",
-          "        let __dt_trace = if __dt_active {",
-          "            let __dt_kind = match &msg {",
-          "                AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
-          "                AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
-          "                _ => \"action\",",
+          "            let __dt_active = self.devtools_hub.is_active();",
+          "            let __dt_trace = if __dt_active {",
+          "                let __dt_kind = match &step_msg {",
+          "                    AppMessage::Router(_) | AppMessage::HostCommand(AppCommand::Navigate(_) | AppCommand::Replace(_) | AppCommand::Back | AppCommand::Forward) => \"router\",",
+          "                    AppMessage::Theme(_) | AppMessage::HostCommand(AppCommand::Theme(_)) => \"theme\",",
+          "                    _ => \"action\",",
+          "                };",
+          "                Some((std::time::Instant::now(), __dt_kind, format!(\"{step_msg:?}\"), self.state.router.current().to_url()))",
+          "            } else {",
+          "                None",
           "            };",
-          "            Some((std::time::Instant::now(), __dt_kind, format!(\"{msg:?}\"), self.state.router.current().to_url()))",
-          "        } else {",
-          "            None",
-          "        };",
         ]
       : []),
-    "        let prev_path = self.state.router.pathname().to_string();",
-    "        let prev_theme = self.state.theme_mode;",
-    "        let is_theme_msg = msg.contains_theme_msg();",
-    "        let effect = self.state.apply(msg);",
-    "        if is_theme_msg {",
-    "            if matches!(self.state.theme_pref, ThemePreference::System) {",
-    "                self.state.theme_mode = draki_gpui_core::sync_system_theme(None, cx);",
-    "            } else {",
-    "                draki_gpui_core::apply_theme(self.state.theme_mode, None, cx);",
+    "            let prev_path = self.state.router.pathname().to_string();",
+    "            let prev_theme = self.state.theme_mode;",
+    "            let is_theme_msg = step_msg.contains_theme_msg();",
+    "            let effect = self.state.apply(step_msg);",
+    "            if is_theme_msg {",
+    "                if matches!(self.state.theme_pref, ThemePreference::System) {",
+    "                    self.state.theme_mode = draki_gpui_core::sync_system_theme(None, cx);",
+    "                    self.state.system_theme = self.state.theme_mode;",
+    "                } else {",
+    "                    draki_gpui_core::apply_theme(self.state.theme_mode, None, cx);",
+    "                }",
+    "                draki_gpui_core::boot::broadcast_theme_to_other_windows(",
+    "                    None,",
+    "                    self.state.theme_pref,",
+    "                    self.state.theme_mode,",
+    "                    self.state.system_theme,",
+    "                    cx,",
+    "                );",
     "            }",
-    "        }",
-    "        let next_path = self.state.router.pathname().to_string();",
-    "        if next_path != prev_path {",
-    "            self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
-    "        }",
-    "        if self.state.theme_mode != prev_theme {",
-    "            self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
-    "        }",
+    "            let next_path = self.state.router.pathname().to_string();",
+    "            if next_path != prev_path {",
+    "                self.notify_lifecycle_event(&SystemEvent::RouteChanged { pathname: next_path });",
+    "            }",
+    "            if self.state.theme_mode != prev_theme {",
+    "                self.notify_lifecycle_event(&SystemEvent::ThemeChanged(self.state.theme_mode));",
+    "            }",
     ...(devtools
       ? [
-          "        if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
-          "            let __dt_route_after = self.state.router.current().to_url();",
-          "            let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
-          "            self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
-          "            self.sync_devtools();",
-          "        }",
+          "            if let Some((__dt_start, __dt_kind, __dt_label, __dt_route_before)) = __dt_trace {",
+          "                let __dt_route_after = self.state.router.current().to_url();",
+          "                let __dt_elapsed_us = u64::try_from(__dt_start.elapsed().as_micros()).unwrap_or(u64::MAX);",
+          "                self.devtools.hub().record_action(__dt_kind, __dt_label, __dt_elapsed_us, __dt_route_before, __dt_route_after);",
+          "                self.sync_devtools();",
+          "            }",
         ]
       : []),
-    "        self.run_effect(effect, None, cx);",
+    "            self.run_effect(effect, None, cx);",
+    "        }",
+    "        self.is_dispatching = false;",
     "        cx.notify();",
     "    }",
     "",
@@ -4427,16 +4797,21 @@ export function generateGpuiAppRs(
     "        match effect {",
     "            GpuiEffect::None => {}",
     "            GpuiEffect::ClipboardWrite(text) => {",
-    "                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));",
+    "                if let Some(__hub) = draki_runtime::mock_io::global_hub() {",
+    "                    __hub.clipboard_write(&text);",
+    "                } else {",
+    "                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));",
+    "                }",
     "            }",
     "            GpuiEffect::ClipboardRead(cb) => {",
-    "                let text = cx.read_from_clipboard().and_then(|item| item.text());",
-    "                let next_msg = cb(text);",
-    "                if let Some(w) = window {",
-    "                    self.dispatch(next_msg, w, cx);",
+    "                let text = if let Some(__hub) = draki_runtime::mock_io::global_hub() {",
+    "                    let __v = __hub.clipboard_read();",
+    "                    if __v.is_empty() { None } else { Some(__v) }",
     "                } else {",
-    "                    self.dispatch_async(next_msg, cx);",
-    "                }",
+    "                    cx.read_from_clipboard().and_then(|item| item.text())",
+    "                };",
+    "                self.queued_follow_ups.push_back(cb(text));",
+    "                let _ = window;",
     "            }",
     "            GpuiEffect::Focus(id) => {",
     "                if let Some(win) = window {",
@@ -4453,30 +4828,19 @@ export function generateGpuiAppRs(
     "                    draki_gpui_core::InputHost::focus_previous(win, cx);",
     "                }",
     "            }",
-    ...(hasShortcutFocus
-      ? [
-          "            GpuiEffect::Blur => {",
-          "                if let Some(win) = window {",
-          "                    win.focus(&self.shortcut_focus, cx);",
-          "                }",
-          "            }",
-        ]
-      : [
-          "            GpuiEffect::Blur => {",
-          "                let _ = window;",
-          "            }",
-        ]),
+    "            GpuiEffect::Blur => {",
+    "                if let Some(win) = window {",
+    `                    win.focus(&self.${focusField}, cx);`,
+    "                }",
+    "            }",
     "            GpuiEffect::SnapToEnd(id) => {",
     "                self.inputs.snap_to_end(&id);",
     "                cx.notify();",
     "            }",
     "            GpuiEffect::PluginEffect { event, on_result } => {",
     "                if let Some(cb) = on_result {",
-    "                    let req_id = __draki_extract_plugin_correlation_id(&event.payload).unwrap_or_else(|| {",
-    "                        let id = self.next_plugin_request_id;",
-    "                        self.next_plugin_request_id = self.next_plugin_request_id.wrapping_add(1).max(1);",
-    "                        id",
-    "                    });",
+    "                    let req_id = draki_runtime::extract_plugin_correlation_id(&event.payload)",
+    "                        .unwrap_or_else(__draki_next_plugin_request_id);",
     "                    if self.pending_plugin_results.len() >= __DRAKI_MAX_PENDING_PLUGIN_RESULTS {",
     "                        self.pending_plugin_results.remove(0);",
     "                    }",
@@ -4568,13 +4932,9 @@ export function generateGpuiAppRs(
     "            }",
     "        };",
     "        let _ = self.inputs.end_frame();",
-    ...((hasAnyShortcuts || hasBlurFocus) && devtools
+    ...(hasAnyShortcuts && devtools
       ? [
           "        let root_el = gpui::div().size_full().track_focus(&self.shortcut_focus).child(root_el).into_any_element();",
-        ]
-      : []),
-    ...(devtools && hasAnyShortcuts
-      ? [
           "        let root_el = if devtools_active {",
           "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
           "                root_el,",
@@ -4599,60 +4959,71 @@ export function generateGpuiAppRs(
           "                }",
           "            }))",
           "            .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _window, _cx| {",
-          "                let raw = ev.keystroke.key.as_str();",
-          "                if let Some(code) = draki_gpui_core::KeyCode::parse_token(raw)",
-          "                    .or_else(|| draki_gpui_core::KeyCode::from_shifted_symbol(raw))",
-          "                    .or_else(|| {",
-          "                        ev.keystroke.key_char.as_deref().and_then(|ch| {",
-          "                            draki_gpui_core::KeyCode::parse_token(ch)",
-          "                                .or_else(|| draki_gpui_core::KeyCode::from_shifted_symbol(ch))",
-          "                        })",
-          "                    })",
-          "                {",
+          "                if let Some(code) = draki_gpui_core::shortcut::keystroke_shortcut_key(&ev.keystroke) {",
           "                    this.held_shortcut_keys.remove(&code);",
           "                }",
+          "                this.pending_bubble_shortcut = None;",
           "            }))",
           "            .on_modifiers_changed(cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _window, _cx| {",
-          "                if !ev.modifiers.platform {",
-          "                    this.held_shortcut_keys.retain(|_, with_platform| !*with_platform);",
+          "                let mut active_mods = draki_gpui_core::ShortcutModifiers::NONE;",
+          "                if ev.modifiers.control {",
+          "                    active_mods.insert(draki_gpui_core::ShortcutModifiers::CONTROL);",
           "                }",
+          "                if ev.modifiers.shift {",
+          "                    active_mods.insert(draki_gpui_core::ShortcutModifiers::SHIFT);",
+          "                }",
+          "                if ev.modifiers.alt {",
+          "                    active_mods.insert(draki_gpui_core::ShortcutModifiers::ALT);",
+          "                }",
+          "                if ev.modifiers.platform {",
+          "                    active_mods.insert(draki_gpui_core::ShortcutModifiers::META);",
+          "                }",
+          "                this.held_shortcut_keys",
+          "                    .retain(|_, held_mods| active_mods.contains(*held_mods));",
           "            }))",
           "            .child(root_el)",
           "            .into_any_element()",
         ]
-      : hasBlurFocus
-        ? devtools
-          ? [
-              "        if devtools_active {",
-              "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-              "                root_el.into_any_element(),",
-              "                std::sync::Arc::clone(&self.devtools_hub),",
-              "                &self.window_label,",
-              "            ).into_any_element()",
-              "        } else {",
-              "            root_el",
-              "        }",
-            ]
-          : [
-              "        gpui::div()",
-              "            .size_full()",
-              "            .track_focus(&self.shortcut_focus)",
-              "            .child(root_el)",
-              "            .into_any_element()",
-            ]
-        : devtools
-          ? [
-              "        if devtools_active {",
-              "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
-              "                root_el.into_any_element(),",
-              "                std::sync::Arc::clone(&self.devtools_hub),",
-              "                &self.window_label,",
-              "            ).into_any_element()",
-              "        } else {",
-              "            root_el",
-              "        }",
-            ]
-          : ["        root_el"]),
+      : [
+          `        ${devtools ? "let nav_root = " : ""}gpui::div()`,
+          "            .size_full()",
+          `            .track_focus(&self.${focusField})`,
+          "            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {",
+          "                if ev.is_held {",
+          "                    return;",
+          "                }",
+          "                let mods = &ev.keystroke.modifiers;",
+          "                if !mods.alt || mods.control || mods.shift || mods.platform || mods.function {",
+          "                    return;",
+          "                }",
+          "                let nav_msg = match ev.keystroke.key.as_str() {",
+          '                    "left" | "arrowleft" => Some(AppMessage::Router(RouterMessage::Back)),',
+          '                    "right" | "arrowright" => Some(AppMessage::Router(RouterMessage::Forward)),',
+          "                    _ => None,",
+          "                };",
+          "                if let Some(msg) = nav_msg",
+          "                    && !this.inputs.has_focused_input(window, cx)",
+          "                {",
+          "                    window.prevent_default();",
+          "                    this.dispatch(msg, window, cx);",
+          "                }",
+          "            }))",
+          "            .child(root_el)",
+          `            .into_any_element()${devtools ? ";" : ""}`,
+          ...(devtools
+            ? [
+                "        if devtools_active {",
+                "            draki_gpui_core::recorder::wrap_root_with_recorder_for_window(",
+                "                nav_root,",
+                "                std::sync::Arc::clone(&self.devtools_hub),",
+                "                &self.window_label,",
+                "            ).into_any_element()",
+                "        } else {",
+                "            nav_root",
+                "        }",
+              ]
+            : []),
+        ]),
     "    }",
     "}",
     "",
@@ -4662,6 +5033,9 @@ export function generateGpuiAppRs(
     "}",
     "",
     ...slotMeta.flatMap((s) => (s.shortcutMatcherDef ? [s.shortcutMatcherDef, ""] : [])),
+    ...slotMeta.flatMap((s) =>
+      s.shortcutCaptureMatcherDef ? [s.shortcutCaptureMatcherDef, ""] : [],
+    ),
     ...slotMeta.map((s) => s.renderFnDef),
     "",
     ...(col.needsOutlineClosureHelper ? [...emitGpuiOutlineClosureHelper(), ""] : []),

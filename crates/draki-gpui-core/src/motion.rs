@@ -16,9 +16,10 @@ pub use draki_motion::{
     TransitionDriver, evaluate_cubic_bezier, sample_curve, sample_track, spring_from_bounce,
 };
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Styled as _, Window, WindowId, div, point, px,
+    AnyElement, App, Bounds, Element, ElementId, FocusHandle, GlobalElementId, HitboxBehavior,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _,
+    Window, WindowId, div, point, px,
 };
 
 type UnmountMotionKey = (WindowId, ElementId);
@@ -255,6 +256,21 @@ impl Element for DrakiMotion {
             if let Some(child) = self.child.take() {
                 box_el = box_el.child(child);
             }
+            if !interactive {
+                let block_focus: FocusHandle = window
+                    .use_keyed_state((self.id.clone(), "motion-exit-focus"), cx, |_, cx| {
+                        cx.focus_handle()
+                    })
+                    .read(cx)
+                    .clone();
+                if block_focus.within_focused(window, cx) {
+                    window.blur(cx);
+                }
+                box_el = box_el
+                    .track_focus(&block_focus.tab_stop(false))
+                    .capture_key_down(|_, _, cx| cx.stop_propagation())
+                    .capture_key_up(|_, _, cx| cx.stop_propagation());
+            }
             box_el.into_any_element()
         };
 
@@ -309,11 +325,19 @@ impl Element for DrakiMotion {
         let tx = layout_state.pose.x + layout_state.flip.dx;
         let ty = layout_state.pose.y + layout_state.flip.dy;
         if tx.abs() > 1e-3 || ty.abs() > 1e-3 {
-            window.with_element_offset(point(px(tx), px(ty)), |window| {
+            let offset = point(px(tx), px(ty));
+            window.with_element_offset(offset, |window| {
                 layout_state.wrapper.prepaint(window, cx);
+                if !layout_state.interactive {
+                    let shifted_bounds = Bounds::new(bounds.origin + offset, bounds.size);
+                    window.insert_hitbox(shifted_bounds, HitboxBehavior::BlockMouse);
+                }
             });
         } else {
             layout_state.wrapper.prepaint(window, cx);
+            if !layout_state.interactive {
+                window.insert_hitbox(bounds, HitboxBehavior::BlockMouse);
+            }
         }
     }
 
@@ -582,6 +606,163 @@ mod tests {
             (y_after_exit - 36.0).abs() < 0.5,
             "expected no phantom gap after exit completes (y=36), got {y_after_exit}"
         );
+
+        reset_active_unmount_motions_for_test();
+    }
+
+    #[test]
+    fn exiting_motion_blocks_child_pointer_and_keyboard_interaction() {
+        use gpui::{
+            Context, InputEvent as _, InteractiveElement as _, KeyDownEvent, Modifiers,
+            ParentElement as _, Render, StatefulInteractiveElement as _, TestAppContext, div, point,
+            px,
+        };
+        use std::cell::Cell;
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        reset_active_unmount_motions_for_test();
+
+        struct ExitInteractionApp {
+            show: bool,
+            clicks: Rc<Cell<usize>>,
+            keys: Rc<Cell<usize>>,
+            btn_focus: gpui::FocusHandle,
+        }
+
+        impl Render for ExitInteractionApp {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let clicks = Rc::clone(&self.clicks);
+                let keys = Rc::clone(&self.keys);
+                let cfg = MotionConfig {
+                    initial: MotionPose {
+                        opacity: 0.0,
+                        ..MotionPose::IDENTITY
+                    },
+                    animate: MotionPose {
+                        opacity: 1.0,
+                        ..MotionPose::IDENTITY
+                    },
+                    exit: Some(MotionPose {
+                        opacity: 0.0,
+                        ..MotionPose::IDENTITY
+                    }),
+                    unmount_on_exit: true,
+                    driver: TransitionDriver::Tween {
+                        duration: 0.25,
+                        curve: &LINEAR_CURVE,
+                    },
+                    ..MotionConfig::default()
+                };
+
+                let child = div()
+                    .id("exit-child-btn")
+                    .track_focus(&self.btn_focus)
+                    .w(px(120.0))
+                    .h(px(40.0))
+                    .on_click(move |_, _, _| {
+                        clicks.set(clicks.get() + 1);
+                    })
+                    .on_key_down(move |_, _, _| {
+                        keys.set(keys.get() + 1);
+                    });
+
+                let motion_id = ElementId::from("exit-block-motion");
+                div().w(px(200.0)).h(px(100.0)).children(
+                    should_mount_unmount_on_exit(&motion_id, self.show, window).then(|| {
+                        DrakiMotion::new(motion_id, child, cfg, self.show).into_any_element()
+                    }),
+                )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let keys = Rc::new(Cell::new(0));
+        let mut cx = TestAppContext::single();
+        let (view, visual_cx) = cx.add_window_view(|_, cx| ExitInteractionApp {
+            show: true,
+            clicks: Rc::clone(&clicks),
+            keys: Rc::clone(&keys),
+            btn_focus: cx.focus_handle(),
+        });
+        visual_cx.run_until_parked();
+
+        // Advance past entrance (`initial` opacity=0 -> `animate` opacity=1) so the child paints its hitbox.
+        std::thread::sleep(Duration::from_millis(280));
+        visual_cx.update(|window, app| {
+            window.simulate_next_frame(app);
+        });
+        visual_cx.run_until_parked();
+
+        // While entered and interactive, clicking & pressing keys on the child work.
+        visual_cx.update(|window, app| {
+            window.activate_window();
+            let fh = view.read(app).btn_focus.clone();
+            window.focus(&fh, app);
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.simulate_mouse_move(point(px(60.0), px(20.0)), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(px(60.0), px(20.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_up(
+            point(px(60.0), px(20.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.update(|window, app| {
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("a").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                app,
+            );
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(keys.get(), 1);
+
+        // Start exiting: child must still be mounted briefly while animating out,
+        // but pointer clicks and keystrokes on the exiting subtree are blocked.
+        visual_cx.update(|_, app| {
+            view.update(app, |this, cx| {
+                this.show = false;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.simulate_mouse_move(point(px(60.0), px(20.0)), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(px(60.0), px(20.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_up(
+            point(px(60.0), px(20.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.update(|window, app| {
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("a").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                app,
+            );
+        });
+        visual_cx.run_until_parked();
+
+        assert_eq!(clicks.get(), 1, "exiting motion must block child clicks");
+        assert_eq!(keys.get(), 1, "exiting motion must block child key events");
 
         reset_active_unmount_motions_for_test();
     }

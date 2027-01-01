@@ -55,6 +55,7 @@ export type KitButtonProps = Omit<GpuiButtonProps, "class" | "className" | "size
     class?: string;
     children?: DrakiChild;
     [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+    [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
   };
 
 /** Tactile iOS 26 GPUI Kit button with Liquid Glass, primary, ghost, subtle, and destructive variants. */
@@ -135,6 +136,7 @@ export interface KitBadgeProps extends VariantProps<typeof kitBadgeVariants> {
   className?: string;
   children?: DrakiChild;
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Compact pill badge with frosted glass and semantic status variants. */

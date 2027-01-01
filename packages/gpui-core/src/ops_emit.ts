@@ -55,6 +55,30 @@ export const COPY_RETURN_OPS: ReadonlySet<string> = new Set([
   "is_some",
   "is_none",
   "opt_str_eq",
+  "unwrap_or",
+]);
+
+const BOOL_RETURN_OPS: ReadonlySet<string> = new Set([
+  "str_eq",
+  "str_ne",
+  "str_contains",
+  "str_contains_ci",
+  "str_is_empty",
+  "not",
+  "and",
+  "or",
+  "num_eq",
+  "num_ne",
+  "num_gt",
+  "num_gte",
+  "num_lt",
+  "num_lte",
+  "any",
+  "all",
+  "is_empty",
+  "is_some",
+  "is_none",
+  "opt_str_eq",
 ]);
 
 export const USIZE_RETURN_OPS: ReadonlySet<string> = new Set([
@@ -347,7 +371,10 @@ function emitMapLambdaArg(
   const body = lambdaArg.body;
   if (body.kind === "op_var") {
     const code = emitOpVarExpr(body, false);
-    if (body.path && body.path.length >= 1 && listArg.kind === "state") {
+    if (!body.path || body.path.length === 0) {
+      return `|${params.join(", ")}| Clone::clone(${code})`;
+    }
+    if (listArg.kind === "state") {
       const structFields = cb.lookupStructFields
         ? cb.lookupStructFields(listArg.path, ctx, listArg.source)
         : (() => {
@@ -368,8 +395,20 @@ function emitMapLambdaArg(
       ? cb.lookupFieldKind(body.path, ctx, body.source)
       : cb.lookupDecl(body.path, ctx, body.source)?.kind;
     const code = cb.emitExpr(body, ctx);
+    const isScoped = Boolean(
+      body.index_var !== undefined ||
+        body.key_expr !== undefined ||
+        cb.isScopedSliceState?.(body, ctx) ||
+        cb.isScopedTempState?.(body, ctx),
+    );
     if (fk === "bool" || fk === "int" || fk === "float") {
       return `|${params.join(", ")}| ${code}`;
+    }
+    if (isScoped && fk === "string") {
+      return `|${params.join(", ")}| (${code}).to_string()`;
+    }
+    if (isScoped && (fk === "string_list" || fk === "struct_list")) {
+      return `|${params.join(", ")}| (${code}).to_vec()`;
     }
     return `|${params.join(", ")}| (${code}).clone()`;
   }
@@ -405,6 +444,72 @@ function emitOptValArg(
   if (arg.kind === "loop_item") return `${loopItemExpr(arg.var_name, arg.path)}.as_ref()`;
   const code = cb.emitExpr(arg, ctx);
   return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.as_ref()` : code;
+}
+
+function isBoolFallbackExpr(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): boolean {
+  switch (arg.kind) {
+    case "literal_bool":
+    case "theme_is_dark":
+    case "theme_is_light":
+    case "theme_is_system":
+    case "route_query_has":
+    case "route_is":
+    case "route_starts_with":
+    case "route_can_go_back":
+    case "route_can_go_forward":
+    case "route_is_loading":
+    case "route_has_error":
+      return true;
+    case "op_call":
+      if (BOOL_RETURN_OPS.has(arg.op)) return true;
+      if (arg.op === "unwrap_or" && arg.args[1]) {
+        return isBoolFallbackExpr(arg.args[1], ctx, cb);
+      }
+      return false;
+    case "state": {
+      const fk = cb.lookupFieldKind
+        ? cb.lookupFieldKind(arg.path, ctx, arg.source)
+        : cb.lookupDecl(arg.path, ctx, arg.source)?.kind;
+      if (fk === "bool") return true;
+      if (arg.source !== "ui" && ctx.contract && arg.path.length === 1) {
+        const rootSnake = toSnakeCase(arg.path[0]!);
+        const cf = ctx.contract.fields.find(
+          (f) => f.name === arg.path[0] || f.name === rootSnake,
+        );
+        if (cf?.rustType.trim() === "bool") return true;
+      }
+      return false;
+    }
+    case "method_call":
+      return (
+        ctx.contract?.methods.find((m) => m.name === arg.method)?.returnRustType?.trim() ===
+        "bool"
+      );
+    case "loop_item":
+      return (
+        arg.path.length === 0 &&
+        ctx.loopItemTypes?.get(arg.var_name)?.replace(/^&\s*/, "").trim() === "bool"
+      );
+    default:
+      return false;
+  }
+}
+
+function emitUnwrapOrArgs(
+  args: readonly IrExpr[],
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string[] {
+  const rawOpt = cb.emitExpr(args[0]!, ctx);
+  const optExpr = isBorrowedScalar(args[0]!, ctx) ? `(*${rawOpt})` : rawOpt;
+  if (isBoolFallbackExpr(args[1]!, ctx, cb)) {
+    return [optExpr, cb.emitBool(args[1]!, ctx)];
+  }
+  return [`(${optExpr}).map(|__v| (__v) as f64)`, emitF64Arg(args[1]!, ctx, cb)];
 }
 
 function emitOpCallArgs(
@@ -458,6 +563,8 @@ function emitOpCallArgs(
     case "unwrap_or_str":
     case "opt_str_eq":
       return [emitOptValArg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
+    case "unwrap_or":
+      return emitUnwrapOrArgs(args, ctx, cb);
     case "filter":
     case "find":
     case "any":
@@ -669,6 +776,21 @@ export function emitOpCall(
       // zero-allocation `if c { "A" } else { "B" }` form is used in `&str` positions.
       const slice = emitBorrowedStrOp(expr, ctx, cb, true);
       if (slice !== null) return `String::from(${slice})`;
+    }
+    if (opIdent === "get" && expr.args.length >= 2) {
+      const idxArg = expr.args[1]!;
+      const isSafeUsize =
+        (idxArg.kind === "literal_number" &&
+          Number.isFinite(idxArg.value) &&
+          idxArg.value >= 0 &&
+          Number.isInteger(idxArg.value)) ||
+        idxArg.kind === "loop_index" ||
+        (idxArg.kind === "op_call" && USIZE_RETURN_OPS.has(idxArg.op));
+      if (!isSafeUsize) {
+        const listRef = emitRefArg(expr.args[0]!, ctx, cb);
+        const idxF64 = emitF64Arg(idxArg, ctx, cb);
+        return `{ let idx = ${idxF64}; if idx < 0.0 || !idx.is_finite() { None } else { draki_ops::get(${listRef}, idx as usize) } }`;
+      }
     }
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;

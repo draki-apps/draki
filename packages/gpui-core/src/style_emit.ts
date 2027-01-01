@@ -1010,12 +1010,16 @@ export function applyGpuiStyles(
   }
 
   const debugNodeUid = ctx.devtools ? node.debug?.uid : undefined;
+  const gatesInteractiveOnDisabled = Boolean(
+    opts.disabledExpr && (hoverClosure || activeClosure),
+  );
 
   // Fast path: no dark, data-styles, dynamic stmt blocks, pre-evaluated state lets, or disabled blocks needed.
   if (
     !needsDarkVar &&
     dataLets.length === 0 &&
     !hasDisabledStyles &&
+    !gatesInteractiveOnDisabled &&
     dynamicExtraStmts.length === 0 &&
     hoverPreLets.length === 0 &&
     activePreLets.length === 0
@@ -1045,6 +1049,7 @@ export function applyGpuiStyles(
     Boolean(hoverClosure) ||
     Boolean(activeClosure) ||
     hasDisabledStyles ||
+    gatesInteractiveOnDisabled ||
     Boolean(debugNodeUid !== undefined);
 
   if (!mutatesEl) {
@@ -1075,14 +1080,24 @@ export function applyGpuiStyles(
   }
   if (hoverClosure) {
     const hoverGuard = emitConditionalStateGuard("hovered", node, dataVars, hoverDynStmts);
+    const fullHoverGuard =
+      opts.disabledExpr && hoverGuard
+        ? `!(${opts.disabledExpr}) && (${hoverGuard})`
+        : opts.disabledExpr
+          ? `!(${opts.disabledExpr})`
+          : hoverGuard;
     stmts.push(
-      hoverGuard
-        ? `if ${hoverGuard} { __el = __el.hover(${hoverClosure}); }`
+      fullHoverGuard
+        ? `if ${fullHoverGuard} { __el = __el.hover(${hoverClosure}); }`
         : `__el = __el.hover(${hoverClosure});`,
     );
   }
   if (activeClosure) {
-    stmts.push(`__el = __el.active(${activeClosure});`);
+    stmts.push(
+      opts.disabledExpr
+        ? `if !(${opts.disabledExpr}) { __el = __el.active(${activeClosure}); }`
+        : `__el = __el.active(${activeClosure});`,
+    );
   }
   if (hasDisabledStyles && opts.disabledExpr) {
     const dParts: string[] = [];

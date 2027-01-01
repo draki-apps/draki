@@ -8,6 +8,7 @@ import {
   emitAppMessageExpr,
   emitGpuiClickClosure,
   emitGpuiMouseDownClosure,
+  emitGpuiStopPropClosure,
   emitPayloadAppMessageBinding,
   isUnitActionValue,
 } from "./actions.ts";
@@ -17,7 +18,6 @@ import {
   emitDevToolsDivExpr,
   internImage,
   internSvg,
-  wrapDevToolsStyleExpr,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -156,19 +156,37 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   return `{ let __draki_textarea_state = inputs.ensure_textarea(${keyExpr}, ${valueExpr}, ${placeholderExpr}, window, cx, ${onChangeCb});${aliasStmt} ${wrapped}.into_any_element() }`;
 }
 
+function emitGpuiStopMouseDownClosure(msgExpr: string): string {
+  return emitGpuiStopPropClosure(msgExpr);
+}
+
+function mapGpuiComponentSize(size: number): string {
+  if (size <= 14) return "gpui_component::Size::XSmall";
+  if (size <= 18) return "gpui_component::Size::Small";
+  if (size <= 24) return "gpui_component::Size::Medium";
+  return "gpui_component::Size::Large";
+}
+
 export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
   const explicitId = readString(node.props, "id", node.tag);
   const idExpr = allocElementIdExpr("switch", explicitId, ctx, node.debug?.uid);
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
 
   let expr = `gpui_component::switch::Switch::new(${idExpr}).checked(${checkedExpr})`;
   if (node.props.label) {
     expr += `.label(${emitSharedStringExpr(node.props.label, ctx)})`;
   }
-  if (node.props.disabled) {
-    expr += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
+  if (disabledExpr) {
+    expr += `.disabled(${disabledExpr})`;
+  }
+  const size = readNumber(node.props, "size", node.tag);
+  if (size !== undefined) {
+    expr = `gpui_component::Sizable::with_size(${expr}, ${mapGpuiComponentSize(size)})`;
   }
   const onToggle = node.props.on_toggle;
   if (onToggle) {
@@ -186,7 +204,7 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
       expr += `.on_change({ let __draki_app = cx.entity(); ${preLet}move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
-  return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
+  return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none", hoverable: false, disabledExpr })}.into_any_element()`;
 }
 
 export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
@@ -194,13 +212,20 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
   const checkedExpr = node.props.checked
     ? emitBoolExpr(node.props.checked, ctx, "checked")
     : "false";
+  const disabledExpr = node.props.disabled
+    ? emitBoolExpr(node.props.disabled, ctx, "disabled")
+    : undefined;
 
   let expr = `gpui_component::checkbox::Checkbox::new(${idExpr}).checked(${checkedExpr})`;
   if (node.props.label) {
     expr += `.label(${emitSharedStringExpr(node.props.label, ctx)})`;
   }
-  if (node.props.disabled) {
-    expr += `.disabled(${emitBoolExpr(node.props.disabled, ctx, "disabled")})`;
+  if (disabledExpr) {
+    expr += `.disabled(${disabledExpr})`;
+  }
+  const size = readNumber(node.props, "size", "Checkbox");
+  if (size !== undefined) {
+    expr = `gpui_component::Sizable::with_size(${expr}, ${mapGpuiComponentSize(size)})`;
   }
   const onToggle = node.props.on_toggle;
   if (onToggle) {
@@ -218,7 +243,7 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
       expr += `.on_change({ let __draki_app = cx.entity(); ${preLet}move |checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
   }
-  return `${wrapDevToolsStyleExpr(expr, node, ctx)}.into_any_element()`;
+  return `${applyGpuiStyles(expr, node, ctx, { axisMode: "none", hoverable: true, disabledExpr })}.into_any_element()`;
 }
 
 export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
@@ -269,6 +294,7 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   let sliderChain = "gpui_component::slider::Slider::new(&__draki_slider_state)";
   if (disabledExpr) sliderChain += `.disabled(${disabledExpr})`;
   const styled = applyGpuiStyles(sliderChain, node, ctx, { axisMode: "none" });
+  const wrappedSlider = `draki_gpui_core::widgets::DrakiSlider::new(${styled}, &__draki_slider_state, ${disabledExpr ?? "false"})`;
   const aliasStmt = [
     explicitId,
     ctx.devtools && node.debug?.testId && node.debug.testId !== explicitId
@@ -279,7 +305,7 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
     .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
     .join("");
 
-  return `{ let __draki_slider_state = inputs.ensure_slider(${keyExpr}, ${formatFloat(min)}, ${formatFloat(max)}, ${formatFloat(step)}, ${valExpr}, window, cx, ${onChangeCb});${aliasStmt} ${styled}.into_any_element() }`;
+  return `{ let __draki_slider_state = inputs.ensure_slider(${keyExpr}, ${formatFloat(min)}, ${formatFloat(max)}, ${formatFloat(step)}, ${valExpr}, window, cx, ${onChangeCb});${aliasStmt} ${wrappedSlider}.into_any_element() }`;
 }
 
 export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
@@ -414,6 +440,10 @@ function emitSelectControl(
     searchable ? "onSelect" : "onChange",
     ctx,
   );
+  const onQueryCb =
+    searchable && node.props.on_query_change
+      ? emitStringCallbackOpt(node.props.on_query_change, "ComboBox", "onQueryChange", ctx)
+      : undefined;
 
   let selectChain = "gpui_component::select::Select::new(&__draki_select_state)";
   if (explicitId || (ctx.devtools && node.debug?.uid !== undefined)) {
@@ -442,7 +472,11 @@ function emitSelectControl(
     .map((alias) => ` inputs.register_focus_alias(${escapeRustString(alias)}, ${keyExpr});`)
     .join("");
 
-  return `{ ${optionsStmts}${selectedInit} let __draki_select_state = inputs.ensure_select(${keyExpr}, __draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb});${aliasStmt} ${styled}.into_any_element() }`;
+  const ensureCall = onQueryCb
+    ? `inputs.ensure_select_with_query(${keyExpr}, __draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb}, ${onQueryCb})`
+    : `inputs.ensure_select(${keyExpr}, __draki_opts, ${selectedArg}, ${searchable}, window, cx, ${onSelectCb})`;
+
+  return `{ ${optionsStmts}${selectedInit} let __draki_select_state = ${ensureCall};${aliasStmt} ${styled}.into_any_element() }`;
 }
 
 export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
@@ -741,7 +775,7 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
       : itemsInfo?.fieldKind === "string" || itemsInfo?.fieldKind === "text_editor"
         ? emitSharedStringExpr(items, ctx)
         : `${emitStatePathExpr(items.path, ctx, items.source, items.index_var, items.key_expr)}.clone()`;
-  } else if (node.props.content?.kind === "string") {
+  } else if (node.props.content) {
     sourceExpr = emitSharedStringExpr(node.props.content, ctx);
   } else {
     sourceExpr = "gpui::SharedString::new_static(\"\")";
@@ -771,6 +805,8 @@ export function emitMarkdown(node: IrNode, ctx: EmitViewContext): string {
       );
       viewExpr += `.on_link_click({ let __draki_app = cx.entity(); ${preLet}move |url, _ev, window, cx| { let __url = url.to_string(); __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
     }
+  } else {
+    viewExpr += ".on_link_click(|_url, _ev, _window, _cx| {})";
   }
   return `${applyGpuiStyles(viewExpr, node, ctx, { axisMode: "none" })}.into_any_element()`;
 }
@@ -797,17 +833,41 @@ export function emitMouseArea(
     if (cursorMap[cursor]) base += cursorMap[cursor];
   }
 
-  if (node.props.on_press) {
-    const msg = emitAppMessageExpr(node.props.on_press, "MouseArea", "onClick", ctx);
-    base += `.on_click(${emitGpuiClickClosure(msg)})`;
+  if (node.props.on_press || node.props.on_double_click) {
+    const preLets: string[] = [];
+    const stmts: string[] = ["cx.stop_propagation();"];
+    if (node.props.on_press) {
+      const msg = emitAppMessageExpr(node.props.on_press, "MouseArea", "onClick", ctx);
+      preLets.push(`let __draki_press_msg = ${msg};`);
+      stmts.push(
+        "__draki_app.update(cx, |this, cx| this.dispatch(__draki_press_msg.clone(), window, cx));",
+      );
+    }
+    if (node.props.on_double_click) {
+      const dblMsg = emitAppMessageExpr(
+        node.props.on_double_click,
+        "MouseArea",
+        "onDoubleClick",
+        ctx,
+      );
+      preLets.push(`let __draki_dbl_msg = ${dblMsg};`);
+      stmts.push(
+        "if ev.click_count >= 2 { __draki_app.update(cx, |this, cx| this.dispatch(__draki_dbl_msg.clone(), window, cx)); }",
+      );
+    }
+    base += `.on_mouse_down(gpui::MouseButton::Left, { let __draki_app = cx.entity(); ${preLets.join(" ")} move |ev: &gpui::MouseDownEvent, window, cx| { ${stmts.join(" ")} } })`;
+  }
+  if (node.props.on_release) {
+    const msg = emitAppMessageExpr(node.props.on_release, "MouseArea", "onRelease", ctx);
+    base += `.on_mouse_up(gpui::MouseButton::Left, ${emitGpuiStopMouseDownClosure(msg)})`;
   }
   if (node.props.on_right_press) {
     const msg = emitAppMessageExpr(node.props.on_right_press, "MouseArea", "onRightClick", ctx);
-    base += `.on_mouse_down(gpui::MouseButton::Right, ${emitGpuiMouseDownClosure(msg)})`;
+    base += `.on_mouse_down(gpui::MouseButton::Right, ${emitGpuiStopMouseDownClosure(msg)})`;
   }
   if (node.props.on_middle_press) {
     const msg = emitAppMessageExpr(node.props.on_middle_press, "MouseArea", "onMiddleClick", ctx);
-    base += `.on_mouse_down(gpui::MouseButton::Middle, ${emitGpuiMouseDownClosure(msg)})`;
+    base += `.on_mouse_down(gpui::MouseButton::Middle, ${emitGpuiStopMouseDownClosure(msg)})`;
   }
   if (node.props.on_enter || node.props.on_exit) {
     const preLets: string[] = [];

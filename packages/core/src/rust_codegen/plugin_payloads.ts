@@ -211,6 +211,81 @@ export function emitMultiWindowPayloadExpr(op: PluginEffectOp, fns: PluginPayloa
   return null;
 }
 
+export function emitSecretStorePayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns): string | null {
+  if (op.command === "set" && op.args.length >= 2) {
+    return `format!("{{\\"key\\":{},\\"value\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
+  }
+  if (
+    (op.command === "get" || op.command === "has" || op.command === "delete") &&
+    op.args.length >= 1
+  ) {
+    return `format!("{{\\"key\\":{}}}", ${jsonString(fns, op.args[0]!)})`;
+  }
+  return null;
+}
+
+export function emitAutostartPayloadExpr(op: PluginEffectOp): string | null {
+  if (
+    (op.command === "enable" ||
+      op.command === "disable" ||
+      op.command === "toggle" ||
+      op.command === "query") &&
+    op.args.length === 0
+  ) {
+    return '"{}".to_string()';
+  }
+  return null;
+}
+
+export function emitUpdaterPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns): string | null {
+  if ((op.command === "check" || op.command === "check_and_install") && op.args.length === 0) {
+    return '"{}".to_string()';
+  }
+  if (op.command === "download_and_install") {
+    if (op.args.length === 0) return "String::new()";
+    if (op.args.length === 1) return fns.asString(op.args[0]!);
+  }
+  return null;
+}
+
+function nullableJsonString(fns: PluginPayloadFns, arg: EffectArgExpr): string {
+  if (arg.kind === "string" && arg.value === "") return `"null"`;
+  return jsonString(fns, arg);
+}
+
+export function emitDialogPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns): string | null {
+  if (op.command === "message") {
+    if (op.args.length === 0) return '"{}".to_string()';
+    if (op.args.length === 1) {
+      return `format!("{{\\"title\\":{}}}", ${jsonString(fns, op.args[0]!)})`;
+    }
+    if (op.args.length === 2) {
+      return `format!("{{\\"title\\":{},\\"description\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
+    }
+    if (op.args.length === 3) {
+      return `format!("{{\\"title\\":{},\\"description\\":{},\\"level\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)}, ${jsonString(fns, op.args[2]!)})`;
+    }
+    return `format!("{{\\"title\\":{},\\"description\\":{},\\"level\\":{},\\"buttons\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)}, ${jsonString(fns, op.args[2]!)}, ${jsonString(fns, op.args[3]!)})`;
+  }
+  if (
+    op.command === "pick_file" ||
+    op.command === "pick_files" ||
+    op.command === "pick_folder" ||
+    op.command === "save_file"
+  ) {
+    if (op.args.length === 0) return '"{}".to_string()';
+    if (op.args.length === 1) {
+      return `format!("{{\\"title\\":{}}}", ${nullableJsonString(fns, op.args[0]!)})`;
+    }
+    if (op.args.length === 2) {
+      return `format!("{{\\"title\\":{},\\"directory\\":{}}}", ${nullableJsonString(fns, op.args[0]!)}, ${nullableJsonString(fns, op.args[1]!)})`;
+    }
+    return `format!("{{\\"title\\":{},\\"directory\\":{},\\"fileName\\":{}}}", ${nullableJsonString(fns, op.args[0]!)}, ${nullableJsonString(fns, op.args[1]!)}, ${nullableJsonString(fns, op.args[2]!)})`;
+  }
+  if (op.args.length === 0) return '"{}".to_string()';
+  return null;
+}
+
 export function emitPluginPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns): string {
   if (op.plugin === "i18n") {
     const i18nExpr = emitI18nPayloadExpr(op, fns);
@@ -220,6 +295,18 @@ export function emitPluginPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns)
     const windowExpr = emitMultiWindowPayloadExpr(op, fns);
     if (windowExpr !== null) return windowExpr;
   }
+  if (op.plugin === "secret-store") {
+    const secretExpr = emitSecretStorePayloadExpr(op, fns);
+    if (secretExpr !== null) return secretExpr;
+  }
+  if (op.plugin === "autostart") {
+    const autostartExpr = emitAutostartPayloadExpr(op);
+    if (autostartExpr !== null) return autostartExpr;
+  }
+  if (op.plugin === "updater") {
+    const updaterExpr = emitUpdaterPayloadExpr(op, fns);
+    if (updaterExpr !== null) return updaterExpr;
+  }
   if (op.plugin === "notification" && op.command === "send") {
     if (op.args.length === 0) return '"{}".to_string()';
     if (op.args.length === 1) {
@@ -227,8 +314,9 @@ export function emitPluginPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns)
     }
     return `format!("{{\\"title\\":{},\\"body\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
   }
-  if (op.plugin === "dialog" && op.args.length === 0) {
-    return '"{}".to_string()';
+  if (op.plugin === "dialog") {
+    const dialogExpr = emitDialogPayloadExpr(op, fns);
+    if (dialogExpr !== null) return dialogExpr;
   }
   if (op.args.length === 0) return "String::new()";
   if (op.args.length === 1) return fns.asString(op.args[0]!);

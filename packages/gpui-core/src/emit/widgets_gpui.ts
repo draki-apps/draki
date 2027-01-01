@@ -119,8 +119,14 @@ export function emitGpuiTab(
   const idExpr = allocElementIdExpr("tab", undefined, ctx, node.debug?.uid);
   const disabledVal = node.props.disabled;
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
+  const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
 
-  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center().cursor_pointer()`;
+  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center()`;
+  if (!isStaticDisabled) {
+    base += disabledExpr
+      ? `.when(!(${disabledExpr}), |d| d.cursor_pointer())`
+      : ".cursor_pointer()";
+  }
   if (node.props.label) {
     base += `.child(${emitOwnedStringExpr(node.props.label, ctx)})`;
   } else if (node.children.some((c) => c.kind === "node")) {
@@ -130,13 +136,13 @@ export function emitGpuiTab(
   }
 
   const styled = applyGpuiStyles(base, node, ctx, {
-    interactive: true,
+    interactive: !isStaticDisabled,
     axisMode: "row",
     disabledExpr,
   });
 
   const onPress = node.props.on_press;
-  if (!onPress) return `${styled}.into_any_element()`;
+  if (!onPress || isStaticDisabled) return `${styled}.into_any_element()`;
   const msgExpr = emitAppMessageExpr(onPress, "GpuiTab", "onClick", ctx);
   const clickClosure = emitGpuiClickClosure(msgExpr);
   return disabledExpr

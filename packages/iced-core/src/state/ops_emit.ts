@@ -775,9 +775,10 @@ export function emitSingleLocalOp(
     }
     case "clipboard_write": {
       cb.markAsync();
+      const valExpr = cb.emitEffectArgAsString(op.value);
       return {
         bodyLines: [],
-        taskExpr: `iced::clipboard::write(${cb.emitEffectArgAsString(op.value)})`,
+        taskExpr: `{ let __draki_clip_val: String = ${valExpr}; if let Some(__hub) = draki_runtime::mock_io::global_hub() { __hub.clipboard_write(&__draki_clip_val); iced::Task::none() } else { iced::clipboard::write(__draki_clip_val) } }`,
       };
     }
     case "clipboard_read": {
@@ -789,19 +790,19 @@ export function emitSingleLocalOp(
         const keyOwned = cb.resolveKeyParamOwned(op.target_key_expr);
         return {
           bodyLines: [],
-          taskExpr: `{ let __draki_clip_key = ${keyOwned}; iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(__draki_clip_key.clone(), v)) }`,
+          taskExpr: `{ let __draki_clip_key = ${keyOwned}; if let Some(__hub) = draki_runtime::mock_io::global_hub() { let __v = __hub.clipboard_read(); iced::Task::done(${cb.messageType}::${variant}(__draki_clip_key, if __v.is_empty() { None } else { Some(__v) })) } else { iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(__draki_clip_key.clone(), v)) } }`,
         };
       }
       if (isDeclScopedByIndex(decl) && op.target_index_var) {
         const idxVal = cb.resolveIndexParam(op.target_index_var);
         return {
           bodyLines: [],
-          taskExpr: `iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(${idxVal}, v))`,
+          taskExpr: `{ if let Some(__hub) = draki_runtime::mock_io::global_hub() { let __v = __hub.clipboard_read(); iced::Task::done(${cb.messageType}::${variant}(${idxVal}, if __v.is_empty() { None } else { Some(__v) })) } else { iced::clipboard::read().map(move |v| ${cb.messageType}::${variant}(${idxVal}, v)) } }`,
         };
       }
       return {
         bodyLines: [],
-        taskExpr: `iced::clipboard::read().map(${cb.messageType}::${variant})`,
+        taskExpr: `{ if let Some(__hub) = draki_runtime::mock_io::global_hub() { let __v = __hub.clipboard_read(); iced::Task::done(${cb.messageType}::${variant}(if __v.is_empty() { None } else { Some(__v) })) } else { iced::clipboard::read().map(${cb.messageType}::${variant}) } }`,
       };
     }
     case "widget_focus": {
@@ -829,7 +830,8 @@ export function emitSingleLocalOp(
       cb.markAsync();
       return {
         bodyLines: [],
-        taskExpr: "iced::Task::none()",
+        taskExpr:
+          'iced::widget::operation::focus(iced::widget::Id::new("\\0__draki_unfocus_all__\\0"))',
       };
     }
     case "widget_snap_to_end": {

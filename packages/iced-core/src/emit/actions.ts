@@ -131,7 +131,10 @@ function emitContractActionArg(
     return `${code}.clone()`;
   }
   if (arg.kind === "loop_item") {
-    return `${loopItemExpr(arg.var_name, arg.path)}.clone()`;
+    const code = loopItemExpr(arg.var_name, arg.path);
+    return !getLoopVarInfo(arg.var_name, ctx).owned && arg.path.length === 0
+      ? `Clone::clone(${code})`
+      : `${code}.clone()`;
   }
   if (
     arg.kind === "route_pathname" ||
@@ -385,7 +388,7 @@ function emitRuntimeExprArg(
       return `${statePathExpr(expr.path, ctx, expr.source)}.clone()`;
     }
     if (expr.kind === "loop_item") {
-      return `${loopItemExpr(expr.var_name, expr.path)}.clone()`;
+      return `${loopItemExpr(expr.var_name, expr.path)}.to_vec()`;
     }
     const code = emitIrExpr(expr, ctx);
     if (ctx.hoistPool?.isHoistedIdent(code)) return `${code}.clone()`;
@@ -438,7 +441,9 @@ function emitRuntimeExprArg(
       if (targetStructName && targetFields) {
         return `{ let __src0 = &${code}; ${emitStructuralStructFields("__src0", targetStructName, targetFields, ctx, 0)} }`;
       }
-      return `${code}.clone()`;
+      return !getLoopVarInfo(expr.var_name, ctx).owned && expr.path.length === 0
+        ? `Clone::clone(${code})`
+        : `${code}.clone()`;
     }
     const code = emitIrExpr(expr, ctx);
     if (targetStructName && targetFields) {
@@ -497,7 +502,7 @@ function emitRuntimeExprArg(
       if (targetStructName && targetFields) {
         return `${code}.iter().map(|__it0| ${emitStructuralStructFields("__it0", targetStructName, targetFields, ctx, 1)}).collect()`;
       }
-      return `${code}.clone()`;
+      return `${code}.to_vec()`;
     }
     const code = emitIrExpr(expr, ctx);
     if (targetStructName && targetFields) {

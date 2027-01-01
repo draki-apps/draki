@@ -456,7 +456,7 @@ export function SidebarItem({
   active = false,
   className,
   children,
-  "data-testid": testId,
+  ...rest
 }: {
   href?: string;
   onClick?: EventHandler;
@@ -465,7 +465,8 @@ export function SidebarItem({
   active?: BoolInput;
   className?: string;
   children?: DrakiChild;
-  "data-testid"?: string;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }) {
   const itemClass = cn(
     "w-full px-2 py-1.5 rounded-md text-xs font-medium transition-colors duration-200",
@@ -487,13 +488,13 @@ export function SidebarItem({
 
   if (href) {
     return (
-      <Link href={href} data-active={active} data-testid={testId} class={itemClass}>
+      <Link {...rest} href={href} data-active={active} class={itemClass}>
         {inner}
       </Link>
     );
   }
   return (
-    <CoreButton onClick={onClick} data-active={active} data-testid={testId} class={itemClass}>
+    <CoreButton {...rest} onClick={onClick} data-active={active} class={itemClass}>
       {inner}
     </CoreButton>
   );

@@ -117,22 +117,18 @@ export function emitPluginDispatchUpdateArm(
   };
 
   const emitPendingPush = (indent: string, cbExpr: string) => [
-    `${indent}let req_id = __draki_extract_plugin_correlation_id(&event.payload)`,
-    `${indent}    .unwrap_or_else(|| {`,
-    `${indent}        let id = self.next_plugin_request_id;`,
-    `${indent}        self.next_plugin_request_id =`,
-    `${indent}            self.next_plugin_request_id.wrapping_add(1).max(1);`,
-    `${indent}        id`,
-    `${indent}    });`,
+    `${indent}let req_id = draki_runtime::extract_plugin_correlation_id(&event.payload)`,
+    `${indent}    .unwrap_or_else(__draki_next_plugin_request_id);`,
     `${indent}let target_win = self.active_update_window;`,
-    `${indent}while self.pending_plugin_results.len() >= 256 {`,
+    `${indent}while self.pending_plugin_results.len() >= __DRAKI_MAX_PENDING_PLUGIN_RESULTS {`,
     `${indent}    let _ = self.pending_plugin_results.remove(0);`,
     `${indent}}`,
-    `${indent}self.pending_plugin_results.push((`,
-    `${indent}    req_id,`,
-    `${indent}    event.plugin.clone(),`,
+    `${indent}self.pending_plugin_results.push(__DrakiPendingPluginResult {`,
+    `${indent}    id: req_id,`,
+    `${indent}    plugin: event.plugin.clone(),`,
+    `${indent}    command: event.kind.clone(),`,
     `${indent}    target_win,`,
-    `${indent}    Box::new(move |val| {`,
+    `${indent}    callback: Box::new(move |val| {`,
     `${indent}        let msg = ${cbExpr};`,
     `${indent}        if let Some(win_id) = target_win {`,
     `${indent}            AppMessage::WindowMessage(win_id, Box::new(msg))`,
@@ -140,7 +136,7 @@ export function emitPluginDispatchUpdateArm(
     `${indent}            msg`,
     `${indent}        }`,
     `${indent}    }),`,
-    `${indent}));`,
+    `${indent}});`,
   ];
 
   const arms: string[] = [];
@@ -529,6 +525,7 @@ export interface EmittedBoundaryMeta {
   hasMsg: boolean;
   hasContinuousAnim: boolean;
   paramsType?: string;
+  titleExpr?: string;
   shortcutCheckLines: string[];
 }
 
@@ -566,6 +563,7 @@ export interface RouterEmitCollector {
   layoutDynamicSyncBlocks: string[];
   layoutMountExprs: string[];
   layoutHasState: boolean[];
+  layoutIsDynamicState?: boolean[];
   layoutHasContinuousAnim: boolean[];
   boundaryStateFields: string[];
   boundaryMountExprs: string[];

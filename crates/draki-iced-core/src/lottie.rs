@@ -167,9 +167,15 @@ impl DrakiLottieProgram {
             0.0
         };
         let fps_ok = self.spec.fps.is_finite() && self.spec.fps > 0.0;
-        if speed == 0.0 || !fps_ok || self.spec.timeline.len() <= 1 {
+        if !fps_ok || self.spec.timeline.len() <= 1 {
             state.last_tick = None;
             let (frame_idx, _) = self.resolve_frame(0.0);
+            Self::remember_frame(state, frame_idx);
+            return false;
+        }
+        if speed == 0.0 {
+            state.last_tick = None;
+            let (frame_idx, _) = self.resolve_baked_playhead(state.accumulated_secs);
             Self::remember_frame(state, frame_idx);
             return false;
         }
@@ -946,5 +952,47 @@ mod tests {
             compute_lottie_viewport(f32::MAX, f32::MAX, f32::MIN_POSITIVE, f32::MIN_POSITIVE),
             None
         );
+    }
+
+    #[test]
+    fn speed_zero_holds_accumulated_playhead_instead_of_resetting_to_frame_zero() {
+        const TWO_FRAME_SPEC: DrakiLottieSpec = DrakiLottieSpec {
+            width: 100.0,
+            height: 100.0,
+            fps: 10.0,
+            ops: &[0, 1, 2, 3],
+            pts: &[0.0, 0.0, 10.0, 0.0, 15.0, 5.0, 20.0, 10.0, 25.0, 20.0],
+            shapes: &[VALID_SHAPE],
+            frames: &[(0, 1), (0, 1)],
+            timeline: &[0, 1],
+        };
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+        let mut state = DrakiLottieState::default();
+        let t0 = iced::time::Instant::now();
+
+        let running_prog = DrakiLottieProgram {
+            spec: &TWO_FRAME_SPEC,
+            speed: 1.0,
+            looping: true,
+            playing: true,
+        };
+        // Advance playhead ~120ms at 10 fps -> frame 1.
+        assert!(running_prog.tick(&mut state, t0));
+        assert!(running_prog.tick(&mut state, t0 + std::time::Duration::from_millis(120)));
+        assert!(state.accumulated_secs > 0.05);
+        let (frame_before_zero, _) = running_prog.resolve_baked_playhead(state.accumulated_secs);
+        assert_eq!(frame_before_zero, 1);
+
+        // Setting speed == 0.0 must preserve `accumulated_secs` and stay on frame 1.
+        let zero_speed_prog = DrakiLottieProgram {
+            spec: &TWO_FRAME_SPEC,
+            speed: 0.0,
+            looping: true,
+            playing: true,
+        };
+        assert!(!zero_speed_prog.tick(&mut state, t0 + std::time::Duration::from_millis(200)));
+        assert_eq!(state.cached_frame, Some(1));
+        assert!(state.accumulated_secs > 0.05);
     }
 }

@@ -59,3 +59,28 @@ export function emitGpuiUnitShortcutChecks(
 ): string[] {
   return emitGpuiUnitShortcutCheckBlocks(decls, ctx, indent).flat();
 }
+
+/**
+ * Emits LIFO capture-phase eligibility checks (`Some(true)` for `allow_in_input: true`,
+ * `Some(false)` for `allow_in_input: false`) matching [`emitGpuiUnitShortcutChecks`] order.
+ */
+export function emitGpuiUnitShortcutCaptureChecks(
+  decls: readonly IrShortcutDecl[] | undefined,
+  ctx: EmitViewContext,
+  indent = "                ",
+): string[] {
+  if (!decls || decls.length === 0) return [];
+  const lines: string[] = [];
+  for (let i = decls.length - 1; i >= 0; i--) {
+    const decl = decls[i]!;
+    const bindingExpr = emitGpuiShortcutBindingConst(decl);
+    const condParts = [`${bindingExpr}.matches_event(event, input_focused)`];
+    if (decl.when) {
+      condParts.push(`(${emitBoolExpr(decl.when, ctx, "when")})`);
+    }
+    lines.push(`${indent}if ${condParts.join(" && ")} {`);
+    lines.push(`${indent}    return Some(${Boolean(decl.allow_in_input)});`);
+    lines.push(`${indent}}`);
+  }
+  return lines;
+}

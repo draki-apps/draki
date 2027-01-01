@@ -1,3 +1,4 @@
+import { makeBoolExpr, type StrInput } from "./ops.ts";
 import {
   createLoopIndexProxy,
   createLoopItemProxy,
@@ -130,13 +131,34 @@ function createRouteValueProxy<T>(
   }) as unknown as T;
 }
 
+declare module "./types/ir.ts" {
+  interface SymbolicSearchParams {
+    get(key: string, fallback?: StrInput): string;
+  }
+}
+
 export function createSearchParamsProxy(): SymbolicSearchParams {
   return {
-    get(key: string): string {
+    get(key: string, fallback?: StrInput): string {
       if (typeof key !== "string" || key.length === 0) {
         throw new StaticEvalError(`useSearchParams().get(key) requires a non-empty static string key.`);
       }
-      return createRouteValueProxy<string>({ kind: "route_query", key }, `searchParams.get("${key}")`);
+      const queryVal = createRouteValueProxy<string>(
+        { kind: "route_query", key },
+        `searchParams.get("${key}")`,
+      );
+      if (fallback === undefined) {
+        return queryVal;
+      }
+      if (typeof fallback !== "string" && !extractBinding(fallback)) {
+        throw new StaticEvalError(
+          `useSearchParams().get(key, fallback) requires a string literal or symbolic string expression fallback.`,
+        );
+      }
+      return makeBoolExpr({ kind: "route_query_has", key }).select(
+        queryVal,
+        fallback,
+      ) as unknown as string;
     },
     has(key: string): boolean {
       if (typeof key !== "string" || key.length === 0) {

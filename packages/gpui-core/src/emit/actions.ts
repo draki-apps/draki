@@ -1129,6 +1129,18 @@ export function emitGpuiClickClosure(msgExpr: string, opts?: GpuiClosureOptions)
   return emitGpuiDispatchClosure(msgExpr, opts);
 }
 
+/**
+ * Wraps an `AppMessage` expression in a GPUI mouse handler closure that calls `cx.stop_propagation()`.
+ * Static messages (see {@link isStaticAppMessageExpr}) are constructed inside the closure instead of per frame.
+ */
+export function emitGpuiStopPropClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
+  const lazy = opts?.lazy ?? isStaticAppMessageExpr(msgExpr);
+  if (lazy) {
+    return `{ let __draki_app = cx.entity(); move |_, window, cx| { cx.stop_propagation(); __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } }`;
+  }
+  return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { cx.stop_propagation(); __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
+}
+
 /** Wraps an `AppMessage` expression in a GPUI `.on_mouse_down(...)` closure. */
 export function emitGpuiMouseDownClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
   return emitGpuiDispatchClosure(msgExpr, opts);

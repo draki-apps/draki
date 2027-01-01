@@ -22,8 +22,17 @@ function buildRouteParamPattern(
   return `Route::${page.variantName} { ${fields}${hasExtra ? ", .." : ""} }`;
 }
 
+function formatParamTupleType(count: number): string {
+  return count === 1 ? "(String,)" : `(${Array.from({ length: count }, () => "String").join(", ")})`;
+}
+
+function formatParamTupleExpr(exprs: readonly string[]): string {
+  return exprs.length === 1 ? `(${exprs[0]!},)` : `(${exprs.join(", ")})`;
+}
+
 export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void {
   const scopedNotFounds = sortScopedNotFoundEntries(tree.notFoundEntries ?? []);
+  const layoutIsDynamicState = (col.layoutIsDynamicState ??= []);
 
   for (let layoutIdx = 0; layoutIdx < tree.layouts.length; layoutIdx++) {
     const layout = tree.layouts[layoutIdx]!;
@@ -34,6 +43,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
       ir: layout.ir,
       modeKind: "routed_layout",
       appMsgVariant: layout.appMsgVariant,
+      routeParams: layout.params,
       hasParams: layout.params.length > 0,
       pages: tree.pages,
       col,
@@ -68,30 +78,50 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
     const activeScopedNfs =
       lastMatchingNfIdx >= 0 ? scopedNotFounds.slice(0, lastMatchingNfIdx + 1) : [];
 
+    const isDynamicState = Boolean(unit.hasState && unit.stateType && layout.params.length > 0);
+    const dynamicStateType = isDynamicState ? `${layout.appMsgVariant}DynamicState` : undefined;
     col.layoutHasState.push(unit.hasState);
     const boxLayoutState = shouldBoxStateUnit(layout.ir, layout.contract);
-    let dynamicKeyHelper: string | undefined;
-    if (unit.hasState) {
+    layoutIsDynamicState.push(isDynamicState);
+
+    if (unit.hasState && unit.stateType) {
       const rawLayoutType = `${unit.stateModName}::${unit.stateType}`;
       const layoutFieldType = boxLayoutState ? `Box<${rawLayoutType}>` : rawLayoutType;
-      col.layoutStateFields.push(`    pub ${layout.fieldName}: ${layoutFieldType},`);
-      if (layout.params.length > 0) {
-        col.hasDynamicStatefulLayout = true;
-        const keyField = `__draki_key_${layout.fieldName}`;
-        dynamicKeyHelper = `__draki_key_for_${layout.fieldName}`;
-        const layoutParamSet = new Set(layout.params);
-        const keyLocals = layout.params.map(paramLocalIdent);
-        const keyFmt = `"${layout.params.map(() => "{}").join("\\0")}"`;
-        const keyValFromRoute =
-          keyLocals.length === 1 ? keyLocals[0]! : `format!(${keyFmt}, ${keyLocals.join(", ")})`;
-        const keyValFromBorrowed =
-          keyLocals.length === 1
-            ? `${keyLocals[0]!}.to_string()`
-            : `format!(${keyFmt}, ${keyLocals.join(", ")})`;
+      if (isDynamicState && dynamicStateType) {
+        if (!col.hasDynamicStatefulLayout) {
+          col.hasDynamicStatefulLayout = true;
+          col.layoutDynamicKeyFields.push(
+            "    #[allow(dead_code)]\n    __draki_dynamic_marker: (),",
+          );
+        }
+        col.paramsStructs.push(
+          [
+            "#[derive(Debug)]",
+            "#[allow(dead_code)]",
+            `pub struct ${dynamicStateType} {`,
+            `    pub state: ${layoutFieldType},`,
+            ...layout.params.map(
+              (p) => `    pub __param_${assertIdent(p, "route param")}: String,`,
+            ),
+            "}",
+          ].join("\n"),
+        );
+        col.layoutStateFields.push(`    pub ${layout.fieldName}: Option<${dynamicStateType}>,`);
 
-        col.layoutDynamicKeyFields.push(`    ${keyField}: Option<String>,`);
+        const resolveHelper = `__draki_resolve_${layout.fieldName}`;
+        const buildHelper = `__draki_build_${layout.fieldName}`;
+        const initHelper = `__draki_init_${layout.fieldName}`;
+        const layoutParamSet = new Set(layout.params);
+        const paramLocals = layout.params.map(paramLocalIdent);
+        const tupleType = formatParamTupleType(layout.params.length);
+        const tuplePat = formatParamTupleExpr(paramLocals);
+        const tupleFromRoute = formatParamTupleExpr(paramLocals);
+        const tupleFromBorrowed = formatParamTupleExpr(
+          paramLocals.map((local) => `${local}.to_string()`),
+        );
+
         col.layoutDynamicInitExprs.push(
-          `            ${keyField}: Self::${dynamicKeyHelper}(pathname),`,
+          `            ${layout.fieldName}: Self::${initHelper}(pathname),`,
         );
 
         const helperBodyLines: string[] = [];
@@ -102,14 +132,14 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
           if (pats.length === 1) {
             helperBodyLines.push(
               `        if let Some(${pats[0]!}) = Route::match_pathname(pathname) {`,
-              `            return Some(${keyValFromRoute});`,
+              `            return Some(${tupleFromRoute});`,
               "        }",
               "        None",
             );
           } else {
             helperBodyLines.push(
               "        match Route::match_pathname(pathname) {",
-              `            Some(${pats.join(" | ")}) => Some(${keyValFromRoute}),`,
+              `            Some(${pats.join(" | ")}) => Some(${tupleFromRoute}),`,
               "            _ => None,",
               "        }",
             );
@@ -126,14 +156,14 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
             if (allPagesMatch) {
               helperBodyLines.push(
                 `        if let Some(${pats.join(" | ")}) = Route::match_pathname(pathname) {`,
-                `            return Some(${keyValFromRoute});`,
+                `            return Some(${tupleFromRoute});`,
                 "        }",
               );
             } else if (pats.length === 1) {
               helperBodyLines.push(
                 "        if let Some(__draki_route) = Route::match_pathname(pathname) {",
                 `            return if let ${pats[0]!} = __draki_route {`,
-                `                Some(${keyValFromRoute})`,
+                `                Some(${tupleFromRoute})`,
                 "            } else {",
                 "                None",
                 "            };",
@@ -143,7 +173,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
               helperBodyLines.push(
                 "        if let Some(__draki_route) = Route::match_pathname(pathname) {",
                 "            return match __draki_route {",
-                `                ${pats.join(" | ")} => Some(${keyValFromRoute}),`,
+                `                ${pats.join(" | ")} => Some(${tupleFromRoute}),`,
                 "                _ => None,",
                 "            };",
                 "        }",
@@ -165,7 +195,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
                 helperBodyLines.push(
                   `        if ${cond} {`,
                   ...paramBindings.map((b) => `            ${b}`),
-                  `            return Some(${keyValFromBorrowed});`,
+                  `            return Some(${tupleFromBorrowed});`,
                   "        }",
                 );
               }
@@ -181,41 +211,70 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
 
         const pathParamName =
           matchingPages.length === 0 && activeScopedNfs.length === 0 ? "_pathname" : "pathname";
+        const buildSigParams = paramLocals.map((local) => `${local}: String`).join(", ");
+        const rawStateInitExpr = unit.hasNewConstructor
+          ? `${unit.stateModName}::${unit.stateType}::new(${paramLocals.map((local) => `${local}.clone()`).join(", ")})`
+          : `${unit.stateModName}::${unit.stateType}::default()`;
+        const stateInitExpr = boxLayoutState ? `Box::new(${rawStateInitExpr})` : rawStateInitExpr;
+        const entryParamAssigns = layout.params
+          .map((p, idx) => `__param_${assertIdent(p, "route param")}: ${paramLocals[idx]!}`)
+          .join(", ");
+        const sameParamsCond = layout.params
+          .map((p, idx) => `__cur.__param_${assertIdent(p, "route param")} == ${paramLocals[idx]!}`)
+          .join(" && ");
+
         col.layoutDynamicKeyHelperDefs.push(
           [
-            `    fn ${dynamicKeyHelper}(${pathParamName}: &str) -> Option<String> {`,
+            `    fn ${resolveHelper}(${pathParamName}: &str) -> Option<${tupleType}> {`,
             ...helperBodyLines,
+            "    }",
+            "",
+            `    fn ${buildHelper}(${buildSigParams}) -> ${dynamicStateType} {`,
+            `        ${dynamicStateType} { state: ${stateInitExpr}, ${entryParamAssigns} }`,
+            "    }",
+            "",
+            `    fn ${initHelper}(pathname: &str) -> Option<${dynamicStateType}> {`,
+            `        Self::${resolveHelper}(pathname).map(|${tuplePat}| Self::${buildHelper}(${paramLocals.join(", ")}))`,
             "    }",
           ].join("\n"),
         );
-        const resetExpr = boxLayoutState
-          ? "Box::default()"
-          : `${unit.stateModName}::${unit.stateType}::default()`;
         col.layoutDynamicSyncBlocks.push(
           [
-            `        let next_${layout.fieldName} = Self::${dynamicKeyHelper}(pathname);`,
-            `        if self.${keyField} != next_${layout.fieldName} {`,
-            `            self.${keyField} = next_${layout.fieldName};`,
-            `            self.${layout.fieldName} = ${resetExpr};`,
+            `        if let Some(${tuplePat}) = Self::${resolveHelper}(pathname) {`,
+            `            let __same_params = matches!(&self.${layout.fieldName}, Some(__cur) if ${sameParamsCond});`,
+            "            if !__same_params {",
+            `                self.${layout.fieldName} = Some(Self::${buildHelper}(${paramLocals.join(", ")}));`,
             ...(unit.hasMsg && unit.hasOnMount
               ? [
-                  `            if self.${keyField}.is_some() {`,
-                  `                tasks.push(self.${layout.fieldName}.on_mount().into_app_task(AppMessage::${layout.appMsgVariant}));`,
-                  "            }",
+                  `                if let Some(__entry) = &mut self.${layout.fieldName} {`,
+                  `                    tasks.push(__entry.state.on_mount().into_app_task(AppMessage::${layout.appMsgVariant}));`,
+                  "                }",
                 ]
               : []),
+            "            }",
+            "        } else {",
+            `            self.${layout.fieldName} = None;`,
             "        }",
           ].join("\n"),
         );
+      } else {
+        col.layoutStateFields.push(`    pub ${layout.fieldName}: ${layoutFieldType},`);
       }
     }
 
     if (unit.shortcutCheckLines.length > 0) {
       const helperName = `match_layout_${layout.fieldName}_shortcut`;
       col.layoutShortcutHelpers.push(helperName);
-      const stateBind = unit.hasState
-        ? [`        let state = &self.layouts.${layout.fieldName};`]
-        : [];
+      const stateBind = isDynamicState
+        ? [
+            `        let Some(__layout_entry) = &self.layouts.${layout.fieldName} else {`,
+            "            return None;",
+            "        };",
+            "        let state = &__layout_entry.state;",
+          ]
+        : unit.hasState
+          ? [`        let state = &self.layouts.${layout.fieldName};`]
+          : [];
       const bodyLines = unit.shortcutCheckLines.map((line) =>
         line.startsWith("        ") ? line.slice(8) : line,
       );
@@ -267,140 +326,36 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
         }
         const pluginArm = emitPluginDispatchUpdateArm(layout.appMsgVariant, unit);
         if (pluginArm) col.updateArms.push(pluginArm);
-        if (unit.updateParams.length > 0) {
-          if (matchingPages.length === 0 && activeScopedNfs.length === 0) {
-            col.updateArms.push(
-              `            AppMessage::${layout.appMsgVariant}(_) => iced::Task::none(),`,
+        if (isDynamicState) {
+          const entryArgs = [
+            "__draki_msg",
+            ...unit.updateParams.map(
+              (p) => `__entry.__param_${assertIdent(p, "route param")}.as_str()`,
+            ),
+            ...(unit.updateNeedsPathname ? ["self.router.pathname()"] : []),
+          ].join(", ");
+          col.updateArms.push(
+            [
+              `            AppMessage::${layout.appMsgVariant}(__draki_msg) => {`,
+              `                if let Some(__entry) = &mut self.layouts.${layout.fieldName} {`,
+              `                    __entry.state.update(${entryArgs}).into_app_task(AppMessage::${layout.appMsgVariant})`,
+              "                } else {",
+              "                    iced::Task::none()",
+              "                }",
+              "            }",
+            ].join("\n"),
+          );
+          if (unit.hasOnMount) {
+            col.layoutMountExprs.push(
+              `if let Some(__entry) = &mut self.${layout.fieldName} { __entry.state.on_mount().into_app_task(AppMessage::${layout.appMsgVariant}) } else { iced::Task::none() }`,
             );
-          } else {
-            const neededParamSet = new Set(unit.updateParams);
-            const routeArgs = formatUpdateCallArgs(unit.updateParams, unit.updateNeedsPathname);
-            const borrowedArgs = [
-              "__draki_msg",
-              ...unit.updateParams.map(paramLocalIdent),
-              ...(unit.updateNeedsPathname ? ["self.router.pathname()"] : []),
-            ].join(", ");
-            const routeCallExpr = `self.layouts.${layout.fieldName}.update(${routeArgs}).into_app_task(AppMessage::${layout.appMsgVariant})`;
-            const borrowedCallExpr = `self.layouts.${layout.fieldName}.update(${borrowedArgs}).into_app_task(AppMessage::${layout.appMsgVariant})`;
-            const pats = matchingPages.map((p) => buildRouteParamPattern(p, unit.updateParams));
-
-            if (activeScopedNfs.length === 0) {
-              if (pats.length === 1) {
-                col.updateArms.push(
-                  [
-                    `            AppMessage::${layout.appMsgVariant}(__draki_msg) => {`,
-                    `                if let Some(${pats[0]!}) = self.router.current_route::<Route>() {`,
-                    `                    ${routeCallExpr}`,
-                    "                } else {",
-                    "                    iced::Task::none()",
-                    "                }",
-                    "            }",
-                  ].join("\n"),
-                );
-              } else {
-                col.updateArms.push(
-                  [
-                    `            AppMessage::${layout.appMsgVariant}(__draki_msg) => match self.router.current_route::<Route>() {`,
-                    `                Some(${pats.join(" | ")}) => ${routeCallExpr},`,
-                    "                _ => iced::Task::none(),",
-                    "            },",
-                  ].join("\n"),
-                );
-              }
-            } else {
-              const nfChecks = activeScopedNfs.flatMap((nf) => {
-                const { cond } = emitPrefixMatchCondition(nf.segments, new Set());
-                return cond ? [{ cond, allowed: nf.layoutIndices.includes(layoutIdx) }] : [];
-              });
-              const layoutParamBindings = emitPrefixMatchCondition(
-                layout.segments,
-                neededParamSet,
-              ).paramBindings;
-
-              const emitNfBlock = (indent: string): string[] => {
-                if (nfChecks.length === 0) {
-                  return [`${indent}iced::Task::none()`];
-                }
-                const lines: string[] = [
-                  `${indent}let __draki_trimmed = self.router.pathname().trim_matches('/');`,
-                  `${indent}let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() {`,
-                  `${indent}    Vec::new()`,
-                  `${indent}} else {`,
-                  `${indent}    __draki_trimmed.split('/').collect()`,
-                  `${indent}};`,
-                ];
-                if (nfChecks.length === 1) {
-                  lines.push(
-                    `${indent}if ${nfChecks[0]!.cond} {`,
-                    ...layoutParamBindings.map((b) => `${indent}    ${b}`),
-                    `${indent}    ${borrowedCallExpr}`,
-                    `${indent}} else {`,
-                    `${indent}    iced::Task::none()`,
-                    `${indent}}`,
-                  );
-                } else {
-                  lines.push(`${indent}let __draki_nf_active = '__draki_nf: {`);
-                  for (let idx = 0; idx < nfChecks.length - 1; idx++) {
-                    const check = nfChecks[idx]!;
-                    lines.push(
-                      `${indent}    if ${check.cond} {`,
-                      `${indent}        break '__draki_nf ${check.allowed};`,
-                      `${indent}    }`,
-                    );
-                  }
-                  lines.push(
-                    `${indent}    ${nfChecks[nfChecks.length - 1]!.cond}`,
-                    `${indent}};`,
-                    `${indent}if __draki_nf_active {`,
-                    ...layoutParamBindings.map((b) => `${indent}    ${b}`),
-                    `${indent}    ${borrowedCallExpr}`,
-                    `${indent}} else {`,
-                    `${indent}    iced::Task::none()`,
-                    `${indent}}`,
-                  );
-                }
-                return lines;
-              };
-
-              if (pats.length === 0) {
-                col.updateArms.push(
-                  [
-                    `            AppMessage::${layout.appMsgVariant}(__draki_msg) => {`,
-                    "                if !Route::is_known_pathname(self.router.pathname()) {",
-                    ...emitNfBlock("                    "),
-                    "                } else {",
-                    "                    iced::Task::none()",
-                    "                }",
-                    "            }",
-                  ].join("\n"),
-                );
-              } else {
-                col.updateArms.push(
-                  [
-                    `            AppMessage::${layout.appMsgVariant}(__draki_msg) => match self.router.current_route::<Route>() {`,
-                    `                Some(${pats.join(" | ")}) => ${routeCallExpr},`,
-                    ...(allPagesMatch ? [] : ["                Some(_) => iced::Task::none(),"]),
-                    "                None => {",
-                    ...emitNfBlock("                    "),
-                    "                }",
-                    "            },",
-                  ].join("\n"),
-                );
-              }
-            }
           }
         } else {
           const uArgs = formatUpdateCallArgs([], unit.updateNeedsPathname);
           col.updateArms.push(
             `            AppMessage::${layout.appMsgVariant}(__draki_msg) => self.layouts.${layout.fieldName}.update(${uArgs}).into_app_task(AppMessage::${layout.appMsgVariant}),`,
           );
-        }
-        if (unit.hasOnMount) {
-          if (dynamicKeyHelper) {
-            col.layoutMountExprs.push(
-              `if Self::${dynamicKeyHelper}(pathname).is_some() { self.${layout.fieldName}.on_mount().into_app_task(AppMessage::${layout.appMsgVariant}) } else { iced::Task::none() }`,
-            );
-          } else {
+          if (unit.hasOnMount) {
             col.layoutMountExprs.push(
               `self.${layout.fieldName}.on_mount().into_app_task(AppMessage::${layout.appMsgVariant})`,
             );

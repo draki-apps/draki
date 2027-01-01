@@ -1108,7 +1108,10 @@ describe("@draki/iced-core codegen", () => {
     };
 
     const code = emitSinglePageApp(doc);
-    assert.match(code, /iced::clipboard::write\(self\.title\.clone\(\)\)/);
+    assert.match(
+      code,
+      /let __draki_clip_val: String = self\.title\.clone\(\);[\s\S]*?iced::clipboard::write\(__draki_clip_val\)/,
+    );
     assert.match(code, /iced::clipboard::read\(\)\.map\(/);
   });
 
@@ -2502,7 +2505,7 @@ describe("@draki/iced-core codegen", () => {
       code,
       /AppMessage::PageHome\(page_home::Message::EmitPluginEvent\(event, on_result\)\)/,
     );
-    assert.match(code, /self\.pending_plugin_results\.push\(/);
+    assert.match(code, /self\.pending_plugin_results\s*\.push\(/);
     assert.match(code, /__draki_is_plugin_result_kind\(&event\.kind\)/);
     assert.match(code, /fn __draki_is_plugin_error_kind\(kind: &str\) -> bool/);
     assert.match(code, /__draki_is_plugin_error_kind\(&event\.kind\)/);
@@ -4428,9 +4431,9 @@ describe("@draki/iced-core codegen", () => {
       assert.ok(matchBody.includes("self.match_not_found_shortcut(event, input_focused)"));
     }
 
-    // Control: app where all shortcuts set allowInInput: true still emits shortcut dispatch
-    // (DRAKI_DECLARED_SHORTCUTS + direct dispatch_shortcut_for_window(..., false)), while skipping
-    // focusable::count() & iced::advanced.
+    // Control: app where all shortcuts set allowInInput: true still probes focus (to guard
+    // built-in Alt+ArrowLeft/Right history nav in inputs) and intercepts allowInInput shortcuts
+    // in capture phase via __DrakiShortcutCapture.
     const allowInInputPage = runWithEvalContext({}, (ctx) => {
       const [val, setVal] = useUiState("", "val");
       useShortcut("Escape", setVal.clear, { allowInInput: true });
@@ -4472,10 +4475,18 @@ describe("@draki/iced-core codegen", () => {
     const allowHandleEnd = allowAllCode.indexOf("pub fn subscription(", allowHandleStart);
     assert.ok(allowHandleStart > 0 && allowHandleEnd > allowHandleStart);
     const allowHandleBody = allowAllCode.slice(allowHandleStart, allowHandleEnd);
-    assert.ok(allowHandleBody.includes("self.dispatch_shortcut_for_window(window_id, event, false)"));
-    assert.ok(!allowAllCode.includes("iced::advanced"));
-    assert.ok(!allowAllCode.includes("ShortcutFocusResolved"));
-    assert.ok(!allowAllCode.includes("__draki_window_root_id"));
+    assert.match(
+      allowHandleBody,
+      /if event\.captured \{\s*return self\.dispatch_shortcut_for_window\(window_id, event, true\);\s*\}/,
+    );
+    assert.ok(allowHandleBody.includes("focusable::count()"));
+    assert.ok(allowAllCode.includes("ShortcutFocusResolved"));
+    assert.ok(allowAllCode.includes("__draki_window_root_id"));
+    assert.ok(
+      allowAllCode.includes(
+        "__DrakiShortcutCapture::new(el, |key_ev| self.match_shortcut(key_ev, true))",
+      ),
+    );
 
     // Negative control: app without shortcuts emits zero shortcut runtime boilerplate and no TextEditor key_binding.
     const plainWithEditorEval = runWithEvalContext({}, (ctx) => {
@@ -4682,18 +4693,18 @@ describe("@draki/iced-core codegen", () => {
     const slotEnumStart = code.indexOf("pub enum InspectorSlotState", layoutStructStart);
     assert.ok(layoutStructStart > 0 && slotEnumStart > layoutStructStart);
     const layoutStatesBlock = code.slice(layoutStructStart, slotEnumStart);
-    assert.ok(layoutStatesBlock.includes("__draki_key_orgs_org: Option<String>"));
+    assert.ok(layoutStatesBlock.includes("pub orgs_org: Option<LayoutOrgsOrgDynamicState>"));
     assert.ok(
-      layoutStatesBlock.includes("fn __draki_key_for_orgs_org(pathname: &str) -> Option<String>"),
+      layoutStatesBlock.includes("fn __draki_resolve_orgs_org(pathname: &str) -> Option<(String,)>"),
     );
     assert.ok(layoutStatesBlock.includes("pub fn from_pathname(pathname: &str) -> Self"));
     assert.match(
       layoutStatesBlock,
-      /if Self::__draki_key_for_orgs_org\(pathname\)\.is_some\(\)\s*\{\s*self\.orgs_org\s*\.on_mount\(\)/,
+      /if let Some\(__entry\) = &mut self\.orgs_org\s*\{\s*__entry\s*\.state\s*\.on_mount\(\)/,
     );
     assert.match(
       layoutStatesBlock,
-      /pub fn sync_for_pathname\(&mut self,\s*pathname: &str\)[\s\S]*?self\.orgs_org\s*=\s*[\w:]+::default\(\);[\s\S]*?if self\.__draki_key_orgs_org\.is_some\(\)\s*\{[\s\S]*?self\.orgs_org\s*\.on_mount\(\)/,
+      /pub fn sync_for_pathname\(&mut self,\s*pathname: &str\)[\s\S]*?self\.orgs_org\s*=\s*Some\(Self::__draki_build_orgs_org\([\s\S]*?__entry\s*\.state\s*\.on_mount\(\)/,
     );
     const appDefaultStart = code.indexOf("impl Default for App");
     const appImplStart = code.indexOf("impl App {", appDefaultStart);
@@ -4806,7 +4817,11 @@ describe("@draki/iced-core codegen", () => {
     ).body;
     assert.match(
       multiLayoutBlock,
-      /format!\(\s*"\{\}\\0\{\}",\s*__draki_param_org,\s*__draki_param_repo,?\s*\)/,
+      /fn __draki_resolve_orgs_org_repo\(pathname: &str\) -> Option<\(String, String\)>/,
+    );
+    assert.match(
+      multiLayoutBlock,
+      /__cur\.__param_org == __draki_param_org\s*&&\s*__cur\.__param_repo == __draki_param_repo/,
     );
     const multiArmStart = multiParamCode.indexOf("AppMessage::LayoutOrgsOrgRepo(__draki_msg) =>");
     assert.ok(multiArmStart > 0);
@@ -4816,9 +4831,9 @@ describe("@draki/iced-core codegen", () => {
     ).body;
     assert.match(
       multiArmBody,
-      /Route::OrgsOrgRepo\s*\{\s*org:\s*__draki_param_org,\s*\.\.\s*\}/,
+      /if let Some\(__entry\) = &mut self\.layouts\.orgs_org_repo\s*\{[\s\S]*?__entry\s*\.state\s*\.update\(__draki_msg,\s*__entry\.__param_org\.as_str\(\)\)/,
     );
-    assert.ok(!multiArmBody.includes("__draki_param_repo"));
+    assert.ok(!multiArmBody.includes("__param_repo"));
 
     assert.throws(
       () =>
@@ -5702,11 +5717,11 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(
       keyPlatBody,
-      /Key::Character\(ch\)\s*=>\s*\{\s*if is_windows_altgr\s*\{\s*return None;\s*\}\s*let s = ch\.as_str\(\);\s*if let Some\(code\) = KeyCode::parse_token\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if modifiers\.contains\(ShortcutModifiers::SHIFT\)\s*&&\s*let Some\(code\) = KeyCode::from_shifted_symbol\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if has_cmd_mod\s*\{\s*__draki_iced_physical_to_code\(physical\)\s*\}\s*else\s*\{\s*None\s*\}/,
+      /Key::Character\(ch\)\s*=>\s*\{\s*if is_windows_altgr\s*\{\s*return None;\s*\}\s*let s = ch\.as_str\(\);\s*if let Some\(code\) = KeyCode::parse_token\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if modifiers\.contains\(ShortcutModifiers::SHIFT\)\s*&&\s*let Some\(code\) = KeyCode::from_shifted_symbol\(s\)\s*\{\s*Some\(code\)\s*\}\s*else if has_cmd_or_alt_mod\s*\{\s*__draki_iced_physical_to_code\(physical\)\s*\}\s*else\s*\{\s*None\s*\}/,
     );
     assert.match(
       keyPlatBody,
-      /Key::Unidentified\s*=>\s*\{\s*if is_windows_altgr\s*\{\s*None\s*\}\s*else\s*\{\s*__draki_iced_physical_to_code\(physical\)/,
+      /Key::Unidentified\s*=>\s*\{\s*if has_cmd_or_alt_mod && !is_windows_altgr\s*\{\s*__draki_iced_physical_to_code\(physical\)\s*\}\s*else\s*\{\s*None\s*\}/,
     );
     assert.match(
       keyToCodeBody,
@@ -5735,25 +5750,29 @@ describe("@draki/iced-core codegen", () => {
       /let route_changed = next_route != prev_route;[\s\S]*?if route_changed\s*&&\s*let Some\(route\) = &next_route\s*\{\s*self\.page = PageState::from_route\(route\);/,
     );
 
-    // 4. Plugin correlation producer (EmitPluginEvent), consumer (AppCommand::Plugin), JSON scanner,
+    // 4. Plugin correlation producer (EmitPluginEvent), consumer (AppCommand::Plugin), shared draki_runtime helpers,
     // and WindowClosed cleanup (secondary + primary).
-    const extractStart = code.indexOf("fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<u64>");
+    const extractStart = code.indexOf("fn __draki_extract_plugin_correlation_id(payload: &str) -> Option<String>");
     const parsePayloadStart = code.indexOf("fn __draki_parse_plugin_result_payload(", extractStart);
     assert.ok(extractStart > 0 && parsePayloadStart > extractStart);
     const extractBody = code.slice(extractStart, parsePayloadStart);
-    assert.ok(extractBody.includes("let mut escaped = false;"));
-    assert.ok(extractBody.includes("let valid_term ="));
-    assert.match(extractBody, /if key == "correlationId"\s*\{\s*return Some\(id\);/);
+    assert.ok(extractBody.includes("draki_runtime::extract_plugin_correlation_id(payload)"));
+    assert.ok(
+      extractBody.includes("draki_runtime::plugin_event_matches_command(&reply.kind, &entry.command)"),
+    );
 
     const producerStart = code.indexOf("AppMessage::PageHome(page_home::Message::EmitPluginEvent");
     assert.ok(producerStart > 0, "EmitPluginEvent producer arm must be emitted for plugin_effect");
     const producerBody = extractBraceBlock(code, code.indexOf("{", producerStart)).body;
-    assert.ok(producerBody.includes("let id = self.next_plugin_request_id;"));
     assert.match(
       producerBody,
-      /self\.next_plugin_request_id\s*=\s*self\.next_plugin_request_id\.wrapping_add\(1\)\.max\(1\);/,
+      /draki_runtime::extract_plugin_correlation_id\(&event\.payload\)\s*\.unwrap_or_else\(__draki_next_plugin_request_id\)/,
     );
-    assert.ok(producerBody.includes("while self.pending_plugin_results.len() >= 256"));
+    assert.ok(
+      producerBody.includes(
+        "while self.pending_plugin_results.len() >= __DRAKI_MAX_PENDING_PLUGIN_RESULTS",
+      ),
+    );
     assert.ok(producerBody.includes("let target_win = self.active_update_window;"));
     assert.match(
       producerBody,
@@ -5764,13 +5783,10 @@ describe("@draki/iced-core codegen", () => {
     const consumerEnd = code.indexOf("AppCommand::Exit =>", consumerStart);
     assert.ok(consumerStart > 0 && consumerEnd > consumerStart);
     const consumerBody = code.slice(consumerStart, consumerEnd);
-    assert.match(
-      consumerBody,
-      /match corr_id\s*\{\s*Some\(cid\)\s*=>\s*pending\s*\.iter\(\)\s*\.position\(\|\(id,\s*plugin,\s*_,\s*_\)\|\s*(?:\{\s*)?\*id == cid && plugin == &event\.plugin(?:\s*\})?\),\s*None\s*=>\s*pending\s*\.iter\(\)\s*\.position\(\|\(_,\s*plugin,\s*_,\s*_\)\|\s*(?:\{\s*)?plugin == &event\.plugin(?:\s*\})?\),?\s*\}/,
-    );
     assert.ok(
-      !consumerBody.includes(".or_else("),
-      "correlated plugin event with missing corr_id must NOT fall back to FIFO",
+      consumerBody.includes(
+        "__draki_match_pending_plugin_result(&self.pending_plugin_results, &event)",
+      ),
     );
 
     const winClosedStart = code.indexOf("AppMessage::WindowClosed(id) =>");
@@ -5780,7 +5796,7 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(winClosedBody.includes("let is_primary_closed = self.primary_window == Some(id);"));
     assert.match(
       winClosedBody,
-      /self\.pending_plugin_results\s*\.retain\(\|\(_,\s*_,\s*win,\s*_\)\|\s*(?:\{\s*)?\*win != Some\(id\) && !\(is_primary_closed && win\.is_none\(\)\)(?:\s*\})?\);/,
+      /self\.pending_plugin_results\s*\.retain\(\|entry\|\s*\{\s*entry\.target_win != Some\(id\)\s*&&\s*!\(is_primary_closed && entry\.target_win\.is_none\(\)\)\s*\}\);/,
     );
     assert.ok(winClosedBody.includes("self.primary_window_closed = true;"));
 
@@ -5851,8 +5867,8 @@ describe("@draki/iced-core codegen", () => {
       ),
     );
     assertValidRustSyntax(comboAllowAllCode);
-    assert.ok(!comboAllowAllCode.includes("__DrakiComboBoxFocus"));
-    assert.ok(!comboAllowAllCode.includes("iced::advanced"));
+    assert.ok(comboAllowAllCode.includes("__DrakiComboBoxFocus"));
+    assert.ok(comboAllowAllCode.includes("iced::advanced"));
 
     // (c) Shortcut app without ComboBox omits __DrakiComboBoxFocus.
     const noComboCode = formatRustCode(
@@ -6082,7 +6098,7 @@ describe("@draki/iced-core codegen", () => {
     const routeAwareCode = formatRustCode(generateAppRouterRs(routeAwareTree, "/tmp/out"));
     assertValidRustSyntax(routeAwareCode);
     const appOrgKeyStart = routeAwareCode.indexOf(
-      "fn __draki_key_for_app_orgs_org(pathname: &str) -> Option<String>",
+      "fn __draki_resolve_app_orgs_org(pathname: &str) -> Option<(String,)>",
     );
     assert.ok(appOrgKeyStart > 0);
     const appOrgKeyBody = extractBraceBlock(
@@ -6102,8 +6118,7 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.ok(specialDenyIdx > 0 && orgNfIdx > specialDenyIdx);
 
-    // Dynamic layout App::update uses labeled `'__draki_nf:` block to avoid clippy::if_same_then_else
-    // when shadowing /orgs/special/not-found.tsx precedes /orgs/[org]/not-found.tsx.
+    // Dynamic layout App::update guards dispatch against mounted Option<LayoutAppOrgsOrgDynamicState>.
     const appOrgUpdateStart = routeAwareCode.indexOf("AppMessage::LayoutAppOrgsOrg(__draki_msg) =>");
     assert.ok(appOrgUpdateStart > 0);
     const appOrgUpdateBody = extractBraceBlock(
@@ -6112,11 +6127,11 @@ describe("@draki/iced-core codegen", () => {
     ).body;
     assert.match(
       appOrgUpdateBody,
-      /let __draki_nf_active = '__draki_nf:\s*\{[\s\S]*?__draki_segments\[1\] == "special"[\s\S]*?break '__draki_nf false;[\s\S]*?!__draki_segments\[1\]\.is_empty\(\)[\s\S]*?\};\s*if __draki_nf_active\s*\{[\s\S]*?let __draki_param_org = __draki_segments\[1\];/,
+      /if let Some\(__entry\) = &mut self\.layouts\.app_orgs_org\s*\{\s*__entry\s*\.state\s*\.update\(__draki_msg,\s*__entry\.__param_org\.as_str\(\)\)/,
     );
 
     const orphanKeyStart = routeAwareCode.indexOf(
-      "fn __draki_key_for_orphan(_pathname: &str) -> Option<String>",
+      "fn __draki_resolve_orphan(_pathname: &str) -> Option<(String,)>",
     );
     assert.ok(orphanKeyStart > 0);
     const orphanKeyBody = extractBraceBlock(
@@ -6863,10 +6878,10 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /draki_ops::num_div\(\(state\.ui\.a\)\s*as\s*f64,\s*2\.0_f64\)/);
     assert.match(code, /draki_ops::num_rem\(\(state\.ui\.a\)\s*as\s*f64,\s*\(state\.ui\.b\)\s*as\s*f64\)/);
 
-    // ScrollArea.onScroll (int setter casts f32 -> i32; float setter & contract action pass f32; unit action ignores vp)
+    // ScrollArea.onScroll (int setter rounds f32 -> i32; float setter & contract action pass f32; unit action ignores vp)
     assert.match(
       code,
-      /\.on_scroll\(move \|vp\|[\s\S]*?SetIntOffset\(vp\.absolute_offset\(\)\.y as i32\)/,
+      /\.on_scroll\(move \|vp\|[\s\S]*?SetIntOffset\(vp\.absolute_offset\(\)\.y\.round\(\) as i32\)/,
     );
     assert.match(
       code,
@@ -9645,7 +9660,14 @@ describe("@draki/iced-core codegen", () => {
         code.indexOf("impl LayoutStates {"),
       );
       assert.ok(layoutStatesStruct.includes("pub root: Box<layout_root::State>,"));
-      assert.ok(layoutStatesStruct.includes("pub items_id: Box<layout_items_id::State>,"));
+      assert.ok(
+        layoutStatesStruct.includes("pub items_id: Option<LayoutItemsIdDynamicState>,"),
+      );
+      assert.ok(
+        code.includes(
+          "pub struct LayoutItemsIdDynamicState {\n    pub state: Box<layout_items_id::State>,",
+        ),
+      );
       const boundaryStart = code.indexOf("pub struct BoundaryStates {");
       assert.ok(boundaryStart >= 0, "expected pub struct BoundaryStates");
       const boundaryStatesStruct = extractBalancedBlock(

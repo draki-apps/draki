@@ -236,6 +236,7 @@ export function emitMotion(
   node: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
+  unmountKeyExpr?: string,
 ): string {
   const spec = node.props.motion;
   if (!spec || spec.kind !== "motion") {
@@ -256,7 +257,11 @@ export function emitMotion(
   const layoutIdExpr = spec.layout_id ? `Some(${JSON.stringify(spec.layout_id)})` : "None";
 
   const configExpr = `draki_iced_core::motion::DrakiMotionConfig { initial: ${emitMotionPose(spec.initial)}, animate: ${emitMotionPose(spec.animate)}, exit: ${exitExpr}, while_hover: ${whileHoverExpr}, while_tap: ${whileTapExpr}, driver: ${driverExpr}, delay: ${formatFloat(spec.delay)}, repeat: ${spec.repeat}, reverse: ${spec.repeat_type === "reverse"}, clip: ${Boolean(spec.clip)}, unmount_on_exit: ${Boolean(spec.unmount_on_exit)}, skip_initial_enter: ${Boolean(spec.skip_initial_enter)}, keyframes: ${keyframesExpr}, layout: ${Boolean(spec.layout)}, layout_id: ${layoutIdExpr} }`;
-  return `draki_iced_core::motion::DrakiMotion::new(${child}, ${configExpr}, ${activeWhenExpr})`;
+  let expr = `draki_iced_core::motion::DrakiMotion::new(${child}, ${configExpr}, ${activeWhenExpr})`;
+  if (unmountKeyExpr) {
+    expr += `.with_unmount_key(${unmountKeyExpr})`;
+  }
+  return expr;
 }
 
 export function emitImage(node: IrNode, ctx: EmitViewContext): string {

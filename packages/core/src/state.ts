@@ -20,6 +20,7 @@ import type { ComponentScopeFrame } from "./context.ts";
 import { createStateProxy, extractBinding } from "./proxy.ts";
 import { toPascalCase } from "./router/url.ts";
 import {
+  autostart,
   batch,
   clipboard,
   dialog,
@@ -31,9 +32,16 @@ import {
   opener,
   pluginEffect,
   screenshot,
+  secretStore,
   snapToEnd,
+  updater,
   windows,
   type BatchableAction,
+  type DialogFileOptions,
+  type DialogMessageBodyOptions,
+  type DialogMessageButtons,
+  type DialogMessageLevel,
+  type DialogMessageOptions,
   type EffectArgInput,
   type OpenWindowOptions,
 } from "./state/effects.ts";
@@ -109,6 +117,7 @@ export function structSchema<const S extends LocalStructSchemaDef>(schema: S): S
 }
 
 export {
+  autostart,
   batch,
   clipboard,
   dialog,
@@ -120,11 +129,18 @@ export {
   opener,
   pluginEffect,
   screenshot,
+  secretStore,
   snapToEnd,
+  updater,
   windows,
   type BatchableAction,
   type BoolFieldKeys,
   type BoolSetter,
+  type DialogFileOptions,
+  type DialogMessageBodyOptions,
+  type DialogMessageButtons,
+  type DialogMessageLevel,
+  type DialogMessageOptions,
   type EffectArgInput,
   type InferFieldFromSchema,
   type InferStructFromSchema,

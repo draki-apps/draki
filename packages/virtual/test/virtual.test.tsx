@@ -1400,13 +1400,13 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(gpuiRust.includes("self.virtual_2026_h_feed_scroll_offset = 120;"));
     assert.ok(
       gpuiRust.includes(
-        'draki_gpui_core::PluginEvent::new("virtual", "scroll_to_index", format!("{}\\n{}\\n{}\\n{}", "2026-feed".to_string(), "25".to_string(), "center".to_string(), "smooth".to_string()))',
+        'draki_gpui_core::PluginEvent::new("virtual", "scroll_to_index", format!("{}\\n{}\\n{}\\n{}", "2026-feed", "25", "center", "smooth"))',
       ),
       gpuiRust,
     );
     assert.ok(
       gpuiRust.includes(
-        'draki_gpui_core::PluginEvent::new("virtual", "set_offset", format!("{}\\n{}", "2026-feed".to_string(), "120".to_string()))',
+        'draki_gpui_core::PluginEvent::new("virtual", "set_offset", format!("{}\\n{}", "2026-feed", "120"))',
       ),
       gpuiRust,
     );

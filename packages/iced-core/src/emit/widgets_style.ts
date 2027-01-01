@@ -1,5 +1,6 @@
 import type { IrNode, IrValue, PrimitiveTag } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
+import { emitDataStyleConds } from "./data_style.ts";
 import { emitDynamicHexColor, emitDynamicPixels, emitGuardedStmts } from "./dynamic_style.ts";
 import {
   diffDarkProps,
@@ -25,6 +26,7 @@ interface DynamicAdaptiveStyleSpec {
   borderColorStmt?: (colorVar: string) => string;
   borderWidthStmt?: (pxVar: string) => string;
   radiusStmt?: (pxVar: string) => string;
+  opacityStmt?: (opExpr: string) => string;
 }
 
 function collectDynamicAdaptiveLines(
@@ -82,6 +84,55 @@ function buildAdaptiveStyleClosure(
       : [];
 
   const lets: string[] = [];
+  const dataRules = ctx ? (node.data_styles ?? []) : [];
+  const dataConds = ctx && dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const usedDataIndices = new Set<number>();
+  const dataLightStmts: string[] = [];
+  const dataDarkStmts: string[] = [];
+  const dataHoverStmts: string[] = [];
+
+  const emitLinesWithOpacity = (
+    props: Record<string, IrValue> | undefined,
+  ): string[] => {
+    if (!props) return [];
+    const lines = emitMutLines(props, node.tag);
+    const op = readNumber(props, "opacity", node.tag);
+    if (op !== undefined && dynSpec?.opacityStmt) {
+      lines.push(dynSpec.opacityStmt(formatFloat(op)));
+    }
+    return lines;
+  };
+
+  if (dataConds) {
+    for (let i = 0; i < dataRules.length; i++) {
+      const rule = dataRules[i]!;
+      const varName = dataConds.vars[i]!;
+      const rLight = emitLinesWithOpacity(rule.props);
+      const rDark = emitLinesWithOpacity(rule.dark_props);
+      if (rLight.length > 0) {
+        usedDataIndices.add(i);
+        dataLightStmts.push(`if ${varName} { ${rLight.join(" ")} }`);
+      }
+      if (rDark.length > 0) {
+        usedDataIndices.add(i);
+        dataDarkStmts.push(`if ${varName} { ${rDark.join(" ")} }`);
+      }
+      if (hasStatusParam && hoverMatchExpr) {
+        const rHov = emitLinesWithOpacity(rule.states?.hovered);
+        const rDarkHov = emitLinesWithOpacity(rule.dark_states?.hovered);
+        if (rHov.length > 0) {
+          usedDataIndices.add(i);
+          dataHoverStmts.push(`if ${varName} { ${rHov.join(" ")} }`);
+        }
+        if (rDarkHov.length > 0) {
+          usedDataIndices.add(i);
+          dataHoverStmts.push(`if ${varName} && theme.extended_palette().is_dark { ${rDarkHov.join(" ")} }`);
+        }
+      }
+    }
+    lets.push(...dataConds.lets.filter((_, idx) => usedDataIndices.has(idx)));
+  }
+
   const dynLines =
     ctx && dynSpec
       ? collectDynamicAdaptiveLines(node.dynamic_styles, ctx, dynSpec, "dyn", lets)
@@ -101,11 +152,12 @@ function buildAdaptiveStyleClosure(
         )
       : [];
 
-  const allDarkLines = [...darkLines, ...dynDarkLines];
-  const allHoverLines = [...staticHoverLines, ...dynHoverLines];
+  const allDarkLines = [...darkLines, ...dataDarkStmts, ...dynDarkLines];
+  const allHoverLines = [...staticHoverLines, ...dataHoverStmts, ...dynHoverLines];
 
   if (
     lightLines.length === 0 &&
+    dataLightStmts.length === 0 &&
     allDarkLines.length === 0 &&
     dynLines.length === 0 &&
     allHoverLines.length === 0
@@ -114,7 +166,12 @@ function buildAdaptiveStyleClosure(
   }
 
   const params = hasStatusParam ? "theme: &iced::Theme, status" : "theme: &iced::Theme";
-  const bodyParts = [`let mut style = ${defaultCall};`, ...lightLines, ...dynLines];
+  const bodyParts = [
+    `let mut style = ${defaultCall};`,
+    ...lightLines,
+    ...dataLightStmts,
+    ...dynLines,
+  ];
   if (allDarkLines.length > 0) {
     bodyParts.push(emitGuardedStmts("theme.extended_palette().is_dark", allDarkLines));
   }
@@ -155,6 +212,7 @@ export function emitInputStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSty
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.value = style.value.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::text_input::Status::Hovered | iced::widget::text_input::Status::Focused { is_hovered: true })",
   );
@@ -186,6 +244,7 @@ export function emitCheckboxStyle(node: IrNode, ctx?: EmitViewContext): Adaptive
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::checkbox::Status::Hovered { .. })",
   );
@@ -217,6 +276,7 @@ export function emitSwitchStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSt
       borderColorStmt: (c) => `style.background_border_color = ${c};`,
       borderWidthStmt: (w) => `style.background_border_width = ${w};`,
       radiusStmt: (r) => `style.border_radius = Some(${r}.into());`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.background_border_color = style.background_border_color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::toggler::Status::Hovered { .. })",
   );
@@ -245,6 +305,7 @@ export function emitSliderStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSt
       colorStmt: (c) => `style.rail.backgrounds.0 = ${c}.into();`,
       borderColorStmt: (c) => `style.handle.border_color = ${c};`,
       borderWidthStmt: (w) => `style.handle.border_width = ${w};`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.handle.border_color = style.handle.border_color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::slider::Status::Hovered)",
   );
@@ -279,6 +340,7 @@ export function emitProgressStyle(node: IrNode, ctx?: EmitViewContext): Adaptive
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.border.color = style.border.color.scale_alpha(__op); }`,
     },
   );
 }
@@ -308,7 +370,72 @@ export function emitScrollAreaStyle(node: IrNode, ctx?: EmitViewContext): Adapti
       borderColorStmt: (c) => `style.container.border.color = ${c};`,
       borderWidthStmt: (w) => `style.container.border.width = ${w};`,
       radiusStmt: (r) => `style.container.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.container.border.color = style.container.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::scrollable::Status::Hovered { .. })",
+  );
+}
+
+export function emitSelectStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveStyleEmission {
+  return buildAdaptiveStyleClosure(
+    node,
+    "iced::widget::pick_list::default(theme, status)",
+    true,
+    (props, tag) => {
+      const lines: string[] = [];
+      const bg = readColor(props, "bg", tag);
+      if (bg) lines.push(`style.background = ${emitColor(bg)}.into();`);
+      const color = readColor(props, "color", tag);
+      if (color) lines.push(`style.text_color = ${emitColor(color)};`);
+      const borderColor = readColor(props, "border_color", tag);
+      const borderWidth = readNumber(props, "border_width", tag);
+      const radius = readRadius(props, "radius", tag);
+      if (borderColor || borderWidth !== undefined || radius !== undefined) {
+        lines.push(`style.border = ${emitBorder(borderColor, borderWidth, radius, "style.border")};`);
+      }
+      return lines;
+    },
+    ctx,
+    {
+      bgStmt: (c) => `style.background = ${c}.into();`,
+      colorStmt: (c) => `style.text_color = ${c};`,
+      borderColorStmt: (c) => `style.border.color = ${c};`,
+      borderWidthStmt: (w) => `style.border.width = ${w};`,
+      radiusStmt: (r) => `style.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
+    },
+    "matches!(status, iced::widget::pick_list::Status::Hovered)",
+  );
+}
+
+export function emitRadioStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveStyleEmission {
+  return buildAdaptiveStyleClosure(
+    node,
+    "iced::widget::radio::default(theme, status)",
+    true,
+    (props, tag) => {
+      const lines: string[] = [];
+      const bg = readColor(props, "bg", tag);
+      if (bg) lines.push(`style.background = ${emitColor(bg)}.into();`);
+      const color = readColor(props, "color", tag);
+      if (color) {
+        lines.push(`style.text_color = Some(${emitColor(color)});`);
+        lines.push(`style.dot_color = ${emitColor(color)};`);
+      }
+      const borderColor = readColor(props, "border_color", tag);
+      if (borderColor) lines.push(`style.border_color = ${emitColor(borderColor)};`);
+      const borderWidth = readNumber(props, "border_width", tag);
+      if (borderWidth !== undefined) lines.push(`style.border_width = ${formatFloat(borderWidth)};`);
+      return lines;
+    },
+    ctx,
+    {
+      bgStmt: (c) => `style.background = ${c}.into();`,
+      colorStmt: (c) => `{ style.text_color = Some(${c}); style.dot_color = ${c}; }`,
+      borderColorStmt: (c) => `style.border_color = ${c};`,
+      borderWidthStmt: (w) => `style.border_width = ${w};`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.dot_color = style.dot_color.scale_alpha(__op); style.border_color = style.border_color.scale_alpha(__op); }`,
+    },
+    "matches!(status, iced::widget::radio::Status::Hovered { .. })",
   );
 }

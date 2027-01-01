@@ -1,5 +1,6 @@
 //! GPUI 0.3 keyboard event bridge for Draki in-app shortcuts.
 
+use draki_runtime::TargetPlatform;
 use draki_runtime::shortcut::{KeyCode, Shortcut, ShortcutKeyEvent, ShortcutModifiers};
 
 fn is_dead_key(key: &str) -> bool {
@@ -26,17 +27,44 @@ fn is_control_key_without_char(key: &str) -> bool {
         || key.eq_ignore_ascii_case("tab")
 }
 
-/// Converts a GPUI [`gpui::Keystroke`] into a normalized [`ShortcutKeyEvent`].
+/// Detects Windows AltGr printable text generation (`Ctrl+Alt` without `Meta` producing printable
+/// characters such as `@`, `€`, `{`, `\`), which must not misfire `Ctrl+Alt+<Key>` shortcuts.
+fn is_windows_altgr_printable(keystroke: &gpui::Keystroke, platform: TargetPlatform) -> bool {
+    platform == TargetPlatform::Windows
+        && keystroke.modifiers.control
+        && keystroke.modifiers.alt
+        && !keystroke.modifiers.platform
+        && keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(|t| t.chars().any(|c| !c.is_control()))
+}
+
+/// Converts a GPUI [`gpui::Keystroke`] into a normalized [`ShortcutKeyEvent`] for the current
+/// target platform.
 ///
 /// Standalone modifier keystrokes (`"shift"`, `"control"`, `"alt"`, `"platform"`, `"function"`),
-/// dead-key events (`"dead"` and Linux XKB `"dead_*"`), and active IME composition keystrokes
-/// return `None`. Shifted punctuation/digit symbols (such as `"?"` where GPUI 0.3 backends clear
-/// `modifiers.shift`) automatically restore `ShortcutModifiers::SHIFT`.
+/// dead-key events (`"dead"` and Linux XKB `"dead_*"`), active IME composition keystrokes, and
+/// Windows AltGr printable character combinations return `None`. Shifted punctuation/digit symbols
+/// (such as `"?"` where GPUI 0.3 backends clear `modifiers.shift`) automatically restore
+/// `ShortcutModifiers::SHIFT`.
 pub fn keystroke_to_shortcut_event(
     keystroke: &gpui::Keystroke,
     is_repeat: bool,
 ) -> Option<ShortcutKeyEvent> {
+    keystroke_to_shortcut_event_for_platform(keystroke, is_repeat, TargetPlatform::current())
+}
+
+/// Platform-explicit counterpart to [`keystroke_to_shortcut_event`] for deterministic testing.
+pub fn keystroke_to_shortcut_event_for_platform(
+    keystroke: &gpui::Keystroke,
+    is_repeat: bool,
+    platform: TargetPlatform,
+) -> Option<ShortcutKeyEvent> {
     if is_dead_key(&keystroke.key) || is_standalone_modifier_key(&keystroke.key) {
+        return None;
+    }
+    if is_windows_altgr_printable(keystroke, platform) {
         return None;
     }
     let ime_in_progress =
@@ -54,6 +82,14 @@ pub fn keystroke_to_shortcut_event(
         is_repeat,
         false,
     ))
+}
+
+/// Extracts the physical/logical [`KeyCode`] for a GPUI [`gpui::Keystroke`] (e.g. on key release).
+pub fn keystroke_shortcut_key(keystroke: &gpui::Keystroke) -> Option<KeyCode> {
+    if is_dead_key(&keystroke.key) || is_standalone_modifier_key(&keystroke.key) {
+        return None;
+    }
+    map_gpui_key(keystroke).map(|(code, _)| code)
 }
 
 /// Converts GPUI [`gpui::Modifiers`] into [`ShortcutModifiers`].
@@ -361,6 +397,115 @@ mod tests {
             assert!(
                 keystroke_to_shortcut_event(ks, true).is_none(),
                 "repeated IME-in-progress keystroke {ks:?} must return None"
+            );
+        }
+    }
+
+    #[test]
+    fn suppresses_windows_altgr_printable_text_while_allowing_non_altgr_chords_and_key_release_lookup() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..gpui::Modifiers::none()
+        };
+        let altgr_at = make_keystroke("q", Some("@"), ctrl_alt);
+        let altgr_euro = make_keystroke("e", Some("€"), ctrl_alt);
+        let altgr_shifted = make_keystroke(
+            "bracketleft",
+            Some("{"),
+            gpui::Modifiers {
+                shift: true,
+                ..ctrl_alt
+            },
+        );
+
+        for ks in [&altgr_at, &altgr_euro, &altgr_shifted] {
+            assert!(
+                keystroke_to_shortcut_event_for_platform(ks, false, TargetPlatform::Windows)
+                    .is_none(),
+                "Windows AltGr printable keystroke {ks:?} must be suppressed"
+            );
+        }
+
+        // Non-Windows Ctrl+Alt chords and Windows Ctrl+Alt without printable text (or with Meta) still map.
+        for platform in [TargetPlatform::Macos, TargetPlatform::Linux] {
+            assert_eq!(
+                keystroke_to_shortcut_event_for_platform(&altgr_at, false, platform)
+                    .unwrap_or_else(|| panic!("{platform:?} Ctrl+Alt+Q must map"))
+                    .shortcut,
+                Shortcut::new(
+                    ShortcutModifiers::CONTROL.union(ShortcutModifiers::ALT),
+                    KeyCode::KeyQ
+                )
+            );
+        }
+
+        let win_meta_ctrl_alt_q = make_keystroke(
+            "q",
+            Some("@"),
+            gpui::Modifiers {
+                platform: true,
+                ..ctrl_alt
+            },
+        );
+        assert_eq!(
+            keystroke_to_shortcut_event_for_platform(
+                &win_meta_ctrl_alt_q,
+                false,
+                TargetPlatform::Windows
+            )
+            .expect("Windows Meta+Ctrl+Alt+Q must not be treated as AltGr")
+            .shortcut,
+            Shortcut::new(
+                ShortcutModifiers::META
+                    .union(ShortcutModifiers::CONTROL)
+                    .union(ShortcutModifiers::ALT),
+                KeyCode::KeyQ
+            )
+        );
+
+        for non_printable in [Some("\u{0011}"), Some("")] {
+            let win_ctrl_char = make_keystroke("q", non_printable, ctrl_alt);
+            assert_eq!(
+                keystroke_to_shortcut_event_for_platform(
+                    &win_ctrl_char,
+                    false,
+                    TargetPlatform::Windows
+                )
+                .expect("Windows Ctrl+Alt with non-printable or empty key_char must map")
+                .shortcut,
+                Shortcut::new(
+                    ShortcutModifiers::CONTROL.union(ShortcutModifiers::ALT),
+                    KeyCode::KeyQ
+                )
+            );
+        }
+
+        let win_ctrl_alt_del = make_keystroke("delete", None, ctrl_alt);
+        assert_eq!(
+            keystroke_to_shortcut_event_for_platform(
+                &win_ctrl_alt_del,
+                false,
+                TargetPlatform::Windows
+            )
+            .expect("Windows Ctrl+Alt+Delete must map")
+            .shortcut,
+            Shortcut::new(
+                ShortcutModifiers::CONTROL.union(ShortcutModifiers::ALT),
+                KeyCode::Delete
+            )
+        );
+
+        assert_eq!(keystroke_shortcut_key(&altgr_at), Some(KeyCode::KeyQ));
+        assert_eq!(
+            keystroke_shortcut_key(&make_keystroke("?", Some("?"), gpui::Modifiers::none())),
+            Some(KeyCode::Slash)
+        );
+        for non_key in ["shift", "dead", "dead_acute", ""] {
+            assert_eq!(
+                keystroke_shortcut_key(&make_keystroke(non_key, None, gpui::Modifiers::none())),
+                None,
+                "expected None for keystroke_shortcut_key(`{non_key}`)"
             );
         }
     }

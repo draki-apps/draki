@@ -558,6 +558,17 @@ export class AutoMessageCollector {
     }
   }
 
+  private emitEffectArgForFormat(arg: EffectArgExpr, scope?: ScopeAccess): string {
+    const raw = this.emitEffectArgAsString(arg, scope);
+    if (raw.endsWith(".to_string()")) {
+      return raw.slice(0, -".to_string()".length);
+    }
+    if (raw.endsWith(".clone()")) {
+      return `&${raw.slice(0, -".clone()".length)}`;
+    }
+    return raw;
+  }
+
   private emitEffectArgAsStrRef(arg: EffectArgExpr, scope?: ScopeAccess): string {
     const raw = this.emitEffectArgAsString(arg, scope);
     if (raw.startsWith('"') && raw.endsWith(".to_string()")) {
@@ -610,7 +621,7 @@ export class AutoMessageCollector {
       strRef,
       valueExpr: (arg) => this.emitEffectArgExpr(arg, scope),
       asString: (arg) => this.emitEffectArgAsString(arg, scope),
-      formatArg: (arg) => this.emitEffectArgAsString(arg, scope),
+      formatArg: (arg) => this.emitEffectArgForFormat(arg, scope),
       jsonValue: (arg, hint) =>
         emitI18nJsonValueExpr(arg, hint, {
           strRef,

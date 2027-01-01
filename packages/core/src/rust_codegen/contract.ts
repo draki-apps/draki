@@ -234,7 +234,12 @@ export function emitContractRustModule(
           "            }",
         );
       }
-    } else if (config.supportsReturnsTask && method.returnsTask) {
+    } else if (method.returnsTask) {
+      if (!config.supportsReturnsTask) {
+        throw new StaticEvalError(
+          `Contract method "${contract.structName}::${methodIdent}" in ${contract.rsPath} returns an Iced Task (returnsTask), which is not supported by the GPUI backend. Convert it to an async method with #[draki(then = "...")] instead.`,
+        );
+      }
       updateArms.push(`            ${pat} => ${call}.discard(),`);
     } else {
       updateArms.push(

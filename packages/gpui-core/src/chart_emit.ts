@@ -46,12 +46,18 @@ export function emitChart(node: IrNode, ctx: EmitViewContext): string {
   let expr = `${NS}::DrakiChart::new(${idExpr}, ${chartSpecRust}, theme_mode.is_dark())`;
 
   const width = readLength(node.props, "width", "Chart");
-  if (width && width.mode === "fixed") {
-    expr += `.width(gpui::px(${formatFloat(width.value)}))`;
+  if (width) {
+    if (width.mode === "fixed") expr += `.width(gpui::px(${formatFloat(width.value)}))`;
+    else if (width.mode === "fill") expr += ".width_fill()";
+    else if (width.mode === "shrink") expr += ".width_shrink()";
+    else if (width.mode === "portion") expr += `.width_portion(${formatFloat(width.value)})`;
   }
   const height = readLength(node.props, "height", "Chart");
-  if (height && height.mode === "fixed") {
-    expr += `.height(gpui::px(${formatFloat(height.value)}))`;
+  if (height) {
+    if (height.mode === "fixed") expr += `.height(gpui::px(${formatFloat(height.value)}))`;
+    else if (height.mode === "fill") expr += ".height_fill()";
+    else if (height.mode === "shrink") expr += ".height_shrink()";
+    else if (height.mode === "portion") expr += `.height_portion(${formatFloat(height.value)})`;
   } else {
     expr += `.height(gpui::px(220.0_f32))`;
   }

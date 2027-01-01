@@ -52,6 +52,30 @@ export const COPY_RETURN_OPS: ReadonlySet<string> = new Set([
   "is_some",
   "is_none",
   "opt_str_eq",
+  "unwrap_or",
+]);
+
+const BOOL_RETURN_OPS: ReadonlySet<string> = new Set([
+  "str_eq",
+  "str_ne",
+  "str_contains",
+  "str_contains_ci",
+  "str_is_empty",
+  "not",
+  "and",
+  "or",
+  "num_eq",
+  "num_ne",
+  "num_gt",
+  "num_gte",
+  "num_lt",
+  "num_lte",
+  "any",
+  "all",
+  "is_empty",
+  "is_some",
+  "is_none",
+  "opt_str_eq",
 ]);
 
 export const USIZE_RETURN_OPS: ReadonlySet<string> = new Set([
@@ -414,6 +438,46 @@ function emitOptValArg(
   return ctx.hoistPool?.isHoistedIdent(code) ? `${code}.as_ref()` : code;
 }
 
+function isBoolFallbackExpr(arg: IrExpr, ctx: EmitViewContext): boolean {
+  switch (arg.kind) {
+    case "literal_bool":
+    case "theme_is_dark":
+    case "theme_is_light":
+    case "theme_is_system":
+    case "route_query_has":
+    case "route_is":
+    case "route_starts_with":
+    case "route_can_go_back":
+    case "route_can_go_forward":
+    case "route_is_loading":
+    case "route_has_error":
+      return true;
+    case "op_call":
+      if (BOOL_RETURN_OPS.has(arg.op)) return true;
+      if (arg.op === "unwrap_or" && arg.args[1]) {
+        return isBoolFallbackExpr(arg.args[1], ctx);
+      }
+      return false;
+    case "state":
+      return lookupEffectiveLocalStateKind(arg.path, ctx, arg.source) === "bool";
+    default:
+      return false;
+  }
+}
+
+function emitUnwrapOrArgs(
+  args: readonly IrExpr[],
+  ctx: EmitViewContext,
+  cb: OpEmitCallbacks,
+): string[] {
+  const rawOpt = cb.emitExpr(args[0]!, ctx);
+  const optExpr = isBorrowedScalar(args[0]!, ctx) ? `(*${rawOpt})` : rawOpt;
+  if (isBoolFallbackExpr(args[1]!, ctx)) {
+    return [optExpr, cb.emitBool(args[1]!, ctx)];
+  }
+  return [`(${optExpr}).map(|__v| (__v) as f64)`, emitF64Arg(args[1]!, ctx, cb)];
+}
+
 function emitOpCallArgs(
   op: string,
   args: readonly IrExpr[],
@@ -465,6 +529,8 @@ function emitOpCallArgs(
     case "unwrap_or_str":
     case "opt_str_eq":
       return [emitOptValArg(args[0]!, ctx, cb), emitStrRefArg(args[1]!, ctx, cb)];
+    case "unwrap_or":
+      return emitUnwrapOrArgs(args, ctx, cb);
     case "filter":
     case "find":
     case "any":
@@ -498,6 +564,21 @@ export function emitOpCall(
     if (opIdent === "str_trim") {
       const slice = emitBorrowedStrOp(expr, ctx, cb, true);
       if (slice !== null) return `String::from(${slice})`;
+    }
+    if (opIdent === "get" && expr.args.length >= 2) {
+      const idxArg = expr.args[1]!;
+      const isSafeUsize =
+        (idxArg.kind === "literal_number" &&
+          Number.isFinite(idxArg.value) &&
+          idxArg.value >= 0 &&
+          Number.isInteger(idxArg.value)) ||
+        idxArg.kind === "loop_index" ||
+        (idxArg.kind === "op_call" && USIZE_RETURN_OPS.has(idxArg.op));
+      if (!isSafeUsize) {
+        const listRef = emitRefArg(expr.args[0]!, ctx, cb);
+        const idxF64 = emitF64Arg(idxArg, ctx, cb);
+        return `{ let idx = ${idxF64}; if idx < 0.0 || !idx.is_finite() { None } else { draki_ops::get(${listRef}, idx as usize) } }`;
+      }
     }
     const emittedArgs = emitOpCallArgs(opIdent, expr.args, ctx, cb);
     return `draki_ops::${opIdent}(${emittedArgs.join(", ")})`;

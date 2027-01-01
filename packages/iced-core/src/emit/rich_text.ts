@@ -7,6 +7,11 @@ import {
 } from "@draki/core";
 import type { EmitViewContext } from "./context.ts";
 import {
+  emitDataStyleConds,
+  emitTextDataStyleMutations,
+  resolveDataTypography,
+} from "./data_style.ts";
+import {
   emitDynamicFixedLength,
   emitDynamicPixels,
   emitGuardedStmts,
@@ -202,7 +207,9 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
 
   const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "RichText");
+  const dataTypo = resolveDataTypography(node, ctx, size);
   if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (dataTypo.sizeExpr) expr += `.size(${dataTypo.sizeExpr})`;
   else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const lineHeight = readNumber(node.props, "line_height", "RichText");
@@ -211,7 +218,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   const wrapping = readString(node.props, "wrapping", "RichText");
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "RichText")})`;
 
-  const fontExpr = emitFontStruct(node.props, "RichText");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "RichText");
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "RichText");
@@ -220,20 +227,30 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const dataMut = dataConds
+    ? emitTextDataStyleMutations(dataRules, dataConds.vars, "style")
+    : null;
+  const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
   const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
   const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
   const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
-  const preludeLets: string[] = [];
+  const preludeLets: string[] = [...dataTypo.lets];
+  if (dataConds && hasDataStyles && dataMut) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
+  }
 
-  if (!darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+  if (!hasDataStyles && !darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
     const colorOptExpr = color
       ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
       : dynText.colorExpr;
     expr += `.color_maybe(${colorOptExpr})`;
-  } else if (dynText.hasAny || dynDarkText.hasAny) {
+  } else if (hasDataStyles || dynText.hasAny || dynDarkText.hasAny) {
     preludeLets.push(...dynText.lets, ...dynDarkText.lets);
-    const needsIsDark = Boolean(darkColor) || dynDarkText.hasAny;
-    const needsTheme = needsIsDark || dynText.hasOpacity || dynDarkText.hasOpacity;
+    const needsIsDark = Boolean(dataMut?.needsIsDark) || Boolean(darkColor) || dynDarkText.hasAny;
+    const needsTheme =
+      needsIsDark || Boolean(dataMut?.needsTheme) || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -247,6 +264,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     } else {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
+    if (dataMut) lines.push(...dataMut.stmts);
     lines.push(...dynText.colorStmts);
     if (dynDarkText.colorStmts.length > 0) {
       lines.push(emitGuardedStmts("is_dark", dynDarkText.colorStmts));
@@ -297,33 +315,45 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   let expr = `iced::widget::rich_text::<(), _, _, _>([${spanExpr}])`;
   const dyn = node.dynamic_styles;
   const size = readNumber(node.props, "size", "Text");
+  const dataTypo = resolveDataTypography(node, ctx, size);
   if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (dataTypo.sizeExpr) expr += `.size(${dataTypo.sizeExpr})`;
   else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
   const lineHeight = readNumber(node.props, "line_height", "Text");
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
   const wrapping = readString(node.props, "wrapping", "Text");
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
-  const fontExpr = emitFontStruct(node.props, "Text");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text");
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "Text");
   const rawDarkColor = node.dark?.props ? readColor(node.dark.props, "color", "Text") : undefined;
   const darkColor =
     rawDarkColor && (!color || !colorsEqual(rawDarkColor, color)) ? rawDarkColor : undefined;
+  const dataRules = node.data_styles ?? [];
+  const dataConds = dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const dataMut = dataConds
+    ? emitTextDataStyleMutations(dataRules, dataConds.vars, "style")
+    : null;
+  const hasDataStyles = Boolean(dataMut && dataMut.stmts.length > 0);
   const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
   const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
   const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
-  const preludeLets: string[] = [];
+  const preludeLets: string[] = [...dataTypo.lets];
+  if (dataConds && hasDataStyles && dataMut) {
+    preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
+  }
 
-  if (!darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
+  if (!hasDataStyles && !darkColor && !dynDarkText.hasAny && dynText.hasColor && !dynText.hasOpacity && dynText.colorExpr) {
     const colorOptExpr = color
       ? `${dynText.colorExpr}.or(Some(${emitColor(color)}))`
       : dynText.colorExpr;
     expr += `.color_maybe(${colorOptExpr})`;
-  } else if (dynText.hasAny || dynDarkText.hasAny) {
+  } else if (hasDataStyles || dynText.hasAny || dynDarkText.hasAny) {
     preludeLets.push(...dynText.lets, ...dynDarkText.lets);
-    const needsIsDark = Boolean(darkColor) || dynDarkText.hasAny;
-    const needsTheme = needsIsDark || dynText.hasOpacity || dynDarkText.hasOpacity;
+    const needsIsDark = Boolean(dataMut?.needsIsDark) || Boolean(darkColor) || dynDarkText.hasAny;
+    const needsTheme =
+      needsIsDark || Boolean(dataMut?.needsTheme) || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -337,6 +367,7 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
     } else {
       lines.push("let mut style = iced::widget::text::Style::default();");
     }
+    if (dataMut) lines.push(...dataMut.stmts);
     lines.push(...dynText.colorStmts);
     if (dynDarkText.colorStmts.length > 0) {
       lines.push(emitGuardedStmts("is_dark", dynDarkText.colorStmts));

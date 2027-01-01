@@ -111,6 +111,9 @@ export const opener = {
   openPath(path: StrInput): LocalActionBinding {
     return pluginEffect("opener", "open_path", [path]);
   },
+  revealPath(path: StrInput): LocalActionBinding {
+    return pluginEffect("opener", "reveal_path", [path]);
+  },
 };
 
 /**
@@ -121,15 +124,205 @@ export function notify(title: StrInput, body?: StrInput): LocalActionBinding {
   return pluginEffect("notification", "send", args);
 }
 
+export interface DialogFileOptions {
+  title?: StrInput;
+  directory?: StrInput;
+  fileName?: StrInput;
+}
+
+export type DialogMessageLevel = "info" | "warning" | "error";
+export type DialogMessageButtons = "ok" | "okCancel" | "yesNo" | "yesNoCancel";
+
+export interface DialogMessageOptions {
+  title: StrInput;
+  description?: StrInput;
+  level?: DialogMessageLevel | StrInput;
+  buttons?: DialogMessageButtons | StrInput;
+}
+
+export interface DialogMessageBodyOptions {
+  description?: StrInput;
+  level?: DialogMessageLevel | StrInput;
+  buttons?: DialogMessageButtons | StrInput;
+}
+
+function isPlainOptionsRecord(val: unknown): val is Record<string, unknown> {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    !Array.isArray(val) &&
+    extractBinding(val) === null
+  );
+}
+
+function buildFileDialogArgs(opts?: DialogFileOptions): EffectArgInput[] {
+  if (!opts) return [];
+  if (opts.fileName !== undefined) {
+    return [opts.title ?? "", opts.directory ?? "", opts.fileName];
+  }
+  if (opts.directory !== undefined) {
+    return [opts.title ?? "", opts.directory];
+  }
+  if (opts.title !== undefined) {
+    return [opts.title];
+  }
+  return [];
+}
+
+function buildMessageDialogArgs(
+  title: StrInput,
+  opts?: DialogMessageBodyOptions,
+): EffectArgInput[] {
+  if (!opts) return [title];
+  if (opts.buttons !== undefined) {
+    return [title, opts.description ?? "", opts.level ?? "info", opts.buttons];
+  }
+  if (opts.level !== undefined) {
+    return [title, opts.description ?? "", opts.level];
+  }
+  if (opts.description !== undefined) {
+    return [title, opts.description];
+  }
+  return [title];
+}
+
+function messageImpl(
+  first: StrInput | DialogMessageOptions,
+  second?: StrInput | DialogMessageBodyOptions | StringSetter,
+  third?: StringSetter,
+): LocalActionBinding {
+  if (isPlainOptionsRecord(first)) {
+    const opts = first as unknown as DialogMessageOptions;
+    if (opts.title === undefined) {
+      throw new StaticEvalError(`dialog.message(options) requires a "title" property.`);
+    }
+    return pluginEffect(
+      "dialog",
+      "message",
+      buildMessageDialogArgs(opts.title, opts),
+      second as StringSetter | undefined,
+    );
+  }
+  const title = first as StrInput;
+  if (second === undefined) {
+    return pluginEffect("dialog", "message", [title]);
+  }
+  if (isPlainOptionsRecord(second)) {
+    return pluginEffect(
+      "dialog",
+      "message",
+      buildMessageDialogArgs(title, second as DialogMessageBodyOptions),
+      third,
+    );
+  }
+  if (third !== undefined) {
+    return pluginEffect("dialog", "message", [title, second as StrInput], third);
+  }
+  const secondBinding = extractBinding(second);
+  if (secondBinding?.kind === "local_setter") {
+    return pluginEffect("dialog", "message", [title], second as StringSetter);
+  }
+  if (typeof second === "string" || secondBinding !== null) {
+    return pluginEffect("dialog", "message", [title, second as StrInput]);
+  }
+  return pluginEffect("dialog", "message", [title], second as StringSetter);
+}
+
 /**
- * Declarative native OS file dialog effects (`draki-plugin-dialog`).
+ * Declarative native OS file & message dialog effects (`draki-plugin-dialog`).
  */
-export const dialog = {
-  openFile(targetSetter: StringSetter): LocalActionBinding {
-    return pluginEffect("dialog", "pick_file", [], targetSetter);
+export const dialog: {
+  openFile(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding;
+  pickFiles(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding;
+  pickFolder(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding;
+  saveFile(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding;
+  message(title: StrInput, targetSetter?: StringSetter): LocalActionBinding;
+  message(title: StrInput, description: StrInput, targetSetter?: StringSetter): LocalActionBinding;
+  message(
+    title: StrInput,
+    options: DialogMessageBodyOptions,
+    targetSetter?: StringSetter,
+  ): LocalActionBinding;
+  message(options: DialogMessageOptions, targetSetter?: StringSetter): LocalActionBinding;
+} = {
+  openFile(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding {
+    return pluginEffect("dialog", "pick_file", buildFileDialogArgs(options), targetSetter);
   },
-  saveFile(targetSetter: StringSetter): LocalActionBinding {
-    return pluginEffect("dialog", "save_file", [], targetSetter);
+  pickFiles(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding {
+    return pluginEffect("dialog", "pick_files", buildFileDialogArgs(options), targetSetter);
+  },
+  pickFolder(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding {
+    return pluginEffect("dialog", "pick_folder", buildFileDialogArgs(options), targetSetter);
+  },
+  saveFile(targetSetter: StringSetter, options?: DialogFileOptions): LocalActionBinding {
+    return pluginEffect("dialog", "save_file", buildFileDialogArgs(options), targetSetter);
+  },
+  message: messageImpl,
+};
+
+/**
+ * Declarative OS keychain / secret-store effects (`draki-plugin-secret-store`).
+ */
+export const secretStore = {
+  set(key: StrInput, value: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("secret-store", "set", [key, value], targetSetter);
+  },
+  get(key: StrInput, targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("secret-store", "get", [key], targetSetter);
+  },
+  has(key: StrInput, targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("secret-store", "has", [key], targetSetter);
+  },
+  delete(key: StrInput, targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("secret-store", "delete", [key], targetSetter);
+  },
+};
+
+/**
+ * Declarative login autostart effects (`draki-plugin-autostart`).
+ */
+export const autostart = {
+  enable(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("autostart", "enable", [], targetSetter);
+  },
+  disable(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("autostart", "disable", [], targetSetter);
+  },
+  toggle(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("autostart", "toggle", [], targetSetter);
+  },
+  query(targetSetter: StringSetter): LocalActionBinding {
+    return pluginEffect("autostart", "query", [], targetSetter);
+  },
+};
+
+/**
+ * Declarative application updater effects (`draki-plugin-updater`).
+ */
+export const updater = {
+  check(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("updater", "check", [], targetSetter);
+  },
+  downloadAndInstall(
+    updatePayloadJson?: StrInput | StringSetter,
+    targetSetter?: StringSetter,
+  ): LocalActionBinding {
+    if (updatePayloadJson === undefined) {
+      return pluginEffect("updater", "download_and_install", []);
+    }
+    const binding = extractBinding(updatePayloadJson);
+    if (binding?.kind === "local_setter" && targetSetter === undefined) {
+      return pluginEffect("updater", "download_and_install", [], updatePayloadJson as StringSetter);
+    }
+    return pluginEffect(
+      "updater",
+      "download_and_install",
+      [updatePayloadJson as StrInput],
+      targetSetter,
+    );
+  },
+  checkAndInstall(targetSetter?: StringSetter): LocalActionBinding {
+    return pluginEffect("updater", "check_and_install", [], targetSetter);
   },
 };
 

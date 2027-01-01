@@ -7,12 +7,14 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, IntoElement, ScrollHandle, Subscription,
-    Window, point, px,
+    AnyElement, AnyView, App, AppContext as _, Axis, Bounds, Context, DispatchPhase, Element,
+    ElementId, Entity, FocusHandle, Focusable as _, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, Subscription, Task, Window, point, px,
 };
 use gpui_component::IndexPath;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
-use gpui_component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui_component::select::{SearchableVec, SelectDelegate, SelectEvent, SelectItem, SelectState};
 use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_component::tooltip::Tooltip;
 
@@ -95,6 +97,243 @@ pub type SliderChangeCallback<A> = Box<dyn Fn(&mut A, f32, &mut Window, &mut Con
 
 /// Callback invoked when a native dropdown select or combobox value is confirmed.
 pub type SelectConfirmCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut Context<A>)>;
+
+/// Callback invoked when a searchable combobox's search query text changes.
+pub type SelectQueryCallback<A> = Box<dyn Fn(&mut A, String, &mut Window, &mut Context<A>)>;
+
+type SharedQueryFn = Box<dyn Fn(String, &mut Window, &mut App)>;
+type SharedQueryCallback = Rc<RefCell<Option<SharedQueryFn>>>;
+
+#[derive(Clone, Default)]
+struct QueryObserverSlot {
+    callback: SharedQueryCallback,
+    last_query: Rc<RefCell<String>>,
+}
+
+/// Searchable list delegate wrapping [`SearchableVec<String>`] that also forwards search query
+/// updates to `<ComboBox onQueryChange={...} />`.
+#[derive(Clone)]
+pub struct DrakiSelectDelegate {
+    inner: SearchableVec<String>,
+    query_slot: QueryObserverSlot,
+}
+
+impl DrakiSelectDelegate {
+    fn new(items: Vec<String>, query_slot: QueryObserverSlot) -> Self {
+        Self {
+            inner: SearchableVec::new(items),
+            query_slot,
+        }
+    }
+}
+
+impl SelectDelegate for DrakiSelectDelegate {
+    type Item = String;
+
+    fn sections_count(&self, cx: &App) -> usize {
+        self.inner.sections_count(cx)
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.inner.items_count(section)
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.inner.item(ix)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SelectItem<Value = V>,
+        V: PartialEq,
+    {
+        self.inner.position(value)
+    }
+
+    fn perform_search(&mut self, query: &str, window: &mut Window, cx: &mut App) -> Task<()> {
+        let task = self.inner.perform_search(query, window, cx);
+        let changed = {
+            let mut prev = self.query_slot.last_query.borrow_mut();
+            if *prev != query {
+                prev.clear();
+                prev.push_str(query);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let cb_slot = Rc::clone(&self.query_slot.callback);
+            let owned_query = query.to_string();
+            window.defer(cx, move |window, cx| {
+                let guard = cb_slot.borrow();
+                if let Some(cb) = guard.as_ref() {
+                    cb(owned_query, window, cx);
+                }
+            });
+        }
+        task
+    }
+}
+
+#[derive(Default)]
+struct DrakiSliderDragState {
+    dragging: Cell<bool>,
+    last_move_pos: Cell<Option<Point<Pixels>>>,
+}
+
+/// Thin GPUI element wrapper around `gpui_component::slider::Slider` ensuring pointer drags
+/// (including thumb-originating drags and single-step synthetic `MouseMove` sequences) update
+/// [`SliderState`] to the exact quantized position.
+pub struct DrakiSlider {
+    id: ElementId,
+    inner: AnyElement,
+    state: Entity<SliderState>,
+    axis: Axis,
+    disabled: bool,
+}
+
+impl DrakiSlider {
+    pub fn new(slider: impl IntoElement, state: &Entity<SliderState>, disabled: bool) -> Self {
+        Self {
+            id: ("draki-slider", state.entity_id()).into(),
+            inner: slider.into_any_element(),
+            state: state.clone(),
+            axis: Axis::Horizontal,
+            disabled,
+        }
+    }
+
+    pub fn vertical(mut self) -> Self {
+        self.axis = Axis::Vertical;
+        self
+    }
+}
+
+pub struct DrakiSliderLayoutState {
+    inner: AnyElement,
+    drag_state: Rc<DrakiSliderDragState>,
+}
+
+impl Element for DrakiSlider {
+    type RequestLayoutState = DrakiSliderLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let drag_state = if let Some(gid) = global_id {
+            window.with_element_state(gid, |prev: Option<Rc<DrakiSliderDragState>>, _win| {
+                let rc = prev.unwrap_or_else(|| Rc::new(DrakiSliderDragState::default()));
+                (Rc::clone(&rc), rc)
+            })
+        } else {
+            Rc::new(DrakiSliderDragState::default())
+        };
+        let mut inner = std::mem::replace(&mut self.inner, gpui::Empty.into_any_element());
+        let layout_id = inner.request_layout(window, cx);
+        (layout_id, DrakiSliderLayoutState { inner, drag_state })
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        layout_state.inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        layout_state.inner.paint(window, cx);
+        if self.disabled {
+            layout_state.drag_state.dragging.set(false);
+            layout_state.drag_state.last_move_pos.set(None);
+            return;
+        }
+
+        let axis = self.axis;
+        let state_down = self.state.clone();
+        let drag_down = Rc::clone(&layout_state.drag_state);
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _window, _cx| {
+            if phase != DispatchPhase::Bubble
+                || ev.button != MouseButton::Left
+                || !bounds.contains(&ev.position)
+            {
+                return;
+            }
+            let _ = &state_down;
+            drag_down.dragging.set(true);
+            drag_down.last_move_pos.set(None);
+        });
+
+        let state_move = self.state.clone();
+        let drag_move = Rc::clone(&layout_state.drag_state);
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || !drag_move.dragging.get()
+                || ev.pressed_button != Some(MouseButton::Left)
+            {
+                return;
+            }
+            drag_move.last_move_pos.set(Some(ev.position));
+            if !cx.has_active_drag() {
+                let pos = ev.position;
+                state_move.update(cx, |state, cx| {
+                    let sb = state.bounds();
+                    if sb.size.width > px(0.0) || sb.size.height > px(0.0) {
+                        state.update_value_by_position(axis, pos, false, window, cx);
+                    }
+                });
+            }
+        });
+
+        let state_up = self.state.clone();
+        let drag_up = Rc::clone(&layout_state.drag_state);
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                return;
+            }
+            if drag_up.dragging.replace(false) {
+                let last_pos = drag_up.last_move_pos.take();
+                if last_pos != Some(ev.position) && last_pos.is_some() && !cx.has_active_drag() {
+                    let pos = ev.position;
+                    state_up.update(cx, |state, cx| {
+                        let sb = state.bounds();
+                        if sb.size.width > px(0.0) || sb.size.height > px(0.0) {
+                            state.update_value_by_position(axis, pos, false, window, cx);
+                        }
+                        state.handle_release(cx);
+                    });
+                }
+            }
+        });
+    }
+}
 
 /// Wraps a custom GPUI element builder into a reusable tooltip factory compatible with
 /// `gpui::StatefulInteractiveElement::tooltip`.
@@ -494,6 +733,8 @@ struct SelectRecord<E, S> {
     last_seen_frame: u64,
     last_options: Vec<String>,
     last_searchable: bool,
+    trigger_focus: Option<FocusHandle>,
+    query_slot: QueryObserverSlot,
     callbacks: Rc<dyn Any>,
     _subscription: S,
 }
@@ -670,7 +911,7 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         &self,
         is_input_focused: impl Fn(&I) -> bool,
         is_textarea_focused: impl Fn(&T) -> bool,
-        is_select_focused: impl Fn(&D) -> bool,
+        is_select_focused: impl Fn(&D, Option<&FocusHandle>) -> bool,
     ) -> bool {
         let active_frame = self.frame_seq;
         self.inputs
@@ -682,7 +923,7 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
             || self.selects.values().any(|entry| {
                 entry.last_seen_frame == active_frame
                     && entry.last_searchable
-                    && is_select_focused(&entry.entity)
+                    && is_select_focused(&entry.entity, entry.trigger_focus.as_ref())
             })
     }
 
@@ -757,7 +998,7 @@ type GpuiWidgetStore = KeyedInputStore<
     Entity<InputState>,
     Entity<TextareaState>,
     Entity<SliderState>,
-    Entity<SelectState<SearchableVec<String>>>,
+    Entity<SelectState<DrakiSelectDelegate>>,
     ScrollHandle,
     Subscription,
 >;
@@ -826,7 +1067,12 @@ impl InputHost {
         self.store.has_focused_entry(
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
             |entity| entity.read(cx).focus_handle(cx).is_focused(window),
-            |entity| entity.read(cx).focus_handle(cx).is_focused(window),
+            |entity, trigger_focus| {
+                // Only treat a searchable `<ComboBox>` as a focused text input while its search
+                // popup is actually open (`focus_handle` switches from trigger to list/query_input).
+                let fh = entity.read(cx).focus_handle(cx);
+                trigger_focus.is_some_and(|tf| &fh != tf) && fh.is_focused(window)
+            },
         ) || has_focused_text_context(window, cx)
     }
 
@@ -1494,10 +1740,45 @@ impl InputHost {
         window: &mut Window,
         cx: &mut Context<A>,
         on_select: Option<SelectConfirmCallback<A>>,
-    ) -> Entity<SelectState<SearchableVec<String>>> {
+    ) -> Entity<SelectState<DrakiSelectDelegate>> {
+        self.ensure_select_with_query(
+            key,
+            options,
+            selected,
+            searchable,
+            window,
+            cx,
+            on_select,
+            None,
+        )
+    }
+
+    /// Returns (or lazily creates and subscribes to) a native dropdown [`SelectState`] entity
+    /// with optional `on_query_change` observer for `<ComboBox>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_select_with_query<A: 'static>(
+        &mut self,
+        key: &str,
+        options: &[String],
+        selected: Option<&str>,
+        searchable: bool,
+        window: &mut Window,
+        cx: &mut Context<A>,
+        on_select: Option<SelectConfirmCallback<A>>,
+        on_query_change: Option<SelectQueryCallback<A>>,
+    ) -> Entity<SelectState<DrakiSelectDelegate>> {
         self.store.mark_select_touched(key);
 
         let next_callbacks = SelectCallbacks::new(on_select);
+        let app_weak = cx.entity().downgrade();
+        let next_query_cb: Option<SharedQueryFn> = on_query_change.map(|cb| {
+            let cb = Rc::new(cb);
+            Box::new(move |query: String, window: &mut Window, cx: &mut App| {
+                let cb = Rc::clone(&cb);
+                let _ = app_weak.update(cx, |app, cx| cb(app, query, window, cx));
+            }) as SharedQueryFn
+        });
+
         let active_frame = self.store.frame_seq;
         if let Some(entry) = self.store.selects.get_mut(key)
             && entry.last_searchable == searchable
@@ -1507,9 +1788,13 @@ impl InputHost {
         {
             entry.last_seen_frame = active_frame;
             slot.replace(next_callbacks);
+            *entry.query_slot.callback.borrow_mut() = next_query_cb;
             let diff = entry.compute_prop_diff(options, selected, searchable);
             if diff.any() {
-                let next_items = diff.options.then(|| SearchableVec::new(options.to_vec()));
+                let query_slot = entry.query_slot.clone();
+                let next_items = diff
+                    .options
+                    .then(|| DrakiSelectDelegate::new(options.to_vec(), query_slot));
                 let next_selected = selected.map(str::to_string);
                 entry.entity.update(cx, |state, cx| {
                     if let Some(items) = next_items {
@@ -1532,9 +1817,12 @@ impl InputHost {
                 .position(|opt| opt == sel)
                 .map(|row| IndexPath::default().row(row))
         });
-        let items = SearchableVec::new(options.to_vec());
+        let query_slot = QueryObserverSlot::default();
+        *query_slot.callback.borrow_mut() = next_query_cb;
+        let items = DrakiSelectDelegate::new(options.to_vec(), query_slot.clone());
         let entity =
             cx.new(|cx| SelectState::new(items, initial_index, window, cx).searchable(searchable));
+        let trigger_focus = Some(entity.read(cx).focus_handle(cx));
         let sync = Rc::new(RefCell::new(SelectSyncTracker::new(selected)));
         let synced_cb = Rc::clone(&sync);
         let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
@@ -1543,7 +1831,7 @@ impl InputHost {
         let subscription = cx.subscribe_in(
             &entity,
             window,
-            move |app, _select, event: &SelectEvent<SearchableVec<String>>, window, cx| {
+            move |app, _select, event: &SelectEvent<DrakiSelectDelegate>, window, cx| {
                 let SelectEvent::Confirm(confirmed) = event;
                 {
                     synced_cb.borrow_mut().record_user_change(confirmed.clone());
@@ -1563,6 +1851,8 @@ impl InputHost {
                 last_seen_frame: active_frame,
                 last_options: options.to_vec(),
                 last_searchable: searchable,
+                trigger_focus,
+                query_slot,
                 callbacks: callbacks_slot,
                 _subscription: subscription,
             },
@@ -1680,6 +1970,8 @@ mod tests {
                 last_seen_frame: store.frame_seq,
                 last_options: options.iter().map(|s| (*s).to_string()).collect(),
                 last_searchable: searchable,
+                trigger_focus: None,
+                query_slot: QueryObserverSlot::default(),
                 callbacks: Rc::new(CallbackSlot::new(())),
                 _subscription: (),
             },
@@ -2204,6 +2496,8 @@ mod tests {
                         last_seen_frame: store.frame_seq,
                         last_options: Vec::new(),
                         last_searchable: searchable,
+                        trigger_focus: None,
+                        query_slot: QueryObserverSlot::default(),
                         callbacks: Rc::new(CallbackSlot::new(())),
                         _subscription: (),
                     },
@@ -2214,7 +2508,7 @@ mod tests {
             store.has_focused_entry(
                 |p| p.focused.get(),
                 |p| p.focused.get(),
-                |p| p.focused.get(),
+                |p, _| p.focused.get(),
             )
         };
 
@@ -2327,7 +2621,7 @@ mod tests {
         };
 
         let check_focused =
-            |store: &BoolStore| store.has_focused_entry(|f| f.get(), |f| f.get(), |_| false);
+            |store: &BoolStore| store.has_focused_entry(|f| f.get(), |f| f.get(), |_, _| false);
 
         // Frame 1: mount both inputs, omit end_frame() (e.g. interrupted render pass).
         store.begin_frame();
@@ -2535,8 +2829,8 @@ mod tests {
                 );
                 assert!(this.select_events.is_empty());
 
-                // Toggling searchable=true recreates the select state in combobox mode and
-                // reports text-input focus when focused.
+                // Toggling searchable=true recreates the select state in combobox mode.
+                // Focusing the closed trigger must NOT report text-input focus (B-29).
                 this.searchable = true;
                 cx.notify();
             });
@@ -2546,8 +2840,20 @@ mod tests {
         visual_cx.update(|window, app| {
             view.update(app, |this, cx| {
                 assert!(this.host.focus_by_id("lang", window, cx));
-                assert!(this.host.has_focused_input(window, cx));
+                assert!(
+                    !this.host.has_focused_input(window, cx),
+                    "closed ComboBox trigger must not block allowInInput=false shortcuts"
+                );
             });
+        });
+        // Opening the ComboBox via Space focuses the search input and DOES report text-input focus.
+        visual_cx.simulate_keystrokes("space");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, app| {
+            assert!(
+                view.read(app).host.has_focused_input(window, app),
+                "open ComboBox search input must report text-input focus"
+            );
         });
     }
 
@@ -2887,6 +3193,285 @@ mod tests {
                     "expected disabled scroll area to preserve offset {offset_before_lock}, got {y}"
                 );
             });
+        });
+    }
+
+    #[test]
+    fn gpui_slider_drag_updates_exact_quantized_value() {
+        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui_component::slider::Slider;
+
+        struct SliderApp {
+            host: InputHost,
+            volume: f32,
+            events: Vec<f32>,
+        }
+
+        impl Render for SliderApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let slider_state = self.host.ensure_slider(
+                    "page_forms_vol",
+                    0.0,
+                    100.0,
+                    5.0,
+                    self.volume,
+                    window,
+                    cx,
+                    Some(Box::new(|app, v, _, _| {
+                        app.volume = v;
+                        app.events.push(v);
+                    })),
+                );
+                self.host.end_frame();
+                div()
+                    .w(px(200.0))
+                    .h(px(60.0))
+                    .flex()
+                    .flex_col()
+                    .child(DrakiSlider::new(Slider::new(&slider_state).w_full(), &slider_state, false))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_, _| SliderApp {
+            host: InputHost::new(),
+            volume: 40.0,
+            events: Vec::new(),
+        });
+        visual_cx.run_until_parked();
+
+        // Check bounds and drag from 15% (x=30) to 75% (x=150) at y=12 (center of 24px slider track).
+        let slider_bounds = visual_cx.update(|_window, app| {
+            view.read(app).host.store.sliders["page_forms_vol"]
+                .entity
+                .read(app)
+                .bounds()
+        });
+        eprintln!("slider_bounds = {slider_bounds:?}");
+
+        let cy = slider_bounds.center().y;
+        let start_x = slider_bounds.left() + slider_bounds.size.width * 0.15;
+        let end_x = slider_bounds.left() + slider_bounds.size.width * 0.75;
+        visual_cx.simulate_mouse_move(point(start_x, cy), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(start_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            let x = start_x + (end_x - start_x) * t;
+            visual_cx.simulate_mouse_move(
+                point(x, cy),
+                gpui::MouseButton::Left,
+                Modifiers::none(),
+            );
+            visual_cx.run_until_parked();
+        }
+        visual_cx.simulate_mouse_up(
+            point(end_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            let app_ref = view.read(app);
+            eprintln!("volume after drag = {}, events = {:?}", app_ref.volume, app_ref.events);
+            assert_eq!(app_ref.volume, 75.0);
+        });
+    }
+
+    #[test]
+    fn gpui_slider_single_step_thumb_drag_and_disabled_behavior() {
+        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui_component::slider::Slider;
+
+        struct SliderEdgeApp {
+            host: InputHost,
+            volume: f32,
+            disabled: bool,
+            events: Vec<f32>,
+        }
+
+        impl Render for SliderEdgeApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let slider_state = self.host.ensure_slider(
+                    "edge_vol",
+                    0.0,
+                    100.0,
+                    5.0,
+                    self.volume,
+                    window,
+                    cx,
+                    Some(Box::new(|app, v, _, _| {
+                        app.volume = v;
+                        app.events.push(v);
+                    })),
+                );
+                self.host.end_frame();
+                div().w(px(200.0)).h(px(60.0)).flex().flex_col().child(
+                    DrakiSlider::new(
+                        Slider::new(&slider_state).w_full().disabled(self.disabled),
+                        &slider_state,
+                        self.disabled,
+                    ),
+                )
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_, _| SliderEdgeApp {
+            host: InputHost::new(),
+            volume: 40.0,
+            disabled: false,
+            events: Vec::new(),
+        });
+        visual_cx.run_until_parked();
+
+        let slider_bounds = visual_cx.update(|_window, app| {
+            view.read(app).host.store.sliders["edge_vol"]
+                .entity
+                .read(app)
+                .bounds()
+        });
+        let cy = slider_bounds.center().y;
+        let thumb_x = slider_bounds.left() + slider_bounds.size.width * 0.40;
+        let end_x = slider_bounds.left() + slider_bounds.size.width * 0.75;
+
+        // Single-step synthetic drag starting directly on the thumb (40% -> 75%).
+        visual_cx.simulate_mouse_move(point(thumb_x, cy), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(thumb_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        visual_cx.simulate_mouse_move(
+            point(end_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        visual_cx.simulate_mouse_up(
+            point(end_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            let app_ref = view.read(app);
+            assert_eq!(app_ref.volume, 75.0);
+        });
+
+        // Disabled slider ignores mouse presses and drags cleanly.
+        visual_cx.update(|_, app| {
+            view.update(app, |this, cx| {
+                this.disabled = true;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        let start_x = slider_bounds.left() + slider_bounds.size.width * 0.15;
+        visual_cx.simulate_mouse_down(
+            point(start_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_move(
+            point(start_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_up(
+            point(start_x, cy),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            assert_eq!(view.read(app).volume, 75.0);
+        });
+    }
+
+    #[test]
+    fn gpui_combobox_on_query_change_fires_only_when_query_changes() {
+        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui_component::select::Select;
+
+        struct ComboQueryApp {
+            host: InputHost,
+            selected: Option<String>,
+            queries: Vec<String>,
+        }
+
+        impl Render for ComboQueryApp {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.host.begin_frame();
+                let state = self.host.ensure_select_with_query(
+                    "combo_country",
+                    &[
+                        "Japan".to_string(),
+                        "Canada".to_string(),
+                        "Brazil".to_string(),
+                    ],
+                    self.selected.as_deref(),
+                    true,
+                    window,
+                    cx,
+                    None,
+                    Some(Box::new(|app: &mut ComboQueryApp, q, _, _| {
+                        app.queries.push(q);
+                    })),
+                );
+                self.host.end_frame();
+                div().w(px(240.0)).h(px(40.0)).child(Select::new(&state))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let (view, visual_cx) = cx.add_window_view(|_, _| ComboQueryApp {
+            host: InputHost::new(),
+            selected: None,
+            queries: Vec::new(),
+        });
+        visual_cx.run_until_parked();
+
+        // Click the ComboBox trigger to open the searchable popup and focus its search input.
+        visual_cx.update(|window, _| {
+            window.activate_window();
+        });
+        visual_cx.simulate_mouse_move(point(px(40.0), px(18.0)), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(px(40.0), px(18.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_up(
+            point(px(40.0), px(18.0)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+
+        // Typing into the opened ComboBox search input invokes `on_query_change` per keystroke.
+        visual_cx.simulate_input("ja");
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).queries,
+                vec!["j".to_string(), "ja".to_string()]
+            );
         });
     }
 }

@@ -26,6 +26,7 @@ export function emitRouterAndThemeRuntime({
   hasAnyShortcuts = false,
   trackShortcutInputs = false,
 }: RouterRuntimeEmitParams): string[] {
+  const effectiveTrackInputs = Boolean(hasAnyShortcuts || trackShortcutInputs);
   return [
     "#[allow(unused_imports)]",
     "pub use draki_runtime::{",
@@ -121,6 +122,7 @@ export function emitRouterAndThemeRuntime({
     "    WindowOpened(iced::window::Id),",
     "    WindowClosed(iced::window::Id),",
     "    WindowFocused(iced::window::Id),",
+    "    WindowBlurred(iced::window::Id),",
     "    WindowCloseRequested(iced::window::Id),",
     "    WindowMessage(iced::window::Id, Box<AppMessage>),",
     "    Batch(Vec<AppMessage>),",
@@ -128,13 +130,13 @@ export function emitRouterAndThemeRuntime({
     ...(hasAnyShortcuts
       ? [
           "    ShortcutKey(iced::window::Id, draki_runtime::shortcut::ShortcutKeyEvent),",
-          ...(trackShortcutInputs
+          ...(effectiveTrackInputs
             ? [
                 "    ShortcutFocusResolved(iced::window::Id, draki_runtime::shortcut::ShortcutKeyEvent, bool),",
               ]
             : []),
         ]
-      : []),
+      : ["    WindowHistoryNav(iced::window::Id, bool),"]),
     ...(devtools
       ? [
           "    DevToolsPoll,",

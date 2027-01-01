@@ -1,7 +1,11 @@
 import {
   compareRouteSpecificity,
+  escapeRustString,
   formatRoutePattern,
+  StaticEvalError,
+  toPascalCase,
   type AppIrTree,
+  type RustContractSpec,
 } from "@draki/core";
 import {
   SHORTCUT_OUTLINE_CHUNK_SIZE,
@@ -24,7 +28,107 @@ import {
   type EmittedSlotMeta,
   type RouterEmitCollector,
 } from "./helpers.ts";
+import { emitIcedComboBoxFocusHelpers } from "./shortcuts_emit.ts";
 import { emitRoutedUnitViewAndState } from "./unit_state_emit.ts";
+
+interface IcedPluginEventPageMeta {
+  pagePat: string;
+  moduleName: string;
+  appMsgVariant: string;
+  contract?: RustContractSpec;
+  isCombined: boolean;
+  msgModName: string;
+  messageType?: string;
+}
+
+function isOwnedStringRustType(rustType: string): boolean {
+  const norm = rustType.trim().replace(/\s+/g, "").replace(/^::/, "");
+  return norm === "String" || norm === "std::string::String" || norm === "alloc::string::String";
+}
+
+function emitIcedPagePluginEventHelper(pages: readonly IcedPluginEventPageMeta[]): string {
+  interface Group {
+    pat: string;
+    plugin: string;
+    kind: string;
+    messages: string[];
+  }
+  const groups: Group[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const page of pages) {
+    const contract = page.contract;
+    if (!contract) continue;
+    for (const method of contract.methods) {
+      const spec = method.onPluginEvent;
+      if (!spec) continue;
+      if (method.kind === "getter" || !page.messageType) {
+        throw new StaticEvalError(
+          `Method "${method.name}" in ${contract.rsPath} uses #[draki(on_plugin_event = "${spec.plugin}:${spec.kind}")] but cannot be dispatched as a page message.`,
+        );
+      }
+      const takesPayload = method.params.length > 0;
+      if (
+        method.params.length > 1 ||
+        (takesPayload && !isOwnedStringRustType(method.params[0]!.rustType))
+      ) {
+        throw new StaticEvalError(
+          `Method "${method.name}" in ${contract.rsPath} uses #[draki(on_plugin_event = "${spec.plugin}:${spec.kind}")] and must take no parameters or one String parameter.`,
+        );
+      }
+      const variant = assertIdent(toPascalCase(method.name), "plugin event action");
+      const appMsg = assertIdent(page.appMsgVariant, "app message variant");
+      const modIdent = assertIdent(page.moduleName, "page module");
+      const outerType = assertIdent(page.messageType, "page message");
+      const dataMod = page.isCombined ? `${modIdent}_msg` : page.msgModName;
+      const dataType = page.isCombined
+        ? assertIdent(contract.messageName, "contract message")
+        : outerType;
+      const payload = takesPayload ? "(reply.payload.clone())" : "";
+      const dataMsg = `${dataMod}::${dataType}::${variant}${payload}`;
+      const message = page.isCombined
+        ? `AppMessage::${appMsg}(${page.msgModName}::${outerType}::Data(${dataMsg}))`
+        : `AppMessage::${appMsg}(${dataMsg})`;
+      const key = `${page.pagePat}\0${spec.plugin}\0${spec.kind}`;
+      let groupIdx = indexByKey.get(key);
+      if (groupIdx === undefined) {
+        groupIdx = groups.length;
+        indexByKey.set(key, groupIdx);
+        groups.push({ pat: page.pagePat, plugin: spec.plugin, kind: spec.kind, messages: [] });
+      }
+      groups[groupIdx]!.messages.push(message);
+    }
+  }
+
+  if (groups.length === 0) {
+    return [
+      "#[allow(dead_code, unused_variables)]",
+      "fn __draki_page_plugin_event_messages(",
+      "    page: &PageState,",
+      "    reply: &PluginEvent,",
+      ") -> Vec<AppMessage> {",
+      "    Vec::new()",
+      "}",
+    ].join("\n");
+  }
+
+  const arms = groups.map(
+    (g) =>
+      `        (${g.pat}, ${escapeRustString(g.plugin)}, ${escapeRustString(g.kind)}) => vec![${g.messages.join(", ")}],`,
+  );
+  return [
+    "#[allow(dead_code, unused_variables)]",
+    "fn __draki_page_plugin_event_messages(",
+    "    page: &PageState,",
+    "    reply: &PluginEvent,",
+    ") -> Vec<AppMessage> {",
+    "    match (page, reply.plugin.as_str(), reply.kind.as_str()) {",
+    ...arms,
+    "        _ => Vec::new(),",
+    "    }",
+    "}",
+  ].join("\n");
+}
 
 function formatOwnedParamFields(params: readonly string[]): string {
   return params
@@ -55,6 +159,7 @@ export function emitPagesCode(
     (sum, p) => sum + (p.ir.shortcuts?.length ?? 0),
     0,
   );
+  const pluginEventPages: IcedPluginEventPageMeta[] = [];
   for (const page of tree.pages) {
     const boxPageState = shouldBoxStateUnit(page.ir, page.contract);
     const unit = emitRoutedUnitViewAndState({
@@ -284,9 +389,12 @@ export function emitPagesCode(
     for (let i = page.layoutIndices.length - 1; i >= 0; i--) {
       const layoutIdx = page.layoutIndices[i]!;
       const layout = tree.layouts[layoutIdx]!;
+      const isDynamicState = Boolean(col.layoutIsDynamicState?.[layoutIdx]);
       if (col.layoutHasContinuousAnim[layoutIdx]) pageTreeHasContinuousAnim = true;
       const callArgs: string[] = [];
-      if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
+      if (col.layoutHasState[layoutIdx]) {
+        callArgs.push(isDynamicState ? "&__layout_entry.state" : `&layouts.${layout.fieldName}`);
+      }
       if (layout.params.length > 0) {
         callArgs.push(
           `${layout.appMsgVariant}Params { ${formatOwnedParamFields(layout.params)} }`,
@@ -295,7 +403,7 @@ export function emitPagesCode(
       callArgs.push("router", "theme_ctx", "anim");
       if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
       if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
-      callArgs.push(wrapExpr);
+      callArgs.push(isDynamicState ? "__el" : wrapExpr);
       for (const slotIdx of layout.parallelSlotIndices) {
         const sm = slotMeta[slotIdx]!;
         const slotArgs = [`&slots.${sm.fieldName}`, "router", "theme_ctx", "anim"];
@@ -303,7 +411,10 @@ export function emitPagesCode(
         if (col.hasAnyMarkdownSource) slotArgs.push("markdown_cache");
         callArgs.push(`${sm.renderFnName}(${slotArgs.join(", ")})`);
       }
-      wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+      const rawCall = `${layout.viewFnName}(${callArgs.join(", ")})`;
+      wrapExpr = isDynamicState
+        ? `{ let __el = ${wrapExpr}; if let Some(__layout_entry) = &layouts.${layout.fieldName} { ${rawCall} } else { __el } }`
+        : rawCall;
     }
 
     const patParamBindings = page.params
@@ -326,6 +437,15 @@ export function emitPagesCode(
     }
 
     if (pageTreeHasContinuousAnim) col.animatedPagePatterns.push(animPat);
+    pluginEventPages.push({
+      pagePat: animPat,
+      moduleName: page.moduleName,
+      appMsgVariant: page.appMsgVariant,
+      contract: page.contract,
+      isCombined: unit.isCombined,
+      msgModName: unit.msgModName,
+      messageType: unit.messageType,
+    });
     col.viewArms.push(`            ${pat} => ${wrapExpr},`);
 
     if (col.hasAnyShortcuts) {
@@ -527,5 +647,10 @@ export function emitPagesCode(
         : "";
       col.titleArms.push(`            ${pat} => { ${paramBind}${titleStrExpr} }`);
     }
+  }
+
+  col.viewFns.push(emitIcedPagePluginEventHelper(pluginEventPages));
+  if (col.hasAnyShortcuts && !col.trackShortcutInputs && col.hasAnyComboBox) {
+    col.viewFns.push(emitIcedComboBoxFocusHelpers().join("\n"));
   }
 }

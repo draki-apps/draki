@@ -774,6 +774,71 @@ export function emitFlexStack(
   })}.into_any_element()`;
 }
 
+function wrapStackOverlayItem(innerExpr: string): string {
+  return `gpui::div().absolute().inset_0().flex().flex_col().child(${innerExpr}).into_any_element()`;
+}
+
+function emitStackOverlayShowSuffix(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string {
+  if (showContainsFor(show)) {
+    return `.children((${emitShowVecExpr(show, ctx, emitNode)}).into_iter().map(|__el| ${wrapStackOverlayItem("__el")}))`;
+  }
+  if (showHasOptionalPath(show)) {
+    return `.children((${emitShowOptionExpr(show, ctx, emitNode)}).map(|__el| ${wrapStackOverlayItem("__el")}))`;
+  }
+  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  let expr = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))} }`,
+    )
+    .join(" ");
+  if (terminalFallback) {
+    const elseEl = wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode));
+    expr += ` else { ${elseEl} }`;
+    return `.child(${expr})`;
+  }
+  if (arms.length === 1) {
+    return `.children(if ${arms[0]!.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arms[0]!.children, "Show", ctx, emitNode))}) } else { None })`;
+  }
+  let optExpr = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))}) }`,
+    )
+    .join(" ");
+  optExpr += " else { None }";
+  return `.children(${optExpr})`;
+}
+
+function emitStackOverlayShowPushStmt(
+  show: IrNode,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+  vecVar: string,
+): string {
+  if (showContainsFor(show)) {
+    return `for __el in ${emitShowVecExpr(show, ctx, emitNode)} { ${vecVar}.push(${wrapStackOverlayItem("__el")}); }`;
+  }
+  if (showHasOptionalPath(show)) {
+    return `if let Some(__el) = ${emitShowOptionExpr(show, ctx, emitNode)} { ${vecVar}.push(${wrapStackOverlayItem("__el")}); }`;
+  }
+  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  let stmt = arms
+    .map(
+      (arm, idx) =>
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))}); }`,
+    )
+    .join(" ");
+  if (terminalFallback) {
+    stmt += ` else { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode))}); }`;
+  }
+  return stmt;
+}
+
 export function emitStackOverlay(
   node: IrNode,
   ctx: EmitViewContext,
@@ -790,11 +855,7 @@ export function emitStackOverlay(
       if (i === 0) {
         stmts.push(emitGpuiChildPushStmt(child, "Stack", ctx, emitNode, "__draki_ch", true));
       } else if (child.kind === "node" && child.node.tag === "Show") {
-        const cond = emitShowCondition(child.node, ctx);
-        const inner = maybeOutlineGpuiSingleOrCol(child.node.children, "Show", ctx, emitNode);
-        stmts.push(
-          `if ${cond} { __draki_ch.push(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()); }`,
-        );
+        stmts.push(emitStackOverlayShowPushStmt(child.node, ctx, emitNode, "__draki_ch"));
       } else {
         const inner =
           child.kind === "node"
@@ -812,9 +873,7 @@ export function emitStackOverlay(
       if (i === 0) {
         base += appendGpuiChildren([child], "Stack", ctx, emitNode);
       } else if (child.kind === "node" && child.node.tag === "Show") {
-        const cond = emitShowCondition(child.node, ctx);
-        const inner = maybeOutlineGpuiSingleOrCol(child.node.children, "Show", ctx, emitNode);
-        base += `.children(if ${cond} { Some(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element()) } else { None })`;
+        base += emitStackOverlayShowSuffix(child.node, ctx, emitNode);
       } else {
         const inner =
           child.kind === "node"
@@ -1174,7 +1233,14 @@ export function emitOpaque(
 ): string {
   const idExpr = allocElementIdExpr("opaque", undefined, ctx, node.debug?.uid);
   const inner = emitSingleOrColElement(node.children, "Opaque", ctx, emitNode);
-  return `gpui::div().id(${idExpr}).on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(${inner}).into_any_element()`;
+  return [
+    `gpui::div().id(${idExpr}).occlude()`,
+    `.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())`,
+    `.on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())`,
+    `.on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())`,
+    `.on_scroll(|_, _, cx| cx.stop_propagation())`,
+    `.child(${inner}).into_any_element()`,
+  ].join("");
 }
 
 function emitGpuiOptFloat(v: number | undefined): string {

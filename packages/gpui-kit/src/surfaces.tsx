@@ -11,6 +11,7 @@ import {
   type BoolInput,
   type DrakiChild,
   type EventHandler,
+  type NumInput,
   type StrInput,
   type TextEditorProps,
 } from "@draki/core";
@@ -27,12 +28,15 @@ import { cn } from "./utils.ts";
 export interface KitCardProps {
   className?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Elevated opaque content surface card with hairline border and subtle depth. */
-export function KitCard({ className, children }: KitCardProps) {
+export function KitCard({ className, children, ...rest }: KitCardProps) {
   return (
     <GpuiSurface
+      {...rest}
       variant="elevated"
       class={cn(
         "rounded-2xl bg-white border border-[#151618]/7 shadow-sm dark:bg-[#18191b] dark:border-white/8",
@@ -114,6 +118,8 @@ export interface KitDialogProps {
   footer?: DrakiChild;
   className?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Frosted iOS 26 Liquid Glass modal sheet (place inside a `<Stack>`). */
@@ -125,6 +131,7 @@ export function KitDialog({
   footer,
   className,
   children,
+  ...rest
 }: KitDialogProps) {
   return (
     <Modal
@@ -145,7 +152,7 @@ export function KitDialog({
             className,
           )}
         >
-          <Column class="w-full gap-4">
+          <Column {...rest} class="w-full gap-4">
             <Column class="w-full gap-1">
               <Text class="text-base font-semibold text-[#0d0e10] dark:text-[#f2f3f5]">
                 {title}

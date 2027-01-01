@@ -2901,14 +2901,14 @@ export default function Page() {
     const emitted = emitOnMeasureItemCallback(listNode, mockHelpers);
     assert.equal(
       emitted,
-      "|__measurement: (usize, f32)| Msg::ItemMeasured(__measurement)",
+      "|__measurement: draki_plugin_virtual::VirtualItemMeasurement| Msg::ItemMeasured(__measurement)",
     );
     assert.deepEqual(receivedEventOpts, {
       val: listNode.props.on_measure_item,
       tag: "VirtualList",
       propName: "onMeasureItem",
       eventParam: "__measurement",
-      eventType: "(usize, f32)",
+      eventType: "draki_plugin_virtual::VirtualItemMeasurement",
       payloadExpr: "__measurement",
     });
   });

@@ -215,9 +215,15 @@ impl MotionController {
         self.phase
     }
 
-    /// Returns `true` if either the primary pose or FLIP layout spring is still animating.
+    /// Returns `true` if either the primary pose or FLIP layout spring is still animating
+    /// (and playback is neither paused nor scrubbed via DevTools `anim_debug`).
     #[inline]
     pub fn is_animating(&self) -> bool {
+        if draki_runtime::anim_debug::is_anim_paused()
+            || draki_runtime::anim_debug::anim_scrub_secs().is_some()
+        {
+            return false;
+        }
         self.animating || self.layout_tracker.is_animating()
     }
 
@@ -890,16 +896,19 @@ mod tests {
         assert!(ctrl.current_pose().approx_eq(MotionPose::transform(25.0, 5.0, 1.25)));
 
         draki_runtime::anim_debug::set_anim_paused(true);
+        assert!(!ctrl.is_animating());
         assert!(!ctrl.tick(cfg, 1.0));
         assert!(ctrl.current_pose().approx_eq(MotionPose::transform(25.0, 5.0, 1.25)));
 
         draki_runtime::anim_debug::set_anim_paused(false);
         draki_runtime::anim_debug::set_anim_time_scale(1.0);
         draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.75));
+        assert!(!ctrl.is_animating());
         assert!(!ctrl.tick(cfg, 0.1));
         assert!(ctrl.current_pose().approx_eq(MotionPose::transform(75.0, 15.0, 1.75)));
 
         draki_runtime::anim_debug::set_anim_scrub_secs(None);
+        assert!(ctrl.is_animating());
         draki_runtime::anim_debug::trigger_anim_replay();
         assert!(ctrl.tick(cfg, 0.0));
         assert!(ctrl.current_pose().approx_eq(cfg.initial));

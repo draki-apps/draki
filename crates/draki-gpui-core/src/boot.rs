@@ -128,6 +128,88 @@ pub(crate) fn reset_plugin_event_hooks_for_test() {
         .clear();
 }
 
+type WindowThemeSyncFn = Box<dyn Fn(ThemePreference, ThemeMode, ThemeMode, &mut App)>;
+
+thread_local! {
+    static GPUI_WINDOW_THEME_LISTENERS: std::cell::RefCell<Vec<(WindowId, WindowThemeSyncFn)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers a per-window callback invoked whenever another window updates the process-wide theme.
+pub fn register_window_theme_listener(
+    window_id: WindowId,
+    listener: impl Fn(ThemePreference, ThemeMode, ThemeMode, &mut App) + 'static,
+) {
+    GPUI_WINDOW_THEME_LISTENERS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|(id, _)| *id != window_id);
+        list.push((window_id, Box::new(listener)));
+    });
+}
+
+/// Unregisters a window's theme sync listener on window close.
+pub fn unregister_window_theme_listener(window_id: WindowId) {
+    GPUI_WINDOW_THEME_LISTENERS.with(|cell| {
+        cell.borrow_mut().retain(|(id, _)| *id != window_id);
+    });
+}
+
+/// Returns whether `window_id` has registered a live theme sync listener.
+pub fn has_window_theme_listener(window_id: WindowId) -> bool {
+    GPUI_WINDOW_THEME_LISTENERS
+        .with(|cell| cell.borrow().iter().any(|(id, _)| *id == window_id))
+}
+
+/// Broadcasts a resolved theme change to all registered windows except `origin`.
+pub fn broadcast_theme_to_other_windows(
+    origin: Option<WindowId>,
+    pref: ThemePreference,
+    mode: ThemeMode,
+    system_mode: ThemeMode,
+    cx: &mut App,
+) {
+    let target_ids: Vec<WindowId> = GPUI_WINDOW_THEME_LISTENERS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .filter(|(id, _)| Some(*id) != origin)
+            .map(|(id, _)| *id)
+            .collect()
+    });
+    for target_id in target_ids {
+        let entry = GPUI_WINDOW_THEME_LISTENERS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            list.iter()
+                .position(|(id, _)| *id == target_id)
+                .map(|idx| list.swap_remove(idx))
+        });
+        if let Some((id, cb)) = entry {
+            cb(pref, mode, system_mode, cx);
+            GPUI_WINDOW_THEME_LISTENERS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                if !list.iter().any(|(existing, _)| *existing == id) {
+                    list.push((id, cb));
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn resolve_concrete_theme_message(
+    msg: ThemeMessage,
+    current_mode: ThemeMode,
+) -> ThemeMessage {
+    match msg {
+        ThemeMessage::Toggle => {
+            if current_mode.is_dark() {
+                ThemeMessage::SetLight
+            } else {
+                ThemeMessage::SetDark
+            }
+        }
+        other => other,
+    }
+}
+
 /// Declarative window and theme configuration passed to [`run_app`], [`run_app_with_lifecycle`],
 /// and [`run_multi_window_app`].
 #[derive(Debug, Clone)]
@@ -1169,6 +1251,20 @@ fn attach_window_activation_observer<V: 'static>(
     .detach();
 }
 
+fn attach_window_should_close_observer(
+    window: &Window,
+    lifecycle: Weak<Mutex<AppLifecycle>>,
+    cx: &App,
+) {
+    window.on_window_should_close(cx, move |_window, _cx| {
+        if let Some(lc) = lifecycle.upgrade() {
+            let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+            guard.dispatch_event(&SystemEvent::CloseRequested);
+        }
+        true
+    });
+}
+
 fn window_command_updates_view(command: &WindowCommand) -> bool {
     matches!(
         command,
@@ -1395,6 +1491,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         let close_window_id = Arc::clone(&main_window_id);
         let close_shutdown = shutdown.clone();
         cx.on_window_closed(move |cx, closed_id| {
+            unregister_window_theme_listener(closed_id);
             let is_main = {
                 let mut guard = close_window_id
                     .lock()
@@ -1469,6 +1566,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
                 *guard = Some(Window::window_handle(window).window_id());
             }
             notify_window_ready(window, &ready_lifecycle);
+            attach_window_should_close_observer(window, Arc::downgrade(&ready_lifecycle), cx);
             let build = build_slot
                 .take()
                 .expect("window builder invoked more than once");
@@ -1692,6 +1790,7 @@ where
     if let Some(lc) = lifecycle.upgrade() {
         notify_window_ready_with_label(&open_ctx.label, window, &lc);
     }
+    attach_window_should_close_observer(window, Weak::clone(lifecycle), cx);
     let focus_lc = Weak::clone(lifecycle);
     let focus_label = open_ctx.label.clone();
     let label = open_ctx.label.clone();
@@ -1832,7 +1931,11 @@ where
             );
         }
         AppCommand::Theme(theme_msg) => {
-            match theme_msg {
+            let concrete_msg = cx.update(|cx| {
+                let current = from_gpui_theme_mode(gpui_component::Theme::global(cx).mode);
+                resolve_concrete_theme_message(theme_msg, current)
+            });
+            match concrete_msg {
                 ThemeMessage::SetLight => {
                     set_current_theme_preference(ThemePreference::Light);
                 }
@@ -1842,15 +1945,49 @@ where
                 ThemeMessage::SetSystem => {
                     set_current_theme_preference(ThemePreference::System);
                 }
-                // Toggle's explicit Light/Dark result is recorded by the window that applies it.
                 ThemeMessage::Toggle => {}
             }
-            for (any_window, view) in registry_all(&ctx.registry) {
-                let _ = cx.update_window(any_window, |_root, window, cx| {
-                    view.update(cx, |v, cx| {
-                        on_command(v, AppCommand::Theme(theme_msg), window, cx);
-                    });
+            let open_windows = registry_all(&ctx.registry);
+            if open_windows.is_empty() {
+                let changed_mode = cx.update(|cx| {
+                    let prev = from_gpui_theme_mode(gpui_component::Theme::global(cx).mode);
+                    let next = match concrete_msg {
+                        ThemeMessage::SetLight => {
+                            apply_theme(ThemeMode::Light, None, cx);
+                            ThemeMode::Light
+                        }
+                        ThemeMessage::SetDark => {
+                            apply_theme(ThemeMode::Dark, None, cx);
+                            ThemeMode::Dark
+                        }
+                        ThemeMessage::SetSystem => sync_system_theme(None, cx),
+                        ThemeMessage::Toggle => prev,
+                    };
+                    (next != prev).then_some(next)
                 });
+                if let Some(mode) = changed_mode
+                    && let Some(lc) = ctx.lifecycle.upgrade()
+                {
+                    let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
+                    guard.dispatch_event(&SystemEvent::ThemeChanged(mode));
+                }
+            } else {
+                let mut dispatched_synced_app = false;
+                for (any_window, view) in open_windows {
+                    let has_sync =
+                        cx.update(|_cx| has_window_theme_listener(any_window.window_id()));
+                    if has_sync {
+                        if dispatched_synced_app {
+                            continue;
+                        }
+                        dispatched_synced_app = true;
+                    }
+                    let _ = cx.update_window(any_window, |_root, window, cx| {
+                        view.update(cx, |v, cx| {
+                            on_command(v, AppCommand::Theme(concrete_msg), window, cx);
+                        });
+                    });
+                }
             }
         }
         AppCommand::Plugin(event) => {
@@ -1947,6 +2084,7 @@ pub fn run_multi_window_app<V, F, H>(
         let close_lifecycle = Arc::downgrade(&lifecycle);
         let close_shutdown = shutdown.clone();
         cx.on_window_closed(move |cx, window_id| {
+            unregister_window_theme_listener(window_id);
             let (closed_label, remaining) = {
                 let mut guard = close_registry
                     .lock()
@@ -3075,5 +3213,81 @@ mod tests {
         assert!(super::emit_preview_closed_if_active());
         assert!(!super::emit_preview_closed_if_active());
         super::notify_preview_dismissed(true, "inspector", &weak);
+    }
+
+    #[test]
+    fn resolve_concrete_theme_message_converts_toggle_once_against_current_mode() {
+        assert_eq!(
+            super::resolve_concrete_theme_message(ThemeMessage::Toggle, ThemeMode::Dark),
+            ThemeMessage::SetLight
+        );
+        assert_eq!(
+            super::resolve_concrete_theme_message(ThemeMessage::Toggle, ThemeMode::Light),
+            ThemeMessage::SetDark
+        );
+        assert_eq!(
+            super::resolve_concrete_theme_message(ThemeMessage::SetDark, ThemeMode::Dark),
+            ThemeMessage::SetDark
+        );
+        assert_eq!(
+            super::resolve_concrete_theme_message(ThemeMessage::SetLight, ThemeMode::Dark),
+            ThemeMessage::SetLight
+        );
+        assert_eq!(
+            super::resolve_concrete_theme_message(ThemeMessage::SetSystem, ThemeMode::Light),
+            ThemeMessage::SetSystem
+        );
+    }
+
+    #[test]
+    fn window_theme_listener_registry_replaces_duplicates_and_cleans_up_on_unregister() {
+        struct CleanupThemeListeners([WindowId; 2]);
+        impl Drop for CleanupThemeListeners {
+            fn drop(&mut self) {
+                for id in self.0 {
+                    super::unregister_window_theme_listener(id);
+                }
+            }
+        }
+
+        let w1 = WindowId::from(9001);
+        let w2 = WindowId::from(9002);
+        let _cleanup = CleanupThemeListeners([w1, w2]);
+        super::unregister_window_theme_listener(w1);
+        super::unregister_window_theme_listener(w2);
+
+        assert!(!super::has_window_theme_listener(w1));
+        assert!(!super::has_window_theme_listener(w2));
+
+        let first_token = Arc::new(());
+        let first_hold = Arc::clone(&first_token);
+        super::register_window_theme_listener(w1, move |_, _, _, _| {
+            let _ = &first_hold;
+        });
+        assert!(super::has_window_theme_listener(w1));
+        assert_eq!(Arc::strong_count(&first_token), 2);
+
+        // Re-registering w1 must replace and drop the previous closure rather than duplicating w1.
+        let second_token = Arc::new(());
+        let second_hold = Arc::clone(&second_token);
+        super::register_window_theme_listener(w1, move |_, _, _, _| {
+            let _ = &second_hold;
+        });
+        assert!(super::has_window_theme_listener(w1));
+        assert_eq!(Arc::strong_count(&first_token), 1);
+        assert_eq!(Arc::strong_count(&second_token), 2);
+
+        let w2_token = Arc::new(());
+        let w2_hold = Arc::clone(&w2_token);
+        super::register_window_theme_listener(w2, move |_, _, _, _| {
+            let _ = &w2_hold;
+        });
+        assert!(super::has_window_theme_listener(w2));
+
+        super::unregister_window_theme_listener(w1);
+        assert!(!super::has_window_theme_listener(w1));
+        assert_eq!(Arc::strong_count(&second_token), 1);
+        assert!(super::has_window_theme_listener(w2));
+        assert_eq!(Arc::strong_count(&w2_token), 2);
     }
 }

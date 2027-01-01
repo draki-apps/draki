@@ -88,6 +88,9 @@ function emitIcedStringList(val: IrValue | undefined, ctx: EmitViewContext): str
   if (val.kind === "state") {
     return `${emitStateReadExpr(val.path, ctx, val.source, val.index_var, val.key_expr)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
   }
+  if (val.kind === "loop_item") {
+    return `${loopItemExpr(val.var_name, val.path)}.iter().map(|s| s.to_string()).collect::<Vec<String>>()`;
+  }
   if (val.kind === "expr") {
     const exprCode = emitIrExpr(val.expr, ctx);
     return `(${exprCode}).iter().map(|s| s.to_string()).collect::<Vec<String>>()`;

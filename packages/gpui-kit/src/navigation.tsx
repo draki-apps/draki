@@ -20,7 +20,9 @@ import {
   type BoolInput,
   type DrakiChild,
   type EventHandler,
+  type NumInput,
   type StrExpr,
+  type StrInput,
   type StringSetter,
 } from "@draki/core";
 import { GpuiButton, GpuiTab, GpuiTabBar } from "@draki/gpui-core";
@@ -48,6 +50,8 @@ export interface KitTabsListProps {
   variant?: "pill" | "segmented" | "underline" | "outline";
   className?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export function KitTabsList({
@@ -55,9 +59,11 @@ export function KitTabsList({
   variant = "segmented",
   className,
   children,
+  ...rest
 }: KitTabsListProps) {
   return (
     <GpuiTabBar
+      {...rest}
       id={id}
       variant={variant}
       role="tablist"
@@ -102,6 +108,7 @@ export function KitTabs({
       <GpuiTabBar
         id={resolvedId}
         variant={variant}
+        role="tablist"
         class={cn(
           "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
           className,
@@ -178,7 +185,8 @@ export interface KitTabTriggerProps {
   onClick?: EventHandler;
   className?: string;
   children?: DrakiChild;
-  "data-testid"?: string;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Interactive tab trigger with lifted monochrome Liquid Glass lens active state. */
@@ -189,7 +197,7 @@ export function KitTabTrigger({
   onClick,
   className,
   children,
-  "data-testid": testId,
+  ...rest
 }: KitTabTriggerProps) {
   const tabsCtx = useContext(KitTabsContext);
   const resolvedActive: BoolInput =
@@ -207,12 +215,12 @@ export function KitTabTrigger({
 
   return (
     <GpuiTab
+      {...rest}
       role="tab"
       aria-selected={resolvedActive}
       disabled={disabled}
       onClick={resolvedOnClick}
       data-active={resolvedActive}
-      data-testid={testId}
       class={cn(
         "px-3.5 py-1 rounded-full text-xs font-medium transition-colors duration-200",
         "bg-transparent hover:bg-white/45 text-[#5a5c60] dark:hover:bg-white/8 dark:text-[#97989b]",
@@ -262,7 +270,8 @@ export interface KitSidebarItemProps {
   active?: BoolInput;
   className?: string;
   children?: DrakiChild;
-  "data-testid"?: string;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Rounded-full iOS 26 sidebar navigation row with translucent accent pill on active selection. */
@@ -274,7 +283,7 @@ export function KitSidebarItem({
   active = false,
   className,
   children,
-  "data-testid": testId,
+  ...rest
 }: KitSidebarItemProps) {
   const itemClass = cn(
     "w-full px-3 py-2 rounded-full text-[13px] font-medium transition-colors duration-200",
@@ -296,13 +305,13 @@ export function KitSidebarItem({
 
   if (href) {
     return (
-      <Link href={href} data-active={active} data-testid={testId} class={itemClass}>
+      <Link {...rest} href={href} data-active={active} class={itemClass}>
         {inner}
       </Link>
     );
   }
   return (
-    <GpuiButton variant="ghost" onClick={onClick} data-active={active} data-testid={testId} class={itemClass}>
+    <GpuiButton {...rest} variant="ghost" onClick={onClick} data-active={active} class={itemClass}>
       {inner}
     </GpuiButton>
   );

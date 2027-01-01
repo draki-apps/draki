@@ -16,6 +16,7 @@ import {
   emitBranchedStyle,
   emitDataStyleConds,
   emitTextDataStyleMutations,
+  resolveDataTypography,
   splitSingleRuleDataStmts,
 } from "./data_style.ts";
 import {
@@ -36,6 +37,8 @@ import {
   resolveListExprElementRustType,
 } from "./expr.ts";
 import {
+  emitBoolExpr,
+  emitPayloadClosureWithDisabled,
   emitPayloadMessageClosure,
   emitShowCondition,
   emitTextChildren,
@@ -50,6 +53,7 @@ import {
   emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl,
 } from "./widgets_form.ts";
 import { emitDecoratedTextAsRich } from "./rich_text.ts";
+import { emitMotion } from "./widgets_media.ts";
 import { emitScrollAreaStyle } from "./widgets_style.ts";
 import {
   OUTLINE_CHILDREN_CHUNK_WEIGHT,
@@ -126,6 +130,60 @@ function maybeOutlineIcedSingleOrColumn(
     }
   }
   return `iced::Element::from(${emitSingleOrColumnChildrenInline(children, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
+}
+
+const icedUnmountKeyIds = new WeakMap<IrNode, number>();
+let nextIcedUnmountKeyId = 0;
+
+function isUnmountOnExitMotion(node: IrNode): boolean {
+  return (
+    node.tag === "Motion" &&
+    node.props.motion?.kind === "motion" &&
+    Boolean(node.props.motion.unmount_on_exit) &&
+    !node.props.motion.orchestrator_only
+  );
+}
+
+function allocIcedUnmountMotionKey(node: IrNode, ctx: EmitViewContext): string {
+  if (node.debug?.id) return node.debug.id;
+  let seq = icedUnmountKeyIds.get(node);
+  if (seq === undefined) {
+    seq = nextIcedUnmountKeyId++;
+    icedUnmountKeyIds.set(node, seq);
+  }
+  const scope = ctx.uiModPath ?? ctx.mode.kind;
+  return `${scope}_motion_${seq}`;
+}
+
+function tryEmitUnmountOnExitMotionOpt(
+  child: IrChild,
+  parentTag: PrimitiveTag,
+  ctx: EmitViewContext,
+  emitNode: NodeEmitter,
+): string | undefined {
+  if (parentTag === "Stack" || child.kind !== "node") return undefined;
+  if (isUnmountOnExitMotion(child.node)) {
+    const mNode = child.node;
+    const keyExpr = escapeRustString(allocIcedUnmountMotionKey(mNode, ctx));
+    const activeWhenExpr = mNode.props.when ? emitBoolExpr(mNode.props.when, ctx, "when") : "true";
+    const motionExpr = emitMotion(mNode, ctx, emitNode, "__draki_mk");
+    return `{ let __draki_mk = ${keyExpr}; if draki_iced_core::motion::should_mount_unmount_on_exit(__draki_mk, ${activeWhenExpr}) { Some(iced::Element::from(${motionExpr})) } else { None } }`;
+  }
+  if (
+    child.node.tag === "Show" &&
+    !child.node.props.fallback &&
+    child.node.children.length === 1 &&
+    child.node.children[0]?.kind === "node" &&
+    isUnmountOnExitMotion(child.node.children[0].node)
+  ) {
+    const cond = emitShowCondition(child.node, ctx);
+    const mNode = child.node.children[0].node;
+    const keyExpr = escapeRustString(allocIcedUnmountMotionKey(mNode, ctx));
+    const activeWhenExpr = mNode.props.when ? emitBoolExpr(mNode.props.when, ctx, "when") : "true";
+    const motionExpr = emitMotion(mNode, ctx, emitNode, "__draki_mk");
+    return `{ let __draki_mk = ${keyExpr}; if (${cond}) && draki_iced_core::motion::should_mount_unmount_on_exit(__draki_mk, ${activeWhenExpr}) { Some(iced::Element::from(${motionExpr})) } else { None } }`;
+  }
+  return undefined;
 }
 
 export function emitChildAsWidget(
@@ -569,6 +627,7 @@ function computeIcedShowArmThreshold(
 function isPlainIcedSingleChild(child: IrChild): boolean {
   if (child.kind !== "node") return true;
   if (child.node.tag === "For") return false;
+  if (isUnmountOnExitMotion(child.node)) return false;
   if (child.node.tag === "Show") {
     return !showContainsFor(child.node) && !showHasOptionalPath(child.node);
   }
@@ -687,6 +746,10 @@ function emitIcedChildChainPart(
   emitNode: NodeEmitter,
   allowOutlineSingle: boolean,
 ): string {
+  const unmountOpt = tryEmitUnmountOnExitMotionOpt(child, parentTag, ctx, emitNode);
+  if (unmountOpt) {
+    return `.extend(${unmountOpt})`;
+  }
   if (child.kind === "node" && child.node.tag === "Show") {
     const show = child.node;
     if (showContainsFor(show)) {
@@ -714,6 +777,10 @@ function emitIcedChildPushStmt(
   vecIdent: string,
   allowOutlineSingle: boolean,
 ): string {
+  const unmountOpt = tryEmitUnmountOnExitMotionOpt(child, parentTag, ctx, emitNode);
+  if (unmountOpt) {
+    return `${vecIdent}.extend(${unmountOpt});`;
+  }
   if (child.kind === "node" && child.node.tag === "For") {
     return `${vecIdent}.extend(${emitForIterExpr(child.node, ctx, emitNode)});`;
   }
@@ -766,6 +833,11 @@ export function appendCollectionChildren(
   if (!ctx.outliner) {
     let out = "";
     for (const child of children) {
+      const unmountOpt = tryEmitUnmountOnExitMotionOpt(child, parentTag, ctx, emitNode);
+      if (unmountOpt) {
+        out += `.extend(${unmountOpt})`;
+        continue;
+      }
       if (child.kind === "node" && child.node.tag === "Show") {
         const show = child.node;
         const cond = emitShowCondition(show, ctx);
@@ -812,6 +884,7 @@ export function appendCollectionChildren(
       only.kind === "node" &&
       only.node.tag !== "For" &&
       only.node.tag !== "Show" &&
+      !isUnmountOnExitMotion(only.node) &&
       (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
     ) {
       return `.push(${maybeOutlineIcedNode(only.node, ctx, emitNode, 4)})`;
@@ -1000,7 +1073,9 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const dyn = node.dynamic_styles;
 
   const size = readNumber(node.props, "size", "Text");
+  const dataTypo = resolveDataTypography(node, ctx, size);
   if (dyn?.size) expr += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
+  else if (dataTypo.sizeExpr) expr += `.size(${dataTypo.sizeExpr})`;
   else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
 
   const lineHeight = readNumber(node.props, "line_height", "Text");
@@ -1011,7 +1086,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     (readBool(node.props, "truncate", "Text") === true ? "none" : undefined);
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
 
-  const fontExpr = emitFontStruct(node.props, "Text");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text");
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "Text");
@@ -1030,7 +1105,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
   const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
 
-  const preludeLets: string[] = [];
+  const preludeLets: string[] = [...dataTypo.lets];
   if (dataConds && hasDataStyles && dataMut) {
     preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
   }
@@ -1055,7 +1130,8 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
       Boolean(dataMut?.needsIsDark) ||
       (Boolean(darkColor) && !colorTransition) ||
       dynDarkText.hasAny;
-    const needsTheme = needsIsDark || pulse || dynText.hasOpacity || dynDarkText.hasOpacity;
+    const needsTheme =
+      needsIsDark || Boolean(dataMut?.needsTheme) || pulse || dynText.hasOpacity || dynDarkText.hasOpacity;
     const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme: &iced::Theme";
     const lines: string[] = [];
     if (needsIsDark) lines.push("let is_dark = theme.extended_palette().is_dark;");
@@ -1141,29 +1217,98 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   return wrapWithPreludeLets(expr, preludeLets);
 }
 
+function wrapScrollDisabledGuard(expr: string, disabledExpr: string): string {
+  return [
+    "{",
+    "fn __draki_scroll_guard<'a, M: 'a>(child: impl Into<iced::Element<'a, M>>, disabled: bool) -> iced::Element<'a, M> {",
+    "    struct __DrakiScrollGuard<'a, M> { child: iced::Element<'a, M>, disabled: bool }",
+    "    impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for __DrakiScrollGuard<'_, M> {",
+    "        fn size(&self) -> iced::Size<iced::Length> { self.child.as_widget().size() }",
+    "        fn size_hint(&self) -> iced::Size<iced::Length> { self.child.as_widget().size_hint() }",
+    "        fn children(&self) -> Vec<iced::advanced::widget::Tree> { vec![iced::advanced::widget::Tree::new(&self.child)] }",
+    "        fn diff(&self, tree: &mut iced::advanced::widget::Tree) { tree.diff_children(std::slice::from_ref(&self.child)); }",
+    "        fn layout(&mut self, tree: &mut iced::advanced::widget::Tree, renderer: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {",
+    "            self.child.as_widget_mut().layout(&mut tree.children[0], renderer, limits)",
+    "        }",
+    "        fn operate(&mut self, tree: &mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn iced::advanced::widget::Operation) {",
+    "            self.child.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);",
+    "        }",
+    "        fn update(&mut self, tree: &mut iced::advanced::widget::Tree, event: &iced::Event, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn iced::advanced::Clipboard, shell: &mut iced::advanced::Shell<'_, M>, viewport: &iced::Rectangle) {",
+    "            if self.disabled && matches!(event, iced::Event::Mouse(iced::mouse::Event::WheelScrolled { .. }) | iced::Event::Touch(_)) {",
+    "                if cursor.is_over(layout.bounds()) { shell.capture_event(); }",
+    "                return;",
+    "            }",
+    "            self.child.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);",
+    "        }",
+    "        fn mouse_interaction(&self, tree: &iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle, renderer: &iced::Renderer) -> iced::mouse::Interaction {",
+    "            if self.disabled { return iced::mouse::Interaction::None; }",
+    "            self.child.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)",
+    "        }",
+    "        fn draw(&self, tree: &iced::advanced::widget::Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &iced::advanced::renderer::Style, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle) {",
+    "            self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);",
+    "        }",
+    "        fn overlay<'b>(&'b mut self, tree: &'b mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'b>, renderer: &iced::Renderer, viewport: &iced::Rectangle, translation: iced::Vector) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {",
+    "            self.child.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)",
+    "        }",
+    "    }",
+    "    iced::Element::new(__DrakiScrollGuard { child: child.into(), disabled })",
+    "}",
+    `__draki_scroll_guard(${expr}, ${disabledExpr})`,
+    "}",
+  ].join("\n");
+}
+
 export function emitScrollArea(
   node: IrNode,
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const content = emitSingleOrColumnChildren(node.children, "ScrollArea", ctx, emitNode);
+  const dyn = node.dynamic_styles;
+  const spacing = readNumber(node.props, "spacing", "ScrollArea");
+  const padding = readPadding(node.props, "padding", "ScrollArea");
+  const hasSpacing = Boolean(dyn?.spacing || spacing !== undefined);
+  let content: string;
+  if (hasSpacing && node.children.length > 0) {
+    content = `iced::widget::Column::new()${appendCollectionChildren(node.children, "ScrollArea", ctx, emitNode)}`;
+    if (dyn?.spacing) content += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+    else if (spacing !== undefined) content += `.spacing(${formatIntOrFloat(spacing)})`;
+  } else {
+    content = emitSingleOrColumnChildren(node.children, "ScrollArea", ctx, emitNode);
+  }
+  if (dyn?.padding) {
+    content = `iced::widget::container(${content}).padding(${emitDynamicPixels(dyn.padding, ctx)})`;
+  } else if (padding) {
+    content = `iced::widget::container(${content}).padding(${emitPadding(padding)})`;
+  }
+
   let expr = `iced::widget::scrollable(${content})`;
   const widgetId = readString(node.props, "id", "ScrollArea");
   if (widgetId) expr += `.id(iced::widget::Id::new(${escapeRustString(widgetId)}))`;
+
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+
   const onScroll = node.props.on_scroll;
-  if (onScroll) {
+  if (onScroll && !isStaticDisabled) {
     let argExpr = "vp.absolute_offset().y";
     if (onScroll.kind === "local_setter") {
       const decl = ctx.autoMessages?.decls.find((d) => d.id === onScroll.field);
       if (decl?.kind === "int") {
-        argExpr = "vp.absolute_offset().y as i32";
+        argExpr = "vp.absolute_offset().y.round() as i32";
       } else if (decl?.kind === "string") {
         argExpr = "vp.absolute_offset().y.to_string()";
       }
     }
-    expr += `.on_scroll(${emitPayloadMessageClosure(onScroll, "ScrollArea", "onScroll", ctx, argExpr, "vp")})`;
+    const handler = isDynamicDisabled
+      ? emitPayloadClosureWithDisabled(onScroll, "ScrollArea", "onScroll", ctx, {
+          argExpr,
+          paramName: "vp",
+          disabledVar: "__draki_scroll_disabled",
+        })
+      : emitPayloadMessageClosure(onScroll, "ScrollArea", "onScroll", ctx, argExpr, "vp");
+    expr += `.on_scroll(${handler})`;
   }
-  const dyn = node.dynamic_styles;
   const width = readLength(node.props, "width", "ScrollArea");
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
@@ -1172,7 +1317,15 @@ export function emitScrollArea(
   else if (height) expr += `.height(${emitLength(height)})`;
   const scrollStyle = emitScrollAreaStyle(node, ctx);
   expr += scrollStyle.suffix;
-  return wrapWithPreludeLets(expr, scrollStyle.lets);
+
+  const lets = [...scrollStyle.lets];
+  if (isStaticDisabled) {
+    expr = wrapScrollDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
+    lets.unshift(`let __draki_scroll_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapScrollDisabledGuard(expr, "__draki_scroll_disabled");
+  }
+  return wrapWithPreludeLets(expr, lets);
 }
 
 export function emitSpacer(node: IrNode, ctx?: EmitViewContext): string {

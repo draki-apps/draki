@@ -3,7 +3,7 @@ import {
   type AppIrTree,
   type RouteBoundaryEntry,
 } from "@draki/core";
-import { shouldBoxStateUnit } from "../emit.ts";
+import { emitTextChildren, shouldBoxStateUnit } from "../emit.ts";
 import { assertIdent } from "../emit/primitives.ts";
 import {
   emitPluginDispatchUpdateArm,
@@ -203,12 +203,28 @@ function emitBoundaryUnit(
     );
   }
 
+  let titleExpr: string | undefined;
+  if (entry.ir.window_title && entry.ir.window_title.length > 0) {
+    const boundaryRecv = `boundaries.${entry.fieldName}`;
+    const raw = emitTextChildren(entry.ir.window_title, "Text", {
+      ...(unit.hasState
+        ? unit.isCombined
+          ? { dataReceiver: `${boundaryRecv}.data`, uiReceiver: `${boundaryRecv}.ui` }
+          : { dataReceiver: boundaryRecv, uiReceiver: boundaryRecv }
+        : {}),
+      mode: { kind: "routed_page", pages: tree.pages },
+      autoMessages: unit.autoMessages,
+    });
+    titleExpr = raw.startsWith("format!(") ? raw : `(${raw}).to_string()`;
+  }
+
   return {
     entry,
     hasState: unit.hasState,
     hasMsg: unit.hasMsg,
     hasContinuousAnim: unit.anim.hasContinuousAnim,
     paramsType,
+    ...(titleExpr !== undefined ? { titleExpr } : {}),
     shortcutCheckLines: unit.shortcutCheckLines,
   };
 }
@@ -248,8 +264,11 @@ function wrapInLayouts(
   for (let i = layoutIndices.length - 1; i >= 0; i--) {
     const layoutIdx = layoutIndices[i]!;
     const layout = tree.layouts[layoutIdx]!;
+    const isDynamicState = Boolean(col.layoutIsDynamicState?.[layoutIdx]);
     const callArgs: string[] = [];
-    if (col.layoutHasState[layoutIdx]) callArgs.push(`&layouts.${layout.fieldName}`);
+    if (col.layoutHasState[layoutIdx]) {
+      callArgs.push(isDynamicState ? "&__layout_entry.state" : `&layouts.${layout.fieldName}`);
+    }
     if (layout.params.length > 0) {
       const fields = formatParamFields(layout.params, paramRefMode);
       callArgs.push(`${layout.appMsgVariant}Params { ${fields} }`);
@@ -257,7 +276,7 @@ function wrapInLayouts(
     callArgs.push("router", "theme_ctx", "anim");
     if (col.devtools) callArgs.push("devtools_hub", "devtools_active");
     if (col.hasAnyMarkdownSource) callArgs.push("markdown_cache");
-    callArgs.push(wrapExpr);
+    callArgs.push(isDynamicState ? "__el" : wrapExpr);
     for (const slotIdx of layout.parallelSlotIndices) {
       const sm = slotMeta[slotIdx]!;
       const slotArgs = [`&slots.${sm.fieldName}`, "router", "theme_ctx", "anim"];
@@ -265,7 +284,10 @@ function wrapInLayouts(
       if (col.hasAnyMarkdownSource) slotArgs.push("markdown_cache");
       callArgs.push(`${sm.renderFnName}(${slotArgs.join(", ")})`);
     }
-    wrapExpr = `${layout.viewFnName}(${callArgs.join(", ")})`;
+    const rawCall = `${layout.viewFnName}(${callArgs.join(", ")})`;
+    wrapExpr = isDynamicState
+      ? `{ let __el = ${wrapExpr}; if let Some(__layout_entry) = &layouts.${layout.fieldName} { ${rawCall} } else { __el } }`
+      : rawCall;
   }
   return wrapExpr;
 }
@@ -453,6 +475,74 @@ export function emitBoundariesCode(
       notFoundShortcutBody.push("        None");
     }
   }
+
+  const hasBoundaryState = col.boundaryStateFields.length > 0;
+  const nfTitleBody: string[] = [];
+  if (sortedNotFounds.some((m) => m.titleExpr !== undefined)) {
+    let unconditionalScopedTitle = false;
+    if (scopedNotFounds.length > 0) {
+      nfTitleBody.push(
+        "    let __draki_trimmed = router.pathname().trim_matches('/');",
+        "    let __draki_segments: Vec<&str> = if __draki_trimmed.is_empty() {",
+        "        Vec::new()",
+        "    } else {",
+        "        __draki_trimmed.split('/').collect()",
+        "    };",
+      );
+      for (const meta of scopedNotFounds) {
+        const neededParams =
+          meta.titleExpr && meta.paramsType ? new Set(meta.entry.params) : new Set<string>();
+        const { cond, paramBindings } = emitPrefixMatchCondition(
+          meta.entry.segments,
+          neededParams,
+        );
+        const retLines: string[] = [];
+        if (meta.titleExpr !== undefined) {
+          if (meta.paramsType) {
+            retLines.push(
+              `let params = ${meta.paramsType} { ${formatParamFields(meta.entry.params, "borrowed")} };`,
+            );
+          }
+          retLines.push(`return Some(${meta.titleExpr});`);
+        } else {
+          retLines.push("return None;");
+        }
+        if (cond) {
+          nfTitleBody.push(`    if ${cond} {`);
+          for (const b of paramBindings) nfTitleBody.push(`        ${b}`);
+          for (const r of retLines) nfTitleBody.push(`        ${r}`);
+          nfTitleBody.push("    }");
+        } else {
+          for (const b of paramBindings) nfTitleBody.push(`    ${b}`);
+          for (const r of retLines) nfTitleBody.push(`    ${r}`);
+          unconditionalScopedTitle = true;
+          break;
+        }
+      }
+    }
+    if (!unconditionalScopedTitle) {
+      if (rootNotFound?.titleExpr !== undefined) {
+        nfTitleBody.push(`    Some(${rootNotFound.titleExpr})`);
+      } else {
+        nfTitleBody.push("    None");
+      }
+    }
+  } else {
+    nfTitleBody.push("    None");
+  }
+  col.viewFns.push(
+    [
+      "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args)]",
+      "fn __draki_not_found_title(",
+      "    router: &Router,",
+      "    theme_mode: ThemeContext,",
+      "    layouts: &LayoutStates,",
+      ...(hasBoundaryState ? ["    boundaries: &BoundaryStates,"] : []),
+      ") -> Option<String> {",
+      ...nfTitleBody,
+      "}",
+    ].join("\n"),
+  );
 
   return {
     loadingByEntry,

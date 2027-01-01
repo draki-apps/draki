@@ -15,6 +15,7 @@ import {
   estimateIrNodeWeight,
   type TreeAnimAnalysis,
 } from "../emit.ts";
+import { irNodeHasTag } from "../emit/context.ts";
 import type { ViewHoistPool } from "../emit/hoist.ts";
 import { AutoMessageCollector, emitAutoStateModule } from "../state_emit.ts";
 import { buildCombinedViewFields, emitCombinedStateModule } from "./combined_emit.ts";
@@ -114,6 +115,10 @@ export function emitRoutedUnitViewAndState(
   const anim = analyzeNodeAnimations(ir.root);
   col.recordTransitionConfig(anim);
 
+  if (col.hasAnyShortcuts && !col.hasAnyComboBox && irNodeHasTag(ir.root, "ComboBox")) {
+    col.hasAnyComboBox = true;
+  }
+
   const hoistPool = createViewHoistPool(ir.root);
   const unitHasState = Boolean(contract || needsUiAutoModule);
   const unitHasParams = Boolean(hasParams ?? (routeParams && routeParams.length > 0));
@@ -163,7 +168,7 @@ export function emitRoutedUnitViewAndState(
     autoMessages,
     devtools: col.devtools,
     hasAnyShortcuts: col.hasAnyShortcuts,
-    trackComboBoxFocus: col.trackShortcutInputs && col.hasAnyComboBox,
+    trackComboBoxFocus: col.hasAnyShortcuts && col.hasAnyComboBox,
   };
   const body = emitNode(ir.root, viewCtx);
   if (outliner?.needsClosureHelper) {

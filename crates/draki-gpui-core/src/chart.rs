@@ -37,6 +37,7 @@ struct ChartSceneCacheKey {
     is_dark: bool,
     entrance_progress: u32,
     data_progress: u32,
+    scrub_secs: Option<u32>,
     zoom_start: u32,
     zoom_end: u32,
     hidden_series_hash: u64,
@@ -63,6 +64,7 @@ fn scene_cache_key(
         is_dark,
         entrance_progress: state.entrance_progress(animate).to_bits(),
         data_progress: state.data_progress(animate).to_bits(),
+        scrub_secs: draki_runtime::anim_debug::anim_scrub_secs().map(f32::to_bits),
         zoom_start: state.zoom_start.to_bits(),
         zoom_end: state.zoom_end.to_bits(),
         hidden_series_hash: hash_hidden_series(&state.hidden_series),
@@ -121,14 +123,23 @@ impl GpuiChartState {
     }
 }
 
+/// Sizing mode for a [`DrakiChart`] axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChartAxisSize {
+    Fixed(Pixels),
+    Fill,
+    Shrink,
+    Portion(f32),
+}
+
 /// Self-driven GPUI 0.3 chart element powered by [`draki_chart`].
 pub struct DrakiChart {
     id: ElementId,
     spec: ChartSpec,
     is_dark: bool,
     debug_id: Option<String>,
-    width: Option<Pixels>,
-    height: Pixels,
+    width: ChartAxisSize,
+    height: ChartAxisSize,
     on_point_click: Option<Rc<ChartClickCallback>>,
 }
 
@@ -139,19 +150,49 @@ impl DrakiChart {
             spec,
             is_dark,
             debug_id: None,
-            width: None,
-            height: px(220.0),
+            width: ChartAxisSize::Fill,
+            height: ChartAxisSize::Fixed(px(220.0)),
             on_point_click: None,
         }
     }
 
     pub fn width(mut self, width: Pixels) -> Self {
-        self.width = Some(width);
+        self.width = ChartAxisSize::Fixed(width);
+        self
+    }
+
+    pub fn width_fill(mut self) -> Self {
+        self.width = ChartAxisSize::Fill;
+        self
+    }
+
+    pub fn width_shrink(mut self) -> Self {
+        self.width = ChartAxisSize::Shrink;
+        self
+    }
+
+    pub fn width_portion(mut self, portion: f32) -> Self {
+        self.width = ChartAxisSize::Portion(portion);
         self
     }
 
     pub fn height(mut self, height: Pixels) -> Self {
-        self.height = height;
+        self.height = ChartAxisSize::Fixed(height);
+        self
+    }
+
+    pub fn height_fill(mut self) -> Self {
+        self.height = ChartAxisSize::Fill;
+        self
+    }
+
+    pub fn height_shrink(mut self) -> Self {
+        self.height = ChartAxisSize::Shrink;
+        self
+    }
+
+    pub fn height_portion(mut self, portion: f32) -> Self {
+        self.height = ChartAxisSize::Portion(portion);
         self
     }
 
@@ -230,11 +271,18 @@ impl Element for DrakiChart {
             window.request_animation_frame();
         }
 
-        let mut box_div = div().h(self.height).flex_shrink_0();
-        box_div = if let Some(w) = self.width {
-            box_div.w(w)
-        } else {
-            box_div.w_full()
+        let mut box_div = div().flex_shrink_0();
+        box_div = match self.width {
+            ChartAxisSize::Fixed(w) => box_div.w(w),
+            ChartAxisSize::Fill => box_div.w_full(),
+            ChartAxisSize::Shrink => box_div.w_auto(),
+            ChartAxisSize::Portion(p) => box_div.flex_grow(p).flex_basis(px(0.0)),
+        };
+        box_div = match self.height {
+            ChartAxisSize::Fixed(h) => box_div.h(h),
+            ChartAxisSize::Fill => box_div.h_full(),
+            ChartAxisSize::Shrink => box_div.h_auto(),
+            ChartAxisSize::Portion(p) => box_div.flex_grow(p).flex_basis(px(0.0)),
         };
         let mut box_el = box_div.into_any_element();
         let layout_id = box_el.request_layout(window, cx);
@@ -312,6 +360,7 @@ impl Element for DrakiChart {
                 {
                     return;
                 }
+                cx.stop_propagation();
                 let local = Point::new(
                     f32::from(ev.position.x - bounds.origin.x),
                     f32::from(ev.position.y - bounds.origin.y),
@@ -755,6 +804,86 @@ mod tests {
         let _ = st.tick(&spec2, t1 + Duration::from_millis(100));
         let scene3 = cached_or_render(&mut st, &spec2, bounds, false);
         assert!(!Rc::ptr_eq(&scene2, &scene3));
+
+        // Changing `anim_scrub_secs` must also invalidate `ChartSceneCacheKey`.
+        draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.15));
+        let scene_scrub_a = cached_or_render(&mut st, &spec2, bounds, false);
+        let scene_scrub_a_hit = cached_or_render(&mut st, &spec2, bounds, false);
+        assert!(Rc::ptr_eq(&scene_scrub_a, &scene_scrub_a_hit));
+        draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.45));
+        let scene_scrub_b = cached_or_render(&mut st, &spec2, bounds, false);
+        assert!(!Rc::ptr_eq(&scene_scrub_a, &scene_scrub_b));
+        draki_runtime::anim_debug::set_anim_scrub_secs(None);
+    }
+
+    #[test]
+    fn chart_mousedown_stops_propagation_and_axis_sizes_construct_cleanly() {
+        use gpui::{
+            Context, InteractiveElement as _, Modifiers, ParentElement as _, Render,
+            TestAppContext, div, point,
+        };
+        use std::cell::Cell;
+
+        let chart = DrakiChart::new("axis-probe", ChartSpec::default(), false)
+            .width_fill()
+            .height_shrink();
+        assert!(matches!(chart.width, ChartAxisSize::Fill));
+        assert!(matches!(chart.height, ChartAxisSize::Shrink));
+        let chart_portion = chart.width_portion(2.0).height_portion(3.0);
+        assert!(matches!(chart_portion.width, ChartAxisSize::Portion(p) if (p - 2.0).abs() < 1e-6));
+        assert!(matches!(chart_portion.height, ChartAxisSize::Portion(p) if (p - 3.0).abs() < 1e-6));
+
+        struct ChartClickApp {
+            parent_clicks: Rc<Cell<usize>>,
+            spec: ChartSpec,
+        }
+
+        impl Render for ChartClickApp {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let parent_clicks = Rc::clone(&self.parent_clicks);
+                div()
+                    .w(px(300.0))
+                    .h(px(200.0))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        parent_clicks.set(parent_clicks.get() + 1);
+                    })
+                    .child(
+                        DrakiChart::new("stop-prop-chart", self.spec.clone(), false)
+                            .width(px(300.0))
+                            .height(px(200.0)),
+                    )
+            }
+        }
+
+        let parent_clicks = Rc::new(Cell::new(0));
+        let mut cx = TestAppContext::single();
+        let (_view, visual_cx) = cx.add_window_view(|_, _| ChartClickApp {
+            parent_clicks: Rc::clone(&parent_clicks),
+            spec: ChartSpec {
+                kind: ChartKind::Bar,
+                labels: vec!["A".into(), "B".into()],
+                series: vec![ChartSeries {
+                    label: "S".into(),
+                    values: vec![10.0, 20.0],
+                    ..ChartSeries::default()
+                }],
+                ..ChartSpec::default()
+            },
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.simulate_mouse_move(point(px(150.0), px(100.0)), None, Modifiers::none());
+        visual_cx.simulate_mouse_down(
+            point(px(150.0), px(100.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        assert_eq!(
+            parent_clicks.get(),
+            0,
+            "chart mouse down must call cx.stop_propagation()"
+        );
     }
 
     #[test]
