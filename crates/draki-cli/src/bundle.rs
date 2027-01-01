@@ -1,21 +1,23 @@
 //! CLI orchestration for `draki targets` and `draki bundle`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use draki_bundler::{
     BuildCommandSpec, BuildRunner, BundleConfig, BundleOptions, BundlePlan, BundlePlanRequest,
-    bundle_project, execute_build_step_with_env, host_target_triple, plan_bundle,
+    bundle_project_with_codemap, execute_build_step_with_env, host_target_triple, plan_bundle,
 };
 use draki_runtime::{BundleFormat, PluginBundleMetadata, TargetPlatform};
 use serde::Serialize;
 
 use crate::config::{DrakiConfig, Engine};
+use crate::dev::{resolve_codemap_file_name, resolve_codemap_path};
 use crate::manifest::discover_project_draki_packages;
 use crate::runner::{
     AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config_with_mode,
+    strip_windows_verbatim_prefix,
 };
 
 /// CLI-facing wrapper around [`draki_bundler::BuildRunner`] implementing [`clap::ValueEnum`].
@@ -41,7 +43,7 @@ impl From<CliBuildRunner> for BuildRunner {
 }
 
 /// Parsed CLI options for `draki bundle`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BundleCliArgs {
     pub config: PathBuf,
     pub engine: Option<Engine>,
@@ -52,6 +54,8 @@ pub struct BundleCliArgs {
     pub binary: Option<PathBuf>,
     pub skip_codegen: bool,
     pub debug: bool,
+    pub devtools: bool,
+    pub codemap: Option<PathBuf>,
     pub no_sign: bool,
     pub updater: bool,
     pub dry_run: bool,
@@ -64,6 +68,10 @@ pub struct ResolvedBundleExecution {
     pub abs_config: PathBuf,
     pub raw_config: DrakiConfig,
     pub config: DrakiConfig,
+    pub effective_devtools: bool,
+    pub strip_abs_paths: bool,
+    pub explicit_codemap: Option<PathBuf>,
+    pub package_name: Option<String>,
     pub binary_name: String,
     pub bundle_config: BundleConfig,
     pub plugin_metadata: PluginBundleMetadata,
@@ -184,12 +192,20 @@ fn resolve_bundle_execution_with_target_dir(
     let abs_config = resolve_abs_path(&args.config)?;
     let raw_config = DrakiConfig::load(&abs_config)?;
     let config = raw_config.resolve_for_engine(args.engine)?;
+    let effective_devtools = args.devtools || config.devtools;
+    let strip_abs_paths = config.devtools_strip_abs_paths(!args.debug);
     let project_dir = abs_config
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let explicit_codemap = match &args.codemap {
+        Some(path) => Some(resolve_explicit_codemap_path(&project_dir, path)?),
+        None => None,
+    };
+
     let cargo_meta = read_cargo_package_meta(&project_dir.join("Cargo.toml"))?;
+    let package_name = cargo_meta.package_name.clone();
     let explicit_binary = match &args.binary {
         Some(path) => Some(resolve_abs_path(path)?),
         None => None,
@@ -261,15 +277,15 @@ fn resolve_bundle_execution_with_target_dir(
         emit_updater_manifest: args.updater || bundle_config.updater.is_enabled(),
     })?;
 
-    if config.devtools && plan.target_platform == TargetPlatform::Wasm {
+    if effective_devtools && plan.target_platform == TargetPlatform::Wasm {
         bail!(
-            "cannot build a WebAssembly bundle with `\"devtools\": true` in {}; \
-             DevTools is desktop-only — set `\"devtools\": false` to bundle for WASM",
+            "cannot build a WebAssembly bundle with `--devtools` or `\"devtools\": true` in {}; \
+             DevTools is desktop-only — omit `--devtools` and set `\"devtools\": false` to bundle for WASM",
             abs_config.display()
         );
     }
 
-    if config.devtools
+    if effective_devtools
         && let Some(build_cmd) = plan.build_command.as_mut()
     {
         let devtools_feature = match config.engine {
@@ -293,11 +309,174 @@ fn resolve_bundle_execution_with_target_dir(
         abs_config,
         raw_config,
         config,
+        effective_devtools,
+        strip_abs_paths,
+        explicit_codemap,
+        package_name,
         binary_name,
         bundle_config,
         plugin_metadata,
         plan,
     })
+}
+
+fn resolve_explicit_codemap_path(project_dir: &Path, raw: &Path) -> Result<PathBuf> {
+    let raw_str = raw.to_string_lossy();
+    if raw.as_os_str().is_empty() || raw_str.trim().is_empty() || raw_str.contains('\0') {
+        bail!("`--codemap` path must not be empty");
+    }
+    if raw
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+        || raw_str.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        bail!(
+            "refusing `--codemap` path `{}` containing `..` traversal",
+            raw.display()
+        );
+    }
+
+    let candidate = if raw.is_absolute() {
+        strip_windows_verbatim_prefix(raw.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().context("failed to read current working directory")?;
+        let cwd_cand = strip_windows_verbatim_prefix(cwd.join(raw));
+        if fs::symlink_metadata(&cwd_cand).is_ok() {
+            cwd_cand
+        } else {
+            let proj_cand = strip_windows_verbatim_prefix(project_dir.join(raw));
+            if fs::symlink_metadata(&proj_cand).is_ok() {
+                proj_cand
+            } else {
+                cwd_cand
+            }
+        }
+    };
+
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("sidecar CodeMap file not found at {}", candidate.display());
+        }
+        Err(err) => {
+            bail!(
+                "failed to inspect sidecar CodeMap at {}: {err}",
+                candidate.display()
+            );
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing symlinked sidecar CodeMap at {}",
+            candidate.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "sidecar CodeMap at {} must be a regular file",
+            candidate.display()
+        );
+    }
+    Ok(candidate)
+}
+
+/// Auto-discovers a generated sidecar CodeMap inside `<project_dir>/.draki/<engine>/`,
+/// checking `<binary_name>.draki-codemap.json`, `<package_name>.draki-codemap.json`,
+/// the slug-sanitized default filename, or a single `*.draki-codemap.json` file.
+pub fn discover_sidecar_codemap(
+    project_dir: &Path,
+    engine: Engine,
+    binary_name: &str,
+    package_name: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let engine_dir = project_dir.join(".draki").join(engine.as_str());
+    if !engine_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let mut preferred_names = vec![format!("{binary_name}.draki-codemap.json")];
+    if let Some(pkg) = package_name.filter(|s| !s.is_empty()) {
+        let pkg_file = format!("{pkg}.draki-codemap.json");
+        if !preferred_names.contains(&pkg_file) {
+            preferred_names.push(pkg_file);
+        }
+    }
+    let slug_file = resolve_codemap_file_name(project_dir);
+    if !preferred_names.contains(&slug_file) {
+        preferred_names.push(slug_file);
+    }
+
+    for name in &preferred_names {
+        let cand = engine_dir.join(name);
+        if fs::symlink_metadata(&cand).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            return Ok(Some(cand));
+        }
+    }
+
+    let mut discovered: Vec<PathBuf> = fs::read_dir(&engine_dir)
+        .with_context(|| format!("failed to read {}", engine_dir.display()))?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let text = file_name.to_str()?;
+            if !text.to_ascii_lowercase().ends_with(".draki-codemap.json") {
+                return None;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            (meta.is_file() && !meta.file_type().is_symlink()).then_some(path)
+        })
+        .collect();
+    discovered.sort();
+
+    match discovered.len() {
+        0 => Ok(None),
+        1 => Ok(discovered.into_iter().next()),
+        _ => {
+            let names: Vec<String> = discovered
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned))
+                .collect();
+            bail!(
+                "multiple sidecar CodeMaps found in {} ({}); pass `--codemap <PATH>` to select one",
+                engine_dir.display(),
+                names.join(", ")
+            );
+        }
+    }
+}
+
+fn resolve_bundle_codemap_path(resolved: &ResolvedBundleExecution) -> Result<Option<PathBuf>> {
+    if let Some(ref explicit) = resolved.explicit_codemap {
+        return Ok(Some(explicit.clone()));
+    }
+    if !resolved.effective_devtools || !resolved.config.devtools_codemap_enabled() {
+        return Ok(None);
+    }
+    discover_sidecar_codemap(
+        &resolved.project_dir,
+        resolved.config.engine,
+        &resolved.binary_name,
+        resolved.package_name.as_deref(),
+    )
+}
+
+fn planned_dry_run_codemap_path(resolved: &ResolvedBundleExecution) -> Option<PathBuf> {
+    if let Some(ref explicit) = resolved.explicit_codemap {
+        return Some(explicit.clone());
+    }
+    if !resolved.effective_devtools || !resolved.config.devtools_codemap_enabled() {
+        return None;
+    }
+    discover_sidecar_codemap(
+        &resolved.project_dir,
+        resolved.config.engine,
+        &resolved.binary_name,
+        resolved.package_name.as_deref(),
+    )
+    .ok()
+    .flatten()
+    .or_else(|| Some(resolve_codemap_path(&resolved.project_dir, resolved.config.engine)))
 }
 
 fn execute_bundle_build_step(
@@ -341,7 +520,7 @@ fn cmd_bundle_with_tool_paths(
                 &resolved.abs_config,
                 Some(&resolved.raw_config),
                 Some(&resolved.config),
-                resolved.config.devtools,
+                resolved.effective_devtools,
                 !args.debug,
             )?;
         }
@@ -349,6 +528,8 @@ fn cmd_bundle_with_tool_paths(
         let ambient = AmbientRustflags::from_env();
         binary_path = execute_bundle_build_step(&resolved, build_spec, &ambient, &[])?;
     }
+
+    let codemap_path = resolve_bundle_codemap_path(&resolved)?;
 
     let options = BundleOptions {
         project_dir: resolved.project_dir,
@@ -365,12 +546,26 @@ fn cmd_bundle_with_tool_paths(
         tool_search_paths,
     };
 
-    let output = bundle_project(&options)?;
+    let output = bundle_project_with_codemap(
+        &options,
+        codemap_path.as_deref(),
+        resolved.strip_abs_paths,
+    )?;
     for artifact in &output.artifacts {
         println!("[{}] {}", artifact.format, artifact.path.display());
         for note in &artifact.notes {
             println!("  note: {note}");
         }
+    }
+    if let Some(symbol) = &output.symbol_artifact {
+        println!("[symbols] {}", symbol.path.display());
+        if symbol.stripped_abs_paths > 0 {
+            println!(
+                "  note: stripped {} absFile source path(s)",
+                symbol.stripped_abs_paths
+            );
+        }
+        println!("[symbols-sha256] {}", symbol.sha256_path.display());
     }
     if let Some(manifest_path) = &output.updater_manifest {
         println!("[updater] {}", manifest_path.display());
@@ -426,18 +621,20 @@ fn append_cargo_feature(args: &mut Vec<String>, feature: &str) {
     );
 }
 
-fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) {
+/// Formats the `draki bundle --dry-run` execution plan.
+pub fn format_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) -> String {
+    let mut out = String::new();
     let formats: Vec<&str> = resolved.plan.formats.iter().map(|f| f.as_str()).collect();
-    println!(
-        "[dry-run] engine={} target={} ({}) bundles=[{}]",
+    out.push_str(&format!(
+        "[dry-run] engine={} target={} ({}) bundles=[{}]\n",
         resolved.plan.engine,
         resolved.plan.target_triple,
         resolved.plan.target_platform,
         formats.join(", ")
-    );
+    ));
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
-            let devtools_flag = if resolved.config.devtools {
+            let devtools_flag = if resolved.effective_devtools {
                 " --devtools"
             } else {
                 ""
@@ -452,29 +649,48 @@ fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) 
                     resolved.config.engine, resolved.config.out_dir
                 )
             };
-            println!(
-                "[dry-run] codegen: draki-core build --config {}{engine_note}{devtools_flag}",
+            out.push_str(&format!(
+                "[dry-run] codegen: draki-core build --config {}{engine_note}{devtools_flag}\n",
                 resolved.abs_config.display()
-            );
+            ));
         }
-        println!(
-            "[dry-run] cfg: engine=\"{}\", {}",
+        out.push_str(&format!(
+            "[dry-run] cfg: engine=\"{}\", {}\n",
             resolved.config.engine, resolved.config.engine
-        );
-        println!("[dry-run] compile: {}", build_spec.display_command());
+        ));
+        out.push_str(&format!(
+            "[dry-run] compile: {}\n",
+            build_spec.display_command()
+        ));
     } else {
-        println!(
-            "[dry-run] binary: {} (compile skipped)",
+        out.push_str(&format!(
+            "[dry-run] binary: {} (compile skipped)\n",
             resolved.plan.binary_path.display()
-        );
+        ));
     }
-    println!("[dry-run] out-dir: {}", resolved.plan.out_dir.display());
+    out.push_str(&format!(
+        "[dry-run] out-dir: {}\n",
+        resolved.plan.out_dir.display()
+    ));
+    if let Some(codemap_source) = planned_dry_run_codemap_path(resolved) {
+        out.push_str(&format!(
+            "[dry-run] symbols: {} -> {}/ (stripAbsPaths={})\n",
+            codemap_source.display(),
+            resolved.plan.out_dir.join("symbols").display(),
+            resolved.strip_abs_paths
+        ));
+    }
     if resolved.plan.emit_updater_manifest {
-        println!(
-            "[dry-run] updater: {}",
+        out.push_str(&format!(
+            "[dry-run] updater: {}\n",
             resolved.plan.out_dir.join("update-manifest.json").display()
-        );
+        ));
     }
+    out
+}
+
+fn print_dry_run_plan(resolved: &ResolvedBundleExecution, args: &BundleCliArgs) {
+    print!("{}", format_dry_run_plan(resolved, args));
 }
 
 #[derive(Debug, Default)]
@@ -770,6 +986,8 @@ description = "Cross-platform notes"
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: true,
             dry_run: true,
@@ -792,6 +1010,8 @@ description = "Cross-platform notes"
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -816,6 +1036,8 @@ description = "Cross-platform notes"
             binary: Some(fake_bin),
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: true,
             dry_run: false,
@@ -895,6 +1117,8 @@ description = "Cross-platform notes"
             binary: Some(project.join("my-notes-bin")),
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: true,
             dry_run: false,
@@ -991,6 +1215,8 @@ edition = "2024"
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1044,6 +1270,8 @@ edition = "2024"
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1107,7 +1335,9 @@ fn main() {
                 binary: None,
                 skip_codegen: true,
                 debug: true,
-                no_sign: true,
+                devtools: false,
+            codemap: None,
+            no_sign: true,
                 updater: false,
                 dry_run: false,
             },
@@ -1183,7 +1413,9 @@ fn main() {
                 binary: None,
                 skip_codegen: false,
                 debug: false,
-                no_sign: true,
+                devtools: false,
+            codemap: None,
+            no_sign: true,
                 updater: false,
                 dry_run: true,
             })
@@ -1270,6 +1502,8 @@ fn main() {
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1322,6 +1556,8 @@ fn main() {
             binary: None,
             skip_codegen: true,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1366,6 +1602,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1405,6 +1643,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1446,7 +1686,9 @@ fn main() {
                     binary: None,
                     skip_codegen: false,
                     debug,
-                    no_sign: true,
+                    devtools: false,
+            codemap: None,
+            no_sign: true,
                     updater: false,
                     dry_run: true,
                 })
@@ -1483,6 +1725,8 @@ fn main() {
             binary: Some(explicit_bin),
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1514,6 +1758,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1545,6 +1791,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1754,6 +2002,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1792,6 +2042,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1820,6 +2072,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1899,6 +2153,8 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            devtools: false,
+            codemap: None,
             no_sign: true,
             updater: false,
             dry_run: true,
@@ -1912,5 +2168,199 @@ fn main() {
                 ..
             }) if package == "@draki/plugin-shared-fs"
         ));
+    }
+
+    #[test]
+    fn cli_devtools_flag_and_codemap_sidecar_packaging_emit_symbols_and_dry_run_plan() {
+        let tmp = TempDir::new().expect("temp dir");
+        let project = tmp.path().join("cli-devtools-bundle");
+        let out_dir = tmp.path().join("dist-symbols");
+        fs::create_dir_all(project.join(".draki/gpui")).unwrap();
+
+        fs::write(
+            project.join("Cargo.toml"),
+            r#"[package]
+name = "studio-app"
+version = "1.2.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        let original_draki_json = r#"{"engine": "gpui", "devtools": false}"#;
+        fs::write(project.join("draki.json"), original_draki_json).unwrap();
+
+        let fake_bin = project.join("studio-app-bin");
+        fs::write(&fake_bin, b"#!/bin/sh\necho hi\n").unwrap();
+
+        // 1. `--devtools` on WASM fails fast even when `draki.json` has `"devtools": false`.
+        let wasm_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            devtools: true,
+            dry_run: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect_err("CLI --devtools on WASM must fail");
+        assert!(wasm_err.to_string().contains("WebAssembly"));
+
+        // 2. Explicit `--codemap` pointing to a missing file fails upfront.
+        let missing_cm_err = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            devtools: true,
+            codemap: Some(project.join("missing.draki-codemap.json")),
+            dry_run: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect_err("missing --codemap must fail clearly");
+        assert!(
+            missing_cm_err
+                .to_string()
+                .contains("sidecar CodeMap file not found"),
+            "unexpected missing codemap error: {missing_cm_err}"
+        );
+
+        // 3. Dry-run with `--devtools` injects `draki-gpui-core/devtools`, shows `--devtools` codegen
+        //    and planned `[dry-run] symbols:` step, and never mutates `draki.json`.
+        let dry_args = BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_dir.clone()),
+            devtools: true,
+            no_sign: true,
+            dry_run: true,
+            ..BundleCliArgs::default()
+        };
+        let dry_resolved = resolve_bundle_execution(&dry_args).expect("resolve --devtools dry-run");
+        assert!(dry_resolved.effective_devtools);
+        assert!(dry_resolved.strip_abs_paths);
+        let build_cmd = dry_resolved
+            .plan
+            .build_command
+            .as_ref()
+            .expect("planned build command");
+        assert!(
+            build_cmd
+                .args
+                .windows(2)
+                .any(|w| w == ["--features", "draki-gpui-core/devtools"])
+        );
+        let dry_text = format_dry_run_plan(&dry_resolved, &dry_args);
+        assert!(dry_text.contains("--devtools"), "dry-run missing --devtools:\n{dry_text}");
+        assert!(
+            dry_text.contains("[dry-run] symbols:")
+                && dry_text.contains("studio-app.draki-codemap.json")
+                && dry_text.contains("(stripAbsPaths=true)"),
+            "dry-run missing symbols plan:\n{dry_text}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("draki.json")).unwrap(),
+            original_draki_json,
+            "draki.json must never be mutated by --devtools"
+        );
+
+        // 4. Auto-discovery finds `.draki/gpui/studio-app.draki-codemap.json`, strips `absFile` in release,
+        //    and emits `<out_dir>/symbols/*.draki-codemap.json` + `.sha256`.
+        let sidecar_path = project.join(".draki/gpui/studio-app.draki-codemap.json");
+        fs::write(
+            &sidecar_path,
+            r#"{
+                "version": 1,
+                "buildId": "0123456789abcdef",
+                "engine": "gpui",
+                "routes": [],
+                "nodes": [
+                    {
+                        "uid": 1,
+                        "id": "page:Home#0",
+                        "scope": "page:Home",
+                        "tag": "Container",
+                        "source": {
+                            "file": "app/page.tsx",
+                            "absFile": "/Users/secret/studio-app/app/page.tsx",
+                            "line": 8
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_dir.clone()),
+            binary: Some(fake_bin.clone()),
+            skip_codegen: true,
+            devtools: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("bundle with auto-discovered codemap should succeed");
+
+        let expected_sym = out_dir.join(
+            "symbols/studio-app-1.2.0-aarch64-apple-darwin-0123456789abcdef.draki-codemap.json",
+        );
+        let expected_sha = out_dir.join(
+            "symbols/studio-app-1.2.0-aarch64-apple-darwin-0123456789abcdef.draki-codemap.json.sha256",
+        );
+        assert!(expected_sym.is_file(), "expected symbol file at {}", expected_sym.display());
+        assert!(expected_sha.is_file(), "expected sha256 file at {}", expected_sha.display());
+        let sym_contents = fs::read_to_string(&expected_sym).unwrap();
+        assert!(!sym_contents.contains("absFile"));
+        assert!(!sym_contents.contains("/Users/secret"));
+        let sha_contents = fs::read_to_string(&expected_sha).unwrap();
+        assert!(sha_contents.contains(&draki_bundler::sha256_bytes(sym_contents.as_bytes())));
+
+        // 5. Object-form `devtools` in `draki.json` (`{"enabled": true, "codemap": false}` vs `stripAbsPaths: false`)
+        //    and single-file fallback discovery in `.draki/<engine>/`.
+        let out_no_cm = tmp.path().join("dist-no-cm");
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "gpui", "devtools": {"enabled": true, "codemap": false}}"#,
+        )
+        .unwrap();
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_no_cm.clone()),
+            binary: Some(fake_bin.clone()),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("bundle with codemap: false should succeed without emitting symbols");
+        assert!(!out_no_cm.join("symbols").exists());
+
+        // Single `*.draki-codemap.json` fallback + `stripAbsPaths: false` preserves `absFile`.
+        let single_fallback = project.join(".draki/gpui/custom-slug.draki-codemap.json");
+        fs::rename(&sidecar_path, &single_fallback).unwrap();
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "gpui", "devtools": {"enabled": true, "codemap": true, "stripAbsPaths": false}}"#,
+        )
+        .unwrap();
+        let out_keep_abs = tmp.path().join("dist-keep-abs");
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_keep_abs.clone()),
+            binary: Some(fake_bin),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("bundle with single fallback codemap and stripAbsPaths: false should succeed");
+        let kept_sym = out_keep_abs.join(
+            "symbols/studio-app-1.2.0-aarch64-apple-darwin-0123456789abcdef.draki-codemap.json",
+        );
+        assert!(fs::read_to_string(&kept_sym).unwrap().contains("absFile"));
     }
 }

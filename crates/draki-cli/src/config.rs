@@ -211,6 +211,144 @@ pub struct WindowConfig {
     pub exclude_from_switcher: Option<bool>,
 }
 
+/// Structured `devtools` options in `draki.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevToolsOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_abs_paths: Option<bool>,
+}
+
+impl DevToolsOptions {
+    /// Returns whether sidecar CodeMap emission/packaging is enabled when DevTools is active.
+    pub fn codemap_enabled(&self) -> bool {
+        self.codemap.unwrap_or(true)
+    }
+
+    /// Returns whether absolute `absFile` paths should be stripped from packaged CodeMaps.
+    pub fn strip_abs_paths(&self, default_strip: bool) -> bool {
+        self.strip_abs_paths.unwrap_or(default_strip)
+    }
+}
+
+/// Deserializable `devtools` field accepting either legacy boolean (`"devtools": true`)
+/// or object form (`"devtools": { "enabled": true, "codemap": true, "stripAbsPaths": true }`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DevToolsConfigInput {
+    #[default]
+    Omitted,
+    Bool(bool),
+    Object(DevToolsOptions),
+}
+
+impl DevToolsConfigInput {
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+
+    pub fn resolve_top_level(self) -> (bool, DevToolsOptions) {
+        match self {
+            Self::Omitted => (false, DevToolsOptions::default()),
+            Self::Bool(enabled) => (
+                enabled,
+                DevToolsOptions {
+                    enabled: Some(enabled),
+                    codemap: None,
+                    strip_abs_paths: None,
+                },
+            ),
+            Self::Object(opts) => {
+                let enabled = opts.enabled.unwrap_or(true);
+                (
+                    enabled,
+                    DevToolsOptions {
+                        enabled: Some(enabled),
+                        codemap: opts.codemap,
+                        strip_abs_paths: opts.strip_abs_paths,
+                    },
+                )
+            }
+        }
+    }
+
+    pub fn merge_into(
+        self,
+        base_enabled: bool,
+        base_opts: DevToolsOptions,
+    ) -> (bool, DevToolsOptions) {
+        match self {
+            Self::Omitted => (base_enabled, base_opts),
+            Self::Bool(enabled) => (
+                enabled,
+                DevToolsOptions {
+                    enabled: Some(enabled),
+                    codemap: base_opts.codemap,
+                    strip_abs_paths: base_opts.strip_abs_paths,
+                },
+            ),
+            Self::Object(ov) => {
+                let enabled = ov.enabled.unwrap_or(if base_opts.enabled.is_some() {
+                    base_enabled
+                } else {
+                    true
+                });
+                (
+                    enabled,
+                    DevToolsOptions {
+                        enabled: Some(enabled),
+                        codemap: ov.codemap.or(base_opts.codemap),
+                        strip_abs_paths: ov.strip_abs_paths.or(base_opts.strip_abs_paths),
+                    },
+                )
+            }
+        }
+    }
+}
+
+impl Serialize for DevToolsConfigInput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Omitted => serializer.serialize_bool(false),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Object(opts) => opts.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DevToolsConfigInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DevToolsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DevToolsVisitor {
+            type Value = DevToolsConfigInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a boolean or devtools configuration object")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(DevToolsConfigInput::Bool(v))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let opts = DevToolsOptions::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(DevToolsConfigInput::Object(opts))
+            }
+        }
+
+        deserializer.deserialize_any(DevToolsVisitor)
+    }
+}
+
 /// Per-engine configuration overrides nested under `targets.<engine>` in `draki.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,8 +365,8 @@ pub struct TargetEngineOverride {
     pub file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub devtools: Option<bool>,
+    #[serde(default, skip_serializing_if = "DevToolsConfigInput::is_omitted")]
+    pub devtools: DevToolsConfigInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +400,8 @@ pub struct DrakiConfig {
     pub format: bool,
     #[serde(default)]
     pub devtools: bool,
+    #[serde(default, skip_serializing)]
+    pub devtools_options: DevToolsOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -296,7 +436,7 @@ struct RawDrakiConfig {
     #[serde(default = "default_format")]
     format: bool,
     #[serde(default)]
-    devtools: bool,
+    devtools: DevToolsConfigInput,
     #[serde(default)]
     window: Option<WindowConfig>,
     #[serde(default)]
@@ -323,6 +463,7 @@ impl TryFrom<RawDrakiConfig> for DrakiConfig {
                 "missing field `engine` (specify top-level `engine` or a non-empty `targets` map)",
             )?,
         };
+        let (devtools, devtools_options) = raw.devtools.resolve_top_level();
 
         Ok(Self {
             engine,
@@ -332,7 +473,8 @@ impl TryFrom<RawDrakiConfig> for DrakiConfig {
             default_theme: raw.default_theme,
             file_name: raw.file_name,
             format: raw.format,
-            devtools: raw.devtools,
+            devtools,
+            devtools_options,
             window: raw.window,
             plugins: raw.plugins,
             mdx: raw.mdx,
@@ -372,6 +514,7 @@ impl DrakiConfig {
             file_name: default_file_name(),
             format: default_format(),
             devtools: false,
+            devtools_options: DevToolsOptions::default(),
             window: None,
             plugins: Vec::new(),
             mdx: None,
@@ -380,6 +523,16 @@ impl DrakiConfig {
             bundle: None,
             targets: BTreeMap::new(),
         }
+    }
+
+    /// Returns whether sidecar CodeMap packaging is enabled when DevTools is active.
+    pub fn devtools_codemap_enabled(&self) -> bool {
+        self.devtools_options.codemap_enabled()
+    }
+
+    /// Returns whether absolute `absFile` paths should be stripped from packaged CodeMaps.
+    pub fn devtools_strip_abs_paths(&self, default_strip: bool) -> bool {
+        self.devtools_options.strip_abs_paths(default_strip)
     }
 
     /// Returns all engines configured in this `draki.json`, starting with the default `engine`
@@ -424,29 +577,34 @@ impl DrakiConfig {
             .flatten();
 
         let resolved = match self.targets.get(&target_engine) {
-            Some(ov) => Self {
-                engine: target_engine,
-                engine_package: ov.engine_package.clone().or(inherited_engine_package),
-                app_dir: ov.app_dir.clone().unwrap_or_else(|| self.app_dir.clone()),
-                out_dir: ov.out_dir.clone().unwrap_or_else(|| self.out_dir.clone()),
-                default_theme: ov.default_theme.unwrap_or(self.default_theme),
-                file_name: ov
-                    .file_name
-                    .clone()
-                    .unwrap_or_else(|| self.file_name.clone()),
-                format: ov.format.unwrap_or(self.format),
-                devtools: ov.devtools.unwrap_or(self.devtools),
-                window: merge_window_config(self.window.clone(), ov.window.clone()),
-                plugins: ov.plugins.clone().unwrap_or_else(|| self.plugins.clone()),
-                mdx: merge_mdx_config(self.mdx.clone(), ov.mdx.clone()),
-                css: ov.css.clone().or_else(|| self.css.clone()),
-                style_plugin: ov
-                    .style_plugin
-                    .clone()
-                    .or_else(|| self.style_plugin.clone()),
-                bundle: merge_bundle_config(self.bundle.clone(), ov.bundle.clone()),
-                targets: BTreeMap::new(),
-            },
+            Some(ov) => {
+                let (devtools, devtools_options) =
+                    ov.devtools.merge_into(self.devtools, self.devtools_options);
+                Self {
+                    engine: target_engine,
+                    engine_package: ov.engine_package.clone().or(inherited_engine_package),
+                    app_dir: ov.app_dir.clone().unwrap_or_else(|| self.app_dir.clone()),
+                    out_dir: ov.out_dir.clone().unwrap_or_else(|| self.out_dir.clone()),
+                    default_theme: ov.default_theme.unwrap_or(self.default_theme),
+                    file_name: ov
+                        .file_name
+                        .clone()
+                        .unwrap_or_else(|| self.file_name.clone()),
+                    format: ov.format.unwrap_or(self.format),
+                    devtools,
+                    devtools_options,
+                    window: merge_window_config(self.window.clone(), ov.window.clone()),
+                    plugins: ov.plugins.clone().unwrap_or_else(|| self.plugins.clone()),
+                    mdx: merge_mdx_config(self.mdx.clone(), ov.mdx.clone()),
+                    css: ov.css.clone().or_else(|| self.css.clone()),
+                    style_plugin: ov
+                        .style_plugin
+                        .clone()
+                        .or_else(|| self.style_plugin.clone()),
+                    bundle: merge_bundle_config(self.bundle.clone(), ov.bundle.clone()),
+                    targets: BTreeMap::new(),
+                }
+            }
             None => Self {
                 engine: target_engine,
                 engine_package: inherited_engine_package,
@@ -1019,6 +1177,10 @@ mod tests {
             r#"{"engine": "iced", "devtools": "true"}"#,
             r#"{"engine": "iced", "devtools": 1}"#,
             r#"{"engine": "iced", "devtools": null}"#,
+            r#"{"engine": "iced", "devtools": []}"#,
+            r#"{"engine": "iced", "devtools": {"enabled": "yes"}}"#,
+            r#"{"engine": "iced", "devtools": {"codemap": 1}}"#,
+            r#"{"engine": "iced", "devtools": {"stripAbsPaths": "no"}}"#,
         ] {
             let err = DrakiConfig::parse_str(raw, Path::new("draki.json"))
                 .expect_err("non-boolean devtools must be rejected");
@@ -1034,6 +1196,64 @@ mod tests {
                 other => panic!("expected ParseFailed, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_object_form_devtools_config_with_sensible_defaults_and_target_merging() {
+        let full = DrakiConfig::parse_str(
+            r#"{
+                "engine": "gpui",
+                "devtools": {
+                    "enabled": true,
+                    "codemap": true,
+                    "stripAbsPaths": true
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .expect("object-form devtools config should parse");
+        assert!(full.devtools);
+        assert!(full.devtools_codemap_enabled());
+        assert!(full.devtools_strip_abs_paths(false));
+
+        let implicit_enabled = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "devtools": {"stripAbsPaths": false}}"#,
+            Path::new("draki.json"),
+        )
+        .expect("partial object-form devtools should default enabled & codemap to true");
+        assert!(implicit_enabled.devtools);
+        assert!(implicit_enabled.devtools_codemap_enabled());
+        assert!(!implicit_enabled.devtools_strip_abs_paths(true));
+
+        let disabled = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "devtools": {"enabled": false, "codemap": false}}"#,
+            Path::new("draki.json"),
+        )
+        .expect("disabled object-form devtools should parse");
+        assert!(!disabled.devtools);
+        assert!(!disabled.devtools_codemap_enabled());
+
+        let multi = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "devtools": { "enabled": true, "codemap": true, "stripAbsPaths": true },
+                "targets": {
+                    "iced": { "outDir": "./src/gen/iced", "devtools": { "stripAbsPaths": false } },
+                    "gpui": { "outDir": "./src/gen/gpui", "devtools": { "enabled": false } }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .expect("multi-engine object-form devtools should parse");
+        let iced = multi.resolve_for_engine(Some(Engine::Iced)).unwrap();
+        assert!(iced.devtools);
+        assert!(iced.devtools_codemap_enabled());
+        assert!(!iced.devtools_strip_abs_paths(true));
+
+        let gpui = multi.resolve_for_engine(Some(Engine::Gpui)).unwrap();
+        assert!(!gpui.devtools);
+        assert!(gpui.devtools_codemap_enabled());
+        assert!(gpui.devtools_strip_abs_paths(false));
     }
 
     #[test]

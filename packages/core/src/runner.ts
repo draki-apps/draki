@@ -21,6 +21,12 @@ import { renderIrToXml } from "./xml.ts";
 
 type ThemeMode = "light" | "dark" | "system";
 
+export interface DrakiJsonDevtoolsOptions {
+  enabled?: boolean;
+  codemap?: boolean;
+  stripAbsPaths?: boolean;
+}
+
 export interface ResolvedDrakiJson {
   engine: DrakiEngine;
   enginePackage?: string;
@@ -30,6 +36,7 @@ export interface ResolvedDrakiJson {
   fileName: string;
   format: boolean;
   devtools: boolean;
+  devtoolsOptions?: DrakiJsonDevtoolsOptions;
   window?: DrakiWindowConfig;
   plugins?: string[];
   mdx?: DrakiMdxConfig;
@@ -129,6 +136,45 @@ function parseWindowConfig(raw: unknown, absConfig: string): DrakiWindowConfig |
 }
 
 
+function parseDevtoolsConfig(
+  raw: unknown,
+  absConfig: string,
+): { enabled: boolean; options?: DrakiJsonDevtoolsOptions } {
+  if (raw === undefined) {
+    return { enabled: false };
+  }
+  if (typeof raw === "boolean") {
+    return { enabled: raw };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new StaticEvalError(
+      `Config "${absConfig}" has invalid "devtools"; expected boolean or object.`,
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const options: DrakiJsonDevtoolsOptions = {};
+  for (const key of ["enabled", "codemap", "stripAbsPaths"] as const) {
+    const val = obj[key];
+    if (val !== undefined) {
+      if (typeof val !== "boolean") {
+        throw new StaticEvalError(
+          `Config "${absConfig}" has invalid "devtools.${key}"; expected boolean.`,
+        );
+      }
+      options[key] = val;
+    }
+  }
+  const enabled = options.enabled ?? true;
+  return {
+    enabled,
+    options: {
+      enabled,
+      codemap: options.codemap ?? enabled,
+      stripAbsPaths: options.stripAbsPaths ?? true,
+    },
+  };
+}
+
 export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJson> {
   let raw: string;
   try {
@@ -168,7 +214,8 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   const defaultTheme = obj.defaultTheme ?? "dark";
   const fileName = obj.fileName ?? "mod.rs";
   const format = obj.format === undefined ? true : obj.format;
-  const devtools = obj.devtools === undefined ? false : obj.devtools;
+  const parsedDevtools = parseDevtoolsConfig(obj.devtools, absConfig);
+  const devtools = parsedDevtools.enabled;
 
   if (typeof appDir !== "string" || appDir.length === 0) {
     throw new StaticEvalError(`Config "${absConfig}" has invalid "appDir".`);
@@ -186,9 +233,6 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
   }
   if (typeof format !== "boolean") {
     throw new StaticEvalError(`Config "${absConfig}" has invalid "format"; expected boolean.`);
-  }
-  if (typeof devtools !== "boolean") {
-    throw new StaticEvalError(`Config "${absConfig}" has invalid "devtools"; expected boolean.`);
   }
 
   const window = parseWindowConfig(obj.window, absConfig);
@@ -214,6 +258,7 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     fileName,
     format,
     devtools,
+    ...(parsedDevtools.options ? { devtoolsOptions: parsedDevtools.options } : {}),
     ...(window ? { window } : {}),
     ...(plugins ? { plugins } : {}),
     ...(mdx ? { mdx } : {}),

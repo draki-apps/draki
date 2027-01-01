@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod cli;
 pub mod config;
 pub mod dev;
+pub mod inspect;
 pub mod manifest;
 pub mod pm;
 pub mod runner;

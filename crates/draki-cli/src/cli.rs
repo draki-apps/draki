@@ -6,6 +6,7 @@ use draki_runtime::BundleFormat;
 
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
+use crate::inspect::{CodemapCli, InspectCli, cmd_codemap, cmd_inspect};
 use crate::dev::{
     CargoDebugArgs, DevOptions, RecordEnvConfig, ambient_codemap_env_is_set,
     build_cargo_debug_args, build_devtools_env_with_recording, print_debug_banner_with_recording,
@@ -223,6 +224,12 @@ pub enum Commands {
         /// Build in debug mode instead of release mode.
         #[arg(long)]
         debug: bool,
+        /// Emit dormant DevTools instrumentation and package sidecar `.draki-codemap.json` symbols under `<out_dir>/symbols/`.
+        #[arg(long)]
+        devtools: bool,
+        /// Explicit sidecar CodeMap JSON path to package under `<out_dir>/symbols/` (auto-discovered when `--devtools` is active).
+        #[arg(long)]
+        codemap: Option<PathBuf>,
         /// Skip platform codesigning (e.g. macOS `codesign`).
         #[arg(long)]
         no_sign: bool,
@@ -233,6 +240,12 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Inspect a live running Draki application over DevTools JSON-RPC IPC.
+    Inspect(InspectCli),
+
+    /// Validate and inspect sidecar `.draki-codemap.json` symbol files.
+    Codemap(CodemapCli),
 
     /// Evaluate a single TSX page or layout file into IR JSON or XML.
     Eval {
@@ -412,6 +425,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             binary,
             skip_codegen,
             debug,
+            devtools,
+            codemap,
             no_sign,
             updater,
             dry_run,
@@ -425,10 +440,14 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             binary,
             skip_codegen,
             debug,
+            devtools,
+            codemap,
             no_sign,
             updater,
             dry_run,
         }),
+        Commands::Inspect(inspect_cli) => cmd_inspect(&inspect_cli),
+        Commands::Codemap(codemap_cli) => cmd_codemap(&codemap_cli),
         Commands::Eval {
             entry,
             kind,

@@ -96,6 +96,94 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
     }
   });
 
+  test("parses boolean and object-form devtools config in draki.json and rejects invalid types", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "draki-runner-devtools-cfg-"));
+    try {
+      const boolTrue = join(dir, "bool-true.json");
+      writeFileSync(boolTrue, JSON.stringify({ engine: "gpui", devtools: true }));
+      const parsedTrue = await parseDrakiJson(boolTrue);
+      assert.equal(parsedTrue.devtools, true);
+
+      const boolFalse = join(dir, "bool-false.json");
+      writeFileSync(boolFalse, JSON.stringify({ engine: "iced", devtools: false }));
+      const parsedFalse = await parseDrakiJson(boolFalse);
+      assert.equal(parsedFalse.devtools, false);
+
+      const objFull = join(dir, "obj-full.json");
+      writeFileSync(
+        objFull,
+        JSON.stringify({
+          engine: "gpui",
+          devtools: { enabled: true, codemap: true, stripAbsPaths: true },
+        }),
+      );
+      const parsedObjFull = await parseDrakiJson(objFull);
+      assert.equal(parsedObjFull.devtools, true);
+      assert.deepEqual(parsedObjFull.devtoolsOptions, {
+        enabled: true,
+        codemap: true,
+        stripAbsPaths: true,
+      });
+
+      const objDefaultEnabled = join(dir, "obj-defaults.json");
+      writeFileSync(
+        objDefaultEnabled,
+        JSON.stringify({ engine: "iced", devtools: { stripAbsPaths: false } }),
+      );
+      const parsedDefaults = await parseDrakiJson(objDefaultEnabled);
+      assert.equal(parsedDefaults.devtools, true);
+      assert.deepEqual(parsedDefaults.devtoolsOptions, {
+        enabled: true,
+        codemap: true,
+        stripAbsPaths: false,
+      });
+
+      const objDisabled = join(dir, "obj-disabled.json");
+      writeFileSync(
+        objDisabled,
+        JSON.stringify({ engine: "iced", devtools: { enabled: false } }),
+      );
+      const parsedDisabled = await parseDrakiJson(objDisabled);
+      assert.equal(parsedDisabled.devtools, false);
+      assert.deepEqual(parsedDisabled.devtoolsOptions, {
+        enabled: false,
+        codemap: false,
+        stripAbsPaths: true,
+      });
+
+      for (const badVal of ["true", 1, null, []]) {
+        const badPath = join(dir, "bad-top.json");
+        writeFileSync(badPath, JSON.stringify({ engine: "iced", devtools: badVal }));
+        await assert.rejects(
+          () => parseDrakiJson(badPath),
+          (err: unknown) =>
+            err instanceof StaticEvalError &&
+            err.message.includes('invalid "devtools"; expected boolean or object'),
+        );
+      }
+
+      for (const [key, badVal] of [
+        ["enabled", "yes"],
+        ["codemap", 1],
+        ["stripAbsPaths", null],
+      ] as const) {
+        const badSub = join(dir, `bad-${key}.json`);
+        writeFileSync(
+          badSub,
+          JSON.stringify({ engine: "gpui", devtools: { [key]: badVal } }),
+        );
+        await assert.rejects(
+          () => parseDrakiJson(badSub),
+          (err: unknown) =>
+            err instanceof StaticEvalError &&
+            err.message.includes(`invalid "devtools.${key}"; expected boolean`),
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("rejects unknown runner flags instead of ignoring them", async () => {
     await assert.rejects(
       () => runRunner(["build", "--not-a-flag"]),
