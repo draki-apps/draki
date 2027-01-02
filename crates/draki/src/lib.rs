@@ -9,6 +9,25 @@
 //! - [`ops`]: Pure, borrow-friendly derivation operators mapped 1-to-1 from TypeScript expressions
 //! - [`runtime`]: Target-agnostic router, theme, lifecycle, plugin, shortcut, and animation clock primitives
 //! - [`prelude`]: Common re-exports for concise imports
+//!
+//! ```
+//! use draki::ops;
+//! use draki::prelude::*;
+//! use draki::runtime;
+//!
+//! #[draki_model]
+//! #[derive(Default)]
+//! struct Counter {
+//!     #[draki(set)]
+//!     count: i32,
+//! }
+//!
+//! let mut mode = ThemeMode::default();
+//! assert!(mode.is_dark());
+//! mode.toggle();
+//! assert_eq!(mode, runtime::ThemeMode::Light);
+//! assert!(ops::str_contains_ci("Draki", "drak"));
+//! ```
 
 pub use draki_contract as contract;
 pub use draki_ops as ops;

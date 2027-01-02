@@ -21,8 +21,16 @@ if [[ -z "$XIDLC_BIN" ]]; then
   fi
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+for required_cmd in python3 rustfmt diff; do
+  if ! command -v "$required_cmd" >/dev/null 2>&1; then
+    echo "error: required command '$required_cmd' not found on PATH" >&2
+    exit 1
+  fi
+done
+
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_DIR="$(mktemp -d "${TMP_BASE%/}/draki-devtools-rpc.XXXXXX")"
+trap 'rm -rf "${TMP_DIR:-}"' EXIT
 
 "$XIDLC_BIN" gen rust-jsonrpc -o "$TMP_DIR" "$IDL_PATH"
 "$XIDLC_BIN" gen openrpc -o "$TMP_DIR" "$IDL_PATH"

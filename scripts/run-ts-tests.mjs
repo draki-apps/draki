@@ -83,5 +83,11 @@ if (isDirectRun()) {
     cwd: REPO_ROOT,
     stdio: "inherit",
   });
+  if (result.error) {
+    console.error(
+      `error: failed to run tsx (${result.error.message}); ensure tsx is installed and on PATH`,
+    );
+    process.exit(1);
+  }
   process.exit(result.status === null ? 1 : result.status);
 }
