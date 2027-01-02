@@ -112,14 +112,20 @@ pub fn is_watched_source_path(path: &Path) -> bool {
             || ext.eq_ignore_ascii_case("mdx")
             || ext.eq_ignore_ascii_case("rs")
             || ext.eq_ignore_ascii_case("css")
-            || ext.eq_ignore_ascii_case("json");
+            || ext.eq_ignore_ascii_case("json")
+            || ext.eq_ignore_ascii_case("yml")
+            || ext.eq_ignore_ascii_case("yaml")
+            || ext.eq_ignore_ascii_case("toml");
         if !is_code_or_cfg && !is_watched_asset_extension(ext) {
             return false;
         }
         if path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| ends_with_ignore_ascii_case(name, ".draki-codemap.json"))
+            .is_some_and(|name| {
+                ends_with_ignore_ascii_case(name, ".draki-codemap.json")
+                    || name.eq_ignore_ascii_case("pnpm-lock.yaml")
+            })
         {
             return false;
         }
@@ -500,6 +506,9 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         .as_ref()
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
+    if let Some(cfg) = &resolved_config {
+        crate::doctor::validate_app_routes(&project_dir, cfg)?;
+    }
     let mut engine = resolved_config
         .as_ref()
         .map(|c| c.engine)
@@ -608,9 +617,7 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         })
     {
         let mut relevant_paths = {
-            let ignored = ignored_out_dirs
-                .lock()
-                .expect("ignored out dirs mutex poisoned");
+            let ignored = lock_unpoisoned(&ignored_out_dirs);
             filter_relevant_changed_paths(&changed_paths, &ignored)
         };
         if relevant_paths.is_empty() {
@@ -677,9 +684,7 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
                     raw_config = Some(updated_raw);
                     resolved_config = Some(updated_resolved);
                     // Re-filter against refreshed ignored_out_dirs after draki.json reload.
-                    let ignored = ignored_out_dirs
-                        .lock()
-                        .expect("ignored out dirs mutex poisoned");
+                    let ignored = lock_unpoisoned(&ignored_out_dirs);
                     relevant_paths = filter_relevant_changed_paths(&relevant_paths, &ignored);
                     if relevant_paths.is_empty() && !config_reloaded {
                         drain_watcher(&rx);
@@ -1073,6 +1078,12 @@ fn terminate_child(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn create_source_watcher(
     tx: mpsc::SyncSender<PathBuf>,
     project_dir: &Path,
@@ -1088,9 +1099,7 @@ fn create_source_watcher(
                 return;
             }
             let relevant = {
-                let ignored = ignored_out_dirs
-                    .lock()
-                    .expect("ignored out dirs mutex poisoned");
+                let ignored = lock_unpoisoned(&ignored_out_dirs);
                 extract_relevant_changed_paths(&event, &ignored)
             };
             for path in relevant {
@@ -1228,24 +1237,33 @@ fn watch_extra_paths(
     }
 
     let mut paths = Vec::new();
-    for default_dir in ["components", "assets", "public", "icons"] {
+    for default_dir in ["components", "locales", "assets", "public", "icons"] {
         push_unique_watch_path(&mut paths, project_dir, Path::new(default_dir));
     }
     if let Some(cfg) = resolved {
         if let Some(css) = &cfg.css {
             push_unique_watch_path(&mut paths, project_dir, Path::new(css));
         }
+        if let Some(locales_dir) = cfg.i18n.as_ref().and_then(|i| i.locales_dir.as_deref()) {
+            push_unique_watch_path(&mut paths, project_dir, Path::new(locales_dir));
+        }
         if let Some(bundle) = &cfg.bundle {
             push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
         }
     }
     if let Some(cfg) = raw {
+        if let Some(locales_dir) = cfg.i18n.as_ref().and_then(|i| i.locales_dir.as_deref()) {
+            push_unique_watch_path(&mut paths, project_dir, Path::new(locales_dir));
+        }
         if let Some(bundle) = &cfg.bundle {
             push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
         }
         for target in cfg.targets.values() {
             if let Some(css) = &target.css {
                 push_unique_watch_path(&mut paths, project_dir, Path::new(css));
+            }
+            if let Some(locales_dir) = target.i18n.as_ref().and_then(|i| i.locales_dir.as_deref()) {
+                push_unique_watch_path(&mut paths, project_dir, Path::new(locales_dir));
             }
             if let Some(bundle) = &target.bundle {
                 push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
@@ -1274,7 +1292,7 @@ fn refresh_dev_watches(
             }
         }
     }
-    *ignored.lock().expect("ignored out dirs mutex poisoned") = dirs;
+    *lock_unpoisoned(ignored) = dirs;
     *watcher = create_source_watcher(
         tx.clone(),
         project_dir,

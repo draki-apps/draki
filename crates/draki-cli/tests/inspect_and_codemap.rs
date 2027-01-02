@@ -61,7 +61,7 @@ fn sample_codemap_payload(build_id_hex: &str, with_abs_file: bool) -> String {
     let src_root = if with_abs_file {
         serde_json::json!({
             "file": "app/page.tsx",
-            "absFile": "/Users/dev/secret-project/app/page.tsx",
+            "absFile": "/opt/secret-build/secret-project/app/page.tsx",
             "line": 10,
             "col": 5
         })
@@ -75,7 +75,7 @@ fn sample_codemap_payload(build_id_hex: &str, with_abs_file: bool) -> String {
     let src_btn = if with_abs_file {
         serde_json::json!({
             "file": "app/page.tsx",
-            "absFile": "/Users/dev/secret-project/app/page.tsx",
+            "absFile": "/opt/secret-build/secret-project/app/page.tsx",
             "line": 18,
             "col": 9
         })

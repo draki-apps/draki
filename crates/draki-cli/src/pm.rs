@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::manifest::PackageJson;
 
@@ -67,8 +67,19 @@ impl PackageManager {
             .args(&args)
             .current_dir(project_dir)
             .status()
-            .with_context(|| {
-                format!("failed to invoke `{program}` in {}", project_dir.display())
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    let hint = crate::runner::missing_toolchain_hint(&program, project_dir);
+                    anyhow::Error::new(err).context(format!(
+                        "failed to invoke `{program}` in {}: package manager `{program}` was not found on PATH\n  hint: {hint}",
+                        project_dir.display()
+                    ))
+                } else {
+                    anyhow::Error::new(err).context(format!(
+                        "failed to invoke `{program}` in {}",
+                        project_dir.display()
+                    ))
+                }
             })?;
 
         if !status.success() {

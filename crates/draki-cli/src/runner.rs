@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use draki_runtime::{BundleFormat, TargetPlatform};
 
-use crate::config::{DevToolsConfigInput, DrakiConfig, Engine, MdxConfig, ThemeMode, WindowConfig};
+use crate::config::{
+    DevToolsConfigInput, DrakiConfig, Engine, I18nConfig, MdxConfig, ThemeMode, WindowConfig,
+};
 use crate::manifest::CargoAddAction;
 use crate::pm::{PackageManager, detect_package_manager};
 
@@ -106,8 +108,9 @@ pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
         }
     }
 
+    let pm = detect_package_manager(&abs).program();
     bail!(
-        "could not locate `@draki/core` runner (`dist/runner.js` or `src/runner.ts`) from {}. Ensure `@draki/core` (or `draki`) is installed.",
+        "could not locate `@draki/core` runner (`dist/runner.js` or `src/runner.ts`) from {}. Ensure `@draki/core` (or `draki`) is installed.\n  hint: run `{pm} install` (or `draki doctor` to inspect your setup)",
         abs.display()
     );
 }
@@ -117,22 +120,27 @@ pub fn find_local_tsx(project_dir: &Path) -> Option<PathBuf> {
     find_local_tool(project_dir, "tsx")
 }
 
-/// Resolves `node_modules/.bin/<tool>` including Windows `.cmd`/`.exe` shims.
+/// Resolves `node_modules/.bin/<tool>` including Windows `.exe`/`.cmd`/`.bat` shims.
 pub fn find_local_tool(project_dir: &Path, tool: &str) -> Option<PathBuf> {
+    find_local_tool_for_os(project_dir, tool, cfg!(windows))
+}
+
+pub(crate) fn find_local_tool_for_os(
+    project_dir: &Path,
+    tool: &str,
+    is_windows: bool,
+) -> Option<PathBuf> {
     let abs = resolve_abs_dir(project_dir);
     for ancestor in abs.ancestors() {
         let bin_dir = ancestor.join("node_modules").join(".bin");
-        #[cfg(windows)]
-        {
-            for ext in ["cmd", "exe", "bat"] {
+        if is_windows {
+            for ext in ["exe", "cmd", "bat"] {
                 let candidate = bin_dir.join(format!("{tool}.{ext}"));
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             let direct = bin_dir.join(tool);
             if direct.is_file() {
                 return Some(direct);
@@ -250,18 +258,66 @@ pub fn invoke_ts_runner_with_env(
         cmd.env(key, value);
     }
 
-    let status = cmd.status().with_context(|| {
-        format!(
-            "failed to execute `{program} {}` in {}",
-            args.join(" "),
-            abs_project.display()
-        )
+    let status = cmd.status().map_err(|err| {
+        format_program_spawn_error(&program, &args, &abs_project, err, "failed to execute")
     })?;
 
     if !status.success() {
         bail!("Draki TSX runner failed with status {status}");
     }
     Ok(())
+}
+
+pub(crate) fn missing_toolchain_hint(program: &str, project_dir: &Path) -> &'static str {
+    let file_name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = file_name
+        .split('.')
+        .next()
+        .unwrap_or(file_name)
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "cargo" | "rustc" => {
+            "install Rust (>= 1.85 for edition 2024) via `rustup toolchain install stable` and ensure `~/.cargo/bin` is on PATH"
+        }
+        "node" => {
+            "install Node.js 20 LTS or newer (`mise use node@lts` or `fnm use --lts`) and ensure `node` is on PATH"
+        }
+        "tsx" => {
+            let _ = project_dir;
+            "install `tsx` in devDependencies (`pnpm add -D tsx` / `npm install -D tsx`) so Draki can evaluate TypeScript sources"
+        }
+        "pnpm" => "enable pnpm via `corepack enable pnpm` (or `npm install -g pnpm`)",
+        "yarn" => "enable yarn via `corepack enable yarn`",
+        "bun" => "install Bun or use `pnpm` / `npm`",
+        "npm" | "npx" => "install Node.js (which bundles `npm` and `npx`) and ensure it is on PATH",
+        "wasm-bindgen" => "install `wasm-bindgen-cli` via `cargo install -f wasm-bindgen-cli`",
+        "cross" => "install `cross` via `cargo install cross --locked`",
+        "cargo-xwin" => "install `cargo-xwin` via `cargo install cargo-xwin --locked`",
+        _ => "run `draki doctor` to verify required toolchains on PATH",
+    }
+}
+
+fn format_program_spawn_error(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    err: std::io::Error,
+    action: &str,
+) -> anyhow::Error {
+    if err.kind() == ErrorKind::NotFound {
+        let hint = missing_toolchain_hint(program, cwd);
+        anyhow::Error::new(err).context(format!(
+            "{action} `{program} {}` in {}: required tool `{program}` was not found on PATH\n  hint: {hint}",
+            args.join(" "),
+            cwd.display()
+        ))
+    } else {
+        anyhow::Error::new(err).context(format!(
+            "{action} `{program} {}` in {}",
+            args.join(" "),
+            cwd.display()
+        ))
+    }
 }
 
 /// Builds environment variables passed to the TypeScript codegen runner (`DRAKI_RELEASE=1` in release mode).
@@ -347,6 +403,8 @@ struct CodegenRunnerJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mdx: Option<&'a MdxConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    i18n: Option<&'a I18nConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     css: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style_plugin: Option<&'a str>,
@@ -428,6 +486,7 @@ pub fn prepare_resolved_codegen_config_for_target(
         window: resolved.window.as_ref(),
         plugins: &resolved.plugins,
         mdx: resolved.mdx.as_ref(),
+        i18n: resolved.i18n.as_ref(),
         css: resolved.css.as_deref(),
         style_plugin: resolved.style_plugin.as_deref(),
         bundle: codegen_bundle,
@@ -844,11 +903,14 @@ impl WarmRunner {
             cmd.env(key, value);
         }
 
-        let mut child = spawn_in_process_group(&mut cmd).with_context(|| {
-            format!(
-                "failed to spawn warm TS runner `{program} {}` in {}",
-                std::mem::take(&mut args).join(" "),
-                self.project_dir.display()
+        let mut child = spawn_in_process_group(&mut cmd).map_err(|err| {
+            let joined_args = std::mem::take(&mut args);
+            format_program_spawn_error(
+                &program,
+                &joined_args,
+                &self.project_dir,
+                err,
+                "failed to spawn warm TS runner",
             )
         })?;
 
@@ -880,10 +942,11 @@ impl WarmRunner {
         }
 
         let payload = encode_warm_build_request(req).map_err(WarmAttemptError::BuildFailed)?;
-        let proc = self
-            .active
-            .as_mut()
-            .expect("warm TS runner process must be present after spawn_daemon");
+        let proc = self.active.as_mut().ok_or_else(|| {
+            WarmAttemptError::Transport(anyhow::anyhow!(
+                "warm TS runner process unavailable after daemon spawn"
+            ))
+        })?;
 
         let stdin = proc.stdin.as_mut().ok_or_else(|| {
             WarmAttemptError::Transport(anyhow::anyhow!("warm TS runner stdin is closed"))
@@ -1029,12 +1092,8 @@ pub fn run_cargo_with_env(
 ) -> Result<()> {
     let status = build_cargo_command(project_dir, args, envs)
         .status()
-        .with_context(|| {
-            format!(
-                "failed to execute `cargo {}` in {}",
-                args.join(" "),
-                project_dir.display()
-            )
+        .map_err(|err| {
+            format_program_spawn_error("cargo", args, project_dir, err, "failed to execute")
         })?;
 
     if !status.success() {
@@ -1062,12 +1121,8 @@ pub fn spawn_cargo_with_env(
 ) -> Result<Child> {
     build_cargo_command(project_dir, args, envs)
         .spawn()
-        .with_context(|| {
-            format!(
-                "failed to spawn `cargo {}` in {}",
-                args.join(" "),
-                project_dir.display()
-            )
+        .map_err(|err| {
+            format_program_spawn_error("cargo", args, project_dir, err, "failed to spawn")
         })
 }
 
@@ -1079,12 +1134,8 @@ pub fn spawn_cargo_in_process_group_with_env(
     envs: &[(String, String)],
 ) -> Result<Child> {
     let mut cmd = build_cargo_command(project_dir, args, envs);
-    spawn_in_process_group(&mut cmd).with_context(|| {
-        format!(
-            "failed to spawn `cargo {}` in {}",
-            args.join(" "),
-            project_dir.display()
-        )
+    spawn_in_process_group(&mut cmd).map_err(|err| {
+        format_program_spawn_error("cargo", args, project_dir, err, "failed to spawn")
     })
 }
 
@@ -2206,5 +2257,45 @@ process.exit(99);
         );
         let crash_spawns = fs::read_to_string(persistent.path().join("spawns.log")).unwrap();
         assert_eq!(crash_spawns.lines().count(), 2);
+    }
+
+    #[test]
+    fn find_local_tool_for_os_and_missing_toolchain_hints_cover_windows_and_posix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("node_modules/.bin");
+        let nested = tmp.path().join("apps/desktop");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+
+        fs::write(bin_dir.join("tsx"), b"#!/bin/sh\n").unwrap();
+        fs::write(bin_dir.join("tsx.cmd"), b"@echo off\r\n").unwrap();
+
+        let posix_found = find_local_tool_for_os(&nested, "tsx", false).expect("posix tsx");
+        assert_eq!(
+            posix_found.file_name().and_then(|s| s.to_str()),
+            Some("tsx")
+        );
+
+        let win_cmd_found = find_local_tool_for_os(&nested, "tsx", true).expect("windows tsx.cmd");
+        assert_eq!(
+            win_cmd_found.file_name().and_then(|s| s.to_str()),
+            Some("tsx.cmd")
+        );
+
+        // When `.exe` is also present, Windows lookup prefers `.exe` over `.cmd`.
+        fs::write(bin_dir.join("tsx.exe"), b"MZ").unwrap();
+        let win_exe_found = find_local_tool_for_os(&nested, "tsx", true).expect("windows tsx.exe");
+        assert_eq!(
+            win_exe_found.file_name().and_then(|s| s.to_str()),
+            Some("tsx.exe")
+        );
+
+        assert!(missing_toolchain_hint("cargo", &nested).contains("rustup"));
+        assert!(
+            missing_toolchain_hint(r"C:\Program Files\nodejs\node.exe", &nested)
+                .contains("Node.js")
+        );
+        assert!(missing_toolchain_hint("wasm-bindgen", &nested).contains("wasm-bindgen-cli"));
+        assert!(missing_toolchain_hint("pnpm.cmd", &nested).contains("corepack"));
     }
 }

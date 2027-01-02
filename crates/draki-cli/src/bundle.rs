@@ -580,6 +580,7 @@ fn cmd_bundle_with_tool_paths(
     let is_debug = is_debug_bundle_profile(args);
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
+            crate::doctor::validate_app_routes(&resolved.project_dir, &resolved.config)?;
             run_codegen_for_config_with_target(
                 &resolved.project_dir,
                 &resolved.abs_config,
@@ -598,7 +599,8 @@ fn cmd_bundle_with_tool_paths(
         }
         println!("Running: {}", build_spec.display_command());
         let ambient = AmbientRustflags::from_env();
-        binary_path = execute_bundle_build_step(&resolved, build_spec, &ambient, &[])?;
+        binary_path = execute_bundle_build_step(&resolved, build_spec, &ambient, &[])
+            .map_err(enrich_bundle_toolchain_error)?;
     }
 
     let codemap_path = resolve_bundle_codemap_path(&resolved)?;
@@ -628,7 +630,8 @@ fn cmd_bundle_with_tool_paths(
     };
 
     let output =
-        bundle_project_with_codemap(&options, codemap_path.as_deref(), resolved.strip_abs_paths)?;
+        bundle_project_with_codemap(&options, codemap_path.as_deref(), resolved.strip_abs_paths)
+            .map_err(|err| enrich_bundle_toolchain_error(anyhow::Error::new(err)))?;
     for artifact in &output.artifacts {
         println!("[{}] {}", artifact.format, artifact.path.display());
         for note in &artifact.notes {
@@ -650,6 +653,23 @@ fn cmd_bundle_with_tool_paths(
     }
 
     Ok(())
+}
+
+fn enrich_bundle_toolchain_error(err: anyhow::Error) -> anyhow::Error {
+    let text = format!("{err:#}");
+    if text.contains("wasm-bindgen") && !text.contains("wasm-bindgen-cli") {
+        err.context(
+            "missing or failed `wasm-bindgen` toolchain — install via `cargo install -f wasm-bindgen-cli` and `rustup target add wasm32-unknown-unknown` (or run `draki doctor --target wasm`)",
+        )
+    } else if text.contains("wasm32-unknown-unknown")
+        && text.contains("can't find crate for `core`")
+    {
+        err.context(
+            "missing Rust `wasm32-unknown-unknown` target — install it via `rustup target add wasm32-unknown-unknown`",
+        )
+    } else {
+        err
+    }
 }
 
 fn append_cargo_feature(args: &mut Vec<String>, feature: &str) {
@@ -2380,7 +2400,7 @@ edition = "2024"
                         "tag": "Container",
                         "source": {
                             "file": "app/page.tsx",
-                            "absFile": "/Users/secret/studio-app/app/page.tsx",
+                            "absFile": "/opt/secret-build/studio-app/app/page.tsx",
                             "line": 8
                         }
                     }
@@ -2420,7 +2440,7 @@ edition = "2024"
         );
         let sym_contents = fs::read_to_string(&expected_sym).unwrap();
         assert!(!sym_contents.contains("absFile"));
-        assert!(!sym_contents.contains("/Users/secret"));
+        assert!(!sym_contents.contains("/opt/secret-build"));
         let sha_contents = fs::read_to_string(&expected_sha).unwrap();
         assert!(sha_contents.contains(&draki_bundler::sha256_bytes(sym_contents.as_bytes())));
 

@@ -11,6 +11,7 @@ use crate::dev::{
     build_cargo_debug_args, build_devtools_env_with_recording, print_debug_banner_with_recording,
     resolve_effective_codemap_path, run_dev_loop, set_or_clear_codemap_env,
 };
+use crate::doctor::{DoctorCli, cmd_doctor, validate_app_routes, validate_eval_entry_path};
 use crate::inspect::{CodemapCli, InspectCli, cmd_codemap, cmd_inspect};
 use crate::manifest::{
     extract_package_name, is_draki_package_name, plan_packages_sync_with, plan_project_sync_with,
@@ -20,7 +21,7 @@ use crate::runner::{
     AmbientRustflags, apply_cargo_actions, build_engine_cfg_env, invoke_ts_runner,
     resolve_abs_path, run_cargo_with_env, run_codegen_for_config_with_mode,
 };
-use crate::scaffold::init_project;
+use crate::scaffold::{InitOptions, InitTemplate, init_project_with_options};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,7 +36,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Scaffold a new flat Draki application project.
+    /// Scaffold a new flat Draki v0.3 application project.
     Init {
         /// Directory to initialize.
         dir: PathBuf,
@@ -45,7 +46,19 @@ pub enum Commands {
         /// Package/crate name (defaults to directory name).
         #[arg(short, long)]
         name: Option<String>,
+        /// Project starter template (`minimal`, `i18n`, `desktop`).
+        #[arg(short, long, value_enum, default_value_t = InitTemplate::Minimal)]
+        template: InitTemplate,
+        /// Scaffold external `locales/` catalogs and `@draki/i18n` wiring.
+        #[arg(long)]
+        i18n: bool,
+        /// Scaffold `draki-plugin-updater` and `updater-plus` (`0.8.1`) differential auto-updater dependencies.
+        #[arg(long)]
+        updater: bool,
     },
+
+    /// Diagnose Rust, Node.js, WASM toolchains, `draki.json` schema, and project route health.
+    Doctor(DoctorCli),
 
     /// Add JS/TS packages and sync required Cargo crates from Draki package manifests.
     Add {
@@ -331,7 +344,24 @@ impl EvalKind {
 
 pub fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Init { dir, engine, name } => cmd_init(&dir, engine, name.as_deref()),
+        Commands::Init {
+            dir,
+            engine,
+            name,
+            template,
+            i18n,
+            updater,
+        } => cmd_init(
+            &dir,
+            engine,
+            &InitOptions {
+                explicit_name: name.as_deref(),
+                template,
+                i18n,
+                updater,
+            },
+        ),
+        Commands::Doctor(doctor_cli) => cmd_doctor(&doctor_cli),
         Commands::Add {
             packages,
             dev,
@@ -470,10 +500,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-fn cmd_init(dir: &Path, engine: Engine, name: Option<&str>) -> Result<()> {
-    let pkg_name = init_project(dir, engine, name)?;
+fn cmd_init(dir: &Path, engine: Engine, opts: &InitOptions<'_>) -> Result<()> {
+    let pkg_name = init_project_with_options(dir, engine, opts)?;
     println!(
-        "Initialized Draki project `{pkg_name}` ({engine}) in {}",
+        "Initialized Draki project `{pkg_name}` ({engine}, template={}) in {}",
+        opts.template.as_str(),
         dir.display()
     );
     Ok(())
@@ -672,6 +703,9 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         };
         let launches =
             plan_multi_engine_build_launches(raw, opts.release, opts.devtools, &ambient)?;
+        for (resolved, _) in &launches {
+            validate_app_routes(&project_dir, resolved)?;
+        }
         for (resolved, plan) in launches {
             run_codegen_for_config_with_mode(
                 &project_dir,
@@ -695,6 +729,9 @@ fn cmd_build(opts: &BuildOptions<'_>) -> Result<()> {
         .as_ref()
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
+    if let Some(cfg) = resolved_cfg.as_ref() {
+        validate_app_routes(&project_dir, cfg)?;
+    }
     let plan = plan_build_launch(resolved_cfg.as_ref(), opts.release, opts.devtools, &ambient);
     run_codegen_for_config_with_mode(
         &project_dir,
@@ -776,6 +813,9 @@ fn cmd_run(opts: &RunOptions) -> Result<()> {
         .as_ref()
         .map(|raw| raw.resolve_for_engine(opts.engine))
         .transpose()?;
+    if let Some(cfg) = resolved_cfg.as_ref() {
+        validate_app_routes(&project_dir, cfg)?;
+    }
     let ambient = AmbientRustflags::from_env();
     let mut plan = plan_run_launch(opts, resolved_cfg.as_ref(), &ambient);
 
@@ -833,7 +873,7 @@ fn build_eval_runner_args(
 }
 
 fn cmd_eval(entry: &Path, kind: EvalKind, engine: Option<Engine>, xml: bool) -> Result<()> {
-    let abs_entry = resolve_abs_path(entry)?;
+    let abs_entry = validate_eval_entry_path(entry)?;
     let project_dir = find_eval_project_dir(&abs_entry);
     let args = build_eval_runner_args(&abs_entry, kind, engine, xml);
     invoke_ts_runner(&project_dir, &args)
@@ -841,6 +881,16 @@ fn cmd_eval(entry: &Path, kind: EvalKind, engine: Option<Engine>, xml: bool) -> 
 
 fn prepare_codegen_config(config_path: &Path) -> Result<(PathBuf, PathBuf, Option<DrakiConfig>)> {
     let abs_config = resolve_abs_path(config_path)?;
+    if let Some(file_name) = abs_config.file_name().and_then(|n| n.to_str())
+        && matches!(
+            file_name.to_ascii_lowercase().as_str(),
+            "uni.config.ts" | "uni.config.js" | "uni.json"
+        )
+    {
+        bail!(
+            "legacy `{file_name}` is not supported in Draki v0.3 — migrate `{file_name}` to `draki.json` and replace `@uni-ui/*` imports with `@draki/*`"
+        );
+    }
     let cfg = if abs_config
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
