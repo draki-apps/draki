@@ -115,11 +115,20 @@ defineFeatureSuite<FacadeWorld>(
         );
         const tsxBin = resolve(__dirname, "../../../node_modules/.bin/tsx");
         if (existsSync(tsxBin)) {
-          const direct = spawnSync(
-            tsxBin,
-            [resolve(__dirname, "../src/runner.ts"), "__unknown_direct_runner__"],
-            { encoding: "utf8" },
-          );
+          const runnerPath = resolve(__dirname, "../src/runner.ts");
+          let direct = spawnSync(tsxBin, [runnerPath, "__unknown_direct_runner__"], {
+            encoding: "utf8",
+          });
+          if (
+            direct.status !== 0 &&
+            /listen EPERM[\s\S]*\.pipe/.test(`${direct.stderr}`)
+          ) {
+            direct = spawnSync(
+              process.execPath,
+              ["--import", "tsx", runnerPath, "__unknown_direct_runner__"],
+              { encoding: "utf8" },
+            );
+          }
           assert.notEqual(direct.status, 0, `${direct.stdout}\n${direct.stderr}`);
           assert.match(`${direct.stderr}`, /Unknown runner command "__unknown_direct_runner__"/);
         }

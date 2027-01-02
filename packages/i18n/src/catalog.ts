@@ -15,6 +15,10 @@ import {
 
 export { escapeRustStringLiteral };
 
+export function codeUnitCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export interface MessageTree {
   readonly [key: string]: string | MessageTree;
 }
@@ -73,11 +77,18 @@ export interface CatalogDefinition<
 }
 
 export interface PlaceholderMismatch {
+  /** Translation key with mismatched ICU placeholders. */
   readonly key: string;
+  /** Compact `<actualLocale>:<key>` diagnostic identifier (e.g. `"zh-CN:items.count"`). */
+  readonly diagnostic: string;
   readonly expectedLocale: string;
   readonly expected: readonly string[];
   readonly actualLocale: string;
   readonly actual: readonly string[];
+  /** Relative display path of the reference locale file when loaded from disk. */
+  readonly expectedFile?: string;
+  /** Relative display path of the mismatching locale file when loaded from disk. */
+  readonly actualFile?: string;
 }
 
 export interface CatalogDiagnostics {
@@ -114,16 +125,44 @@ export interface CatalogReloader<
   reloadIfStale(): CatalogDefinition<TLocale, TKey>;
 }
 
+export interface KeyOriginRecord {
+  readonly file?: string;
+  readonly rawPath: string;
+}
+
+export interface KeyOriginTracker {
+  readonly leaves: Map<string, KeyOriginRecord>;
+  readonly prefixes: Map<string, { readonly childKey: string; readonly origin: KeyOriginRecord }>;
+}
+
+export function createKeyOriginTracker(): KeyOriginTracker {
+  return {
+    leaves: new Map(),
+    prefixes: new Map(),
+  };
+}
+
 const DRAKI_CATALOG_RELOADER_SYMBOL = Symbol.for("draki.i18n.catalogReloader");
+const DRAKI_CATALOG_FILE_ORIGINS_SYMBOL = Symbol.for("draki.i18n.catalogFileOrigins");
 const WARNED_INLINE_CALLSITES = new Set<string>();
+
+type FileOriginsByLocale = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
+function getCatalogFileOrigins(
+  catalog: CatalogDefinition<string, string>,
+): FileOriginsByLocale | undefined {
+  return (catalog as unknown as Record<symbol, FileOriginsByLocale | undefined>)[
+    DRAKI_CATALOG_FILE_ORIGINS_SYMBOL
+  ];
+}
 
 export function attachCatalogReloader<TLocale extends string, TKey extends string>(
   catalog: CatalogDefinition<TLocale, TKey>,
   reloader: CatalogReloader<TLocale, TKey>,
 ): CatalogDefinition<TLocale, TKey> {
+  const fileOrigins = getCatalogFileOrigins(catalog);
   const target: Record<PropertyKey, unknown> = {
     ...catalog,
-    [DRAKI_CATALOG_RELOADER_SYMBOL]: reloader,
   };
   Object.defineProperty(target, DRAKI_CATALOG_RELOADER_SYMBOL, {
     value: reloader,
@@ -131,6 +170,14 @@ export function attachCatalogReloader<TLocale extends string, TKey extends strin
     configurable: false,
     writable: false,
   });
+  if (fileOrigins !== undefined) {
+    Object.defineProperty(target, DRAKI_CATALOG_FILE_ORIGINS_SYMBOL, {
+      value: fileOrigins,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
   return Object.freeze(target) as unknown as CatalogDefinition<TLocale, TKey>;
 }
 
@@ -167,12 +214,27 @@ export function validateKeySegment(segment: string, locale: string, sourceLabel?
   }
 }
 
+function formatOriginDetail(record: KeyOriginRecord, currentFile?: string): string {
+  if (record.file && record.file !== currentFile) {
+    return `"${record.file}" (${record.rawPath})`;
+  }
+  return record.rawPath;
+}
+
+function formatRawSegments(segments: readonly string[], namespacePrefix?: string): string {
+  const rendered = segments.map((s) => JSON.stringify(s)).join(" -> ");
+  return namespacePrefix ? `namespace "${namespacePrefix}" :: ${rendered}` : rendered;
+}
+
 export function flattenMessageTree(
   locale: string,
   tree: unknown,
   prefix: string,
   out: Record<string, string>,
   sourceLabel?: string,
+  tracker: KeyOriginTracker = createKeyOriginTracker(),
+  rawSegments: readonly string[] = [],
+  namespacePrefix?: string,
 ): void {
   if (!isPlainObject(tree)) {
     const where = sourceLabel ? ` (${sourceLabel})` : "";
@@ -180,6 +242,8 @@ export function flattenMessageTree(
       `Catalog for locale "${locale}"${prefix ? ` at "${prefix}"` : ""}${where} must be a plain object of strings or nested objects.`,
     );
   }
+
+  const effectiveNs = namespacePrefix ?? (rawSegments.length === 0 && prefix.length > 0 ? prefix : undefined);
 
   for (const [segment, value] of Object.entries(tree)) {
     if (segment.includes(".")) {
@@ -194,19 +258,61 @@ export function flattenMessageTree(
       validateKeySegment(segment, locale, sourceLabel);
     }
 
+    const nextRawSegments = [...rawSegments, segment];
     const fullKey = prefix.length > 0 ? `${prefix}.${segment}` : segment;
+    const where = sourceLabel ? ` (${sourceLabel})` : "";
+
     if (typeof value === "string") {
-      if (Object.prototype.hasOwnProperty.call(out, fullKey)) {
-        const where = sourceLabel ? ` (${sourceLabel})` : "";
+      const curOrigin: KeyOriginRecord = {
+        ...(sourceLabel ? { file: sourceLabel } : {}),
+        rawPath: formatRawSegments(nextRawSegments, effectiveNs),
+      };
+
+      const prevOrigin = tracker.leaves.get(fullKey);
+      if (prevOrigin !== undefined || Object.prototype.hasOwnProperty.call(out, fullKey)) {
+        const collisionDetail = prevOrigin
+          ? `: ${formatOriginDetail(curOrigin, sourceLabel)} collides with ${formatOriginDetail(prevOrigin, sourceLabel)}`
+          : "";
         throw new StaticEvalError(
-          `Duplicate flattened i18n key "${fullKey}" in locale "${locale}"${where}.`,
+          `Duplicate flattened i18n key "${fullKey}" in locale "${locale}"${where}${collisionDetail}.`,
         );
       }
+
+      const existingChild = tracker.prefixes.get(fullKey);
+      if (existingChild !== undefined) {
+        throw new StaticEvalError(
+          `Flattened i18n key collision in locale "${locale}"${where}: leaf key "${fullKey}" (${formatOriginDetail(curOrigin, sourceLabel)}) conflicts with nested key "${existingChild.childKey}" (${formatOriginDetail(existingChild.origin, sourceLabel)}).`,
+        );
+      }
+
+      const dotParts = fullKey.split(".");
+      for (let i = 1; i < dotParts.length; i += 1) {
+        const ancestorKey = dotParts.slice(0, i).join(".");
+        const ancestorLeaf = tracker.leaves.get(ancestorKey);
+        if (ancestorLeaf !== undefined) {
+          throw new StaticEvalError(
+            `Flattened i18n key collision in locale "${locale}"${where}: nested key "${fullKey}" (${formatOriginDetail(curOrigin, sourceLabel)}) conflicts with leaf string key "${ancestorKey}" (${formatOriginDetail(ancestorLeaf, sourceLabel)}).`,
+          );
+        }
+        if (!tracker.prefixes.has(ancestorKey)) {
+          tracker.prefixes.set(ancestorKey, { childKey: fullKey, origin: curOrigin });
+        }
+      }
+
+      tracker.leaves.set(fullKey, curOrigin);
       out[fullKey] = value;
     } else if (isPlainObject(value)) {
-      flattenMessageTree(locale, value, fullKey, out, sourceLabel);
+      flattenMessageTree(
+        locale,
+        value,
+        fullKey,
+        out,
+        sourceLabel,
+        tracker,
+        nextRawSegments,
+        effectiveNs,
+      );
     } else {
-      const where = sourceLabel ? ` (${sourceLabel})` : "";
       throw new StaticEvalError(
         `Invalid message value for key "${fullKey}" in locale "${locale}"${where}: expected string or nested object.`,
       );
@@ -219,6 +325,7 @@ export function normalizeDirectionOverrides(
 ): Record<string, TextDirection> {
   const normalized: Record<string, TextDirection> = {};
   if (!overrides) return normalized;
+  const seenRawByCanonical = new Map<string, string>();
   for (const [rawLocale, dir] of Object.entries(overrides)) {
     if (dir === undefined) continue;
     if (dir !== "ltr" && dir !== "rtl") {
@@ -226,7 +333,15 @@ export function normalizeDirectionOverrides(
         `Invalid direction override "${String(dir)}" for locale "${rawLocale}": expected "ltr" or "rtl".`,
       );
     }
-    normalized[canonicalizeLocale(rawLocale)] = dir;
+    const canonical = canonicalizeLocale(rawLocale);
+    const prevRaw = seenRawByCanonical.get(canonical);
+    if (prevRaw !== undefined) {
+      throw new StaticEvalError(
+        `Duplicate direction override locale "${rawLocale}" canonicalizes to "${canonical}", which is already defined by "${prevRaw}".`,
+      );
+    }
+    seenRawByCanonical.set(canonical, rawLocale);
+    normalized[canonical] = dir;
   }
   return normalized;
 }
@@ -243,17 +358,18 @@ function extractFlatCatalogs(
   }
 
   const locales: string[] = [];
-  const seenCanonical = new Set<string>();
+  const seenCanonical = new Map<string, string>();
   const flatByLocale: Record<string, Record<string, string>> = {};
 
   for (const rawLocale of rawLocales) {
     const canonical = canonicalizeLocale(rawLocale);
-    if (seenCanonical.has(canonical)) {
+    const prevRaw = seenCanonical.get(canonical);
+    if (prevRaw !== undefined) {
       throw new StaticEvalError(
-        `Duplicate locale "${rawLocale}" canonicalizes to "${canonical}", which is already defined.`,
+        `Duplicate locale "${rawLocale}" canonicalizes to "${canonical}", which is already defined by "${prevRaw}".`,
       );
     }
-    seenCanonical.add(canonical);
+    seenCanonical.set(canonical, rawLocale);
     locales.push(canonical);
 
     const flat: Record<string, string> = {};
@@ -285,6 +401,7 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
 ): CatalogDiagnostics {
   const refreshed = isCatalogDefinition(catalogs) ? refreshCatalogIfNeeded(catalogs) : catalogs;
   const isDefinition = isCatalogDefinition(refreshed);
+  const fileOrigins = isDefinition ? getCatalogFileOrigins(refreshed) : undefined;
 
   const { locales, flatByLocale } = isDefinition
     ? extractFlatCatalogs(refreshed.messages)
@@ -316,7 +433,7 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
     placeholdersByLocale[locale] = perKey;
   }
 
-  const sortedKeys = [...allKeys].sort();
+  const sortedKeys = [...allKeys].sort(codeUnitCompare);
   const defaultEntries = flatByLocale[canonicalDefault]!;
 
   const missingKeys: Record<string, readonly string[]> = {};
@@ -330,7 +447,7 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
     if (locale !== canonicalDefault) {
       const extras = Object.keys(entries)
         .filter((k) => !Object.prototype.hasOwnProperty.call(defaultEntries, k))
-        .sort();
+        .sort(codeUnitCompare);
       if (extras.length > 0) {
         extraKeys[locale] = Object.freeze(extras);
       }
@@ -350,7 +467,7 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
     for (const locale of orderedLocales) {
       const vars = placeholdersByLocale[locale]?.[key];
       if (!vars) continue;
-      const sortedVars = [...vars].sort();
+      const sortedVars = [...vars].sort(codeUnitCompare);
       if (refLocale === undefined || refPlaceholders === undefined) {
         refLocale = locale;
         refPlaceholders = sortedVars;
@@ -360,13 +477,18 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
         sortedVars.length !== refPlaceholders.length ||
         sortedVars.some((v, idx) => v !== refPlaceholders![idx])
       ) {
+        const expectedFile = fileOrigins?.[refLocale]?.[key];
+        const actualFile = fileOrigins?.[locale]?.[key];
         placeholderMismatches.push(
           Object.freeze({
             key,
+            diagnostic: `${locale}:${key}`,
             expectedLocale: refLocale,
             expected: Object.freeze([...refPlaceholders]),
             actualLocale: locale,
             actual: Object.freeze(sortedVars),
+            ...(expectedFile ? { expectedFile } : {}),
+            ...(actualFile ? { actualFile } : {}),
           }),
         );
       }
@@ -381,6 +503,11 @@ export function diagnoseCatalogs<TCatalogs extends CatalogMapInput>(
     extraKeys: Object.freeze(extraKeys),
     placeholderMismatches: Object.freeze(placeholderMismatches),
   });
+}
+
+function formatMismatchDiagnostic(m: PlaceholderMismatch): string {
+  const filePart = m.actualFile ? `, file "${m.actualFile}"` : "";
+  return `Placeholder mismatch for key "${m.key}" [${m.diagnostic}${filePart}]: locale "${m.expectedLocale}" expects {${m.expected.join(", ")}} but locale "${m.actualLocale}" uses {${m.actual.join(", ")}}`;
 }
 
 /**
@@ -408,10 +535,8 @@ export function validateCatalogs<TCatalogs extends CatalogMapInput>(
   }
 
   if (diag.placeholderMismatches.length > 0) {
-    const first = diag.placeholderMismatches[0]!;
-    throw new StaticEvalError(
-      `Placeholder mismatch for key "${first.key}": locale "${first.expectedLocale}" expects {${first.expected.join(", ")}} but locale "${first.actualLocale}" uses {${first.actual.join(", ")}}.`,
-    );
+    const details = diag.placeholderMismatches.map(formatMismatchDiagnostic).join("; ");
+    throw new StaticEvalError(`${details}.`);
   }
 }
 
@@ -424,8 +549,10 @@ export function buildCatalogDefinitionFromFlat<
   options?: DefineCatalogOptions<string>;
   localesDir?: string;
   sourceFiles?: readonly CatalogSourceFile[];
+  fileOriginsByLocale?: FileOriginsByLocale;
 }): CatalogDefinition<TLocale, TKey> {
-  const { locales, flatByLocale, options = {}, localesDir, sourceFiles } = params;
+  const { locales, flatByLocale, options = {}, localesDir, sourceFiles, fileOriginsByLocale } =
+    params;
   if (locales.length === 0) {
     throw new StaticEvalError(`i18n catalogs must define at least one locale.`);
   }
@@ -445,10 +572,10 @@ export function buildCatalogDefinitionFromFlat<
     frozenMessages[locale] = Object.freeze({ ...entries });
   }
 
-  const definition: CatalogDefinition<TLocale, TKey> = Object.freeze({
+  const rawDefinition: Record<PropertyKey, unknown> = {
     locales: Object.freeze([...locales]) as readonly TLocale[],
     defaultLocale: canonicalDefault as TLocale,
-    keys: Object.freeze([...keySet].sort()) as readonly TKey[],
+    keys: Object.freeze([...keySet].sort(codeUnitCompare)) as readonly TKey[],
     messages: Object.freeze(frozenMessages) as Readonly<
       Record<TLocale, Readonly<Record<TKey, string>>>
     >,
@@ -457,7 +584,18 @@ export function buildCatalogDefinitionFromFlat<
     ...(sourceFiles !== undefined
       ? { sourceFiles: Object.freeze(sourceFiles.map((f) => Object.freeze({ ...f }))) }
       : {}),
-  });
+  };
+
+  if (fileOriginsByLocale !== undefined) {
+    Object.defineProperty(rawDefinition, DRAKI_CATALOG_FILE_ORIGINS_SYMBOL, {
+      value: fileOriginsByLocale,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+
+  const definition = Object.freeze(rawDefinition) as unknown as CatalogDefinition<TLocale, TKey>;
 
   if (options.validate !== false) {
     validateCatalogs(definition, {
@@ -526,8 +664,10 @@ function rustCatalogFormatVariant(format: CatalogFormat): string {
 
 function toPosixRelativePath(fromDir: string, targetPath: string): string {
   const rel = relative(resolve(fromDir), resolve(targetPath));
-  const posix = rel.split(sep).join("/");
-  return posix.startsWith(".") ? posix : `./${posix}`;
+  const posix = rel.split(sep).join("/").replace(/\\/g, "/");
+  return posix.startsWith(".") || posix.startsWith("/") || /^[A-Za-z]:\//.test(posix)
+    ? posix
+    : `./${posix}`;
 }
 
 /**
@@ -569,7 +709,13 @@ export function emitRustCatalogBootstrap<TLocale extends string, TKey extends st
   ];
 
   if (useIncludeStr && catalog.sourceFiles && options.fromDir) {
-    for (const srcFile of catalog.sourceFiles) {
+    const orderedFiles = [...catalog.sourceFiles].sort((a, b) =>
+      codeUnitCompare(
+        toPosixRelativePath(options.fromDir!, a.path),
+        toPosixRelativePath(options.fromDir!, b.path),
+      ),
+    );
+    for (const srcFile of orderedFiles) {
       const relPath = toPosixRelativePath(options.fromDir, srcFile.path);
       const includeExpr = `include_str!(${escapeRustStringLiteral(relPath)})`;
       const fmtVariant = rustCatalogFormatVariant(srcFile.format);
@@ -597,7 +743,7 @@ export function emitRustCatalogBootstrap<TLocale extends string, TKey extends st
     for (const locale of catalog.locales) {
       const entries = catalog.messages[locale] ?? {};
       const sortedEntries: Record<string, string> = {};
-      for (const key of Object.keys(entries).sort()) {
+      for (const key of Object.keys(entries).sort(codeUnitCompare)) {
         sortedEntries[key] = (entries as Record<string, string>)[key]!;
       }
       const jsonLiteral = escapeRustStringLiteral(JSON.stringify(sortedEntries));
@@ -608,7 +754,7 @@ export function emitRustCatalogBootstrap<TLocale extends string, TKey extends st
   }
 
   for (const [locale, dir] of Object.entries(catalog.directionOverrides).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
+    codeUnitCompare(a, b),
   )) {
     const variant =
       dir === "rtl"

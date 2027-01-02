@@ -28,7 +28,9 @@ pub use format::{
     FormatValue, extract_placeholders, format_args_vec, format_template, format_template_owned,
     validate_template,
 };
-pub use locale::{Locale, TextDirection, negotiate_locale, normalize_posix_locale_tag};
+pub use locale::{
+    Locale, TextDirection, negotiate_locale, negotiate_locales, normalize_posix_locale_tag,
+};
 pub use plural::{PluralCategory, plural_category};
 
 /// Embeds standalone external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`) at compile
@@ -53,13 +55,28 @@ macro_rules! include_i18n_engine {
     ) => {{
         (|| -> ::std::result::Result<$crate::I18nEngine, $crate::I18nError> {
             let engine = $crate::I18nEngine::new($default_locale)?;
+            let mut __seen_locales = ::std::collections::BTreeMap::<$crate::Locale, &'static str>::new();
             $(
+                let parsed_locale = $crate::Locale::parse($locale)?;
+                if let ::std::option::Option::Some(prev_raw) =
+                    __seen_locales.insert(parsed_locale.clone(), $locale)
+                {
+                    return ::std::result::Result::Err($crate::I18nError::CatalogFormat {
+                        locale: parsed_locale.as_str().to_string(),
+                        reason: ::std::format!(
+                            "duplicate locale entries `{}` and `{}` in include_locales! both canonicalize to `{}`",
+                            prev_raw,
+                            $locale,
+                            parsed_locale
+                        ),
+                    });
+                }
                 let format = $crate::CatalogFormat::from_path(::std::path::Path::new($path))
                     .ok_or_else(|| $crate::I18nError::CatalogFormat {
-                        locale: ($locale).to_string(),
+                        locale: parsed_locale.as_str().to_string(),
                         reason: ::std::format!("unsupported catalog file extension on `{}`", $path),
                     })?;
-                engine.load_catalog_str($locale, format, include_str!($path))?;
+                engine.load_catalog_str(parsed_locale.as_str(), format, include_str!($path))?;
             )+
             let allow_partial = false $(|| $allow_partial)?;
             engine.validate_catalogs(allow_partial)?;
@@ -68,6 +85,7 @@ macro_rules! include_i18n_engine {
     }};
     (
         default = $default_locale:expr,
+        $(allow_partial = $allow_partial:expr,)?
         shared = $shared_path:literal $(,)?
     ) => {{
         (|| -> ::std::result::Result<$crate::I18nEngine, $crate::I18nError> {
@@ -78,7 +96,8 @@ macro_rules! include_i18n_engine {
                     reason: ::std::format!("unsupported catalog file extension on `{}`", $shared_path),
                 })?;
             engine.load_shared_catalog_str(format, include_str!($shared_path))?;
-            engine.validate_catalogs(false)?;
+            let allow_partial = false $(|| $allow_partial)?;
+            engine.validate_catalogs(allow_partial)?;
             ::std::result::Result::Ok(engine)
         })()
     }};
@@ -148,8 +167,9 @@ impl I18nPlugin {
         &self,
         ctx: &BootContext,
         command: &str,
-        payload: &str,
+        raw_payload: &str,
     ) -> Result<(), I18nError> {
+        let payload = catalog_format::strip_bom(raw_payload);
         match command {
             "set_locale" => {
                 let locale = parse_single_field(command, payload, "locale")?;
@@ -334,7 +354,10 @@ fn parse_pair_payload(
             command: command.to_string(),
             message: format!("expected `{first_field}\\n{second_field}` or JSON object payload"),
         })?;
-    Ok((a.trim().to_string(), b.to_string()))
+    Ok((
+        a.trim().to_string(),
+        catalog_format::strip_bom(b).to_string(),
+    ))
 }
 
 fn parse_load_json_payload(payload: &str) -> Result<(String, String), I18nError> {

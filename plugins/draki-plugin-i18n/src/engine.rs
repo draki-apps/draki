@@ -3,13 +3,20 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use draki_runtime::mock_io::MockIoHub;
+use draki_runtime::sync::{lock_or_recover, read_or_recover, write_or_recover};
 use draki_runtime::{AppHandle, PluginEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog_format::{CatalogFormat, ParsedCatalog, parse_catalog_document};
+use crate::catalog_format::{
+    CatalogFormat, ParsedCatalog, check_flat_key_collision, parse_catalog_document,
+};
 use crate::error::I18nError;
-use crate::format::{FormatValue, extract_placeholders, format_template, format_template_owned};
-use crate::locale::{Locale, TextDirection, negotiate_locale, normalize_posix_locale_tag};
+use crate::format::{
+    FormatValue, extract_placeholders, format_template, format_template_owned, has_icu_braces,
+};
+use crate::locale::{
+    Locale, TextDirection, negotiate_locale, negotiate_locales, normalize_posix_locale_tag,
+};
 
 /// Canonical plugin name used for [`PluginEvent`] broadcasts and lifecycle registration.
 pub const PLUGIN_NAME: &str = "i18n";
@@ -41,6 +48,13 @@ pub struct PlaceholderMismatch {
     pub expected: Vec<String>,
     pub actual_locale: Locale,
     pub actual: Vec<String>,
+}
+
+impl PlaceholderMismatch {
+    /// Returns the `<actual_locale>:<key>` diagnostic identifier (e.g. `"zh-CN:items.count"`).
+    pub fn diagnostic_id(&self) -> String {
+        format!("{}:{}", self.actual_locale, self.key)
+    }
 }
 
 /// Structured cross-locale validation report produced by [`I18nEngine::diagnose_catalogs`].
@@ -184,10 +198,28 @@ impl I18nEventListener for DummyI18nEventListener {
 struct EngineState {
     default_locale: Locale,
     current_locale: Locale,
+    /// Precomputed extended BCP-47 lookup chain for `current_locale` + `default_locale`,
+    /// avoiding per-call `Locale` parsing and allocation on `t()` / `t_with_args()` / `format()`.
+    active_chain: Vec<Locale>,
     catalogs: BTreeMap<Locale, BTreeMap<String, String>>,
     overrides: BTreeMap<Locale, BTreeMap<String, String>>,
     direction_overrides: BTreeMap<Locale, TextDirection>,
     missing_key_policy: MissingKeyPolicy,
+}
+
+impl EngineState {
+    fn new(default_locale: Locale, current_locale: Locale) -> Self {
+        let active_chain = current_locale.extended_lookup_chain(Some(&default_locale));
+        Self {
+            default_locale,
+            current_locale,
+            active_chain,
+            catalogs: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            direction_overrides: BTreeMap::new(),
+            missing_key_policy: MissingKeyPolicy::default(),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,6 +250,11 @@ pub trait CatalogFileLoader: Send + Sync {
     }
 
     fn system_locale(&self) -> Option<String>;
+
+    /// Returns the ordered list of preferred system/browser locale tags.
+    fn system_locales(&self) -> Vec<String> {
+        self.system_locale().into_iter().collect()
+    }
 }
 
 /// Default OS-backed [`CatalogFileLoader`] enforcing allowed-root containment on native targets.
@@ -280,21 +317,45 @@ impl CatalogFileLoader for FsCatalogLoader {
     }
 
     fn system_locale(&self) -> Option<String> {
+        self.system_locales().into_iter().next()
+    }
+
+    fn system_locales(&self) -> Vec<String> {
         #[cfg(target_arch = "wasm32")]
         {
-            detect_web_locales().into_iter().next()
+            detect_web_locales()
+                .into_iter()
+                .filter_map(|raw| normalize_posix_locale_tag(&raw))
+                .collect()
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            let mut out = Vec::new();
+            for key in ["LC_ALL", "LC_MESSAGES"] {
                 if let Ok(raw) = std::env::var(key)
                     && let Some(tag) = normalize_posix_locale_tag(&raw)
                 {
-                    return Some(tag);
+                    out.push(tag);
+                    return out;
                 }
             }
-            None
+            if let Ok(raw_list) = std::env::var("LANGUAGE") {
+                for item in raw_list.split(':') {
+                    if let Some(tag) = normalize_posix_locale_tag(item)
+                        && !out.contains(&tag)
+                    {
+                        out.push(tag);
+                    }
+                }
+            }
+            if let Ok(raw) = std::env::var("LANG")
+                && let Some(tag) = normalize_posix_locale_tag(&raw)
+                && !out.contains(&tag)
+            {
+                out.push(tag);
+            }
+            out
         }
     }
 }
@@ -315,12 +376,26 @@ impl MockIoCatalogLoader {
     }
 }
 
+fn reject_parent_dir_traversal(path: &Path) -> Result<(), I18nError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "catalog path must not contain parent-directory traversal (`..`)",
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl CatalogFileLoader for MockIoCatalogLoader {
     fn read_catalog_file(
         &self,
         path: &Path,
         _allowed_roots: &[PathBuf],
     ) -> Result<String, I18nError> {
+        reject_parent_dir_traversal(path)?;
         let key = path.to_string_lossy();
         self.hub.i18n_read_file(&key).ok_or_else(|| I18nError::Io {
             path: path.to_path_buf(),
@@ -336,6 +411,7 @@ impl CatalogFileLoader for MockIoCatalogLoader {
         dir: &Path,
         _allowed_roots: &[PathBuf],
     ) -> Result<Vec<DiscoveredLocaleFile>, I18nError> {
+        reject_parent_dir_traversal(dir)?;
         let snapshot = self.hub.i18n_snapshot();
         let dir_norm = dir.to_string_lossy().replace('\\', "/");
         let dir_trimmed = dir_norm.trim_end_matches('/');
@@ -353,7 +429,10 @@ impl CatalogFileLoader for MockIoCatalogLoader {
                 continue;
             }
             saw_under_dir = true;
-            if rel_str.split('/').any(|seg| seg.starts_with('.')) {
+            if rel_str
+                .split('/')
+                .any(|seg| seg.is_empty() || seg.starts_with('.'))
+            {
                 continue;
             }
             let rel_path = PathBuf::from(rel_str);
@@ -406,9 +485,9 @@ struct EngineInner {
     loader: Mutex<Option<Arc<dyn CatalogFileLoader>>>,
 }
 
-/// Thread-safe, cloneable dynamic internationalization engine supporting standalone external
-/// `.json`/`.yml`/`.toml` locale catalogs, compile-time embedded catalogs, OTA overrides,
-/// BCP-47 fallback chains, cross-locale diagnostics, and ICU formatting.
+/// Thread-safe, cloneable, poison-tolerant dynamic internationalization engine supporting
+/// standalone external `.json`/`.yml`/`.toml` locale catalogs, compile-time embedded catalogs,
+/// OTA overrides, BCP-47 fallback chains, cross-locale diagnostics, and ICU formatting.
 #[derive(Clone)]
 pub struct I18nEngine {
     inner: Arc<EngineInner>,
@@ -417,7 +496,7 @@ pub struct I18nEngine {
 impl std::fmt::Debug for I18nEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (default_locale, current_locale, catalog_count) = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            let guard = read_or_recover(&self.inner.state);
             (
                 guard.default_locale.clone(),
                 guard.current_locale.clone(),
@@ -469,14 +548,7 @@ pub fn detect_web_locales() -> Vec<String> {
 impl I18nEngine {
     pub fn new(default_locale: &str) -> Result<Self, I18nError> {
         let parsed = Locale::parse(default_locale)?;
-        let state = EngineState {
-            default_locale: parsed.clone(),
-            current_locale: parsed,
-            catalogs: BTreeMap::new(),
-            overrides: BTreeMap::new(),
-            direction_overrides: BTreeMap::new(),
-            missing_key_policy: MissingKeyPolicy::default(),
-        };
+        let state = EngineState::new(parsed.clone(), parsed);
         let initial_loader = draki_runtime::mock_io::global_hub()
             .map(|hub| Arc::new(MockIoCatalogLoader::new(hub)) as Arc<dyn CatalogFileLoader>);
         Ok(Self {
@@ -507,11 +579,11 @@ impl I18nEngine {
     }
 
     /// Creates an [`I18nEngine`] whose `default_locale` is `fallback` and whose initial
-    /// `current_locale` is initialized from [`CatalogFileLoader::system_locale`] (automatically
+    /// `current_locale` is initialized from [`CatalogFileLoader::system_locales`] (automatically
     /// routing through [`MockIoHub`] when Mock IO is active).
     pub fn with_system_locale(fallback: &str) -> Result<Self, I18nError> {
         let loader = active_catalog_loader(&None);
-        let preferred: Vec<String> = loader.system_locale().into_iter().collect();
+        let preferred = loader.system_locales();
         Self::from_preferred_locales(&preferred, fallback)
     }
 
@@ -528,21 +600,20 @@ impl I18nEngine {
     }
 
     /// Creates an [`I18nEngine`] using `fallback` as the default locale and selecting the first
-    /// valid BCP-47 locale from `preferred` as the initial active locale.
+    /// valid BCP-47 or POSIX locale from `preferred` as the initial active locale.
     pub fn from_preferred_locales(preferred: &[String], fallback: &str) -> Result<Self, I18nError> {
         let fallback_locale = Locale::parse(fallback)?;
         let current_locale = preferred
             .iter()
-            .find_map(|raw| Locale::parse(raw).ok())
+            .find_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("auto") {
+                    return None;
+                }
+                normalize_posix_locale_tag(trimmed).and_then(|tag| Locale::parse(&tag).ok())
+            })
             .unwrap_or_else(|| fallback_locale.clone());
-        let state = EngineState {
-            default_locale: fallback_locale,
-            current_locale,
-            catalogs: BTreeMap::new(),
-            overrides: BTreeMap::new(),
-            direction_overrides: BTreeMap::new(),
-            missing_key_policy: MissingKeyPolicy::default(),
-        };
+        let state = EngineState::new(fallback_locale, current_locale);
         let initial_loader = draki_runtime::mock_io::global_hub()
             .map(|hub| Arc::new(MockIoCatalogLoader::new(hub)) as Arc<dyn CatalogFileLoader>);
         Ok(Self {
@@ -558,74 +629,54 @@ impl I18nEngine {
 
     /// Overrides the [`CatalogFileLoader`] used by this engine for `load_catalog_file` and `load_locales_dir`.
     pub fn with_catalog_loader(self, loader: Arc<dyn CatalogFileLoader>) -> Self {
-        *self.inner.loader.lock().expect("i18n loader lock poisoned") = Some(loader);
+        *lock_or_recover(&self.inner.loader) = Some(loader);
         self
     }
 
     fn resolve_loader(&self) -> Arc<dyn CatalogFileLoader> {
-        let guard = self.inner.loader.lock().expect("i18n loader lock poisoned");
+        let guard = lock_or_recover(&self.inner.loader);
         active_catalog_loader(&guard)
     }
 
     pub(crate) fn attach_handle(&self, handle: AppHandle) {
-        let mut guard = self
-            .inner
-            .app_handle
-            .lock()
-            .expect("i18n app handle lock poisoned");
-        *guard = Some(handle);
+        *lock_or_recover(&self.inner.app_handle) = Some(handle);
     }
 
     pub(crate) fn detach_handle(&self) {
-        let mut guard = self
-            .inner
-            .app_handle
-            .lock()
-            .expect("i18n app handle lock poisoned");
-        *guard = None;
+        *lock_or_recover(&self.inner.app_handle) = None;
     }
 
     pub fn add_listener(&self, listener: Arc<dyn I18nEventListener>) {
-        let mut guard = self
-            .inner
-            .listeners
-            .lock()
-            .expect("i18n listeners lock poisoned");
-        guard.push(listener);
+        lock_or_recover(&self.inner.listeners).push(listener);
     }
 
     pub fn set_missing_key_policy(&self, policy: MissingKeyPolicy) {
-        let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
-        guard.missing_key_policy = policy;
+        write_or_recover(&self.inner.state).missing_key_policy = policy;
     }
 
     pub fn missing_key_policy(&self) -> MissingKeyPolicy {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
-        guard.missing_key_policy.clone()
+        read_or_recover(&self.inner.state)
+            .missing_key_policy
+            .clone()
     }
 
     pub fn default_locale(&self) -> Locale {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
-        guard.default_locale.clone()
+        read_or_recover(&self.inner.state).default_locale.clone()
     }
 
     pub fn current_locale(&self) -> Locale {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
-        guard.current_locale.clone()
+        read_or_recover(&self.inner.state).current_locale.clone()
     }
 
     pub fn direction(&self) -> TextDirection {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        let guard = read_or_recover(&self.inner.state);
         resolve_direction_locked(&guard, &guard.current_locale)
     }
 
     pub fn direction_for(&self, locale: &str) -> Result<TextDirection, I18nError> {
         let parsed = Locale::parse(locale)?;
-        let dir = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
-            resolve_direction_locked(&guard, &parsed)
-        };
-        Ok(dir)
+        let guard = read_or_recover(&self.inner.state);
+        Ok(resolve_direction_locked(&guard, &parsed))
     }
 
     pub fn set_direction_override(
@@ -634,31 +685,30 @@ impl I18nEngine {
         direction: TextDirection,
     ) -> Result<(), I18nError> {
         let parsed = Locale::parse(locale)?;
-        {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
-            guard.direction_overrides.insert(parsed, direction);
-        }
+        write_or_recover(&self.inner.state)
+            .direction_overrides
+            .insert(parsed, direction);
         Ok(())
     }
 
     pub fn clear_direction_override(&self, locale: &str) -> Result<bool, I18nError> {
         let parsed = Locale::parse(locale)?;
-        let removed = {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
-            guard.direction_overrides.remove(&parsed).is_some()
-        };
+        let removed = write_or_recover(&self.inner.state)
+            .direction_overrides
+            .remove(&parsed)
+            .is_some();
         Ok(removed)
     }
 
     pub fn available_locales(&self) -> Vec<Locale> {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
+        let guard = read_or_recover(&self.inner.state);
         let mut locales: BTreeSet<Locale> = guard.catalogs.keys().cloned().collect();
         locales.extend(guard.overrides.keys().cloned());
         locales.into_iter().collect()
     }
 
     /// Negotiates the best supported catalog [`Locale`] for `requested` (handling `"system"`,
-    /// `"auto"`, POSIX `zh_CN.UTF-8` tags, and BCP-47 fallback chains against loaded locales).
+    /// `"auto"`, POSIX `zh_CN.UTF-8` tags, and extended BCP-47 fallback chains against loaded locales).
     pub fn negotiate_locale(&self, requested: &str) -> Locale {
         let available = self.available_locales();
         let fallback = self.default_locale();
@@ -667,8 +717,9 @@ impl I18nEngine {
             || trimmed.eq_ignore_ascii_case("system")
             || trimmed.eq_ignore_ascii_case("auto")
         {
-            if let Some(sys_tag) = self.resolve_loader().system_locale() {
-                return negotiate_locale(&sys_tag, &available, &fallback);
+            let sys_tags = self.resolve_loader().system_locales();
+            if !sys_tags.is_empty() {
+                return negotiate_locales(&sys_tags, &available, &fallback);
             }
             return fallback;
         }
@@ -682,14 +733,16 @@ impl I18nEngine {
         self.set_locale(resolved.as_str())
     }
 
-    /// Switches the active locale and notifies listeners / host when the locale changes.
+    /// Switches the active locale, updates the cached lookup chain, and notifies listeners / host
+    /// when the locale changes.
     pub fn set_locale(&self, locale: &str) -> Result<Locale, I18nError> {
         let next = Locale::parse(locale)?;
         let change_event = {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut guard = write_or_recover(&self.inner.state);
             if guard.current_locale == next {
                 None
             } else {
+                guard.active_chain = next.extended_lookup_chain(Some(&guard.default_locale));
                 let from = std::mem::replace(&mut guard.current_locale, next.clone());
                 let direction = resolve_direction_locked(&guard, &next);
                 Some(I18nEvent::LocaleChanged {
@@ -705,21 +758,27 @@ impl I18nEngine {
         Ok(next)
     }
 
-    fn merge_flat_entries(&self, parsed: Locale, entries: BTreeMap<String, String>) -> usize {
+    fn merge_flat_entries(
+        &self,
+        parsed: Locale,
+        entries: BTreeMap<String, String>,
+    ) -> Result<usize, I18nError> {
         let key_count = entries.len();
         {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
-            guard
-                .catalogs
-                .entry(parsed.clone())
-                .or_default()
-                .extend(entries);
+            let mut guard = write_or_recover(&self.inner.state);
+            let slot = guard.catalogs.entry(parsed.clone()).or_default();
+            for key in entries.keys() {
+                if !slot.contains_key(key) {
+                    check_flat_key_collision(parsed.as_str(), slot, key, "")?;
+                }
+            }
+            slot.extend(entries);
         }
         self.emit_event(&I18nEvent::CatalogLoaded {
             locale: parsed,
             key_count,
         });
-        key_count
+        Ok(key_count)
     }
 
     /// Loads or merges pre-flattened key/template pairs into `locale`.
@@ -729,10 +788,13 @@ impl I18nEngine {
         entries: BTreeMap<String, String>,
     ) -> Result<usize, I18nError> {
         let parsed = Locale::parse(locale)?;
-        for key in entries.keys() {
-            validate_key(key)?;
+        let mut checked = BTreeMap::new();
+        for (key, val) in entries {
+            validate_key(&key)?;
+            check_flat_key_collision(parsed.as_str(), &checked, &key, "")?;
+            checked.insert(key, val);
         }
-        Ok(self.merge_flat_entries(parsed, entries))
+        self.merge_flat_entries(parsed, checked)
     }
 
     /// Loads a JSON, YAML, or TOML catalog string into `locale`.
@@ -756,10 +818,10 @@ impl I18nEngine {
     ) -> Result<usize, I18nError> {
         let parsed = Locale::parse(locale)?;
         match parse_catalog_document(parsed.as_str(), format, raw, prefix)? {
-            ParsedCatalog::Single(flat) => Ok(self.merge_flat_entries(parsed, flat)),
+            ParsedCatalog::Single(flat) => self.merge_flat_entries(parsed, flat),
             ParsedCatalog::MultiV2(mut by_locale) => {
                 let entries = by_locale.remove(&parsed).unwrap_or_default();
-                Ok(self.merge_flat_entries(parsed, entries))
+                self.merge_flat_entries(parsed, entries)
             }
         }
     }
@@ -774,7 +836,7 @@ impl I18nEngine {
             ParsedCatalog::MultiV2(by_locale) => {
                 let mut total = 0usize;
                 for (loc, entries) in by_locale {
-                    total += self.merge_flat_entries(loc, entries);
+                    total += self.merge_flat_entries(loc, entries)?;
                 }
                 Ok(total)
             }
@@ -804,18 +866,14 @@ impl I18nEngine {
     /// `load_dir` plugin commands) to paths whose canonical location sits inside one of `roots`.
     /// An empty list rejects every filesystem load.
     pub fn set_allowed_roots(&self, roots: Vec<PathBuf>) {
-        *self
-            .inner
-            .allowed_roots
-            .lock()
-            .expect("i18n allowed roots poisoned") = roots;
+        *lock_or_recover(&self.inner.allowed_roots) = roots;
     }
 
     /// Dynamically loads a `.json`, `.yml`, `.yaml`, or `.toml` catalog file from disk into `locale`.
     ///
     /// On `wasm32`, returns a clean [`I18nError::Io`] (`ErrorKind::Unsupported`) error instead
     /// of attempting filesystem I/O. On native targets the path must sit inside a configured
-    /// allowed root, must not be a symlink, and must be at most 4 MiB.
+    /// allowed root, must not traverse symlinks or `..`, and must be a regular file at most 4 MiB.
     pub fn load_catalog_file(
         &self,
         locale: &str,
@@ -824,12 +882,7 @@ impl I18nEngine {
         let parsed = Locale::parse(locale)?;
         let path_ref = path.as_ref();
         let format = CatalogFormat::from_path(path_ref).unwrap_or(CatalogFormat::Json);
-        let roots = self
-            .inner
-            .allowed_roots
-            .lock()
-            .expect("i18n allowed roots poisoned")
-            .clone();
+        let roots = lock_or_recover(&self.inner.allowed_roots).clone();
         let loader = self.resolve_loader();
         let raw = loader.read_catalog_file(path_ref, &roots)?;
         self.load_catalog_str(parsed.as_str(), format, &raw)
@@ -842,12 +895,7 @@ impl I18nEngine {
     /// - `rust-i18n` `_version: 1` and `_version: 2` multi-locale files
     pub fn load_locales_dir(&self, locales_dir: impl AsRef<Path>) -> Result<usize, I18nError> {
         let dir_ref = locales_dir.as_ref();
-        let roots = self
-            .inner
-            .allowed_roots
-            .lock()
-            .expect("i18n allowed roots poisoned")
-            .clone();
+        let roots = lock_or_recover(&self.inner.allowed_roots).clone();
         let loader = self.resolve_loader();
         let discovered = loader.list_locale_files(dir_ref, &roots)?;
 
@@ -860,7 +908,8 @@ impl I18nEngine {
             });
         }
 
-        let mut seen_top_locale_files: BTreeMap<Locale, PathBuf> = BTreeMap::new();
+        let mut seen_top_locale_files: BTreeMap<Locale, (PathBuf, String)> = BTreeMap::new();
+        let mut seen_locale_dirs: BTreeMap<Locale, String> = BTreeMap::new();
         let mut seen_namespace_stems: BTreeMap<(Locale, String), PathBuf> = BTreeMap::new();
         let mut staged: BTreeMap<Locale, BTreeMap<String, String>> = BTreeMap::new();
 
@@ -899,7 +948,7 @@ impl I18nEngine {
                     }
                     ParsedCatalog::Single(flat) => {
                         let locale = Locale::parse(stem)?;
-                        if let Some(prev) = seen_top_locale_files.get(&locale) {
+                        if let Some((prev, _)) = seen_top_locale_files.get(&locale) {
                             return Err(I18nError::CatalogFormat {
                                 locale: locale.as_str().to_string(),
                                 reason: format!(
@@ -909,7 +958,21 @@ impl I18nEngine {
                                 ),
                             });
                         }
-                        seen_top_locale_files.insert(locale.clone(), item.relative_path.clone());
+                        if let Some(prev_dir) = seen_locale_dirs.get(&locale)
+                            && prev_dir != stem
+                        {
+                            return Err(I18nError::CatalogFormat {
+                                locale: locale.as_str().to_string(),
+                                reason: format!(
+                                    "duplicate locale sources `{prev_dir}/` and `{}` both canonicalize to `{locale}`",
+                                    item.relative_path.display()
+                                ),
+                            });
+                        }
+                        seen_top_locale_files.insert(
+                            locale.clone(),
+                            (item.relative_path.clone(), stem.to_string()),
+                        );
                         merge_staged_entries(
                             &locale,
                             flat,
@@ -918,8 +981,36 @@ impl I18nEngine {
                     }
                 }
             } else {
-                let locale = Locale::parse(&components[0])?;
-                let file_name = components.last().expect("non-empty components");
+                let dir_name = &components[0];
+                let locale = Locale::parse(dir_name)?;
+                if let Some(prev_dir) = seen_locale_dirs.get(&locale)
+                    && prev_dir != dir_name
+                {
+                    return Err(I18nError::CatalogFormat {
+                        locale: locale.as_str().to_string(),
+                        reason: format!(
+                            "duplicate locale directories `{prev_dir}/` and `{dir_name}/` both canonicalize to `{locale}`"
+                        ),
+                    });
+                }
+                if let Some((prev_file, prev_stem)) = seen_top_locale_files.get(&locale)
+                    && prev_stem != dir_name
+                {
+                    return Err(I18nError::CatalogFormat {
+                        locale: locale.as_str().to_string(),
+                        reason: format!(
+                            "duplicate locale sources `{}` and `{dir_name}/` both canonicalize to `{locale}`",
+                            prev_file.display()
+                        ),
+                    });
+                }
+                seen_locale_dirs
+                    .entry(locale.clone())
+                    .or_insert_with(|| dir_name.clone());
+
+                let Some(file_name) = components.last() else {
+                    continue;
+                };
                 let stem = Path::new(file_name)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -968,9 +1059,18 @@ impl I18nEngine {
             }
         }
 
+        if staged.is_empty() {
+            return Err(I18nError::CatalogValidation {
+                reason: format!(
+                    "locale catalog files in `{}` did not define any locales",
+                    dir_ref.display()
+                ),
+            });
+        }
+
         let mut total_keys = 0usize;
         for (locale, entries) in staged {
-            total_keys += self.merge_flat_entries(locale, entries);
+            total_keys += self.merge_flat_entries(locale, entries)?;
         }
         Ok(total_keys)
     }
@@ -979,7 +1079,7 @@ impl I18nEngine {
     /// structured missing-key, extra-key, and cross-locale placeholder-mismatch diagnostics.
     pub fn diagnose_catalogs(&self) -> Result<CatalogDiagnostics, I18nError> {
         let (default_locale, snapshot) = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            let guard = read_or_recover(&self.inner.state);
             (guard.default_locale.clone(), guard.catalogs.clone())
         };
 
@@ -1098,16 +1198,24 @@ impl I18nEngine {
                 ),
             });
         }
-        if let Some(first) = diag.placeholder_mismatches.first() {
+        if !diag.placeholder_mismatches.is_empty() {
+            let details: Vec<String> = diag
+                .placeholder_mismatches
+                .iter()
+                .map(|m| {
+                    format!(
+                        "placeholder mismatch for key `{}` [{}]: locale `{}` expects {{{}}} but locale `{}` uses {{{}}}",
+                        m.key,
+                        m.diagnostic_id(),
+                        m.expected_locale,
+                        m.expected.join(", "),
+                        m.actual_locale,
+                        m.actual.join(", ")
+                    )
+                })
+                .collect();
             return Err(I18nError::CatalogValidation {
-                reason: format!(
-                    "placeholder mismatch for key `{}`: locale `{}` expects {{{}}} but locale `{}` uses {{{}}}",
-                    first.key,
-                    first.expected_locale,
-                    first.expected.join(", "),
-                    first.actual_locale,
-                    first.actual.join(", ")
-                ),
+                reason: details.join("; "),
             });
         }
         Ok(())
@@ -1117,7 +1225,7 @@ impl I18nEngine {
     pub fn unload_locale(&self, locale: &str) -> Result<bool, I18nError> {
         let parsed = Locale::parse(locale)?;
         let removed = {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut guard = write_or_recover(&self.inner.state);
             let c = guard.catalogs.remove(&parsed).is_some();
             let o = guard.overrides.remove(&parsed).is_some();
             let d = guard.direction_overrides.remove(&parsed).is_some();
@@ -1137,7 +1245,7 @@ impl I18nEngine {
         validate_key(key)?;
         let template_str = template.into();
         {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut guard = write_or_recover(&self.inner.state);
             guard
                 .overrides
                 .entry(parsed.clone())
@@ -1156,7 +1264,7 @@ impl I18nEngine {
         let parsed = Locale::parse(locale)?;
         validate_key(key)?;
         let removed = {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut guard = write_or_recover(&self.inner.state);
             let mut did_remove = false;
             let mut empty = false;
             if let Some(map) = guard.overrides.get_mut(&parsed) {
@@ -1181,7 +1289,7 @@ impl I18nEngine {
     pub fn clear_overrides(&self, locale: Option<&str>) -> Result<usize, I18nError> {
         let target = locale.map(Locale::parse).transpose()?;
         let cleared = {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
+            let mut guard = write_or_recover(&self.inner.state);
             match &target {
                 Some(loc) => guard.overrides.remove(loc).map_or(0, |m| m.len()),
                 None => {
@@ -1200,52 +1308,84 @@ impl I18nEngine {
 
     /// Returns `true` if `key` resolves in the current locale's fallback chain.
     pub fn has_key(&self, key: &str) -> bool {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
-        lookup_locked(&guard, &guard.current_locale, key).is_some()
+        let guard = read_or_recover(&self.inner.state);
+        lookup_active_ref_locked(&guard, key).is_some()
     }
 
     /// Returns `true` if `key` resolves for `locale` along its fallback chain.
     pub fn has_key_for(&self, locale: &str, key: &str) -> Result<bool, I18nError> {
         let parsed = Locale::parse(locale)?;
-        let found = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
-            lookup_locked(&guard, &parsed, key).is_some()
-        };
-        Ok(found)
+        let guard = read_or_recover(&self.inner.state);
+        Ok(lookup_for_locale_locked(&guard, &parsed, key).is_some())
     }
 
     /// Returns the raw template resolved for `key` in the current locale without formatting.
     pub fn resolve_raw(&self, key: &str) -> Option<String> {
-        let guard = self.inner.state.read().expect("i18n state lock poisoned");
-        lookup_locked(&guard, &guard.current_locale, key).map(|(_, tpl)| tpl)
+        let guard = read_or_recover(&self.inner.state);
+        lookup_active_ref_locked(&guard, key).map(|(_, tpl)| tpl.to_string())
     }
 
     /// Resolves and formats `key` in the current locale with no interpolation arguments.
+    ///
+    /// Fast-paths templates without `{...}` ICU braces so static lookups perform a single
+    /// `String` allocation with zero `Locale` cloning or parser overhead.
     pub fn translate(&self, key: &str) -> String {
-        match self.format(key, &[]) {
-            Ok(rendered) => rendered,
-            Err(_) => self
-                .resolve_raw(key)
-                .unwrap_or_else(|| self.missing_key_policy().resolve(key)),
-        }
+        self.t_with_args(key, &[])
     }
 
     /// Short alias for [`Self::translate`].
+    #[inline]
     pub fn t(&self, key: &str) -> String {
-        self.translate(key)
+        self.t_with_args(key, &[])
+    }
+
+    /// Resolves and formats `key` in the current locale with typed `args`, falling back gracefully
+    /// to the raw template if runtime ICU syntax fails or to [`MissingKeyPolicy`] if `key` is absent.
+    ///
+    /// Fast-paths templates without `{...}` ICU braces so non-interpolated translations allocate
+    /// only the returned `String`.
+    pub fn t_with_args(&self, key: &str, args: &[(&str, FormatValue)]) -> String {
+        let miss = {
+            let guard = read_or_recover(&self.inner.state);
+            if let Some((resolved_loc, tpl)) = lookup_active_ref_locked(&guard, key) {
+                if !has_icu_braces(tpl) {
+                    return tpl.to_string();
+                }
+                return format_template(resolved_loc, tpl, args)
+                    .unwrap_or_else(|_| tpl.to_string());
+            }
+            (
+                guard.current_locale.clone(),
+                guard.missing_key_policy.resolve(key),
+            )
+        };
+        self.emit_event(&I18nEvent::MissingKey {
+            locale: miss.0,
+            key: key.to_string(),
+        });
+        miss.1
     }
 
     /// Resolves and formats `key` in the current locale using ICU message formatting.
     pub fn format(&self, key: &str, args: &[(&str, FormatValue)]) -> Result<String, I18nError> {
-        let (target_locale, found, policy) = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
-            let current = guard.current_locale.clone();
-            let hit = lookup_locked(&guard, &current, key);
-            (current, hit, guard.missing_key_policy.clone())
+        let miss = {
+            let guard = read_or_recover(&self.inner.state);
+            if let Some((resolved_loc, tpl)) = lookup_active_ref_locked(&guard, key) {
+                if !has_icu_braces(tpl) {
+                    return Ok(tpl.to_string());
+                }
+                return format_template(resolved_loc, tpl, args);
+            }
+            (
+                guard.current_locale.clone(),
+                guard.missing_key_policy.resolve(key),
+            )
         };
-        self.finish_format(target_locale, key, found, policy, |loc, tpl| {
-            format_template(loc, tpl, args)
-        })
+        self.emit_event(&I18nEvent::MissingKey {
+            locale: miss.0,
+            key: key.to_string(),
+        });
+        Ok(miss.1)
     }
 
     /// Resolves and formats `key` for an explicit `locale` without changing the active locale.
@@ -1256,14 +1396,21 @@ impl I18nEngine {
         args: &[(&str, FormatValue)],
     ) -> Result<String, I18nError> {
         let parsed = Locale::parse(locale)?;
-        let (found, policy) = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
-            let hit = lookup_locked(&guard, &parsed, key);
-            (hit, guard.missing_key_policy.clone())
+        let fallback_str = {
+            let guard = read_or_recover(&self.inner.state);
+            if let Some((resolved_loc, tpl)) = lookup_for_locale_locked(&guard, &parsed, key) {
+                if !has_icu_braces(tpl) {
+                    return Ok(tpl.to_string());
+                }
+                return format_template(&resolved_loc, tpl, args);
+            }
+            guard.missing_key_policy.resolve(key)
         };
-        self.finish_format(parsed, key, found, policy, |loc, tpl| {
-            format_template(loc, tpl, args)
-        })
+        self.emit_event(&I18nEvent::MissingKey {
+            locale: parsed,
+            key: key.to_string(),
+        });
+        Ok(fallback_str)
     }
 
     /// Resolves and formats `key` with owned `(String, FormatValue)` arguments.
@@ -1274,58 +1421,49 @@ impl I18nEngine {
         args: &[(String, FormatValue)],
     ) -> Result<String, I18nError> {
         let explicit = locale.map(Locale::parse).transpose()?;
-        let (target_locale, found, policy) = {
-            let guard = self.inner.state.read().expect("i18n state lock poisoned");
-            let target = explicit.unwrap_or_else(|| guard.current_locale.clone());
-            let hit = lookup_locked(&guard, &target, key);
-            (target, hit, guard.missing_key_policy.clone())
-        };
-        self.finish_format(target_locale, key, found, policy, |loc, tpl| {
-            format_template_owned(loc, tpl, args)
-        })
-    }
-
-    fn finish_format(
-        &self,
-        requested_locale: Locale,
-        key: &str,
-        found: Option<(Locale, String)>,
-        policy: MissingKeyPolicy,
-        render: impl FnOnce(&Locale, &str) -> Result<String, I18nError>,
-    ) -> Result<String, I18nError> {
-        match found {
-            Some((resolved_locale, template)) => render(&resolved_locale, &template),
-            None => {
-                self.emit_event(&I18nEvent::MissingKey {
-                    locale: requested_locale,
-                    key: key.to_string(),
-                });
-                Ok(policy.resolve(key))
+        let miss = {
+            let guard = read_or_recover(&self.inner.state);
+            match explicit {
+                None => {
+                    if let Some((resolved_loc, tpl)) = lookup_active_ref_locked(&guard, key) {
+                        if !has_icu_braces(tpl) {
+                            return Ok(tpl.to_string());
+                        }
+                        return format_template_owned(resolved_loc, tpl, args);
+                    }
+                    (
+                        guard.current_locale.clone(),
+                        guard.missing_key_policy.resolve(key),
+                    )
+                }
+                Some(target) => {
+                    if let Some((resolved_loc, tpl)) =
+                        lookup_for_locale_locked(&guard, &target, key)
+                    {
+                        if !has_icu_braces(tpl) {
+                            return Ok(tpl.to_string());
+                        }
+                        return format_template_owned(&resolved_loc, tpl, args);
+                    }
+                    (target, guard.missing_key_policy.resolve(key))
+                }
             }
-        }
+        };
+        self.emit_event(&I18nEvent::MissingKey {
+            locale: miss.0,
+            key: key.to_string(),
+        });
+        Ok(miss.1)
     }
 
     fn emit_event(&self, event: &I18nEvent) {
-        let listeners: Vec<Arc<dyn I18nEventListener>> = {
-            let guard = self
-                .inner
-                .listeners
-                .lock()
-                .expect("i18n listeners lock poisoned");
-            guard.clone()
-        };
+        let listeners: Vec<Arc<dyn I18nEventListener>> =
+            lock_or_recover(&self.inner.listeners).clone();
         for listener in listeners {
             listener.on_i18n_event(event);
         }
 
-        let handle = {
-            let guard = self
-                .inner
-                .app_handle
-                .lock()
-                .expect("i18n app handle lock poisoned");
-            guard.clone()
-        };
+        let handle = lock_or_recover(&self.inner.app_handle).clone();
         if let Some(app_handle) = handle {
             let pe = event.to_plugin_event();
             let _ = app_handle.emit_plugin_event(pe.plugin, pe.kind, pe.payload);
@@ -1339,12 +1477,7 @@ fn merge_staged_entries(
     target: &mut BTreeMap<String, String>,
 ) -> Result<(), I18nError> {
     for (k, v) in incoming {
-        if target.contains_key(&k) {
-            return Err(I18nError::CatalogFormat {
-                locale: locale.as_str().to_string(),
-                reason: format!("duplicate flattened key `{k}` across external locale files"),
-            });
-        }
+        check_flat_key_collision(locale.as_str(), target, &k, " across external locale files")?;
         target.insert(k, v);
     }
     Ok(())
@@ -1360,14 +1493,36 @@ fn resolve_direction_locked(state: &EngineState, locale: &Locale) -> TextDirecti
     locale.default_direction()
 }
 
-fn lookup_locked(state: &EngineState, target: &Locale, key: &str) -> Option<(Locale, String)> {
-    let chain = target.fallback_chain(Some(&state.default_locale));
-    for loc in chain {
+#[inline]
+fn lookup_active_ref_locked<'a>(
+    state: &'a EngineState,
+    key: &str,
+) -> Option<(&'a Locale, &'a str)> {
+    for loc in &state.active_chain {
+        if let Some(tpl) = state.overrides.get(loc).and_then(|m| m.get(key)) {
+            return Some((loc, tpl.as_str()));
+        }
+        if let Some(tpl) = state.catalogs.get(loc).and_then(|m| m.get(key)) {
+            return Some((loc, tpl.as_str()));
+        }
+    }
+    None
+}
+
+fn lookup_for_locale_locked<'a>(
+    state: &'a EngineState,
+    target: &Locale,
+    key: &str,
+) -> Option<(Locale, &'a str)> {
+    if *target == state.current_locale {
+        return lookup_active_ref_locked(state, key).map(|(loc, tpl)| (loc.clone(), tpl));
+    }
+    for loc in target.extended_lookup_chain(Some(&state.default_locale)) {
         if let Some(tpl) = state.overrides.get(&loc).and_then(|m| m.get(key)) {
-            return Some((loc, tpl.clone()));
+            return Some((loc, tpl.as_str()));
         }
         if let Some(tpl) = state.catalogs.get(&loc).and_then(|m| m.get(key)) {
-            return Some((loc, tpl.clone()));
+            return Some((loc, tpl.as_str()));
         }
     }
     None
@@ -1394,6 +1549,49 @@ fn validate_key(key: &str) -> Result<(), I18nError> {
             reason: "translation key must not have empty dot-separated segments".to_string(),
         });
     }
+    for seg in key.split('.') {
+        if seg.is_empty() || seg != seg.trim() {
+            return Err(I18nError::InvalidKey {
+                reason: "translation key segments must not have leading or trailing whitespace"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_no_symlink_components(
+    canon_root: &Path,
+    rel: &Path,
+    err_path: &Path,
+) -> Result<(), I18nError> {
+    let mut cursor = canon_root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cursor.push(seg);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(I18nError::Io {
+                    path: err_path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "catalog path must not traverse symlinks",
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(I18nError::Io {
+                    path: err_path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1408,6 +1606,7 @@ fn validate_catalog_dir(dir: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18nEr
             ),
         });
     }
+    reject_parent_dir_traversal(dir)?;
     if let Ok(meta) = std::fs::symlink_metadata(dir)
         && meta.file_type().is_symlink()
     {
@@ -1419,16 +1618,32 @@ fn validate_catalog_dir(dir: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18nEr
             ),
         });
     }
+    for root in roots {
+        if let Ok(rel) = dir.strip_prefix(root)
+            && let Ok(canon_root) = std::fs::canonicalize(root)
+        {
+            verify_no_symlink_components(&canon_root, rel, dir)?;
+        }
+    }
     let canon_dir = std::fs::canonicalize(dir).map_err(|source| I18nError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    let allowed = roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon_root| canon_dir.starts_with(&canon_root))
-    });
-    if !allowed {
+    let mut matched_root: Option<PathBuf> = None;
+    for root in roots {
+        if let Ok(meta) = std::fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canon_dir.starts_with(&canon_root)
+        {
+            matched_root = Some(canon_root);
+            break;
+        }
+    }
+    let Some(canon_root) = matched_root else {
         return Err(I18nError::Io {
             path: dir.to_path_buf(),
             source: std::io::Error::new(
@@ -1436,6 +1651,9 @@ fn validate_catalog_dir(dir: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18nEr
                 "locales directory is outside the allowed roots",
             ),
         });
+    };
+    if let Ok(rel) = canon_dir.strip_prefix(&canon_root) {
+        verify_no_symlink_components(&canon_root, rel, dir)?;
     }
     let meta = std::fs::metadata(&canon_dir).map_err(|source| I18nError::Io {
         path: canon_dir.clone(),
@@ -1500,6 +1718,15 @@ fn collect_fs_locale_files(
         } else if sym_meta.is_file()
             && let Some(format) = CatalogFormat::from_path(&path)
         {
+            if sym_meta.len() > MAX_CATALOG_FILE_BYTES {
+                return Err(I18nError::Io {
+                    path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "catalog file exceeds 4 MiB",
+                    ),
+                });
+            }
             let rel = path.strip_prefix(root_dir).unwrap_or(&path).to_path_buf();
             out.push(DiscoveredLocaleFile {
                 path,
@@ -1522,6 +1749,7 @@ fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18n
             ),
         });
     }
+    reject_parent_dir_traversal(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -1533,6 +1761,13 @@ fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18n
             ),
         });
     }
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(root)
+            && let Ok(canon_root) = std::fs::canonicalize(root)
+        {
+            verify_no_symlink_components(&canon_root, rel, path)?;
+        }
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1541,12 +1776,21 @@ fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18n
         path: path.to_path_buf(),
         source,
     })?;
-    let allowed = roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon_root| canon_parent.starts_with(&canon_root))
-    });
-    if !allowed {
+    let mut matched_root: Option<PathBuf> = None;
+    for root in roots {
+        if let Ok(meta) = std::fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canon_parent.starts_with(&canon_root)
+        {
+            matched_root = Some(canon_root);
+            break;
+        }
+    }
+    let Some(canon_root) = matched_root else {
         return Err(I18nError::Io {
             path: path.to_path_buf(),
             source: std::io::Error::new(
@@ -1554,7 +1798,7 @@ fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18n
                 "catalog path is outside the allowed roots",
             ),
         });
-    }
+    };
     let file_name = path.file_name().ok_or_else(|| I18nError::Io {
         path: path.to_path_buf(),
         source: std::io::Error::new(
@@ -1563,15 +1807,32 @@ fn validate_catalog_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18n
         ),
     })?;
     let full = canon_parent.join(file_name);
-    if !full.exists() {
+    if let Ok(rel) = full.strip_prefix(&canon_root) {
+        verify_no_symlink_components(&canon_root, rel, path)?;
+    }
+    let sym_meta = std::fs::symlink_metadata(&full).map_err(|source| I18nError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() {
         return Err(I18nError::Io {
             path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "catalog file not found"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "catalog path must not be a symlink",
+            ),
         });
     }
-    if let Ok(meta) = std::fs::metadata(&full)
-        && meta.len() > MAX_CATALOG_FILE_BYTES
-    {
+    if !sym_meta.is_file() {
+        return Err(I18nError::Io {
+            path: full,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "catalog path is not a regular file",
+            ),
+        });
+    }
+    if sym_meta.len() > MAX_CATALOG_FILE_BYTES {
         return Err(I18nError::Io {
             path: full,
             source: std::io::Error::new(

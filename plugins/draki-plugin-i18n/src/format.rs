@@ -1,10 +1,20 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use derive_more::Display;
 
 use crate::error::I18nError;
 use crate::locale::Locale;
 use crate::plural::{PluralCategory, plural_category};
+
+/// Fast byte scan checking whether `template` contains any ICU brace (`{` or `}`).
+///
+/// Templates without `{` or `}` are guaranteed static literals requiring zero ICU parsing
+/// or formatting work.
+#[inline]
+pub(crate) fn has_icu_braces(template: &str) -> bool {
+    template.bytes().any(|b| b == b'{' || b == b'}')
+}
 
 /// Typed interpolation argument value passed into ICU message formatting.
 #[derive(Debug, Display, Clone, PartialEq)]
@@ -26,6 +36,19 @@ impl FormatValue {
             Self::Float(v) => v.is_finite().then_some(*v),
             Self::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
             Self::Bool(_) => None,
+        }
+    }
+
+    fn write_into(&self, out: &mut String) {
+        match self {
+            Self::Str(s) => out.push_str(s),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(f) => {
+                let _ = write!(out, "{f}");
+            }
         }
     }
 }
@@ -162,6 +185,9 @@ struct SelectBranch {
 
 /// Parses and validates an ICU message template and returns the set of referenced variable names.
 pub fn extract_placeholders(template: &str) -> Result<BTreeSet<String>, I18nError> {
+    if !has_icu_braces(template) {
+        return Ok(BTreeSet::new());
+    }
     let tokens = Parser::new(template).parse_top_level()?;
     let mut vars = BTreeSet::new();
     collect_vars(&tokens, &mut vars);
@@ -170,13 +196,31 @@ pub fn extract_placeholders(template: &str) -> Result<BTreeSet<String>, I18nErro
 
 /// Validates an ICU message template syntax without evaluating it.
 pub fn validate_template(template: &str) -> Result<(), I18nError> {
+    if !has_icu_braces(template) {
+        return Ok(());
+    }
     let _ = Parser::new(template).parse_top_level()?;
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ArgsRef<'a> {
+    Borrowed(&'a [(&'a str, FormatValue)]),
+    Owned(&'a [(String, FormatValue)]),
+}
+
+impl<'a> ArgsRef<'a> {
+    fn find(self, name: &str) -> Option<&'a FormatValue> {
+        match self {
+            Self::Borrowed(slice) => slice.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v),
+            Self::Owned(slice) => slice.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v),
+        }
+    }
+}
+
 struct RenderCtx<'a> {
     locale: &'a Locale,
-    args: &'a [(&'a str, FormatValue)],
+    args: ArgsRef<'a>,
 }
 
 /// Formats an ICU message template for `locale` with typed slice arguments.
@@ -185,9 +229,15 @@ pub fn format_template(
     template: &str,
     args: &[(&str, FormatValue)],
 ) -> Result<String, I18nError> {
+    if !has_icu_braces(template) {
+        return Ok(template.to_string());
+    }
     let tokens = Parser::new(template).parse_top_level()?;
     let mut out = String::with_capacity(template.len());
-    let ctx = RenderCtx { locale, args };
+    let ctx = RenderCtx {
+        locale,
+        args: ArgsRef::Borrowed(args),
+    };
     render_tokens(&tokens, &ctx, None, &mut out);
     Ok(out)
 }
@@ -198,9 +248,17 @@ pub fn format_template_owned(
     template: &str,
     args: &[(String, FormatValue)],
 ) -> Result<String, I18nError> {
-    let borrowed: Vec<(&str, FormatValue)> =
-        args.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    format_template(locale, template, &borrowed)
+    if !has_icu_braces(template) {
+        return Ok(template.to_string());
+    }
+    let tokens = Parser::new(template).parse_top_level()?;
+    let mut out = String::with_capacity(template.len());
+    let ctx = RenderCtx {
+        locale,
+        args: ArgsRef::Owned(args),
+    };
+    render_tokens(&tokens, &ctx, None, &mut out);
+    Ok(out)
 }
 
 fn collect_vars(tokens: &[Token], out: &mut BTreeSet<String>) {
@@ -226,10 +284,6 @@ fn collect_vars(tokens: &[Token], out: &mut BTreeSet<String>) {
     }
 }
 
-fn find_arg<'a>(args: &'a [(&str, FormatValue)], name: &str) -> Option<&'a FormatValue> {
-    args.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v)
-}
-
 fn render_tokens(
     tokens: &[Token],
     ctx: &RenderCtx<'_>,
@@ -243,8 +297,8 @@ fn render_tokens(
                 Some(formatted) => out.push_str(formatted),
                 None => out.push('#'),
             },
-            Token::Variable(name) => match find_arg(ctx.args, name) {
-                Some(val) => out.push_str(&val.to_string()),
+            Token::Variable(name) => match ctx.args.find(name) {
+                Some(val) => val.write_into(out),
                 None => {
                     out.push('{');
                     out.push_str(name);
@@ -270,7 +324,7 @@ fn render_plural(
     ctx: &RenderCtx<'_>,
     out: &mut String,
 ) {
-    let raw_num = find_arg(ctx.args, var).and_then(FormatValue::as_f64);
+    let raw_num = ctx.args.find(var).and_then(FormatValue::as_f64);
     let chosen = select_plural_branch(branches, ctx.locale, raw_num, offset);
     let pound_str = raw_num.map(|n| format_number_display(n - offset));
     if let Some(branch) = chosen {
@@ -324,11 +378,20 @@ fn render_select(
     plural_number: Option<&str>,
     out: &mut String,
 ) {
-    let key = find_arg(ctx.args, var).map(ToString::to_string);
-    let chosen = key
-        .as_deref()
-        .and_then(|k| branches.iter().find(|b| b.case == k))
-        .or_else(|| branches.iter().find(|b| b.case == "other"));
+    let chosen = match ctx.args.find(var) {
+        Some(FormatValue::Str(s)) => branches.iter().find(|b| b.case == *s),
+        Some(FormatValue::Bool(flag)) => {
+            let key = if *flag { "true" } else { "false" };
+            branches.iter().find(|b| b.case == key)
+        }
+        Some(other) => {
+            let key = other.to_string();
+            branches.iter().find(|b| b.case == key)
+        }
+        None => None,
+    }
+    .or_else(|| branches.iter().find(|b| b.case == "other"));
+
     if let Some(branch) = chosen {
         render_tokens(&branch.tokens, ctx, plural_number, out);
     }

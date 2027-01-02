@@ -5,8 +5,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::I18nError;
 
-const RTL_LANGUAGES: &[&str] = &["ar", "he", "fa", "ur", "ps", "sd", "yi", "ug", "dv"];
+const RTL_LANGUAGES: &[&str] = &[
+    "ar", "he", "fa", "ur", "ps", "sd", "yi", "ug", "dv", "ckb", "iw", "ji",
+];
 const RTL_SCRIPTS: &[&str] = &["Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Adlm"];
+const ZH_HANT_REGIONS: &[&str] = &["TW", "HK", "MO"];
+const ZH_HANS_REGIONS: &[&str] = &["CN", "SG", "MY"];
 
 /// Layout text direction associated with a locale.
 #[derive(Debug, Display, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -136,26 +140,40 @@ impl Locale {
         self.region.as_deref()
     }
 
-    /// Infers default [`TextDirection`] from the primary language or script subtag.
+    /// Infers default [`TextDirection`] from the script subtag (if explicit) or primary language.
     pub fn default_direction(&self) -> TextDirection {
-        if RTL_LANGUAGES.contains(&self.language.as_str()) {
-            return TextDirection::Rtl;
+        if let Some(script) = &self.script {
+            return if RTL_SCRIPTS.contains(&script.as_str()) {
+                TextDirection::Rtl
+            } else {
+                TextDirection::Ltr
+            };
         }
-        if let Some(script) = &self.script
-            && RTL_SCRIPTS.contains(&script.as_str())
-        {
+        if RTL_LANGUAGES.contains(&self.language.as_str()) {
             return TextDirection::Rtl;
         }
         TextDirection::Ltr
     }
 
-    /// Generates an ordered, deduplicated BCP-47 fallback chain, optionally appending
-    /// fallbacks for `default_locale`.
+    /// Generates an ordered, deduplicated BCP-47 prefix truncation fallback chain, optionally
+    /// appending fallbacks for `default_locale`.
     pub fn fallback_chain(&self, default_locale: Option<&Locale>) -> Vec<Locale> {
         let mut chain = Vec::new();
         push_truncations(self, &mut chain);
         if let Some(default) = default_locale {
             push_truncations(default, &mut chain);
+        }
+        chain
+    }
+
+    /// Generates an extended catalog lookup & negotiation chain that inserts `<language>-<region>`
+    /// (e.g. `zh-CN` for `zh-Hans-CN`) ahead of bare `<language>` (`zh`) when both script and
+    /// region subtags are present.
+    pub fn extended_lookup_chain(&self, default_locale: Option<&Locale>) -> Vec<Locale> {
+        let mut chain = Vec::new();
+        push_extended_truncations(self, &mut chain);
+        if let Some(default) = default_locale {
+            push_extended_truncations(default, &mut chain);
         }
         chain
     }
@@ -165,7 +183,10 @@ impl Locale {
 /// into a canonical BCP-47 locale tag, returning `None` for `"C"`, `"POSIX"`, or malformed tags.
 pub fn normalize_posix_locale_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("c")
+        || trimmed.eq_ignore_ascii_case("posix")
+    {
         return None;
     }
     let without_encoding = trimmed.split(['.', '@']).next().unwrap_or(trimmed).trim();
@@ -180,42 +201,111 @@ pub fn normalize_posix_locale_tag(raw: &str) -> Option<String> {
         .map(|loc| loc.as_str().to_string())
 }
 
-/// Negotiates the best supported catalog [`Locale`] for a raw user preference or OS locale string.
-///
-/// Walks the requested locale's BCP-47 fallback chain against `available`, then falls back to any
-/// available locale sharing the same primary language subtag (e.g. `zh_CN.UTF-8` -> `zh-CN` or `zh-Hans`,
-/// `en-US` -> `en`), and finally returns `fallback`.
-pub fn negotiate_locale(requested: &str, available: &[Locale], fallback: &Locale) -> Locale {
-    let trimmed = requested.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("system")
-        || trimmed.eq_ignore_ascii_case("auto")
-    {
-        return fallback.clone();
+fn inferred_chinese_script(locale: &Locale) -> Option<&'static str> {
+    if locale.language() != "zh" {
+        return None;
     }
+    match locale.script() {
+        Some("Hans") => return Some("Hans"),
+        Some("Hant") => return Some("Hant"),
+        _ => {}
+    }
+    if let Some(region) = locale.region() {
+        if ZH_HANT_REGIONS.contains(&region) {
+            return Some("Hant");
+        }
+        if ZH_HANS_REGIONS.contains(&region) {
+            return Some("Hans");
+        }
+    }
+    None
+}
 
-    let parsed = normalize_posix_locale_tag(trimmed)
-        .and_then(|tag| Locale::parse(&tag).ok())
-        .or_else(|| Locale::parse(trimmed).ok());
-
-    let Some(target) = parsed else {
-        return fallback.clone();
-    };
-
-    for candidate in target.fallback_chain(None) {
-        if available.contains(&candidate) {
-            return candidate;
+fn match_single_locale(target: &Locale, available: &[Locale]) -> Option<Locale> {
+    for candidate in target.extended_lookup_chain(None) {
+        if let Some(found) = available.iter().find(|avail| *avail == &candidate) {
+            return Some(found.clone());
         }
     }
 
-    if let Some(same_lang) = available
-        .iter()
-        .find(|loc| loc.language() == target.language())
+    if let (Some(script), Some(region)) = (target.script(), target.region())
+        && let Some(found) = available.iter().find(|avail| {
+            avail.language() == target.language()
+                && avail.script() == Some(script)
+                && avail.region() == Some(region)
+        })
     {
-        return same_lang.clone();
+        return Some(found.clone());
     }
 
+    if let Some(region) = target.region()
+        && let Some(found) = available
+            .iter()
+            .find(|avail| avail.language() == target.language() && avail.region() == Some(region))
+    {
+        return Some(found.clone());
+    }
+
+    if let Some(script) = target.script()
+        && let Some(found) = available
+            .iter()
+            .find(|avail| avail.language() == target.language() && avail.script() == Some(script))
+    {
+        return Some(found.clone());
+    }
+
+    if let Some(zh_script) = inferred_chinese_script(target)
+        && let Some(found) = available
+            .iter()
+            .find(|avail| inferred_chinese_script(avail) == Some(zh_script))
+    {
+        return Some(found.clone());
+    }
+
+    available
+        .iter()
+        .find(|avail| avail.language() == target.language())
+        .cloned()
+}
+
+/// Negotiates the best supported catalog [`Locale`] across an ordered list of preferred BCP-47
+/// or POSIX locale tags.
+pub fn negotiate_locales<S: AsRef<str>>(
+    preferred: &[S],
+    available: &[Locale],
+    fallback: &Locale,
+) -> Locale {
+    if available.is_empty() {
+        return fallback.clone();
+    }
+    for raw in preferred {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("system")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            continue;
+        }
+        let Some(target) =
+            normalize_posix_locale_tag(trimmed).and_then(|tag| Locale::parse(&tag).ok())
+        else {
+            continue;
+        };
+        if let Some(matched) = match_single_locale(&target, available) {
+            return matched;
+        }
+    }
     fallback.clone()
+}
+
+/// Negotiates the best supported catalog [`Locale`] for a raw user preference or OS locale string.
+///
+/// Walks the requested locale's extended BCP-47 fallback chain against `available`
+/// (`zh-Hans-CN` -> `zh-Hans` -> `zh-CN` -> `zh`, `en_US.UTF-8` -> `en-US` -> `en`), then
+/// matches script/region/Chinese-script-affinity siblings, primary-language siblings, and finally
+/// returns `fallback`.
+pub fn negotiate_locale(requested: &str, available: &[Locale], fallback: &Locale) -> Locale {
+    negotiate_locales(&[requested], available, fallback)
 }
 
 impl FromStr for Locale {
@@ -319,6 +409,35 @@ fn push_truncations(locale: &Locale, out: &mut Vec<Locale>) {
         {
             out.push(candidate);
         }
+    }
+}
+
+fn push_extended_truncations(locale: &Locale, out: &mut Vec<Locale>) {
+    for len in (2..=locale.subtags.len()).rev() {
+        if is_dangling_singleton_prefix(&locale.subtags, len) {
+            continue;
+        }
+        let candidate_str = locale.subtags[..len].join("-");
+        if let Ok(candidate) = Locale::parse(&candidate_str)
+            && !out.contains(&candidate)
+        {
+            out.push(candidate);
+        }
+    }
+    if locale.script.is_some()
+        && let Some(region) = &locale.region
+    {
+        let lang_region = format!("{}-{region}", locale.language);
+        if let Ok(candidate) = Locale::parse(&lang_region)
+            && !out.contains(&candidate)
+        {
+            out.push(candidate);
+        }
+    }
+    if let Ok(primary) = Locale::parse(&locale.language)
+        && !out.contains(&primary)
+    {
+        out.push(primary);
     }
 }
 

@@ -593,6 +593,9 @@ importers:
       '@draki/core':
         specifier: workspace:*
         version: link:../core
+      '@draki/i18n':
+        specifier: workspace:*
+        version: link:../i18n
 
   packages/gpui-core:
     dependencies:

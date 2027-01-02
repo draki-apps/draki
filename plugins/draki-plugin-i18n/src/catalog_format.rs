@@ -69,6 +69,16 @@ pub(crate) fn validate_key_segment(locale_label: &str, seg: &str) -> Result<(), 
             reason: format!("invalid catalog key segment `{seg}`"),
         });
     }
+    if seg.contains('.') {
+        for sub in seg.split('.') {
+            if sub.trim().is_empty() || sub != sub.trim() {
+                return Err(I18nError::CatalogFormat {
+                    locale: locale_label.to_string(),
+                    reason: format!("invalid catalog key segment `{seg}`"),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -88,7 +98,48 @@ pub(crate) fn validate_prefix(locale_label: &str, prefix: &str) -> Result<(), I1
     Ok(())
 }
 
-fn strip_bom(raw: &str) -> &str {
+/// Checks `out` for exact duplicate flattened keys as well as prefix-vs-leaf collisions
+/// (`"a"` as a string colliding with `"a.b"` as a nested string, in either insertion order).
+pub(crate) fn check_flat_key_collision(
+    locale_label: &str,
+    out: &BTreeMap<String, String>,
+    full_key: &str,
+    context_suffix: &str,
+) -> Result<(), I18nError> {
+    if out.contains_key(full_key) {
+        return Err(I18nError::CatalogFormat {
+            locale: locale_label.to_string(),
+            reason: format!("duplicate flattened key `{full_key}`{context_suffix}"),
+        });
+    }
+    for (idx, b) in full_key.bytes().enumerate() {
+        if b == b'.' {
+            let ancestor = &full_key[..idx];
+            if out.contains_key(ancestor) {
+                return Err(I18nError::CatalogFormat {
+                    locale: locale_label.to_string(),
+                    reason: format!(
+                        "duplicate flattened key collision{context_suffix}: nested key `{full_key}` conflicts with leaf string key `{ancestor}`"
+                    ),
+                });
+            }
+        }
+    }
+    let child_prefix = format!("{full_key}.");
+    if let Some((descendant, _)) = out.range(child_prefix.clone()..).next()
+        && descendant.starts_with(&child_prefix)
+    {
+        return Err(I18nError::CatalogFormat {
+            locale: locale_label.to_string(),
+            reason: format!(
+                "duplicate flattened key collision{context_suffix}: leaf key `{full_key}` conflicts with nested key `{descendant}`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn strip_bom(raw: &str) -> &str {
     raw.strip_prefix('\u{feff}').unwrap_or(raw)
 }
 
@@ -122,6 +173,150 @@ fn format_err(
     }
 }
 
+/// Scans a syntactically valid JSON string to reject duplicate literal object keys
+/// (including unicode-escaped equivalents such as `"a"` vs `"\u0061"`) with 1-based line diagnostics.
+fn validate_no_duplicate_json_keys(locale_label: &str, src: &str) -> Result<(), I18nError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ContainerKind {
+        Object,
+        Array,
+    }
+
+    struct ObjectScope {
+        kind: ContainerKind,
+        expect_key: bool,
+        seen: BTreeSet<String>,
+        path: Vec<String>,
+    }
+
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut stack: Vec<ObjectScope> = Vec::new();
+    let mut pending_key: Option<String> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'{' => {
+                let mut next_path = stack.last().map(|s| s.path.clone()).unwrap_or_default();
+                if let Some(k) = pending_key.take() {
+                    next_path.push(k);
+                }
+                stack.push(ObjectScope {
+                    kind: ContainerKind::Object,
+                    expect_key: true,
+                    seen: BTreeSet::new(),
+                    path: next_path,
+                });
+                i += 1;
+            }
+            b'}' => {
+                let _ = stack.pop();
+                pending_key = None;
+                if let Some(top) = stack.last_mut()
+                    && top.kind == ContainerKind::Object
+                {
+                    top.expect_key = false;
+                }
+                i += 1;
+            }
+            b'[' => {
+                pending_key = None;
+                let next_path = stack.last().map(|s| s.path.clone()).unwrap_or_default();
+                stack.push(ObjectScope {
+                    kind: ContainerKind::Array,
+                    expect_key: false,
+                    seen: BTreeSet::new(),
+                    path: next_path,
+                });
+                i += 1;
+            }
+            b']' => {
+                let _ = stack.pop();
+                if let Some(top) = stack.last_mut()
+                    && top.kind == ContainerKind::Object
+                {
+                    top.expect_key = false;
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(top) = stack.last_mut()
+                    && top.kind == ContainerKind::Object
+                {
+                    top.expect_key = false;
+                }
+                i += 1;
+            }
+            b',' => {
+                pending_key = None;
+                if let Some(top) = stack.last_mut()
+                    && top.kind == ContainerKind::Object
+                {
+                    top.expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let str_line = line;
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    let ch = bytes[i];
+                    if ch == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == b'\n' {
+                        line += 1;
+                    }
+                    if ch == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(top) = stack.last_mut()
+                    && top.kind == ContainerKind::Object
+                    && top.expect_key
+                {
+                    let decoded: String = serde_json::from_str(&src[start..i]).unwrap_or_default();
+                    if !top.seen.insert(decoded.clone()) {
+                        let full = if top.path.is_empty() {
+                            decoded
+                        } else {
+                            format!("{}.{decoded}", top.path.join("."))
+                        };
+                        return Err(format_err(
+                            locale_label,
+                            CatalogFormat::Json,
+                            Some(str_line),
+                            format!("duplicate JSON key `{full}`"),
+                        ));
+                    }
+                    top.expect_key = false;
+                    pending_key = Some(decoded);
+                } else {
+                    pending_key = None;
+                }
+            }
+            _ => {
+                pending_key = None;
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_catalog_document(
     locale_label: &str,
     format: CatalogFormat,
@@ -131,10 +326,20 @@ pub(crate) fn parse_catalog_document(
     validate_prefix(locale_label, prefix)?;
     let root_val = match format {
         CatalogFormat::Json => {
-            serde_json::from_str::<Value>(strip_bom(raw)).map_err(|err| I18nError::InvalidJson {
-                locale: locale_label.to_string(),
-                message: err.to_string(),
-            })?
+            let clean = strip_bom(raw);
+            if clean.trim().is_empty() {
+                return Err(I18nError::InvalidJson {
+                    locale: locale_label.to_string(),
+                    message: "JSON catalog is empty; expected a `{ ... }` JSON object".to_string(),
+                });
+            }
+            let parsed =
+                serde_json::from_str::<Value>(clean).map_err(|err| I18nError::InvalidJson {
+                    locale: locale_label.to_string(),
+                    message: err.to_string(),
+                })?;
+            validate_no_duplicate_json_keys(locale_label, clean)?;
+            parsed
         }
         CatalogFormat::Yaml => parse_yaml_value(locale_label, raw)?,
         CatalogFormat::Toml => parse_toml_value(locale_label, raw)?,
@@ -194,18 +399,24 @@ fn pivot_v2_object(
 ) -> Result<(), I18nError> {
     let all_strings = !map.is_empty() && map.values().all(Value::is_string);
     if all_strings && !key_prefix.is_empty() {
+        let mut seen_locales_in_entry: BTreeMap<Locale, &str> = BTreeMap::new();
         for (raw_loc, val) in map {
             let Some(text) = val.as_str() else {
                 continue;
             };
             let parsed_locale = Locale::parse(raw_loc)?;
-            let slot = out.entry(parsed_locale.clone()).or_default();
-            if slot.contains_key(key_prefix) {
+            if let Some(prev_raw) =
+                seen_locales_in_entry.insert(parsed_locale.clone(), raw_loc.as_str())
+            {
                 return Err(I18nError::CatalogFormat {
                     locale: parsed_locale.as_str().to_string(),
-                    reason: format!("duplicate flattened key `{key_prefix}`"),
+                    reason: format!(
+                        "duplicate locale entries `{prev_raw}` and `{raw_loc}` for `{key_prefix}` both canonicalize to `{parsed_locale}`"
+                    ),
                 });
             }
+            let slot = out.entry(parsed_locale.clone()).or_default();
+            check_flat_key_collision(parsed_locale.as_str(), slot, key_prefix, "")?;
             slot.insert(key_prefix.to_string(), text.to_string());
         }
         return Ok(());
@@ -250,12 +461,7 @@ fn flatten_object_into(
         };
         match child {
             Value::String(text) => {
-                if out.contains_key(&full_key) {
-                    return Err(I18nError::CatalogFormat {
-                        locale: locale_label.to_string(),
-                        reason: format!("duplicate flattened key `{full_key}`"),
-                    });
-                }
+                check_flat_key_collision(locale_label, out, &full_key, "")?;
                 out.insert(full_key, text.clone());
             }
             Value::Object(nested) => {

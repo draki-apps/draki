@@ -22,6 +22,7 @@ import {
 } from "@draki/core";
 import { jsx } from "@draki/core/jsx-runtime";
 import {
+  codeUnitCompare,
   isCatalogDefinition,
   normalizeDirectionOverrides,
   refreshCatalogIfNeeded,
@@ -57,12 +58,24 @@ import {
   MODULO_PLURAL_LANGS,
   RTL_LANGUAGES,
   RTL_SCRIPTS,
-  buildFallbackChain,
+  buildExtendedLookupChain,
   canonicalizeLocale,
   parseLocale,
   type PluralCategory,
   type TextDirection,
 } from "./locale.ts";
+
+const EXPLICIT_LTR_SCRIPTS: readonly string[] = [
+  "Latn",
+  "Cyrl",
+  "Hans",
+  "Hant",
+  "Deva",
+  "Grek",
+  "Kana",
+  "Hira",
+  "Hang",
+];
 
 export type I18nParams = Readonly<Record<string, I18nParamValue>>;
 
@@ -93,7 +106,9 @@ export interface I18nHandle<
   readonly dir: StrExpr<"rtl" | "ltr">;
   readonly catalog: CatalogDefinition<TLocale, TKey>;
   t(key: TKey, params?: I18nParams): StrExpr;
-  setLocale(nextLocale: TLocale | (string & {})): LocalActionBinding | CombinedActionBinding;
+  setLocale(
+    nextLocale: TLocale | (string & {}) | StrExpr<TLocale> | StrExpr<string>,
+  ): LocalActionBinding | CombinedActionBinding;
   cycleLocale(locales?: readonly string[]): LocalActionBinding;
   loadCatalogJson(locale: StrInput, json: StrInput): LocalActionBinding;
   loadCatalogYaml(locale: StrInput, yaml: StrInput): LocalActionBinding;
@@ -408,7 +423,7 @@ function resolveCatalogTemplate<TLocale extends string, TKey extends string>(
   locale: string,
   key: string,
 ): string | undefined {
-  const chain = buildFallbackChain(locale, catalog.defaultLocale);
+  const chain = buildExtendedLookupChain(parseLocale(locale), catalog.defaultLocale);
   for (const candidate of chain) {
     const dict = (catalog.messages as Record<string, Readonly<Record<string, string>>>)[candidate];
     if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
@@ -436,24 +451,41 @@ function buildRtlCheckExpr(
     opCallExpr("str_concat", [localeIr, litStr("-")]),
   ]);
 
-  const baseChecks: IrExpr[] = [
-    ...RTL_LANGUAGES.map((lang) => opCallExpr("str_contains", [taggedLocaleIr, litStr(`^${lang}-`)])),
-    ...RTL_SCRIPTS.map((script) =>
-      opCallExpr("str_contains", [taggedLocaleIr, litStr(`-${script}-`)]),
-    ),
-  ];
+  const langChecks = RTL_LANGUAGES.map((lang) =>
+    opCallExpr("str_contains", [taggedLocaleIr, litStr(`^${lang}-`)]),
+  );
+  const rtlScriptChecks = RTL_SCRIPTS.map((script) =>
+    opCallExpr("str_contains", [taggedLocaleIr, litStr(`-${script}-`)]),
+  );
+  const ltrScriptChecks = EXPLICIT_LTR_SCRIPTS.map((script) =>
+    opCallExpr("str_contains", [taggedLocaleIr, litStr(`-${script}-`)]),
+  );
 
-  let acc: IrExpr =
-    baseChecks.length === 0
+  const hasRtlLang: IrExpr =
+    langChecks.length === 0
       ? { kind: "literal_bool", value: false }
-      : baseChecks.reduce((lhs, rhs) => opCallExpr("or", [lhs, rhs]));
+      : langChecks.reduce((lhs, rhs) => opCallExpr("or", [lhs, rhs]));
+  const hasRtlScript: IrExpr =
+    rtlScriptChecks.length === 0
+      ? { kind: "literal_bool", value: false }
+      : rtlScriptChecks.reduce((lhs, rhs) => opCallExpr("or", [lhs, rhs]));
+  const hasExplicitLtrScript: IrExpr =
+    ltrScriptChecks.length === 0
+      ? { kind: "literal_bool", value: false }
+      : ltrScriptChecks.reduce((lhs, rhs) => opCallExpr("or", [lhs, rhs]));
+
+  // Explicit script subtag takes precedence over language default (e.g. `ar-Latn` -> LTR, `ku-Arab` -> RTL).
+  let acc: IrExpr = opCallExpr("or", [
+    hasRtlScript,
+    opCallExpr("and", [hasRtlLang, opCallExpr("not", [hasExplicitLtrScript])]),
+  ]);
 
   // Apply overrides from least-specific to most-specific so narrower BCP-47 tags win.
   const sortedOverrides = Object.entries(mergedOverrides).sort(([a], [b]) => {
     const aDepth = a.split("-").length;
     const bDepth = b.split("-").length;
     if (aDepth !== bDepth) return aDepth - bDepth;
-    return a < b ? -1 : a > b ? 1 : 0;
+    return codeUnitCompare(a, b);
   });
 
   for (const [tag, dir] of sortedOverrides) {
@@ -548,7 +580,7 @@ export function useI18n<TLocale extends string, TKey extends string>(
       const loc = nonDefaultLocales[i]!;
       const tpl = resolveCatalogTemplate(activeCatalog, loc, key) ?? fallbackTemplate;
       const branchIr = compileTokensToIr(parseIcuTemplate(tpl), loc, params);
-      if (current === fallbackIr && irExprEquals(branchIr, fallbackIr)) {
+      if (irExprEquals(branchIr, fallbackIr)) {
         continue;
       }
       current = localeState.eq(loc).select(toStrInput(branchIr), toStrInput(current));
@@ -558,16 +590,23 @@ export function useI18n<TLocale extends string, TKey extends string>(
   };
 
   const setLocale = (
-    nextLocale: TLocale | (string & {}),
+    nextLocale: TLocale | (string & {}) | StrExpr<TLocale> | StrExpr<string>,
   ): LocalActionBinding | CombinedActionBinding => {
-    const canonical = canonicalizeLocale(nextLocale);
-    const pluginCmd = pluginEffect("i18n", "set_locale", [canonical]);
+    const normalized: StrInput =
+      typeof nextLocale === "string" ? canonicalizeLocale(nextLocale) : nextLocale;
+    const pluginCmd = pluginEffect("i18n", "set_locale", [normalized]);
     if (setLocaleUi !== undefined) {
       return options.onSetLocale
-        ? batch(setLocaleUi(canonical), options.onSetLocale(canonical), pluginCmd)
-        : batch(setLocaleUi(canonical), pluginCmd);
+        ? batch(
+            setLocaleUi(normalized),
+            options.onSetLocale(normalized as unknown as string),
+            pluginCmd,
+          )
+        : batch(setLocaleUi(normalized), pluginCmd);
     }
-    return options.onSetLocale ? batch(options.onSetLocale(canonical), pluginCmd) : pluginCmd;
+    return options.onSetLocale
+      ? batch(options.onSetLocale(normalized as unknown as string), pluginCmd)
+      : pluginCmd;
   };
 
   const cycleLocale = (locales?: readonly string[]): LocalActionBinding => {

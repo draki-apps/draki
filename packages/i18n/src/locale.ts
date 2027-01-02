@@ -13,12 +13,18 @@ export const RTL_LANGUAGES: readonly string[] = [
   "yi",
   "ug",
   "dv",
+  "ckb",
+  "iw",
+  "ji",
 ];
 
 export const RTL_SCRIPTS: readonly string[] = ["Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Adlm"];
 
 const RTL_LANGUAGE_SET = new Set(RTL_LANGUAGES);
 const RTL_SCRIPT_SET = new Set(RTL_SCRIPTS);
+const ZH_HANT_REGIONS: ReadonlySet<string> = new Set(["TW", "HK", "MO"]);
+const ZH_HANS_REGIONS: ReadonlySet<string> = new Set(["CN", "SG", "MY"]);
+
 export const INVARIABLE_PLURAL_LANGS: ReadonlySet<string> = new Set([
   "zh",
   "ja",
@@ -76,7 +82,7 @@ export function parseLocale(raw: string): ParsedLocale {
   if (typeof raw !== "string" || raw.length === 0) {
     throw new StaticEvalError(`Invalid BCP-47 locale "${String(raw)}": locale tag must not be empty.`);
   }
-  if (raw !== raw.trim() || /[\s\x00-\x1f\x7f]/.test(raw)) {
+  if (raw !== raw.trim() || /[\s\x00-\x1f\x7f-\x9f]/.test(raw)) {
     throw new StaticEvalError(
       `Invalid BCP-47 locale "${raw}": locale tag must not contain whitespace or control characters.`,
     );
@@ -176,8 +182,10 @@ export function canonicalizeLocale(raw: string): string {
 
 export function getDefaultDirection(locale: string): TextDirection {
   const parsed = parseLocale(locale);
+  if (parsed.script) {
+    return RTL_SCRIPT_SET.has(parsed.script) ? "rtl" : "ltr";
+  }
   if (RTL_LANGUAGE_SET.has(parsed.language)) return "rtl";
-  if (parsed.script && RTL_SCRIPT_SET.has(parsed.script)) return "rtl";
   return "ltr";
 }
 
@@ -204,6 +212,34 @@ export function buildFallbackChain(locale: string, defaultLocale?: string): stri
   pushTruncations(parseLocale(locale), out);
   if (defaultLocale !== undefined) {
     pushTruncations(parseLocale(defaultLocale), out);
+  }
+  return out;
+}
+
+/**
+ * Builds the extended catalog lookup & negotiation candidate chain for `parsed`,
+ * inserting `<language>-<region>` (e.g. `zh-CN` for `zh-Hans-CN`) ahead of bare `<language>` (`zh`)
+ * when both script and region subtags are present.
+ */
+export function buildExtendedLookupChain(parsed: ParsedLocale, defaultLocale?: string): string[] {
+  const out: string[] = [];
+  for (let len = parsed.subtags.length; len >= 2; len -= 1) {
+    if (isDanglingSingletonPrefix(parsed.subtags, len)) continue;
+    const candidate = parsed.subtags.slice(0, len).join("-");
+    if (!out.includes(candidate)) out.push(candidate);
+  }
+  if (parsed.script && parsed.region) {
+    const langRegion = `${parsed.language}-${parsed.region}`;
+    if (!out.includes(langRegion)) out.push(langRegion);
+  }
+  if (!out.includes(parsed.language)) {
+    out.push(parsed.language);
+  }
+  if (defaultLocale !== undefined) {
+    const parsedDefault = parseLocale(defaultLocale);
+    for (const step of buildExtendedLookupChain(parsedDefault)) {
+      if (!out.includes(step)) out.push(step);
+    }
   }
   return out;
 }
@@ -255,20 +291,38 @@ export function cldrPluralCategory(locale: string, n: number): PluralCategory {
 
 /**
  * Strips POSIX encoding/modifier suffixes (e.g. `"zh_CN.UTF-8@euro"` -> `"zh-CN"`),
- * returning `undefined` for `"C"`, `"POSIX"`, or empty inputs.
+ * canonicalizes valid BCP-47 subtags, and returns `undefined` for `"C"`, `"POSIX"`,
+ * empty, or malformed tags.
  */
 export function normalizePosixLocaleTag(raw: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === "C" || trimmed === "POSIX") return undefined;
+  if (!trimmed) return undefined;
+  const lowerTrimmed = trimmed.toLowerCase();
+  if (lowerTrimmed === "c" || lowerTrimmed === "posix") return undefined;
   const base = trimmed.split(/[.@]/)[0]?.trim() ?? "";
-  if (!base || base === "C" || base === "POSIX") return undefined;
-  return base.replace(/_/g, "-");
+  const lowerBase = base.toLowerCase();
+  if (!base || lowerBase === "c" || lowerBase === "posix") return undefined;
+  try {
+    return parseLocale(base).canonical;
+  } catch {
+    return undefined;
+  }
+}
+
+function inferredChineseScript(parsed: ParsedLocale): "Hans" | "Hant" | undefined {
+  if (parsed.language !== "zh") return undefined;
+  if (parsed.script === "Hans" || parsed.script === "Hant") return parsed.script;
+  if (parsed.region && ZH_HANT_REGIONS.has(parsed.region)) return "Hant";
+  if (parsed.region && ZH_HANS_REGIONS.has(parsed.region)) return "Hans";
+  return undefined;
 }
 
 /**
  * Negotiates the best available catalog locale for one or more preferred BCP-47 / POSIX
- * locale tags, walking subtag truncations (`zh-Hans-CN -> zh-Hans -> zh`), region-matched
- * or primary-language catalog siblings (`zh -> zh-CN`), and finally `fallbackLocale`.
+ * locale tags, walking extended subtag fallbacks (`zh-Hans-CN -> zh-Hans -> zh-CN -> zh`,
+ * `en_US.UTF-8 -> en-US -> en`), script/region-matched catalog siblings, primary-language
+ * siblings, and finally `fallbackLocale`.
  */
 export function negotiateLocale<TLocale extends string = string>(
   preferred: string | readonly string[],
@@ -282,14 +336,21 @@ export function negotiateLocale<TLocale extends string = string>(
   const parsedAvailable: Array<{ tag: TLocale; parsed: ParsedLocale }> = [];
   for (const avail of availableLocales) {
     const parsed = parseLocale(avail);
-    availableByCanonical.set(parsed.canonical, parsed.canonical as TLocale);
-    parsedAvailable.push({ tag: parsed.canonical as TLocale, parsed });
+    if (!availableByCanonical.has(parsed.canonical)) {
+      availableByCanonical.set(parsed.canonical, parsed.canonical as TLocale);
+      parsedAvailable.push({ tag: parsed.canonical as TLocale, parsed });
+    }
   }
 
   const list = typeof preferred === "string" ? [preferred] : preferred;
   for (const rawCandidate of list) {
     if (typeof rawCandidate !== "string") continue;
-    const normalized = normalizePosixLocaleTag(rawCandidate);
+    const trimmed = rawCandidate.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower === "system" || lower === "auto") continue;
+
+    const normalized = normalizePosixLocaleTag(trimmed);
     if (!normalized) continue;
     let parsed: ParsedLocale;
     try {
@@ -298,9 +359,19 @@ export function negotiateLocale<TLocale extends string = string>(
       continue;
     }
 
-    for (const step of buildFallbackChain(parsed.canonical)) {
+    for (const step of buildExtendedLookupChain(parsed)) {
       const direct = availableByCanonical.get(step);
       if (direct !== undefined) return direct;
+    }
+
+    if (parsed.script && parsed.region) {
+      const scriptRegionMatch = parsedAvailable.find(
+        (item) =>
+          item.parsed.language === parsed.language &&
+          item.parsed.script === parsed.script &&
+          item.parsed.region === parsed.region,
+      );
+      if (scriptRegionMatch) return scriptRegionMatch.tag;
     }
 
     if (parsed.region) {
@@ -311,10 +382,25 @@ export function negotiateLocale<TLocale extends string = string>(
       if (regionMatch) return regionMatch.tag;
     }
 
+    if (parsed.script) {
+      const scriptMatch = parsedAvailable.find(
+        (item) =>
+          item.parsed.language === parsed.language && item.parsed.script === parsed.script,
+      );
+      if (scriptMatch) return scriptMatch.tag;
+    }
+
+    const zhScript = inferredChineseScript(parsed);
+    if (zhScript) {
+      const affinityMatch = parsedAvailable.find(
+        (item) => inferredChineseScript(item.parsed) === zhScript,
+      );
+      if (affinityMatch) return affinityMatch.tag;
+    }
+
     const langMatch = parsedAvailable.find((item) => item.parsed.language === parsed.language);
     if (langMatch) return langMatch.tag;
   }
 
   return availableByCanonical.get(canonicalFallback) ?? canonicalFallback;
 }
-

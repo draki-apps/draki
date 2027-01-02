@@ -28,6 +28,8 @@ import { fileURLToPath } from "node:url";
 import {
   attachCatalogReloader,
   buildCatalogDefinitionFromFlat,
+  codeUnitCompare,
+  createKeyOriginTracker,
   emitRustCatalogBootstrap,
   flattenMessageTree,
   normalizeDirectionOverrides,
@@ -36,13 +38,14 @@ import {
   type CatalogSourceFile,
   type DefineCatalogOptions,
   type FlattenCatalogKeys,
-  type MessageTree,
+  type KeyOriginTracker,
   type RustBootstrapOptions,
 } from "./catalog.ts";
 import {
   CATALOG_FILE_EXTENSIONS,
   detectCatalogFormat,
   parseCatalogContent,
+  stripUtf8Bom,
   type CatalogFormat,
   type ParsedCatalogDocument,
 } from "./formats.ts";
@@ -75,7 +78,7 @@ export type InferSchemaKeys<TSchema> = [TSchema] extends [never]
   : [TSchema] extends [string]
     ? TSchema
     : TSchema extends Record<string, unknown>
-      ? FlattenCatalogKeys<TSchema>
+      ? FlattenCatalogKeys<Omit<TSchema, "_version">>
       : RegisteredTranslationKey;
 
 /** Project-level `"i18n"` configuration block supported in `draki.json` and `draki.config.ts`. */
@@ -130,6 +133,126 @@ export interface EmitI18nTypesOptions {
   readonly keyTypeName?: string;
 }
 
+const TS_RESERVED_TYPE_IDENTIFIERS: ReadonlySet<string> = new Set([
+  "any",
+  "bigint",
+  "boolean",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "never",
+  "new",
+  "null",
+  "number",
+  "object",
+  "return",
+  "string",
+  "super",
+  "switch",
+  "symbol",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "type",
+  "typeof",
+  "undefined",
+  "unknown",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+]);
+
+function assertTsTypeIdentifier(name: string, label: string): string {
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) || TS_RESERVED_TYPE_IDENTIFIERS.has(name)) {
+    throw new StaticEvalError(`Invalid TypeScript ${label} identifier "${name}".`);
+  }
+  return name;
+}
+
+/**
+ * Escapes a string into a double-quoted TypeScript string literal safe for `.d.ts` emission,
+ * escaping quotes, backslashes, ASCII/C1 controls, U+2028/U+2029 line terminators, BiDi controls,
+ * and lone UTF-16 surrogates.
+ */
+export function escapeTsStringLiteral(str: string): string {
+  let out = '"';
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    switch (code) {
+      case 0x22: // "
+        out += '\\"';
+        break;
+      case 0x5c: // \
+        out += "\\\\";
+        break;
+      case 0x08:
+        out += "\\b";
+        break;
+      case 0x09:
+        out += "\\t";
+        break;
+      case 0x0a:
+        out += "\\n";
+        break;
+      case 0x0c:
+        out += "\\f";
+        break;
+      case 0x0d:
+        out += "\\r";
+        break;
+      default:
+        if (
+          code < 0x20 ||
+          (code >= 0x7f && code <= 0x9f) ||
+          code === 0x2028 ||
+          code === 0x2029 ||
+          (code >= 0x202a && code <= 0x202e) ||
+          (code >= 0x2066 && code <= 0x2069)
+        ) {
+          out += `\\u${code.toString(16).padStart(4, "0")}`;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            out += str[i]! + str[i + 1]!;
+            i += 1;
+          } else {
+            out += `\\u${code.toString(16).padStart(4, "0")}`;
+          }
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          out += `\\u${code.toString(16).padStart(4, "0")}`;
+        } else {
+          out += str[i]!;
+        }
+        break;
+    }
+  }
+  return `${out}"`;
+}
+
 const ACTIVE_PLUGIN_PROJECT_DIR_KEY = Symbol.for("draki.i18n.activeProjectDir");
 const PROJECT_DEFAULT_CATALOG_CACHE = new Map<string, CatalogDefinition<string, string>>();
 
@@ -139,7 +262,10 @@ function setActivePluginProjectDir(projectDir: string | undefined): void {
 
 function getActivePluginProjectDir(): string | undefined {
   const val = (globalThis as Record<symbol, unknown>)[ACTIVE_PLUGIN_PROJECT_DIR_KEY];
-  return typeof val === "string" && val.length > 0 ? val : undefined;
+  if (typeof val === "string" && val.length > 0 && existsSync(val)) {
+    return val;
+  }
+  return undefined;
 }
 
 function extractCallerDirFromV8Stack(stack: string | undefined): string | undefined {
@@ -172,6 +298,9 @@ function extractCallerDirFromV8Stack(stack: string | undefined): string | undefi
       norm.includes("/packages/i18n/src/") ||
       norm.includes("/packages/i18n/dist/") ||
       norm.includes("/node_modules/@draki/i18n/") ||
+      norm.includes("/packages/draki/src/") ||
+      norm.includes("/packages/draki/dist/") ||
+      norm.includes("/node_modules/draki/") ||
       norm.includes("/packages/core/src/") ||
       norm.includes("/packages/core/dist/") ||
       norm.includes("/node_modules/@draki/core/") ||
@@ -188,17 +317,20 @@ function extractCallerDirFromV8Stack(stack: string | undefined): string | undefi
   return undefined;
 }
 
-function findProjectRootFromAnchor(anchorDir: string): string {
+function findExplicitDrakiRoot(anchorDir: string): string | undefined {
   let cur = resolve(anchorDir);
   while (true) {
     if (existsSync(join(cur, "draki.json")) || existsSync(join(cur, "draki.config.ts"))) {
       return cur;
     }
     const parent = dirname(cur);
-    if (parent === cur) break;
+    if (parent === cur) return undefined;
     cur = parent;
   }
-  return findNearestProjectDir(resolve(anchorDir));
+}
+
+function findProjectRootFromAnchor(anchorDir: string): string {
+  return findExplicitDrakiRoot(anchorDir) ?? findNearestProjectDir(resolve(anchorDir));
 }
 
 function detectProjectContext(options?: {
@@ -223,12 +355,14 @@ function detectProjectContext(options?: {
   const sessionBaseDir = session?.evalSourceBaseDirStack.at(-1);
   const sessionEntryDir = session?.evalEntryDirStack.at(-1);
   const pluginProjectDir = getActivePluginProjectDir();
+  const callerExplicitRoot = callerDir ? findExplicitDrakiRoot(callerDir) : undefined;
 
   const anchor =
     sessionBaseDir ??
+    sessionEntryDir ??
+    callerExplicitRoot ??
     pluginProjectDir ??
     callerDir ??
-    sessionEntryDir ??
     process.cwd();
 
   return {
@@ -241,7 +375,7 @@ function formatDisplayPath(targetPath: string, baseDir?: string): string {
   if (baseDir) {
     const rel = relative(resolve(baseDir), resolve(targetPath));
     if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
-      return rel.split(sep).join("/");
+      return rel.split(sep).join("/").replace(/\\/g, "/");
     }
   }
   return basename(targetPath);
@@ -256,7 +390,7 @@ export function readProjectI18nConfig(projectDir: string): DrakiI18nProjectConfi
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(drakiJsonPath, "utf8"));
+    parsed = JSON.parse(stripUtf8Bom(readFileSync(drakiJsonPath, "utf8")));
   } catch (err) {
     throw new StaticEvalError(
       `Failed to parse draki.json: ${err instanceof Error ? err.message : String(err)}`,
@@ -363,6 +497,27 @@ function statMtime(targetPath: string): number {
   }
 }
 
+function hasAnyCatalogFile(absDir: string): boolean {
+  if (!existsSync(absDir)) return false;
+  let st;
+  try {
+    st = statSync(absDir);
+  } catch {
+    return false;
+  }
+  if (!st.isDirectory()) return false;
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    if (entry.isFile() && detectCatalogFormat(entry.name) !== undefined) {
+      return true;
+    }
+    if (entry.isDirectory() && hasAnyCatalogFile(join(absDir, entry.name))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectNamespaceFiles(
   absDir: string,
   relSegments: readonly string[],
@@ -372,7 +527,7 @@ function collectNamespaceFiles(
 ): void {
   stamps.push([absDir, statMtime(absDir)]);
   const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    codeUnitCompare(a.name, b.name),
   );
 
   const seenNamespaceStems = new Map<string, string>();
@@ -421,22 +576,50 @@ function loadSnapshotFromDir(
 
   const stamps: Array<readonly [string, number]> = [[absLocalesDir, statMtime(absLocalesDir)]];
   const entries = readdirSync(absLocalesDir, { withFileTypes: true }).sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    codeUnitCompare(a.name, b.name),
   );
 
-  const localesOrder: string[] = [];
+  const discoveredLocales = new Set<string>();
   const flatByLocale: Record<string, Record<string, string>> = {};
-  const topLevelLocaleFile = new Map<string, string>();
+  const trackersByLocale = new Map<string, KeyOriginTracker>();
+  const fileOriginsByLocale: Record<string, Record<string, string>> = {};
+  const topLevelLocaleFile = new Map<string, { path: string; stem: string }>();
+  const seenLocaleDirs = new Map<string, { path: string; dirName: string }>();
   const sourceFiles: CatalogSourceFile[] = [];
 
-  const ensureLocaleSlot = (canonical: string): Record<string, string> => {
+  const ensureLocaleState = (
+    canonical: string,
+  ): {
+    slot: Record<string, string>;
+    tracker: KeyOriginTracker;
+    fileOrigins: Record<string, string>;
+  } => {
     let slot = flatByLocale[canonical];
-    if (!slot) {
+    let tracker = trackersByLocale.get(canonical);
+    let fileOrigins = fileOriginsByLocale[canonical];
+    if (!slot || !tracker || !fileOrigins) {
       slot = {};
+      tracker = createKeyOriginTracker();
+      fileOrigins = {};
       flatByLocale[canonical] = slot;
-      localesOrder.push(canonical);
+      trackersByLocale.set(canonical, tracker);
+      fileOriginsByLocale[canonical] = fileOrigins;
+      discoveredLocales.add(canonical);
     }
-    return slot;
+    return { slot, tracker, fileOrigins };
+  };
+
+  const recordNewFileOrigins = (
+    slot: Readonly<Record<string, string>>,
+    beforeKeys: ReadonlySet<string>,
+    fileOrigins: Record<string, string>,
+    fileLabel: string,
+  ): void => {
+    for (const k of Object.keys(slot)) {
+      if (!beforeKeys.has(k)) {
+        fileOrigins[k] = fileLabel;
+      }
+    }
   };
 
   for (const entry of entries) {
@@ -459,8 +642,10 @@ function loadSnapshotFromDir(
         });
         for (const [rawLocale, localeTree] of Object.entries(parsed.byLocale)) {
           const canonical = canonicalizeLocale(rawLocale);
-          const slot = ensureLocaleSlot(canonical);
-          flattenMessageTree(canonical, localeTree, "", slot, fileLabel);
+          const { slot, tracker, fileOrigins } = ensureLocaleState(canonical);
+          const beforeKeys = new Set(Object.keys(slot));
+          flattenMessageTree(canonical, localeTree, "", slot, fileLabel, tracker);
+          recordNewFileOrigins(slot, beforeKeys, fileOrigins, fileLabel);
         }
         continue;
       }
@@ -470,13 +655,21 @@ function loadSnapshotFromDir(
       const existingTop = topLevelLocaleFile.get(canonical);
       if (existingTop) {
         throw new StaticEvalError(
-          `Duplicate locale catalog files "${formatDisplayPath(existingTop, baseDir)}" and "${fileLabel}" both canonicalize to locale "${canonical}".`,
+          `Duplicate locale catalog files "${formatDisplayPath(existingTop.path, baseDir)}" and "${fileLabel}" both canonicalize to locale "${canonical}".`,
         );
       }
-      topLevelLocaleFile.set(canonical, fullPath);
+      const existingDir = seenLocaleDirs.get(canonical);
+      if (existingDir && existingDir.dirName !== stem) {
+        throw new StaticEvalError(
+          `Duplicate locale catalog sources "${formatDisplayPath(existingDir.path, baseDir)}/" and "${fileLabel}" both canonicalize to locale "${canonical}".`,
+        );
+      }
+      topLevelLocaleFile.set(canonical, { path: fullPath, stem });
 
-      const slot = ensureLocaleSlot(canonical);
-      flattenMessageTree(canonical, parsed.tree, "", slot, fileLabel);
+      const { slot, tracker, fileOrigins } = ensureLocaleState(canonical);
+      const beforeKeys = new Set(Object.keys(slot));
+      flattenMessageTree(canonical, parsed.tree, "", slot, fileLabel, tracker);
+      recordNewFileOrigins(slot, beforeKeys, fileOrigins, fileLabel);
       sourceFiles.push({
         path: fullPath,
         format,
@@ -486,12 +679,26 @@ function loadSnapshotFromDir(
     }
 
     if (entry.isDirectory()) {
-      const canonical = canonicalizeLocale(entry.name);
       const nsFiles: Array<{ absPath: string; format: CatalogFormat; namespace: string }> = [];
       collectNamespaceFiles(fullPath, [], nsFiles, stamps, baseDir);
       if (nsFiles.length === 0) continue;
 
-      const slot = ensureLocaleSlot(canonical);
+      const canonical = canonicalizeLocale(entry.name);
+      const prevDir = seenLocaleDirs.get(canonical);
+      if (prevDir) {
+        throw new StaticEvalError(
+          `Duplicate locale catalog directories "${formatDisplayPath(prevDir.path, baseDir)}" and "${formatDisplayPath(fullPath, baseDir)}" both canonicalize to locale "${canonical}".`,
+        );
+      }
+      const existingTop = topLevelLocaleFile.get(canonical);
+      if (existingTop && existingTop.stem !== entry.name) {
+        throw new StaticEvalError(
+          `Duplicate locale catalog sources "${formatDisplayPath(existingTop.path, baseDir)}" and "${formatDisplayPath(fullPath, baseDir)}/" both canonicalize to locale "${canonical}".`,
+        );
+      }
+      seenLocaleDirs.set(canonical, { path: fullPath, dirName: entry.name });
+
+      const { slot, tracker, fileOrigins } = ensureLocaleState(canonical);
       for (const nsFile of nsFiles) {
         const fileLabel = formatDisplayPath(nsFile.absPath, baseDir);
         const parsed = loadCatalogFile(nsFile.absPath, {
@@ -503,7 +710,9 @@ function loadSnapshotFromDir(
             `Locale namespace file "${fileLabel}" inside "${entry.name}/" must not use multi-locale "_version: 2".`,
           );
         }
-        flattenMessageTree(canonical, parsed.tree, nsFile.namespace, slot, fileLabel);
+        const beforeKeys = new Set(Object.keys(slot));
+        flattenMessageTree(canonical, parsed.tree, nsFile.namespace, slot, fileLabel, tracker);
+        recordNewFileOrigins(slot, beforeKeys, fileOrigins, fileLabel);
         sourceFiles.push({
           path: nsFile.absPath,
           format: nsFile.format,
@@ -514,18 +723,34 @@ function loadSnapshotFromDir(
     }
   }
 
-  if (localesOrder.length === 0) {
+  if (discoveredLocales.size === 0) {
+    if (sourceFiles.length > 0) {
+      throw new StaticEvalError(
+        `Locale catalog files in "${dirLabel}" did not define any locales.`,
+      );
+    }
     throw new StaticEvalError(
       `No locale catalog files (${CATALOG_FILE_EXTENSIONS.join(", ")}) were found in "${dirLabel}".`,
     );
   }
 
+  const sortedLocales = [...discoveredLocales].sort(codeUnitCompare);
+  sourceFiles.sort((a, b) =>
+    codeUnitCompare(formatDisplayPath(a.path, baseDir), formatDisplayPath(b.path, baseDir)),
+  );
+
+  const frozenFileOrigins: Record<string, Readonly<Record<string, string>>> = {};
+  for (const loc of sortedLocales) {
+    frozenFileOrigins[loc] = Object.freeze({ ...(fileOriginsByLocale[loc] ?? {}) });
+  }
+
   const catalog = buildCatalogDefinitionFromFlat({
-    locales: localesOrder,
+    locales: sortedLocales,
     flatByLocale,
     options,
     localesDir: absLocalesDir,
     sourceFiles,
+    fileOriginsByLocale: Object.freeze(frozenFileOrigins),
   });
 
   return { catalog, stamps };
@@ -547,8 +772,9 @@ function writeFileIfChanged(absPath: string, content: string): boolean {
 }
 
 /**
- * Emits a TypeScript declaration file (`.d.ts`) providing compile-time autocomplete and typechecking
- * for all discovered external locale tags, dot-flattened translation keys, and placeholder names.
+ * Emits a deterministic TypeScript declaration file (`.d.ts`) providing compile-time autocomplete
+ * and typechecking for all discovered external locale tags, dot-flattened translation keys, and
+ * placeholder names (zero diff churn across OSes).
  */
 export function emitI18nTypes<TLocale extends string, TKey extends string>(
   rawCatalog: CatalogDefinition<TLocale, TKey>,
@@ -556,46 +782,62 @@ export function emitI18nTypes<TLocale extends string, TKey extends string>(
 ): string {
   const catalog = refreshCatalogIfNeeded(rawCatalog);
   const moduleName = options.moduleName ?? "@draki/i18n";
-  const localeTypeName = options.localeTypeName ?? "AppLocale";
-  const keyTypeName = options.keyTypeName ?? "AppTranslationKey";
+  if (moduleName.trim().length === 0) {
+    throw new StaticEvalError(`emitI18nTypes({ moduleName }) requires a non-empty module specifier.`);
+  }
+  const localeTypeName = assertTsTypeIdentifier(
+    options.localeTypeName ?? "AppLocale",
+    "localeTypeName",
+  );
+  const keyTypeName = assertTsTypeIdentifier(
+    options.keyTypeName ?? "AppTranslationKey",
+    "keyTypeName",
+  );
+
+  const sortedLocales = [...catalog.locales].sort(codeUnitCompare);
+  const sortedKeys = [...catalog.keys].sort(codeUnitCompare);
 
   const localeUnion =
-    catalog.locales.length > 0
-      ? catalog.locales.map((l) => JSON.stringify(l)).join(" | ")
+    sortedLocales.length > 0
+      ? sortedLocales.map((l) => escapeTsStringLiteral(l)).join(" | ")
       : "never";
 
   const keyLines =
-    catalog.keys.length > 0
-      ? catalog.keys.map((k) => `  | ${JSON.stringify(k)}`).join("\n")
+    sortedKeys.length > 0
+      ? sortedKeys.map((k) => `  | ${escapeTsStringLiteral(k)}`).join("\n")
       : "  | never";
 
-  const defaultMessages = (catalog.messages[catalog.defaultLocale] ?? {}) as Readonly<
-    Record<string, string>
-  >;
+  const probeLocales = [
+    catalog.defaultLocale,
+    ...sortedLocales.filter((loc) => loc !== catalog.defaultLocale),
+  ];
+
   const paramEntries: string[] = [];
-  for (const key of catalog.keys) {
-    let tpl = defaultMessages[key];
-    if (tpl === undefined) {
-      for (const loc of catalog.locales) {
-        const candidate = (catalog.messages[loc] as Readonly<Record<string, string>> | undefined)?.[
-          key
-        ];
-        if (candidate !== undefined) {
-          tpl = candidate;
-          break;
+  for (const key of sortedKeys) {
+    const mergedVars = new Set<string>();
+    for (const loc of probeLocales) {
+      const tpl = (
+        catalog.messages[loc as TLocale] as Readonly<Record<string, string>> | undefined
+      )?.[key];
+      if (tpl !== undefined) {
+        for (const v of extractPlaceholders(tpl)) {
+          mergedVars.add(v);
         }
       }
     }
-    const vars = tpl !== undefined ? [...extractPlaceholders(tpl)].sort() : [];
+    const vars = [...mergedVars].sort(codeUnitCompare);
     if (vars.length > 0) {
-      const fields = vars.map((v) => `readonly ${JSON.stringify(v)}: I18nParamValue`).join("; ");
-      paramEntries.push(`  readonly ${JSON.stringify(key)}: { ${fields} };`);
+      const fields = vars
+        .map((v) => `readonly ${escapeTsStringLiteral(v)}: I18nParamValue`)
+        .join("; ");
+      paramEntries.push(`  readonly ${escapeTsStringLiteral(key)}: { ${fields} };`);
     }
   }
 
+  const escapedModule = escapeTsStringLiteral(moduleName);
   const lines = [
     "// @generated by @draki/i18n from external locale files — DO NOT EDIT.",
-    `import type { I18nParamValue } from ${JSON.stringify(moduleName)};`,
+    `import type { I18nParamValue } from ${escapedModule};`,
     "",
     `export type ${localeTypeName} = ${localeUnion};`,
     "",
@@ -606,7 +848,7 @@ export function emitI18nTypes<TLocale extends string, TKey extends string>(
     ...paramEntries,
     "}",
     "",
-    `declare module ${JSON.stringify(moduleName)} {`,
+    `declare module ${escapedModule} {`,
     "  interface DrakiI18nRegistry {",
     `    readonly locale: ${localeTypeName};`,
     `    readonly key: ${keyTypeName};`,
@@ -715,8 +957,8 @@ export function defineI18n<
   const directionOverridesOption =
     options.directionOverrides !== undefined || projectCfg?.directionOverrides !== undefined
       ? {
-          ...(projectCfg?.directionOverrides ?? {}),
-          ...(options.directionOverrides ?? {}),
+          ...normalizeDirectionOverrides(projectCfg?.directionOverrides),
+          ...normalizeDirectionOverrides(options.directionOverrides),
         }
       : undefined;
 
@@ -812,12 +1054,7 @@ export function createCompilerPlugin(
     const projectCfg = readProjectI18nConfig(projectDir);
     const candidateLocalesDir = resolve(projectDir, projectCfg?.localesDir ?? "locales");
     const hasExplicitConfig = projectCfg !== undefined;
-    const hasConventionDir =
-      existsSync(candidateLocalesDir) &&
-      statSync(candidateLocalesDir).isDirectory() &&
-      readdirSync(candidateLocalesDir).some(
-        (name) => !name.startsWith(".") && (detectCatalogFormat(name) !== undefined || statSync(join(candidateLocalesDir, name)).isDirectory()),
-      );
+    const hasConventionDir = hasAnyCatalogFile(candidateLocalesDir);
 
     if (hasExplicitConfig || hasConventionDir) {
       const cat = defineI18n({ projectDir });

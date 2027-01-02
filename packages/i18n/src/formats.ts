@@ -1,6 +1,7 @@
 import { StaticEvalError } from "@draki/core";
 import { extname } from "node:path";
 import type { MessageTree } from "./catalog.ts";
+import { canonicalizeLocale } from "./locale.ts";
 
 export type CatalogFormat = "json" | "yaml" | "toml";
 
@@ -36,7 +37,7 @@ export function detectCatalogFormat(filePath: string): CatalogFormat | undefined
   }
 }
 
-function stripBom(raw: string): string {
+export function stripUtf8Bom(raw: string): string {
   return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
 }
 
@@ -60,6 +61,24 @@ function failFormat(
   throw new StaticEvalError(
     `Invalid ${format.toUpperCase()} i18n catalog (${formatSourcePrefix(sourceLabel, line)}): ${message}`,
   );
+}
+
+function isInvalidKeySegment(segment: string): boolean {
+  if (
+    segment.trim().length === 0 ||
+    segment !== segment.trim() ||
+    /[\x00-\x1f\x7f-\x9f]/.test(segment) ||
+    segment.startsWith(".") ||
+    segment.endsWith(".") ||
+    segment.includes("..")
+  ) {
+    return true;
+  }
+  if (segment.includes(".")) {
+    const parts = segment.split(".");
+    return parts.some((part) => isInvalidKeySegment(part));
+  }
+  return false;
 }
 
 function setNestedPath(
@@ -109,6 +128,10 @@ function toPlainObjectTree(input: Record<string, unknown>): Record<string, unkno
   return out;
 }
 
+function formatRawPath(keyPath: readonly string[]): string {
+  return keyPath.map((seg) => JSON.stringify(seg)).join(" -> ");
+}
+
 function normalizeParsedRoot(
   root: unknown,
   format: CatalogFormat,
@@ -129,23 +152,89 @@ function normalizeParsedRoot(
           ? Number(rawVersion.trim())
           : Number.NaN;
     if (versionNum === 2) {
-      const byLocale: Record<string, Record<string, unknown>> = {};
+      const byLocale: Record<string, Record<string, string>> = {};
+      const leafOriginByKey = new Map<string, string>();
+      const prefixOriginByKey = new Map<string, { childKey: string; origin: string }>();
+
       const pivot = (node: Record<string, unknown>, keyPath: string[]): void => {
         const entries = Object.entries(node);
-        const allStrings =
-          entries.length > 0 && entries.every(([, child]) => typeof child === "string");
-        if (allStrings && keyPath.length > 0) {
-          for (const [locale, text] of entries) {
-            let localeRoot = byLocale[locale];
-            if (!localeRoot) {
-              localeRoot = {};
-              byLocale[locale] = localeRoot;
-            }
-            localeRoot[keyPath.join(".")] = text;
+        if (entries.length === 0) {
+          if (keyPath.length > 0) {
+            failFormat(
+              format,
+              `_version 2 entry "${keyPath.join(".")}" must define at least one locale translation.`,
+              sourceLabel,
+            );
           }
           return;
         }
+        const allStrings =
+          entries.length > 0 && entries.every(([, child]) => typeof child === "string");
+        if (allStrings && keyPath.length > 0) {
+          const flatKey = keyPath.join(".");
+          const rawPathDesc = formatRawPath(keyPath);
+          const prevOrigin = leafOriginByKey.get(flatKey);
+          if (prevOrigin !== undefined) {
+            failFormat(
+              format,
+              `flattened key collision on "${flatKey}": path ${rawPathDesc} collides with ${prevOrigin}.`,
+              sourceLabel,
+            );
+          }
+          const childConflict = prefixOriginByKey.get(flatKey);
+          if (childConflict !== undefined) {
+            failFormat(
+              format,
+              `flattened key collision: leaf key "${flatKey}" (${rawPathDesc}) conflicts with nested key "${childConflict.childKey}" (${childConflict.origin}).`,
+              sourceLabel,
+            );
+          }
+          const parts = flatKey.split(".");
+          for (let i = 1; i < parts.length; i += 1) {
+            const anc = parts.slice(0, i).join(".");
+            const ancLeaf = leafOriginByKey.get(anc);
+            if (ancLeaf !== undefined) {
+              failFormat(
+                format,
+                `flattened key collision: nested key "${flatKey}" (${rawPathDesc}) conflicts with leaf key "${anc}" (${ancLeaf}).`,
+                sourceLabel,
+              );
+            }
+            if (!prefixOriginByKey.has(anc)) {
+              prefixOriginByKey.set(anc, { childKey: flatKey, origin: rawPathDesc });
+            }
+          }
+          leafOriginByKey.set(flatKey, rawPathDesc);
+
+          const seenLocalesInEntry = new Map<string, string>();
+          for (const [rawLocale, text] of entries) {
+            const canonical = canonicalizeLocale(rawLocale);
+            const prevRawLocale = seenLocalesInEntry.get(canonical);
+            if (prevRawLocale !== undefined) {
+              failFormat(
+                format,
+                `duplicate locale tags "${prevRawLocale}" and "${rawLocale}" under key "${flatKey}" both canonicalize to "${canonical}".`,
+                sourceLabel,
+              );
+            }
+            seenLocalesInEntry.set(canonical, rawLocale);
+            let localeRoot = byLocale[canonical];
+            if (!localeRoot) {
+              localeRoot = {};
+              byLocale[canonical] = localeRoot;
+            }
+            localeRoot[flatKey] = text as string;
+          }
+          return;
+        }
+
         for (const [seg, child] of entries) {
+          if (isInvalidKeySegment(seg)) {
+            const where = sourceLabel ? ` (${sourceLabel})` : "";
+            throw new StaticEvalError(
+              `Invalid message key segment "${seg}" in shared _version 2 catalog${where}.`,
+            );
+          }
           if (isPlainRecord(child)) {
             pivot(child, [...keyPath, seg]);
           } else {
@@ -179,6 +268,130 @@ function normalizeParsedRoot(
 }
 
 // ---------------------------------------------------------------------------
+// JSON Duplicate Object Key Scanner
+// ---------------------------------------------------------------------------
+
+/**
+ * Validates that a valid JSON source string contains zero duplicate literal object keys
+ * (including Unicode-escaped equivalents such as `"a"` vs `"\u0061"`), reporting the exact
+ * 1-based line number and object key path when a duplicate is detected.
+ */
+function assertNoDuplicateJsonObjectKeys(src: string, sourceLabel?: string): void {
+  let pos = 0;
+  let line = 1;
+
+  const skipWs = (): void => {
+    while (pos < src.length) {
+      const ch = src[pos]!;
+      if (ch === "\n") {
+        line += 1;
+        pos += 1;
+      } else if (ch === " " || ch === "\t" || ch === "\r") {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readJsonString = (): { value: string; line: number } => {
+    const start = pos;
+    const strLine = line;
+    pos += 1; // opening '"'
+    while (pos < src.length) {
+      const ch = src[pos]!;
+      if (ch === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (ch === '"') {
+        pos += 1;
+        const decoded = JSON.parse(src.slice(start, pos)) as string;
+        return { value: decoded, line: strLine };
+      }
+      if (ch === "\n") {
+        line += 1;
+      }
+      pos += 1;
+    }
+    return { value: "", line: strLine };
+  };
+
+  const scanValue = (pathPrefix: string): void => {
+    skipWs();
+    const ch = src[pos];
+    if (ch === "{") {
+      pos += 1;
+      skipWs();
+      if (src[pos] === "}") {
+        pos += 1;
+        return;
+      }
+      const seen = new Map<string, number>();
+      while (pos < src.length) {
+        skipWs();
+        if (src[pos] !== '"') return;
+        const keyTok = readJsonString();
+        const prevLine = seen.get(keyTok.value);
+        const fullKey = pathPrefix ? `${pathPrefix}.${keyTok.value}` : keyTok.value;
+        if (prevLine !== undefined) {
+          failFormat(
+            "json",
+            `duplicate key "${fullKey}" (previously defined on line ${prevLine}).`,
+            sourceLabel,
+            keyTok.line,
+          );
+        }
+        seen.set(keyTok.value, keyTok.line);
+        skipWs();
+        if (src[pos] === ":") pos += 1;
+        scanValue(fullKey);
+        skipWs();
+        if (src[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (src[pos] === "}") {
+          pos += 1;
+        }
+        return;
+      }
+      return;
+    }
+    if (ch === "[") {
+      pos += 1;
+      skipWs();
+      if (src[pos] === "]") {
+        pos += 1;
+        return;
+      }
+      while (pos < src.length) {
+        scanValue(pathPrefix);
+        skipWs();
+        if (src[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (src[pos] === "]") {
+          pos += 1;
+        }
+        return;
+      }
+      return;
+    }
+    if (ch === '"') {
+      readJsonString();
+      return;
+    }
+    while (pos < src.length && !/[\s,\]}]/.test(src[pos]!)) {
+      pos += 1;
+    }
+  };
+
+  scanValue("");
+}
+
+// ---------------------------------------------------------------------------
 // Escape Helper (shared by YAML double-quoted & TOML basic strings)
 // ---------------------------------------------------------------------------
 
@@ -206,13 +419,6 @@ function decodeUnicodeCodePoint(
 // ---------------------------------------------------------------------------
 // YAML Catalog Parser
 // ---------------------------------------------------------------------------
-
-interface YamlLine {
-  readonly lineNo: number;
-  readonly indent: number;
-  readonly content: string;
-  readonly rawLine: string;
-}
 
 function stripYamlInlineComment(text: string): string {
   let inSingle = false;
@@ -693,7 +899,7 @@ export function parseYamlCatalog(
   rawInput: string,
   sourceLabel?: string,
 ): ParsedCatalogDocument {
-  const cleaned = stripBom(rawInput).replace(/\r\n?/g, "\n");
+  const cleaned = stripUtf8Bom(rawInput).replace(/\r\n?/g, "\n");
   const rawLines = cleaned.split("\n");
 
   const tokens: Array<
@@ -1249,7 +1455,7 @@ export function parseTomlCatalog(
   rawInput: string,
   sourceLabel?: string,
 ): ParsedCatalogDocument {
-  const cleaned = stripBom(rawInput).replace(/\r\n?/g, "\n");
+  const cleaned = stripUtf8Bom(rawInput).replace(/\r\n?/g, "\n");
   const parser = new TomlParser(cleaned, sourceLabel);
   return normalizeParsedRoot(parser.parse(), "toml", sourceLabel);
 }
@@ -1258,7 +1464,14 @@ export function parseJsonCatalog(
   rawInput: string,
   sourceLabel?: string,
 ): ParsedCatalogDocument {
-  const cleaned = stripBom(rawInput);
+  const cleaned = stripUtf8Bom(rawInput);
+  if (cleaned.trim().length === 0) {
+    failFormat(
+      "json",
+      'file is empty (expected a JSON object such as "{}").',
+      sourceLabel,
+    );
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(cleaned);
@@ -1269,6 +1482,7 @@ export function parseJsonCatalog(
       sourceLabel,
     );
   }
+  assertNoDuplicateJsonObjectKeys(cleaned, sourceLabel);
   return normalizeParsedRoot(parsed, "json", sourceLabel);
 }
 

@@ -1,7 +1,10 @@
 export {
+  codeUnitCompare,
   defineCatalog,
   diagnoseCatalogs,
   emitRustCatalogBootstrap,
+  escapeRustStringLiteral,
+  isCatalogDefinition,
   refreshCatalogIfNeeded,
   resolveCatalogDirection,
   validateCatalogs,
@@ -24,6 +27,7 @@ export {
   parseJsonCatalog,
   parseTomlCatalog,
   parseYamlCatalog,
+  stripUtf8Bom,
   type CatalogFormat,
   type ParsedCatalogDocument,
 } from "./formats.ts";
@@ -51,6 +55,7 @@ export {
   createCompilerPlugin,
   defineI18n,
   emitI18nTypes,
+  escapeTsStringLiteral,
   loadCatalogFile,
   loadLocalesDir,
   readProjectI18nConfig,
@@ -67,6 +72,8 @@ export {
 } from "./loader.ts";
 export {
   RTL_LANGUAGES,
+  RTL_SCRIPTS,
+  buildExtendedLookupChain,
   buildFallbackChain,
   canonicalizeLocale,
   cldrPluralCategory,

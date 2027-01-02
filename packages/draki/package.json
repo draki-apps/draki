@@ -18,6 +18,7 @@
     "tsx",
     "rust",
     "native-ui",
+    "i18n",
     "iced",
     "gpui",
     "wasm"
@@ -32,6 +33,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
+      },
+      "./i18n": {
+        "types": "./dist/i18n.d.ts",
+        "import": "./dist/i18n.js"
       },
       "./jsx-runtime": {
         "types": "./dist/jsx-runtime.d.ts",
@@ -53,10 +58,15 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./i18n": "./src/i18n.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./jsx-dev-runtime": "./src/jsx-dev-runtime.ts",
     "./eval": "./src/eval.ts",
     "./runner": "./src/runner.ts"
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "node --import tsx --test test/*.test.tsx"
   },
   "draki": {
     "engines": [
@@ -71,6 +81,7 @@
     }
   },
   "dependencies": {
-    "@draki/core": "workspace:*"
+    "@draki/core": "workspace:*",
+    "@draki/i18n": "workspace:*"
   }
 }
