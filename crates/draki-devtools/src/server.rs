@@ -14,7 +14,10 @@ use draki_runtime::ChartOverride;
 use tokio::sync::{Semaphore, oneshot};
 use xidl_jsonrpc::{Error as RpcError, ErrorCode, PeerInfo, Server as RpcServer};
 
-use crate::hub::{ActiveServerGuard, DevToolsHub, InspectError, ScreenshotRequestError};
+use crate::export::ExportCancelToken;
+use crate::hub::{
+    ActiveServerGuard, CommandDispatchError, DevToolsHub, InspectError, ScreenshotRequestError,
+};
 use crate::protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, DiagnosticsSnapshot,
     InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
@@ -44,6 +47,10 @@ pub const ERR_EXPORT_FAILED: i64 = -32003;
 pub const ERR_CODEMAP_ERROR: i64 = -32004;
 /// JSON-RPC error code when strict `StateApi.inspect` fails due to a CodeMap `build_id` mismatch.
 pub const ERR_CODEMAP_MISMATCH: i64 = -32005;
+/// JSON-RPC error code when a control command cannot be enqueued because the host queue is full.
+pub const ERR_COMMAND_QUEUE_FULL: i64 = -32006;
+/// JSON-RPC error code when a control command cannot be enqueued because the host queue is closed.
+pub const ERR_COMMAND_QUEUE_CLOSED: i64 = -32007;
 
 const DEFAULT_AWAIT_FRAME_TIMEOUT_MS: u64 = 2_000;
 const MIN_AWAIT_FRAME_TIMEOUT_MS: u64 = 50;
@@ -51,7 +58,9 @@ const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(150);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const SERVER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(750);
 const DEFAULT_WATCH_INSPECT_INTERVAL_MS: u32 = 250;
 const MIN_WATCH_INSPECT_INTERVAL_MS: u32 = 50;
 const MAX_WATCH_INSPECT_INTERVAL_MS: u32 = 10_000;
@@ -64,7 +73,6 @@ const MAX_FRAME_MB_LIMIT: usize = 64;
 pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_CONCURRENT_SCREENSHOTS: usize = 4;
-const MAX_CONCURRENT_EXPORTS: usize = 1;
 /// Headroom reserved for JSON envelope/metadata when trimming `StateApi.trace` frames.
 const TRACE_FRAME_HEADROOM: usize = 1024 * 1024;
 const REDACTED_STATE: &str = "[redacted in release read_only mode]";
@@ -88,7 +96,9 @@ pub struct DevToolsServer {
     hub: Arc<DevToolsHub>,
     _active_guard: ActiveServerGuard,
     instance_lease: Option<InstanceLease>,
+    export_cancel: ExportCancelToken,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    stopped_rx: flume::Receiver<()>,
     worker_thread: Option<JoinHandle<()>>,
 }
 
@@ -106,13 +116,24 @@ impl DevToolsServer {
     ) -> io::Result<Self> {
         let requested_endpoint = endpoint.into();
         let (ready_tx, ready_rx) = flume::bounded::<io::Result<String>>(1);
+        let (stopped_tx, stopped_rx) = flume::bounded::<()>(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let export_cancel = hub.export_coordinator().child_cancel_token();
 
         let thread_hub = Arc::clone(&hub);
+        let thread_export_cancel = export_cancel.clone();
         let worker_thread = thread::Builder::new()
             .name("draki-devtools-rpc".to_string())
             .spawn(move || {
-                run_rpc_runtime(requested_endpoint, thread_hub, mode, ready_tx, shutdown_rx);
+                run_rpc_runtime(
+                    requested_endpoint,
+                    thread_hub,
+                    mode,
+                    thread_export_cancel,
+                    ready_tx,
+                    shutdown_rx,
+                    stopped_tx,
+                );
             })?;
 
         match ready_rx.recv() {
@@ -125,16 +146,18 @@ impl DevToolsServer {
                     hub,
                     _active_guard: active_guard,
                     instance_lease,
+                    export_cancel,
                     shutdown_tx: Some(shutdown_tx),
+                    stopped_rx,
                     worker_thread: Some(worker_thread),
                 })
             }
             Ok(Err(err)) => {
-                let _ = worker_thread.join();
+                join_worker_with_log(worker_thread, "startup failure");
                 Err(err)
             }
             Err(_) => {
-                let _ = worker_thread.join();
+                join_worker_with_log(worker_thread, "premature runtime exit");
                 Err(io::Error::other(
                     "draki-devtools rpc runtime thread terminated before bind completed",
                 ))
@@ -167,7 +190,81 @@ impl DevToolsServer {
         self.instance_lease.as_ref().map(InstanceLease::path)
     }
 
-    /// Publishes a discovery registry entry for `ipc://` servers; failures are non-fatal.
+    /// Deterministically drains and shuts down the RPC server without cancelling already-running
+    /// exports initiated through this server.
+    pub fn close(mut self) {
+        self.shutdown_inner(false);
+    }
+
+    /// Asynchronously drains and shuts down the RPC server without blocking the caller's Tokio
+    /// runtime thread.
+    pub async fn close_async(mut self) {
+        self.shutdown_inner_async(false).await;
+    }
+
+    pub(crate) fn shutdown_inner(&mut self, cancel_exports: bool) {
+        self.unpublish_lease();
+        if cancel_exports {
+            self.export_cancel.cancel();
+        }
+        self.hub.close_subscribers();
+        self.hub.wake_frame_waiters();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.worker_thread.take() {
+            if self
+                .stopped_rx
+                .recv_timeout(SERVER_DROP_JOIN_TIMEOUT)
+                .is_ok()
+            {
+                join_worker_with_log(handle, &self.endpoint);
+            } else {
+                eprintln!(
+                    "[draki-devtools] warning: RPC worker thread on {} did not exit within {:?}; detaching without blocking UI thread",
+                    self.endpoint, SERVER_DROP_JOIN_TIMEOUT
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown_inner_async(&mut self, cancel_exports: bool) {
+        self.unpublish_lease();
+        if cancel_exports {
+            self.export_cancel.cancel();
+        }
+        self.hub.close_subscribers();
+        self.hub.wake_frame_waiters();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.worker_thread.take() {
+            if tokio::time::timeout(SERVER_DROP_JOIN_TIMEOUT, self.stopped_rx.recv_async())
+                .await
+                .is_ok()
+            {
+                join_worker_with_log(handle, &self.endpoint);
+            } else {
+                eprintln!(
+                    "[draki-devtools] warning: RPC worker thread on {} did not exit within {:?}; detaching",
+                    self.endpoint, SERVER_DROP_JOIN_TIMEOUT
+                );
+            }
+        }
+    }
+
+    fn unpublish_lease(&mut self) {
+        if let Some(lease) = self.instance_lease.take()
+            && let Err(err) = lease.release()
+        {
+            eprintln!(
+                "[draki-devtools] warning: failed to release instance discovery lease for {}: {err}",
+                self.endpoint
+            );
+        }
+    }
+
+    /// Publishes a discovery registry entry for `ipc://` servers; failures are logged and non-fatal.
     fn publish_instance(
         hub: &DevToolsHub,
         endpoint: &str,
@@ -183,21 +280,29 @@ impl DevToolsServer {
             mode.as_str(),
             hub.build_id(),
         );
-        InstanceLease::acquire(&crate::registry::default_registry_dir(), descriptor).ok()
+        let registry_dir = crate::registry::default_registry_dir();
+        match InstanceLease::acquire(&registry_dir, descriptor) {
+            Ok(lease) => Some(lease),
+            Err(err) => {
+                eprintln!(
+                    "[draki-devtools] warning: failed to publish instance discovery lease in {}: {err}",
+                    registry_dir.display()
+                );
+                None
+            }
+        }
     }
 }
 
 impl Drop for DevToolsServer {
     fn drop(&mut self) {
-        // Unpublish first so discovery never returns an instance that is shutting down.
-        drop(self.instance_lease.take());
-        self.hub.close_subscribers();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = self.worker_thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_inner(true);
+    }
+}
+
+fn join_worker_with_log(handle: JoinHandle<()>, context: &str) {
+    if handle.join().is_err() {
+        eprintln!("[draki-devtools] warning: RPC runtime thread panicked ({context})");
     }
 }
 
@@ -205,8 +310,10 @@ fn run_rpc_runtime(
     requested_endpoint: String,
     hub: Arc<DevToolsHub>,
     mode: CapabilityMode,
+    export_cancel: ExportCancelToken,
     ready_tx: flume::Sender<io::Result<String>>,
     shutdown_rx: oneshot::Receiver<()>,
+    stopped_tx: flume::Sender<()>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -215,6 +322,7 @@ fn run_rpc_runtime(
         Ok(rt) => rt,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
+            let _ = stopped_tx.try_send(());
             return;
         }
     };
@@ -229,6 +337,7 @@ fn run_rpc_runtime(
             mode,
             max_frame_len,
             screenshot_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
+            export_cancel: export_cancel.clone(),
         };
 
         let mut builder = RpcServer::builder()
@@ -244,7 +353,7 @@ fn run_rpc_runtime(
         if mode == CapabilityMode::Control {
             builder = builder.with_service(ControlApiServer::new(ControlService {
                 hub: Arc::clone(&hub),
-                export_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
+                export_cancel,
             }));
         }
 
@@ -261,14 +370,26 @@ fn run_rpc_runtime(
             .map(str::to_string)
             .unwrap_or(requested_endpoint);
         let _ = endpoint_slot.set(bound_endpoint.clone());
-        let _ = ready_tx.send(Ok(bound_endpoint));
+        let endpoint_for_log = bound_endpoint.clone();
+        if ready_tx.send(Ok(bound_endpoint)).is_err() {
+            return;
+        }
 
-        let _ = server
+        if let Err(err) = server
             .serve_with_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
-            .await;
+            .await
+        {
+            eprintln!(
+                "[draki-devtools] warning: JSON-RPC transport on {endpoint_for_log} terminated with error: {err}"
+            );
+        }
     });
+
+    // Never allow wedged `spawn_blocking` tasks to block Tokio runtime Drop indefinitely.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    let _ = stopped_tx.try_send(());
 }
 
 fn allow_peer(peer: &PeerInfo) -> bool {
@@ -394,6 +515,26 @@ fn internal_rpc_error(message: impl Into<String>) -> RpcError {
     }
 }
 
+fn command_dispatch_error_to_rpc(err: CommandDispatchError) -> RpcError {
+    match err {
+        CommandDispatchError::QueueFull { capacity } => RpcError::Rpc {
+            code: ErrorCode::from(ERR_COMMAND_QUEUE_FULL),
+            message: err.to_string(),
+            data: Some(serde_json::json!({
+                "reason": "queue_full",
+                "capacity": capacity,
+            })),
+        },
+        CommandDispatchError::QueueClosed => RpcError::Rpc {
+            code: ErrorCode::from(ERR_COMMAND_QUEUE_CLOSED),
+            message: err.to_string(),
+            data: Some(serde_json::json!({
+                "reason": "queue_closed",
+            })),
+        },
+    }
+}
+
 struct SubscriptionGuard {
     hub: Arc<DevToolsHub>,
     sub_id: u64,
@@ -412,6 +553,7 @@ struct StateService {
     mode: CapabilityMode,
     max_frame_len: usize,
     screenshot_permits: Arc<Semaphore>,
+    export_cancel: ExportCancelToken,
 }
 
 impl StateService {
@@ -547,23 +689,17 @@ impl StateApi for StateService {
         let byte_len = png_bytes.len() as u64;
 
         let saved_path = if let Some(raw_path) = clean_output {
-            let hub_for_io = Arc::clone(&self.hub);
-            let bytes_for_io = png_bytes.clone();
-            let resolved = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                let allowed_dir = hub_for_io.allowed_export_dir();
-                let target = security::resolve_safe_export_path(
-                    &allowed_dir,
-                    Some(Path::new(&raw_path)),
-                    "png",
-                )?;
-                security::write_file_atomically_no_symlink(&target, &bytes_for_io)
-                    .map_err(|err| format!("failed to write screenshot: {err}"))?;
-                Ok(target.display().to_string())
-            })
-            .await
-            .map_err(|err| internal_rpc_error(format!("screenshot write task failed: {err}")))?
-            .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
-            Some(resolved)
+            let saved = self
+                .hub
+                .export_screenshot_bytes_async(
+                    raw_path,
+                    png_bytes.clone(),
+                    DEFAULT_SCREENSHOT_TIMEOUT,
+                    Some(self.export_cancel.child()),
+                )
+                .await
+                .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
+            Some(saved.display().to_string())
         } else {
             None
         };
@@ -717,7 +853,7 @@ impl StateApi for StateService {
 
 struct ControlService {
     hub: Arc<DevToolsHub>,
-    export_permits: Arc<Semaphore>,
+    export_cancel: ExportCancelToken,
 }
 
 fn check_input_text_len(field: &str, text: &str) -> Result<(), RpcError> {
@@ -743,7 +879,10 @@ impl ControlService {
             .unwrap_or(DEFAULT_AWAIT_FRAME_TIMEOUT_MS)
             .clamp(MIN_AWAIT_FRAME_TIMEOUT_MS, MAX_AWAIT_FRAME_TIMEOUT_MS);
 
-        let (snap, cmd_id, seq_before) = self.hub.apply_command_tracked(cmd);
+        let (snap, cmd_id, seq_before) = self
+            .hub
+            .apply_command_tracked(cmd)
+            .map_err(command_dispatch_error_to_rpc)?;
         if !await_frame {
             return Ok(snapshot_to_dto(snap));
         }
@@ -969,22 +1108,17 @@ impl ControlApi for ControlService {
         path: Option<String>,
         draw_cursor: Option<bool>,
     ) -> Result<ExportResult, RpcError> {
-        let hub = Arc::clone(&self.hub);
         let draw = draw_cursor.unwrap_or(true);
-        let _permit = Arc::clone(&self.export_permits)
-            .try_acquire_owned()
-            .map_err(|_| {
-                domain_rpc_error(
-                    ERR_EXPORT_FAILED,
-                    "another recording export is already in progress",
-                )
-            })?;
-        let saved = tokio::task::spawn_blocking(move || {
-            hub.export_recording(&format, path.as_deref().map(Path::new), draw)
-        })
-        .await
-        .map_err(|err| internal_rpc_error(format!("record export task failed: {err}")))?
-        .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
+        let saved = self
+            .hub
+            .export_recording_async(
+                format,
+                path.map(std::path::PathBuf::from),
+                draw,
+                Some(self.export_cancel.child()),
+            )
+            .await
+            .map_err(|msg| domain_rpc_error(ERR_EXPORT_FAILED, msg))?;
 
         Ok(ExportResult {
             ok: true,
@@ -1002,7 +1136,9 @@ impl ControlApi for ControlService {
         let parsed: DevToolsInputEvent = serde_json::from_value(event)
             .map_err(|err| RpcError::invalid_params(format!("invalid input event: {err}")))?;
         match &parsed {
-            DevToolsInputEvent::InsertText { text } => check_input_text_len("InsertText.text", text)?,
+            DevToolsInputEvent::InsertText { text } => {
+                check_input_text_len("InsertText.text", text)?
+            }
             DevToolsInputEvent::KeyDown {
                 text: Some(text), ..
             } => check_input_text_len("KeyDown.text", text)?,
@@ -1949,9 +2085,12 @@ mod tests {
         hub.commit_frame_nodes_for("main");
 
         let ep = TestEndpointGuard::new("inspect");
-        let server =
-            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
-                .expect("start read_only rpc server");
+        let server = DevToolsServer::start_with_mode(
+            ep.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start read_only rpc server");
         assert!(hub.is_active(), "running server activates hub");
 
         let matching_path = dir.path().join("app.draki-codemap.json");
@@ -2157,7 +2296,7 @@ mod tests {
 
     #[test]
     fn ipc_server_enforces_readonly_screenshot_fence_pii_redaction_input_caps_registry_and_dto_conversion()
-    {
+     {
         let _guard = RuntimeDebugGuard::lock();
         let export_dir = TempDirGuard::new("rpc-sec-hardening");
         let build_id = 0xaabb_ccdd_1122_3344_u64;
@@ -2290,7 +2429,12 @@ mod tests {
             assert_eq!((inline_shot.width, inline_shot.height), (8, 8));
             assert_eq!(inline_shot.byte_len, sample_png.len() as u64);
             let decoded_png = BASE64_STANDARD
-                .decode(inline_shot.png_base64.as_deref().expect("inline png_base64"))
+                .decode(
+                    inline_shot
+                        .png_base64
+                        .as_deref()
+                        .expect("inline png_base64"),
+                )
                 .expect("valid base64 png");
             assert_eq!(decoded_png, sample_png);
 
@@ -2311,7 +2455,12 @@ mod tests {
             assert_eq!(snap.router.hash.as_deref(), Some(REDACTED_VALUE));
             assert!(!snap.router.current_url.contains("live_999"));
             assert!(!snap.router.current_url.contains("anchor-secret"));
-            assert!(snap.router.history.iter().all(|h| !h.contains("supersecret")));
+            assert!(
+                snap.router
+                    .history
+                    .iter()
+                    .all(|h| !h.contains("supersecret"))
+            );
 
             // 4. Windows redacts non-empty page_state_debug and route query/hash.
             let wins = client.windows().await.expect("windows");
@@ -2629,7 +2778,10 @@ mod tests {
                 .expect("secondary nodes");
             assert_eq!(sec_nodes.build_id, build_id);
             assert_eq!(sec_nodes.frame_seq, 2);
-            assert_eq!((sec_nodes.viewport_width, sec_nodes.viewport_height), (480.0, 320.0));
+            assert_eq!(
+                (sec_nodes.viewport_width, sec_nodes.viewport_height),
+                (480.0, 320.0)
+            );
             assert_eq!(sec_nodes.nodes.len(), 1);
             assert_eq!(sec_nodes.nodes[0].window_label, "secondary");
             assert_eq!(sec_nodes.nodes[0].test_id.as_deref(), Some("sec-btn"));
@@ -2767,9 +2919,12 @@ mod tests {
         record_frame(160.0, false);
 
         let ep = TestEndpointGuard::new("watch-inspect");
-        let server =
-            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
-                .expect("start watch_inspect server");
+        let server = DevToolsServer::start_with_mode(
+            ep.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start watch_inspect server");
         let bound = server.endpoint().to_string();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2897,9 +3052,12 @@ mod tests {
         let large_state = "s".repeat(2 * 1024 * 1024);
         hub.update_state(large_state.clone(), String::new(), String::new());
         let ep = TestEndpointGuard::new("client-builder");
-        let server =
-            DevToolsServer::start_with_mode(ep.as_str(), Arc::clone(&hub), CapabilityMode::ReadOnly)
-                .expect("start server");
+        let server = DevToolsServer::start_with_mode(
+            ep.as_str(),
+            Arc::clone(&hub),
+            CapabilityMode::ReadOnly,
+        )
+        .expect("start server");
         let bound = server.endpoint().to_string();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3114,7 +3272,10 @@ mod tests {
         ))));
         assert!(!allow_peer(&PeerInfo::Other));
 
-        assert_eq!(clamp_watch_inspect_interval(None), Duration::from_millis(250));
+        assert_eq!(
+            clamp_watch_inspect_interval(None),
+            Duration::from_millis(250)
+        );
         assert_eq!(
             clamp_watch_inspect_interval(Some(0)),
             Duration::from_millis(50)
@@ -3161,10 +3322,7 @@ mod tests {
             resolve_max_frame_len(|_| Some("not-a-number".into())),
             16 * 1024 * 1024
         );
-        assert_eq!(
-            resolve_max_frame_len(|_| Some("0".into())),
-            1024 * 1024
-        );
+        assert_eq!(resolve_max_frame_len(|_| Some("0".into())), 1024 * 1024);
         assert_eq!(
             resolve_max_frame_len(|_| Some("32".into())),
             32 * 1024 * 1024

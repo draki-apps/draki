@@ -2,17 +2,20 @@
 
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
+use crate::export::ExportCancelToken;
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
     build_overlay_at_time,
 };
+use crate::sync::lock_or_recover;
 
 const MAX_EXPORT_VIDEO_FRAMES: usize = 3_600;
 const MAX_EXPORT_VIDEO_DIM: u32 = 4_096;
@@ -402,39 +405,87 @@ pub fn composite_pointer_overlay(
     }
 }
 
+const FFMPEG_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const FFMPEG_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
 struct FfmpegChildGuard {
-    child: Option<Child>,
+    slot: Arc<Mutex<Option<Child>>>,
+    cancel: Option<ExportCancelToken>,
 }
 
 impl FfmpegChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
-    }
-
-    fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.as_mut().and_then(|c| c.stderr.take())
-    }
-
-    fn wait(mut self) -> std::io::Result<ExitStatus> {
-        let Some(mut child) = self.child.take() else {
-            return Err(std::io::Error::other("ffmpeg child already waited"));
-        };
-        match child.wait() {
-            Ok(status) => Ok(status),
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(err)
-            }
+    fn new(
+        mut child: Child,
+        cancel: Option<&ExportCancelToken>,
+    ) -> (Self, Option<std::process::ChildStdin>, Option<ChildStderr>) {
+        let stdin = child.stdin.take();
+        let stderr = child.stderr.take();
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let attached_cancel = cancel.cloned();
+        if let Some(ref token) = attached_cancel {
+            token.attach_child_process(Arc::clone(&slot));
         }
+        (
+            Self {
+                slot,
+                cancel: attached_cancel,
+            },
+            stdin,
+            stderr,
+        )
     }
 
-    fn kill_and_wait(&mut self) {
-        if let Some(mut child) = self.child.take() {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(ExportCancelToken::is_cancelled)
+    }
+
+    fn wait_cancellable(mut self) -> Result<ExitStatus, WriteFailure> {
+        let result = loop {
+            if self.is_cancelled() {
+                self.kill_and_reap();
+                break Err(WriteFailure::Cancelled);
+            }
+            {
+                let mut guard = lock_or_recover(&self.slot);
+                match guard.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let _ = guard.take();
+                            break Ok(status);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = guard.take();
+                            break Err(WriteFailure::Wait(format!(
+                                "failed waiting on ffmpeg process: {err}"
+                            )));
+                        }
+                    },
+                    None => {
+                        break Err(WriteFailure::Wait(
+                            "ffmpeg child already waited".to_string(),
+                        ));
+                    }
+                }
+            }
+            std::thread::sleep(FFMPEG_WAIT_POLL_INTERVAL);
+        };
+        if let Some(ref token) = self.cancel.take() {
+            token.detach_child_process();
+        }
+        result
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(ref token) = self.cancel.take() {
+            token.detach_child_process();
+        }
+        let child = lock_or_recover(&self.slot).take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -443,13 +494,15 @@ impl FfmpegChildGuard {
 
 impl Drop for FfmpegChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        self.kill_and_reap();
     }
 }
 
 enum WriteFailure {
+    Cancelled,
     Decode(String),
     Pipe(String),
+    Wait(String),
 }
 
 fn drain_bounded_stderr(mut stderr: ChildStderr) -> Vec<u8> {
@@ -505,6 +558,24 @@ pub fn export_video_with_ffmpeg(
     format: VideoFormat,
     draw_cursor: bool,
 ) -> Result<PathBuf, String> {
+    export_video_with_ffmpeg_cancellable(trace, output_path, format, draw_cursor, None)
+}
+
+/// Cancellable variant of [`export_video_with_ffmpeg`] integrated with [`ExportCancelToken`].
+///
+/// Cancelling `cancel` immediately delivers a non-blocking `kill()` signal to the `ffmpeg` child
+/// (unblocking any saturated stdin/stderr pipes), reaps the process on the export worker thread,
+/// and deletes the private staging file before returning `Err`.
+pub fn export_video_with_ffmpeg_cancellable(
+    trace: &DrakiTraceBundle,
+    output_path: &Path,
+    format: VideoFormat,
+    draw_cursor: bool,
+    cancel: Option<&ExportCancelToken>,
+) -> Result<PathBuf, String> {
+    if cancel.is_some_and(ExportCancelToken::is_cancelled) {
+        return Err("video export cancelled".to_string());
+    }
     crate::security::validate_output_path_syntax_and_target(output_path)?;
     if !is_ffmpeg_available() {
         return Err("ffmpeg executable not found on PATH".to_string());
@@ -574,17 +645,17 @@ pub fn export_video_with_ffmpeg(
             .map_err(|err| format!("failed to create private staging file: {err}"))?,
     );
 
+    if cancel.is_some_and(ExportCancelToken::is_cancelled) {
+        return Err("video export cancelled".to_string());
+    }
+
     let mut cmd = build_ffmpeg_command(out_w, out_h, fps, staging_guard.path(), format);
-    let mut guard = FfmpegChildGuard::new(
-        cmd.spawn()
-            .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?,
-    );
-    let stdin = guard
-        .take_stdin()
-        .ok_or_else(|| "failed to open ffmpeg stdin pipe".to_string())?;
-    let stderr = guard
-        .take_stderr()
-        .ok_or_else(|| "failed to open ffmpeg stderr pipe".to_string())?;
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
+    let (mut guard, stdin_opt, stderr_opt) = FfmpegChildGuard::new(child, cancel);
+    let stdin = stdin_opt.ok_or_else(|| "failed to open ffmpeg stdin pipe".to_string())?;
+    let stderr = stderr_opt.ok_or_else(|| "failed to open ffmpeg stderr pipe".to_string())?;
 
     let mut cached_idx: usize = 0;
     let mut frame_buf = Vec::with_capacity(cached_rgba.len());
@@ -598,6 +669,9 @@ pub fn export_video_with_ffmpeg(
             let mut stdin = stdin;
             (|| {
                 for tick in 0..total_ticks {
+                    if guard.is_cancelled() {
+                        return Err(WriteFailure::Cancelled);
+                    }
                     let t_ms = ((tick as u64) * 1000) / (fps as u64);
                     while frame_cursor + 1 < trace.frames.len()
                         && trace.frames[frame_cursor + 1].t_ms <= t_ms
@@ -623,32 +697,65 @@ pub fn export_video_with_ffmpeg(
                         &cached_rgba
                     };
 
-                    if let Err(err) = stdin.write_all(slice_to_write) {
-                        return Err(WriteFailure::Pipe(format!(
-                            "failed writing frame {tick} to ffmpeg: {err}"
-                        )));
+                    for chunk in slice_to_write.chunks(FFMPEG_STREAM_CHUNK_BYTES) {
+                        if guard.is_cancelled() {
+                            return Err(WriteFailure::Cancelled);
+                        }
+                        if let Err(err) = stdin.write_all(chunk) {
+                            if guard.is_cancelled() {
+                                return Err(WriteFailure::Cancelled);
+                            }
+                            return Err(WriteFailure::Pipe(format!(
+                                "failed writing frame {tick} to ffmpeg: {err}"
+                            )));
+                        }
                     }
                 }
                 stdin.flush().map_err(|err| {
-                    WriteFailure::Pipe(format!("failed flushing ffmpeg stdin: {err}"))
+                    if guard.is_cancelled() {
+                        WriteFailure::Cancelled
+                    } else {
+                        WriteFailure::Pipe(format!("failed flushing ffmpeg stdin: {err}"))
+                    }
                 })
             })()
         };
 
-        if let Err(WriteFailure::Decode(decode_err)) = write_result {
-            guard.kill_and_wait();
-            let _ = stderr_handle.join();
-            return Err(decode_err);
+        match write_result {
+            Err(WriteFailure::Cancelled) => {
+                guard.kill_and_reap();
+                let _ = stderr_handle.join();
+                return Err("video export cancelled".to_string());
+            }
+            Err(WriteFailure::Decode(decode_err)) => {
+                guard.kill_and_reap();
+                let _ = stderr_handle.join();
+                return Err(decode_err);
+            }
+            Err(WriteFailure::Wait(wait_err)) => {
+                guard.kill_and_reap();
+                let _ = stderr_handle.join();
+                return Err(wait_err);
+            }
+            Ok(()) | Err(WriteFailure::Pipe(_)) => {}
         }
 
-        let status = match guard.wait() {
+        let status = match guard.wait_cancellable() {
             Ok(status) => status,
-            Err(err) => {
+            Err(WriteFailure::Cancelled) => {
                 let _ = stderr_handle.join();
-                return Err(format!("failed waiting on ffmpeg process: {err}"));
+                return Err("video export cancelled".to_string());
+            }
+            Err(WriteFailure::Wait(err) | WriteFailure::Decode(err) | WriteFailure::Pipe(err)) => {
+                let _ = stderr_handle.join();
+                return Err(err);
             }
         };
         let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        if cancel.is_some_and(ExportCancelToken::is_cancelled) {
+            return Err("video export cancelled".to_string());
+        }
 
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -667,6 +774,9 @@ pub fn export_video_with_ffmpeg(
 
     // All ffmpeg pipes and child handles are closed before finalizing or cleaning staging.
     encode_result?;
+    if cancel.is_some_and(ExportCancelToken::is_cancelled) {
+        return Err("video export cancelled".to_string());
+    }
     crate::security::reject_existing_symlink_or_dir(&abs_output)?;
     std::fs::rename(staging_guard.path(), &abs_output)
         .map_err(|err| format!("failed to finalize exported video: {err}"))?;

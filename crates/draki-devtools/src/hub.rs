@@ -1,5 +1,9 @@
 //! Thread-safe state store, action ring buffer, command queue, and live subscriber fan-out.
 
+mod commands;
+mod live_nodes;
+mod screenshots;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -21,17 +25,32 @@ use crate::codemap::{
     CodeMap, CodeMapError, CodeMapStatus, WindowInspectInput, build_inspect_snapshot,
     format_build_id_hex, format_fallback_node_id, parse_uid_from_node_id,
 };
-use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg};
+use crate::compositor::{VideoFormat, encode_rgba_to_png, export_video_with_ffmpeg_cancellable};
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "server")))]
+use crate::export::ExportTicket;
+use crate::export::{ExportCancelToken, ExportCoordinator, ExportError};
 use crate::protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsSnapshot, DiagnosticsSnapshot, InspectSnapshot,
     LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary,
     RouterSnapshot, StyleOverride, ThemeSnapshot,
 };
-use crate::sync::{lock_or_recover, read_or_recover, write_or_recover};
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
     RecorderStore,
 };
+use crate::sync::{lock_or_recover, read_or_recover, write_or_recover};
+
+pub use commands::{COMMAND_CHANNEL_CAPACITY, CommandDispatchError};
+pub use screenshots::{PendingScreenshotRequest, ScreenshotRequestError};
+
+use commands::CommandDispatcher;
+use live_nodes::{
+    LiveNodesStore, MAX_DRAINED_CMD_FRAMES, WindowFrameNodes, enrich_live_node, nonempty_label,
+    normalize_window_label, sanitize_viewport, select_node_by_id,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use screenshots::ScreenshotPlan;
+use screenshots::{ScreenshotHandler, ScreenshotStore};
 
 /// Maximum number of action/navigation entries retained in the live ring buffer.
 pub const MAX_ACTION_LOG_ENTRIES: usize = 300;
@@ -39,8 +58,6 @@ pub const MAX_ACTION_LOG_ENTRIES: usize = 300;
 pub const MAX_STYLE_OVERRIDES: usize = 1024;
 /// Maximum router history entries retained in the DevTools snapshot.
 pub const MAX_DEVTOOLS_ROUTER_HISTORY: usize = 512;
-/// Bounded capacity of the host command channel drained by the native UI engine.
-pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
 /// Maximum live nodes staged per window per frame; excess nodes are dropped to bound memory.
 pub const MAX_LIVE_NODES_PER_WINDOW: usize = 16_384;
 /// Maximum concurrent `watch_snapshots` subscribers (oldest evicted once disconnected ones are pruned).
@@ -113,56 +130,6 @@ impl HubState {
     }
 }
 
-#[derive(Default)]
-struct WindowFrameNodes {
-    staging_viewport: (f32, f32),
-    staging_nodes: Vec<LiveNodeBounds>,
-    staging_parent_stack: Vec<usize>,
-    committed_nodes: Vec<LiveNodeBounds>,
-    viewport: (f32, f32),
-    participating: bool,
-    commit_seq: u64,
-    frame_seq: u64,
-    meta_registered: bool,
-    title: String,
-    route: String,
-    visible: bool,
-    page_state_debug: String,
-}
-
-#[derive(Default)]
-struct LiveNodesStore {
-    windows: BTreeMap<String, WindowFrameNodes>,
-    staging_label: String,
-    /// Monotonic merged frame sequence bumped on every window commit or window removal.
-    frame_seq: u64,
-    /// Lazily rebuilt merged snapshot served by [`DevToolsHub::live_nodes`].
-    cached: LiveNodesSnapshot,
-    /// `frame_seq` the cached snapshot was built for (`None` = never built).
-    cached_frame_seq: Option<u64>,
-    /// Number of merged snapshot rebuilds (diagnostics / tests).
-    cache_rebuilds: u64,
-    next_commit_seq: u64,
-    drained_cmd_frames: VecDeque<(u64, u64)>,
-}
-
-impl LiveNodesStore {
-    fn total_committed_nodes(&self) -> usize {
-        self.windows
-            .values()
-            .filter(|w| w.participating)
-            .map(|w| w.committed_nodes.len())
-            .sum()
-    }
-
-    fn window_count(&self) -> usize {
-        self.windows
-            .values()
-            .filter(|w| w.participating || w.meta_registered)
-            .count()
-    }
-}
-
 /// Rolling frame timing statistics recorded via [`DevToolsHub::record_frame_duration_us`].
 #[derive(Default)]
 struct FrameTimings {
@@ -171,51 +138,6 @@ struct FrameTimings {
     total_us: u64,
     max_us: u64,
     slow_frame_count: u64,
-}
-
-const MAX_DRAINED_CMD_FRAMES: usize = 128;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_PENDING_SCREENSHOT_REQUESTS: usize = 16;
-
-/// On-demand screenshot request dispatched to a live window poller.
-pub struct PendingScreenshotRequest {
-    pub window_label: String,
-    reply_tx: flume::Sender<Result<Vec<u8>, String>>,
-}
-
-impl PendingScreenshotRequest {
-    /// Delivers the captured PNG bytes (or capture error) back to the waiting HTTP client.
-    pub fn respond(self, result: Result<Vec<u8>, String>) {
-        let _ = self.reply_tx.try_send(result);
-    }
-
-    fn is_disconnected(&self) -> bool {
-        self.reply_tx.is_disconnected()
-    }
-}
-
-/// Resolved screenshot target plus the optional live-poller reply channel.
-#[cfg(not(target_arch = "wasm32"))]
-struct ScreenshotPlan {
-    explicit: bool,
-    target: String,
-    window_known: bool,
-    reply_rx: Option<flume::Receiver<Result<Vec<u8>, String>>>,
-}
-
-/// Error returned by [`DevToolsHub::request_screenshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScreenshotRequestError {
-    WindowNotFound(String),
-    Unavailable(String),
-}
-
-impl ScreenshotRequestError {
-    pub fn message(&self) -> &str {
-        match self {
-            Self::WindowNotFound(msg) | Self::Unavailable(msg) => msg.as_str(),
-        }
-    }
 }
 
 /// Error returned by [`DevToolsHub::inspect`].
@@ -257,17 +179,6 @@ impl Drop for InspectorActiveGuard {
     }
 }
 
-/// Resets [`DevToolsHub::export_in_progress`] when a background export finishes (even on panic).
-#[cfg(not(target_arch = "wasm32"))]
-struct ExportInProgressGuard(Arc<DevToolsHub>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for ExportInProgressGuard {
-    fn drop(&mut self) {
-        self.0.export_in_progress.store(false, Ordering::Release);
-    }
-}
-
 /// RAII guard marking an active embedded JSON-RPC IPC server attached to a [`DevToolsHub`].
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub(crate) struct ActiveServerGuard {
@@ -302,8 +213,6 @@ struct CodeMapStore {
     status: CodeMapStatus,
 }
 
-type ScreenshotHandler = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
-
 struct Subscriber {
     #[cfg(not(target_arch = "wasm32"))]
     id: u64,
@@ -330,24 +239,16 @@ pub struct DevToolsHub {
     inspector_open_count: AtomicUsize,
     inspection_forced: AtomicBool,
     redact_sensitive: AtomicBool,
-    #[cfg(not(target_arch = "wasm32"))]
-    export_in_progress: AtomicBool,
+    exports: ExportCoordinator,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
     has_visual_state: AtomicBool,
     visual_generation: AtomicU64,
     recording_session_id: AtomicU64,
-    next_cmd_id: AtomicU64,
-    cmd_tx: flume::Sender<(u64, DevToolsCommand)>,
-    cmd_rx: flume::Receiver<(u64, DevToolsCommand)>,
-    pending_commands: Mutex<VecDeque<(u64, DevToolsCommand)>>,
+    commands: CommandDispatcher,
     focused_window: Mutex<Option<String>>,
     live_pollers: AtomicUsize,
-    latest_window_pngs: Mutex<BTreeMap<String, Vec<u8>>>,
-    screenshot_requests: Mutex<VecDeque<PendingScreenshotRequest>>,
-    /// Mirror of `screenshot_requests.len()` so dormant ticks skip the mutex entirely.
-    pending_screenshot_count: AtomicUsize,
-    screenshot_handler: Mutex<Option<ScreenshotHandler>>,
+    screenshots: ScreenshotStore,
     #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -382,7 +283,6 @@ impl DevToolsHub {
         build_id: u64,
         manifest: serde_json::Value,
     ) -> Arc<Self> {
-        let (cmd_tx, cmd_rx) = flume::bounded(COMMAND_CHANNEL_CAPACITY);
         let initial_router = RouterSnapshot::from_router(
             &Router::new(Location::parse("/")),
             None,
@@ -435,27 +335,26 @@ impl DevToolsHub {
             inspector_open_count: AtomicUsize::new(0),
             inspection_forced: AtomicBool::new(false),
             redact_sensitive: AtomicBool::new(false),
-            #[cfg(not(target_arch = "wasm32"))]
-            export_in_progress: AtomicBool::new(false),
+            exports: ExportCoordinator::default(),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
             has_visual_state: AtomicBool::new(false),
             visual_generation: AtomicU64::new(0),
             recording_session_id: AtomicU64::new(0),
-            next_cmd_id: AtomicU64::new(1),
-            cmd_tx,
-            cmd_rx,
-            pending_commands: Mutex::new(VecDeque::new()),
+            commands: CommandDispatcher::new(),
             focused_window: Mutex::new(None),
             live_pollers: AtomicUsize::new(0),
-            latest_window_pngs: Mutex::new(BTreeMap::new()),
-            screenshot_requests: Mutex::new(VecDeque::new()),
-            pending_screenshot_count: AtomicUsize::new(0),
-            screenshot_handler: Mutex::new(None),
+            screenshots: ScreenshotStore::new(),
             #[cfg(not(target_arch = "wasm32"))]
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns the shared bounded [`ExportCoordinator`] enforcing serialized export concurrency.
+    #[inline]
+    pub fn export_coordinator(&self) -> &ExportCoordinator {
+        &self.exports
     }
 
     /// Returns a cloned [`Arc<DevToolsHub>`] pointing to `self`.
@@ -539,6 +438,11 @@ impl DevToolsHub {
         self.frame_sync.notify_all();
         #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
         self.frame_notify.notify_waiters();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+    pub(crate) fn wake_frame_waiters(&self) {
+        self.notify_frame_waiters();
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
@@ -742,20 +646,8 @@ impl DevToolsHub {
         lock_or_recover(&self.live_nodes)
     }
 
-    fn lock_pending_commands(&self) -> MutexGuard<'_, VecDeque<(u64, DevToolsCommand)>> {
-        lock_or_recover(&self.pending_commands)
-    }
-
     fn lock_focused_window(&self) -> MutexGuard<'_, Option<String>> {
         lock_or_recover(&self.focused_window)
-    }
-
-    fn lock_latest_window_pngs(&self) -> MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
-        lock_or_recover(&self.latest_window_pngs)
-    }
-
-    fn lock_screenshot_requests(&self) -> MutexGuard<'_, VecDeque<PendingScreenshotRequest>> {
-        lock_or_recover(&self.screenshot_requests)
     }
 
     fn lock_frame_timings(&self) -> MutexGuard<'_, FrameTimings> {
@@ -892,7 +784,7 @@ impl DevToolsHub {
         {
             let mut store = self.lock_live_nodes();
             let label = normalize_window_label(&store.staging_label);
-            Self::commit_window_frame(&mut store, &label);
+            store.commit_window_frame(&label);
         }
         self.notify_frame_waiters();
     }
@@ -902,7 +794,7 @@ impl DevToolsHub {
         let label = normalize_window_label(window_label);
         {
             let mut store = self.lock_live_nodes();
-            Self::commit_window_frame(&mut store, &label);
+            store.commit_window_frame(&label);
         }
         self.notify_frame_waiters();
     }
@@ -914,13 +806,13 @@ impl DevToolsHub {
         let removed = {
             let mut store = self.lock_live_nodes();
             if store.windows.remove(&label).is_some() {
-                Self::mark_live_nodes_dirty(&mut store);
+                store.mark_dirty();
                 true
             } else {
                 false
             }
         };
-        self.lock_latest_window_pngs().remove(&label);
+        self.screenshots.remove_window_png(&label);
         {
             let mut focused = self.lock_focused_window();
             if focused.as_deref() == Some(label.as_str()) {
@@ -1083,31 +975,24 @@ impl DevToolsHub {
             return;
         }
         let label = normalize_window_label(window_label);
-        self.lock_latest_window_pngs().insert(label, png_bytes);
+        self.screenshots.set_window_png(label, png_bytes);
     }
 
     /// Registers a fallback screenshot capture handler (used by Linux `XcapBackend` or tests).
     pub fn set_screenshot_handler(&self, handler: ScreenshotHandler) {
-        *lock_or_recover(&self.screenshot_handler) = Some(handler);
+        self.screenshots.set_handler(handler);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn screenshot_handler(&self) -> Option<ScreenshotHandler> {
-        lock_or_recover(&self.screenshot_handler).clone()
+        self.screenshots.handler()
     }
 
     /// Returns `true` when at least one HTTP client is waiting on an on-demand screenshot.
     ///
     /// Dormant ticks resolve via a single atomic load without acquiring any mutex.
     pub fn has_pending_screenshot_requests(&self) -> bool {
-        if self.pending_screenshot_count.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let mut queue = self.lock_screenshot_requests();
-        queue.retain(|req| !req.is_disconnected());
-        self.pending_screenshot_count
-            .store(queue.len(), Ordering::Release);
-        !queue.is_empty()
+        self.screenshots.has_pending_requests()
     }
 
     /// Drains on-demand screenshot requests targeting `window_label`.
@@ -1115,27 +1000,8 @@ impl DevToolsHub {
         &self,
         window_label: &str,
     ) -> Vec<PendingScreenshotRequest> {
-        if self.pending_screenshot_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
         let label = normalize_window_label(window_label);
-        let mut queue = self.lock_screenshot_requests();
-        let mut mine = Vec::new();
-        let mut rest = VecDeque::with_capacity(queue.len());
-        while let Some(req) = queue.pop_front() {
-            if req.is_disconnected() {
-                continue;
-            }
-            if req.window_label == label {
-                mine.push(req);
-            } else {
-                rest.push_back(req);
-            }
-        }
-        *queue = rest;
-        self.pending_screenshot_count
-            .store(queue.len(), Ordering::Release);
-        mine
+        self.screenshots.drain_for_window(&label)
     }
 
     /// Resolves the screenshot target and, when a live poller can service it, enqueues an
@@ -1158,7 +1024,7 @@ impl DevToolsHub {
                 .get(&target)
                 .is_some_and(|w| w.participating || w.meta_registered)
         };
-        let has_cached = self.lock_latest_window_pngs().contains_key(&target);
+        let has_cached = self.screenshots.contains_window_png(&target);
 
         if explicit.is_some() && self.has_live_poller() && !window_known && !has_cached {
             return Err(ScreenshotRequestError::WindowNotFound(format!(
@@ -1167,19 +1033,7 @@ impl DevToolsHub {
         }
 
         let reply_rx = if self.has_live_poller() && (window_known || explicit.is_none()) {
-            let (reply_tx, reply_rx) = flume::bounded(1);
-            let mut queue = self.lock_screenshot_requests();
-            queue.retain(|req| !req.is_disconnected());
-            while queue.len() >= MAX_PENDING_SCREENSHOT_REQUESTS {
-                queue.pop_front();
-            }
-            queue.push_back(PendingScreenshotRequest {
-                window_label: target.clone(),
-                reply_tx,
-            });
-            self.pending_screenshot_count
-                .store(queue.len(), Ordering::Release);
-            Some(reply_rx)
+            Some(self.screenshots.enqueue_request(target.clone()))
         } else {
             None
         };
@@ -1199,13 +1053,13 @@ impl DevToolsHub {
         plan: &ScreenshotPlan,
     ) -> Result<Vec<u8>, ScreenshotRequestError> {
         let target = &plan.target;
-        if let Some(png) = self.lock_latest_window_pngs().get(target).cloned() {
+        if let Some(png) = self.screenshots.get_window_png(target) {
             return Ok(png);
         }
 
         if !plan.explicit {
-            if let Some((_, png)) = self.lock_latest_window_pngs().iter().next() {
-                return Ok(png.clone());
+            if let Some(png) = self.screenshots.first_window_png() {
+                return Ok(png);
             }
             if let Some(b64) = self.lock_recorder().latest_frame_png_base64()
                 && let Ok(png) = BASE64_STANDARD.decode(b64)
@@ -1289,57 +1143,6 @@ impl DevToolsHub {
         self.finish_screenshot_fallback(&plan)
     }
 
-    fn commit_window_frame(store: &mut LiveNodesStore, window_label: &str) {
-        let seq = store.next_commit_seq;
-        store.next_commit_seq = store.next_commit_seq.saturating_add(1);
-        {
-            let entry = store.windows.entry(window_label.to_string()).or_default();
-            entry.viewport = entry.staging_viewport;
-            entry.committed_nodes = std::mem::take(&mut entry.staging_nodes);
-            entry.staging_parent_stack.clear();
-            entry.participating = true;
-            entry.commit_seq = seq;
-            entry.frame_seq = entry.frame_seq.saturating_add(1);
-        }
-        Self::mark_live_nodes_dirty(store);
-    }
-
-    /// Bumps the merged frame sequence; the merged snapshot itself is rebuilt lazily on read.
-    fn mark_live_nodes_dirty(store: &mut LiveNodesStore) {
-        store.frame_seq = store.frame_seq.saturating_add(1);
-    }
-
-    fn rebuild_live_nodes_cache(store: &mut LiveNodesStore) {
-        let mut nodes = Vec::with_capacity(store.total_committed_nodes());
-        let mut viewport_width: f32 = 0.0;
-        let mut viewport_height: f32 = 0.0;
-        for window in store.windows.values() {
-            if !window.participating {
-                continue;
-            }
-            viewport_width = viewport_width.max(window.viewport.0);
-            viewport_height = viewport_height.max(window.viewport.1);
-            let base = nodes.len() as u32;
-            for node in &window.committed_nodes {
-                let mut rebased = node.clone();
-                if let Some(parent) = rebased.parent_idx {
-                    rebased.parent_idx = Some(base.saturating_add(parent));
-                }
-                nodes.push(rebased);
-            }
-        }
-        store.cached = LiveNodesSnapshot {
-            build_id: 0,
-            build_id_hex: String::new(),
-            frame_seq: store.frame_seq,
-            viewport_width,
-            viewport_height,
-            nodes,
-        };
-        store.cached_frame_seq = Some(store.frame_seq);
-        store.cache_rebuilds = store.cache_rebuilds.saturating_add(1);
-    }
-
     fn finalize_live_nodes(&self, snap: &mut LiveNodesSnapshot, codemap: Option<&CodeMap>) {
         snap.build_id = self.build_id;
         snap.build_id_hex = format_build_id_hex(self.build_id);
@@ -1366,7 +1169,7 @@ impl DevToolsHub {
         let mut snap = {
             let mut store = self.lock_live_nodes();
             if store.cached_frame_seq != Some(store.frame_seq) {
-                Self::rebuild_live_nodes_cache(&mut store);
+                store.rebuild_cache();
             }
             store.cached.clone()
         };
@@ -1621,16 +1424,94 @@ impl DevToolsHub {
 
     /// Applies a DevTools command immediately to hub/runtime debug controllers and forwards it
     /// non-blockingly onto the host command channel for the native UI engine.
+    ///
+    /// If the bounded host command queue is full or closed, shadow state is left untouched and the
+    /// current [`DevToolsSnapshot`] is returned. Callers that need structured backpressure errors
+    /// should use [`Self::try_apply_command`] or [`Self::apply_command_tracked`].
     pub fn apply_command(&self, cmd: DevToolsCommand) -> DevToolsSnapshot {
-        self.apply_command_tracked(cmd).0
+        match self.apply_command_tracked(cmd) {
+            Ok((snap, _, _)) => snap,
+            Err(_) => self.snapshot(),
+        }
     }
 
-    /// Applies `cmd` and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as
-    /// `ControlApi.*` methods with `sync.await_frame = true`) can deterministically wait for the
-    /// post-drain frame.
-    pub fn apply_command_tracked(&self, cmd: DevToolsCommand) -> (DevToolsSnapshot, u64, u64) {
+    /// Fallible variant of [`Self::apply_command`] returning a structured [`CommandDispatchError`]
+    /// without mutating shadow state when the host command queue is full or closed.
+    pub fn try_apply_command(
+        &self,
+        cmd: DevToolsCommand,
+    ) -> Result<DevToolsSnapshot, CommandDispatchError> {
+        self.apply_command_tracked(cmd).map(|(snap, _, _)| snap)
+    }
+
+    /// Enqueues `cmd` onto the bounded host channel first, commits shadow state only on success,
+    /// and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as `ControlApi.*`
+    /// methods with `sync.await_frame = true`) can deterministically wait for the post-drain frame.
+    ///
+    /// Returns [`CommandDispatchError::QueueFull`] or [`CommandDispatchError::QueueClosed`] with
+    /// zero shadow-state mutation if the command cannot be delivered to the UI engine.
+    pub fn apply_command_tracked(
+        &self,
+        cmd: DevToolsCommand,
+    ) -> Result<(DevToolsSnapshot, u64, u64), CommandDispatchError> {
         let seq_before = self.frame_seq();
-        match &cmd {
+        let export_request = match &cmd {
+            DevToolsCommand::RecordExport {
+                format,
+                path,
+                draw_cursor,
+            } => Some((format.clone(), path.clone(), draw_cursor.unwrap_or(true))),
+            _ => None,
+        };
+
+        let cmd_id = self
+            .commands
+            .try_enqueue_then_commit(cmd, |committed_cmd| {
+                self.commit_command_shadow_state(committed_cmd);
+            })?;
+
+        if let Some((format, path, draw_cursor)) = export_request {
+            self.execute_record_export_command(format, path, draw_cursor);
+        }
+
+        let snap = self.snapshot();
+        self.notify_subscribers();
+        Ok((snap, cmd_id, seq_before))
+    }
+
+    /// Closes the host command channel and drops any undrained commands, causing subsequent
+    /// [`Self::apply_command_tracked`] calls to fail cleanly with
+    /// [`CommandDispatchError::QueueClosed`].
+    pub fn close_command_channel(&self) {
+        self.commands.close();
+        self.notify_frame_waiters();
+    }
+
+    /// Returns `true` after [`Self::close_command_channel`] has closed the host command queue.
+    pub fn is_command_channel_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
+    fn execute_record_export_command(
+        &self,
+        format: String,
+        path: Option<String>,
+        draw_cursor: bool,
+    ) {
+        if VideoFormat::from_str_label(&format).is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.spawn_background_export(format, path, draw_cursor);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+            }
+        } else {
+            let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+        }
+    }
+
+    fn commit_command_shadow_state(&self, cmd: &DevToolsCommand) {
+        match cmd {
             DevToolsCommand::RouterPush { url } => {
                 let loc = Location::parse(url);
                 let normalized = loc.to_url();
@@ -1745,7 +1626,9 @@ impl DevToolsHub {
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::ClearStyleOverride { node_id } => {
-                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
+                let target_uid = node_id
+                    .as_deref()
+                    .and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 match node_id {
                     Some(id) => {
@@ -1772,14 +1655,18 @@ impl DevToolsHub {
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::SelectElement { node_id } => {
-                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
+                let target_uid = node_id
+                    .as_deref()
+                    .and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 state.selected_node = node_id.clone();
                 state.selected_uid = target_uid;
                 self.sync_visual_state_flag(&state);
             }
             DevToolsCommand::HoverElement { node_id } => {
-                let target_uid = node_id.as_deref().and_then(|id| self.resolve_target_uid(id));
+                let target_uid = node_id
+                    .as_deref()
+                    .and_then(|id| self.resolve_target_uid(id));
                 let mut state = self.write_state();
                 state.hovered_node = node_id.clone();
                 state.hovered_uid = target_uid;
@@ -1844,29 +1731,8 @@ impl DevToolsHub {
             DevToolsCommand::RecordToggleOverlay { enabled } => {
                 self.set_pointer_overlay_inner(*enabled);
             }
-            DevToolsCommand::RecordExport {
-                format,
-                path,
-                draw_cursor,
-            } => {
-                let draw_cursor = draw_cursor.unwrap_or(true);
-                if VideoFormat::from_str_label(format).is_some() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.spawn_background_export(format.clone(), path.clone(), draw_cursor);
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = self.export_recording(
-                            format,
-                            path.as_deref().map(Path::new),
-                            draw_cursor,
-                        );
-                    }
-                } else {
-                    let _ =
-                        self.export_recording(format, path.as_deref().map(Path::new), draw_cursor);
-                }
-            }
-            DevToolsCommand::InjectInput { .. }
+            DevToolsCommand::RecordExport { .. }
+            | DevToolsCommand::InjectInput { .. }
             | DevToolsCommand::CloseWindow { .. }
             | DevToolsCommand::FocusInput { .. }
             | DevToolsCommand::ClickNode { .. }
@@ -1877,12 +1743,6 @@ impl DevToolsHub {
                 }
             }
         }
-
-        let cmd_id = self.next_cmd_id.fetch_add(1, Ordering::AcqRel);
-        let _ = self.cmd_tx.try_send((cmd_id, cmd));
-        let snap = self.snapshot();
-        self.notify_subscribers();
-        (snap, cmd_id, seq_before)
     }
 
     fn record_drained_cmd_ids(&self, ids: &[u64]) {
@@ -1973,19 +1833,13 @@ impl DevToolsHub {
     /// Returns `true` when at least one host command is queued and has not yet been drained by
     /// the UI engine.
     pub fn has_pending_commands(&self) -> bool {
-        !self.cmd_rx.is_empty() || !self.lock_pending_commands().is_empty()
+        self.commands.has_pending()
     }
 
     pub fn drain_commands(&self) -> Vec<DevToolsCommand> {
-        let drained: Vec<(u64, DevToolsCommand)> = {
-            let mut pending = self.lock_pending_commands();
-            let mut out: Vec<(u64, DevToolsCommand)> = pending.drain(..).collect();
-            out.extend(self.cmd_rx.try_iter());
-            out
-        };
-        let ids: Vec<u64> = drained.iter().map(|(id, _)| *id).collect();
+        let (ids, cmds) = self.commands.drain_all();
         self.record_drained_cmd_ids(&ids);
-        drained.into_iter().map(|(_, cmd)| cmd).collect()
+        cmds
     }
 
     /// Drains commands that should run on `window_label`, leaving the rest queued.
@@ -1995,29 +1849,9 @@ impl DevToolsHub {
     /// the primary window so secondary pollers cannot double-apply navigation or theme changes.
     pub fn drain_commands_for_window(&self, window_label: &str) -> Vec<DevToolsCommand> {
         let label = normalize_window_label(window_label);
-        let (mine_ids, mine_cmds) = {
-            let mut pending = self.lock_pending_commands();
-            let mut queued: Vec<(u64, DevToolsCommand)> = pending.drain(..).collect();
-            queued.extend(self.cmd_rx.try_iter());
-            let mut mine_ids = Vec::new();
-            let mut mine_cmds = Vec::new();
-            let mut deferred = VecDeque::new();
-            for (cmd_id, cmd) in queued {
-                if self.command_targets_window(&label, &cmd) {
-                    mine_ids.push(cmd_id);
-                    mine_cmds.push(cmd);
-                } else {
-                    deferred.push_back((cmd_id, cmd));
-                }
-            }
-            if deferred.len() > COMMAND_CHANNEL_CAPACITY {
-                // `try_send` drops the newest commands once the queue is full. Keep that bound
-                // after commands are parked for another window.
-                deferred.truncate(COMMAND_CHANNEL_CAPACITY);
-            }
-            *pending = deferred;
-            (mine_ids, mine_cmds)
-        };
+        let (mine_ids, mine_cmds) = self
+            .commands
+            .drain_for_window(|cmd| self.command_targets_window(&label, cmd));
         self.record_drained_cmd_ids(&mine_ids);
         mine_cmds
     }
@@ -2422,46 +2256,51 @@ impl DevToolsHub {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_export(&self, format: String, path: Option<String>, draw_cursor: bool) {
-        // At most one detached export thread may run at a time; duplicate triggers are rejected
-        // instead of spawning unbounded OS threads that each snapshot the full recording.
-        if self
-            .export_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            self.record_export_outcome(&Err(
-                "another background export is already in progress".to_string()
-            ));
-            return;
-        }
         let Some(hub) = self.self_ref.upgrade() else {
             let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
-            self.export_in_progress.store(false, Ordering::Release);
             return;
         };
-        let format_for_thread = format.clone();
-        let path_for_thread = path.clone();
-        let thread_hub = Arc::clone(&hub);
-        let spawned = std::thread::Builder::new()
-            .name("draki-devtools-export".into())
-            .spawn(move || {
-                let _reset = ExportInProgressGuard(Arc::clone(&thread_hub));
-                let _ = thread_hub.export_recording(
-                    &format_for_thread,
-                    path_for_thread.as_deref().map(Path::new),
-                    draw_cursor,
-                );
-            });
-        if spawned.is_err() {
-            let _reset = ExportInProgressGuard(hub);
-            let _ = self.export_recording(&format, path.as_deref().map(Path::new), draw_cursor);
+        let submitted = self.exports.submit_exclusive(None, move |cancel| {
+            let outcome = hub.export_recording_direct(
+                &format,
+                path.as_deref().map(Path::new),
+                draw_cursor,
+                Some(cancel),
+            );
+            hub.record_export_outcome(&outcome);
+            outcome
+        });
+        if let Err(err) = submitted {
+            let msg = match err {
+                ExportError::Busy => "another recording export is already in progress".to_string(),
+                other => other.to_string(),
+            };
+            self.record_export_outcome(&Err(msg));
         }
     }
 
-    /// Returns `true` while a background (`ControlApi` command-driven) export thread is running.
+    /// Returns `true` while an export job is actively executing on [`Self::export_coordinator`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn is_background_export_in_progress(&self) -> bool {
-        self.export_in_progress.load(Ordering::Acquire)
+        self.exports.active_count() > 0
+    }
+
+    fn export_recording_direct(
+        &self,
+        format: &str,
+        path: Option<&Path>,
+        draw_cursor: bool,
+        cancel: Option<&ExportCancelToken>,
+    ) -> Result<PathBuf, String> {
+        let (ext, video_fmt) = parse_export_format(format)?;
+        let explicit_path = path.filter(|p| {
+            !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty())
+        });
+        let allowed_dir = self.allowed_export_dir();
+        let target_path =
+            crate::security::resolve_safe_export_path(&allowed_dir, explicit_path, ext)?;
+        let bundle = self.export_trace_bundle();
+        write_export_bundle(&bundle, &target_path, video_fmt, draw_cursor, cancel)
     }
 
     pub fn export_recording(
@@ -2470,44 +2309,103 @@ impl DevToolsHub {
         path: Option<&Path>,
         draw_cursor: bool,
     ) -> Result<PathBuf, String> {
-        let (ext, video_fmt) = match parse_export_format(format) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                self.record_export_outcome(&Err(err.clone()));
-                return Err(err);
-            }
+        let outcome = if let Some(hub) = self.self_ref.upgrade() {
+            let fmt_owned = format.to_string();
+            let path_owned = path.map(Path::to_path_buf);
+            self.exports
+                .run_exclusive_blocking(None, move |cancel| {
+                    hub.export_recording_direct(
+                        &fmt_owned,
+                        path_owned.as_deref(),
+                        draw_cursor,
+                        Some(cancel),
+                    )
+                })
+                .map_err(|err| err.to_string())
+        } else {
+            self.export_recording_direct(format, path, draw_cursor, None)
         };
-
-        let explicit_path = path.filter(|p| {
-            !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty())
-        });
-        let allowed_dir = self.allowed_export_dir();
-        let target_path =
-            match crate::security::resolve_safe_export_path(&allowed_dir, explicit_path, ext) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    self.record_export_outcome(&Err(err.clone()));
-                    return Err(err);
-                }
-            };
-
-        // Snapshot trace frames/events only after format & path validation succeed.
-        let bundle = self.export_trace_bundle();
-        let outcome = write_export_bundle(&bundle, &target_path, video_fmt, draw_cursor);
         self.record_export_outcome(&outcome);
         outcome
     }
 
-    /// Exports a recording to a process-local path configured via `DRAKI_DEVTOOLS_RECORD_OUT`
-    /// without expanding the confinement directory for remote HTTP/WS clients.
+    /// Asynchronously exports a recording through [`Self::export_coordinator`] without blocking
+    /// any Tokio runtime thread.
     #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
-    pub(crate) fn export_recording_to_local_path(
+    pub async fn export_recording_async(
         &self,
-        format: &str,
-        target: &Path,
+        format: String,
+        path: Option<PathBuf>,
         draw_cursor: bool,
+        cancel: Option<ExportCancelToken>,
     ) -> Result<PathBuf, String> {
-        let (_, video_fmt) = match parse_export_format(format) {
+        let Some(hub) = self.self_ref.upgrade() else {
+            return Err("devtools hub is shutting down".to_string());
+        };
+        let outcome = self
+            .exports
+            .run_exclusive_async(cancel, move |token| {
+                hub.export_recording_direct(&format, path.as_deref(), draw_cursor, Some(token))
+            })
+            .await
+            .map_err(|err| err.to_string());
+        self.record_export_outcome(&outcome);
+        outcome
+    }
+
+    /// Submits a confined PNG screenshot file write onto [`Self::export_coordinator`] and awaits
+    /// completion up to `timeout` without spawning raw OS threads.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+    pub async fn export_screenshot_bytes_async(
+        &self,
+        raw_path: String,
+        png_bytes: Vec<u8>,
+        timeout: Duration,
+        cancel: Option<ExportCancelToken>,
+    ) -> Result<PathBuf, String> {
+        let allowed_dir = self.allowed_export_dir();
+        let ticket = self
+            .exports
+            .submit_queued(cancel, move |token| {
+                if token.is_cancelled() {
+                    return Err("screenshot export cancelled".to_string());
+                }
+                let target = crate::security::resolve_safe_export_path(
+                    &allowed_dir,
+                    Some(Path::new(&raw_path)),
+                    "png",
+                )?;
+                crate::security::write_file_atomically_no_symlink(&target, &png_bytes)
+                    .map_err(|err| format!("failed to write screenshot: {err}"))?;
+                Ok(target)
+            })
+            .map_err(|err| err.to_string())?;
+
+        let cancel_on_timeout = ticket.cancel_token().clone();
+        match tokio::time::timeout(timeout, ticket.wait_async()).await {
+            Ok(Ok(saved)) => Ok(saved),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => {
+                cancel_on_timeout.cancel();
+                Err(format!(
+                    "screenshot file export timed out after {timeout:?}"
+                ))
+            }
+        }
+    }
+
+    /// Submits a process-local `DRAKI_DEVTOOLS_RECORD_OUT` export onto [`Self::export_coordinator`]
+    /// without expanding remote export confinement, returning an [`ExportTicket`] so `Drop` can
+    /// bound its wait while `DevToolsSession::close()` can await full completion.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "server")))]
+    pub(crate) fn submit_local_export(
+        &self,
+        format: String,
+        target: PathBuf,
+        draw_cursor: bool,
+        cancel: Option<ExportCancelToken>,
+    ) -> Result<ExportTicket<PathBuf>, String> {
+        let (_, video_fmt) = match parse_export_format(&format) {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.record_export_outcome(&Err(err.clone()));
@@ -2515,7 +2413,7 @@ impl DevToolsHub {
             }
         };
 
-        let abs_target = match crate::security::prepare_canonical_output_path(target) {
+        let abs_target = match crate::security::prepare_canonical_output_path(&target) {
             Ok(resolved) => resolved,
             Err(err) => {
                 self.record_export_outcome(&Err(err.clone()));
@@ -2524,9 +2422,35 @@ impl DevToolsHub {
         };
 
         let bundle = self.export_trace_bundle();
-        let outcome = write_export_bundle(&bundle, &abs_target, video_fmt, draw_cursor);
-        self.record_export_outcome(&outcome);
-        outcome
+        let hub_weak = self.self_ref.clone();
+        self.exports
+            .submit_queued(cancel, move |token| {
+                let outcome =
+                    write_export_bundle(&bundle, &abs_target, video_fmt, draw_cursor, Some(token));
+                if let Some(hub) = hub_weak.upgrade() {
+                    hub.record_export_outcome(&outcome);
+                }
+                outcome
+            })
+            .map_err(|err| {
+                let msg = err.to_string();
+                self.record_export_outcome(&Err(msg.clone()));
+                msg
+            })
+    }
+
+    /// Exports a recording to a process-local path configured via `DRAKI_DEVTOOLS_RECORD_OUT`
+    /// without expanding the confinement directory for remote HTTP/WS clients.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn export_recording_to_local_path(
+        &self,
+        format: &str,
+        target: &Path,
+        draw_cursor: bool,
+    ) -> Result<PathBuf, String> {
+        self.submit_local_export(format.to_string(), target.to_path_buf(), draw_cursor, None)?
+            .wait()
+            .map_err(|err| err.to_string())
     }
 
     fn record_export_outcome(&self, outcome: &Result<PathBuf, String>) {
@@ -2690,7 +2614,7 @@ impl DevToolsHub {
             let store = self.lock_live_nodes();
             (store.total_committed_nodes(), store.window_count())
         };
-        let pending_commands = self.cmd_rx.len() + self.lock_pending_commands().len();
+        let pending_commands = self.commands.pending_len();
         DiagnosticsSnapshot {
             uptime_ms: self.uptime_ms(),
             frame_count,
@@ -2768,9 +2692,8 @@ fn cap_devtools_router_history(router: &mut RouterSnapshot) {
 }
 
 fn resolve_uid_with_codemap(key: &str, codemap: Option<&CodeMap>) -> Option<u32> {
-    parse_uid_from_node_id(key).or_else(|| {
-        codemap.and_then(|cm| cm.uid_for_id(key).or_else(|| cm.uid_for_test_id(key)))
-    })
+    parse_uid_from_node_id(key)
+        .or_else(|| codemap.and_then(|cm| cm.uid_for_id(key).or_else(|| cm.uid_for_test_id(key))))
 }
 
 fn upsert_style_override(
@@ -2848,95 +2771,25 @@ fn write_export_bundle(
     target_path: &Path,
     video_fmt: Option<VideoFormat>,
     draw_cursor: bool,
+    cancel: Option<&ExportCancelToken>,
 ) -> Result<PathBuf, String> {
+    if cancel.is_some_and(ExportCancelToken::is_cancelled) {
+        return Err("export cancelled".to_string());
+    }
     match video_fmt {
         None => bundle
             .save_to_path(target_path)
             .map(|()| target_path.to_path_buf())
             .map_err(|err| format!("failed to write trace file: {err}")),
-        Some(vf) => export_video_with_ffmpeg(bundle, target_path, vf, draw_cursor),
-    }
-}
-
-fn sanitize_viewport(width: f32, height: f32) -> (f32, f32) {
-    (
-        if width.is_finite() {
-            width.max(0.0)
-        } else {
-            0.0
-        },
-        if height.is_finite() {
-            height.max(0.0)
-        } else {
-            0.0
-        },
-    )
-}
-
-fn normalize_window_label(label: &str) -> String {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        PRIMARY_WINDOW_LABEL.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn enrich_live_node(mut node: LiveNodeBounds, codemap: Option<&CodeMap>) -> LiveNodeBounds {
-    if let Some(cm) = codemap
-        && node.uid != 0
-        && let Some(meta) = cm.node(node.uid)
-    {
-        if node.node_id.is_empty() || parse_uid_from_node_id(&node.node_id) == Some(node.uid) {
-            node.node_id = match node.loop_key.as_deref().filter(|k| !k.is_empty()) {
-                Some(key) => format!("{}[{key}]", meta.id),
-                None => meta.id.clone(),
-            };
+        Some(vf) => {
+            export_video_with_ffmpeg_cancellable(bundle, target_path, vf, draw_cursor, cancel)
         }
-        if node.test_id.is_none() {
-            node.test_id = meta.test_id.clone();
-        }
-        if node.tag.is_none() {
-            node.tag = Some(meta.tag.clone());
-        }
-        node.clip_children = node.clip_children || meta.clip_children;
-    } else if node.node_id.is_empty() && node.uid != 0 {
-        node.node_id = format_fallback_node_id(node.uid, node.loop_key.as_deref());
     }
-    node
-}
-
-fn select_node_by_id<'a>(
-    nodes: &'a [LiveNodeBounds],
-    needle: &str,
-    target_uid: Option<u32>,
-) -> Option<&'a LiveNodeBounds> {
-    let is_visible = |n: &&LiveNodeBounds| n.width > 0.0 && n.height > 0.0;
-    nodes
-        .iter()
-        .find(|n| n.test_id.as_deref() == Some(needle) && is_visible(n))
-        .or_else(|| nodes.iter().find(|n| n.test_id.as_deref() == Some(needle)))
-        .or_else(|| nodes.iter().find(|n| n.node_id == needle && is_visible(n)))
-        .or_else(|| nodes.iter().find(|n| n.node_id == needle))
-        .or_else(|| {
-            target_uid.and_then(|uid| {
-                nodes
-                    .iter()
-                    .find(|n| n.uid == uid && is_visible(n))
-                    .or_else(|| nodes.iter().find(|n| n.uid == uid))
-            })
-        })
-}
-
-fn nonempty_label(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .map(str::to_string)
 }
 
 impl Drop for DevToolsHub {
     fn drop(&mut self) {
+        self.exports.shutdown_nonblocking();
         let registered = match self.chart_debug_registered.get_mut() {
             Ok(flag) => flag,
             Err(poisoned) => poisoned.into_inner(),
@@ -3510,6 +3363,7 @@ mod tests {
                     ..StyleOverride::default()
                 },
             });
+            let _ = hub.drain_commands();
         }
         assert_eq!(hub.snapshot().style_overrides.len(), MAX_STYLE_OVERRIDES);
         hub.apply_command(DevToolsCommand::SetStyleOverride {
@@ -3519,6 +3373,7 @@ mod tests {
                 ..StyleOverride::default()
             },
         });
+        let _ = hub.drain_commands();
         let styles = hub.snapshot().style_overrides;
         assert_eq!(styles.len(), MAX_STYLE_OVERRIDES);
         assert!(!styles.contains_key("node-0000"));
@@ -3533,6 +3388,7 @@ mod tests {
             hub.apply_command(DevToolsCommand::RouterPush {
                 url: format!("/hist/{idx}"),
             });
+            let _ = hub.drain_commands();
         }
         let snap = hub.snapshot();
         assert_eq!(snap.router.history.len(), MAX_DEVTOOLS_ROUTER_HISTORY);
@@ -3710,7 +3566,10 @@ mod tests {
         hub.set_inspection_active(true);
         assert!(hub.is_active());
         drop(poller);
-        assert!(hub.is_active(), "still active while inspection_forced is true");
+        assert!(
+            hub.is_active(),
+            "still active while inspection_forced is true"
+        );
         hub.set_inspection_active(false);
         assert!(!hub.is_active());
 
@@ -3874,6 +3733,7 @@ mod tests {
         assert_eq!(sec_child.depth, 1);
 
         // Evicting a readable-ID override at MAX_STYLE_OVERRIDES must also evict its uid entry.
+        let _ = hub.drain_commands();
         for idx in 0..MAX_STYLE_OVERRIDES {
             hub.apply_command(DevToolsCommand::SetStyleOverride {
                 node_id: format!("evict-{idx:04}"),
@@ -3882,6 +3742,7 @@ mod tests {
                     ..Default::default()
                 },
             });
+            let _ = hub.drain_commands();
         }
         assert!(
             hub.style_override_by_uid(2).is_none(),
@@ -3959,22 +3820,14 @@ mod tests {
         assert_eq!(hub.live_nodes_cache_rebuilds(), 2);
 
         // Atomic pending_screenshot_count tracks queued/drained/disconnected requests accurately.
-        assert_eq!(hub.pending_screenshot_count.load(Ordering::Acquire), 0);
+        assert_eq!(hub.screenshots.pending_count(), 0);
         assert!(hub.drain_screenshot_requests_for_window("main").is_empty());
-        let (tx, rx) = flume::bounded(1);
-        {
-            let mut q = hub.lock_screenshot_requests();
-            q.push_back(PendingScreenshotRequest {
-                window_label: "main".into(),
-                reply_tx: tx,
-            });
-            hub.pending_screenshot_count.store(q.len(), Ordering::Release);
-        }
+        let rx = hub.screenshots.enqueue_request("main".into());
         assert!(hub.has_pending_screenshot_requests());
         drop(rx);
         // Disconnected request is pruned and resets atomic count to 0.
         assert!(!hub.has_pending_screenshot_requests());
-        assert_eq!(hub.pending_screenshot_count.load(Ordering::Acquire), 0);
+        assert_eq!(hub.screenshots.pending_count(), 0);
     }
 
     #[test]
@@ -4020,7 +3873,10 @@ mod tests {
             // Adding one more subscriber while all 64 are live drops the oldest (index 0).
             let (_newest_id, _newest_rx) = hub.subscribe();
             assert_eq!(hub.active_subscribers(), MAX_SUBSCRIBERS);
-            assert_eq!(live_rxs[0].try_recv(), Err(flume::TryRecvError::Disconnected));
+            assert_eq!(
+                live_rxs[0].try_recv(),
+                Err(flume::TryRecvError::Disconnected)
+            );
             // Drop half and verify disconnected ones are pruned cleanly without evicting live ones.
             live_rxs.drain(0..10);
             let (_extra_id, extra_rx) = hub.subscribe();
@@ -4066,6 +3922,7 @@ mod tests {
         // Detach codemap before eviction: stored (node_id, Some(99)) in style_override_order
         // MUST still evict uid 99 from style_overrides_by_uid!
         hub.write_codemap().codemap = None;
+        let _ = hub.drain_commands();
         for idx in 0..MAX_STYLE_OVERRIDES {
             hub.apply_command(DevToolsCommand::SetStyleOverride {
                 node_id: format!("fill-{idx:04}"),
@@ -4074,6 +3931,7 @@ mod tests {
                     ..Default::default()
                 },
             });
+            let _ = hub.drain_commands();
         }
         assert!(
             !hub.read_state().style_overrides_by_uid.contains_key(&99),
@@ -4173,9 +4031,11 @@ mod tests {
 
             // 1. wait_for_command_frame_async wakes cleanly on commit_frame_nodes.
             let poller = hub.register_live_poller();
-            let (_snap, cmd_id, seq_before) = hub.apply_command_tracked(DevToolsCommand::ThemeSet {
-                mode: "light".into(),
-            });
+            let (_snap, cmd_id, seq_before) = hub
+                .apply_command_tracked(DevToolsCommand::ThemeSet {
+                    mode: "light".into(),
+                })
+                .expect("enqueue ThemeSet");
             let hub_driver = Arc::clone(&hub);
             let driver = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -4191,7 +4051,9 @@ mod tests {
             driver.await.expect("join driver");
 
             // Timeout returns false cleanly when no new frame arrives.
-            let (_snap2, cmd_id2, seq2) = hub.apply_command_tracked(DevToolsCommand::ClearLogs);
+            let (_snap2, cmd_id2, seq2) = hub
+                .apply_command_tracked(DevToolsCommand::ClearLogs)
+                .expect("enqueue ClearLogs");
             assert!(
                 !hub.wait_for_command_frame_async(cmd_id2, seq2, Duration::from_millis(25))
                     .await
@@ -4221,15 +4083,26 @@ mod tests {
             assert_eq!(captured, expected_png);
             drop(poller);
 
-            // 3. Background export AtomicBool guard rejects overlapping concurrent triggers.
-            hub.export_in_progress.store(true, Ordering::Release);
+            // 3. ExportCoordinator rejects overlapping concurrent background exports cleanly.
+            let (entered_tx, entered_rx) = flume::bounded(1);
+            let (release_tx, release_rx) = flume::bounded(1);
+            let blocker = hub
+                .export_coordinator()
+                .submit_exclusive(None, move |_cancel| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .expect("reserve exclusive export slot");
+            entered_rx.recv().expect("export worker entered");
             assert!(hub.is_background_export_in_progress());
             hub.spawn_background_export("mp4".into(), None, true);
             assert_eq!(
                 hub.recorder_status().last_export_error.as_deref(),
-                Some("another background export is already in progress")
+                Some("another recording export is already in progress")
             );
-            hub.export_in_progress.store(false, Ordering::Release);
+            release_tx.send(()).expect("release blocker");
+            blocker.wait().expect("blocker completed");
             assert!(!hub.is_background_export_in_progress());
         });
     }
@@ -4270,7 +4143,10 @@ mod tests {
         });
         let wins = hub_a.live_windows();
         assert_eq!(
-            (wins.windows[0].viewport_width, wins.windows[0].viewport_height),
+            (
+                wins.windows[0].viewport_width,
+                wins.windows[0].viewport_height
+            ),
             (960.0, 600.0)
         );
 

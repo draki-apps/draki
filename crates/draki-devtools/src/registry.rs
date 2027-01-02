@@ -125,12 +125,50 @@ impl InstanceLease {
     pub fn descriptor(&self) -> &InstanceDescriptor {
         &self.descriptor
     }
+
+    /// Explicitly unpublishes and removes the registry descriptor file, propagating any filesystem
+    /// error (other than [`io::ErrorKind::NotFound`]).
+    pub fn release(mut self) -> io::Result<()> {
+        let path = std::mem::take(&mut self.path);
+        remove_lease_file(&path)
+    }
+}
+
+fn remove_lease_file(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to unlink non-regular instance lease path {}",
+                path.display()
+            ),
+        ));
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 impl Drop for InstanceLease {
     fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file()) {
-            let _ = std::fs::remove_file(&self.path);
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(err) = remove_lease_file(&self.path) {
+            eprintln!(
+                "[draki-devtools] warning: failed to remove instance lease {}: {err}",
+                self.path.display()
+            );
         }
     }
 }
@@ -283,7 +321,17 @@ fn owned_entries(
 pub fn sweep_stale_instances(registry_dir: &Path) -> usize {
     owned_entries(registry_dir, parse_instance_file_pid)
         .filter(|(_, meta, pid)| meta.is_file() && !is_pid_alive(*pid))
-        .filter(|(path, _, _)| std::fs::remove_file(path).is_ok())
+        .filter(|(path, _, _)| match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => {
+                eprintln!(
+                    "[draki-devtools] warning: failed to sweep stale instance {}: {err}",
+                    path.display()
+                );
+                false
+            }
+        })
         .count()
 }
 
@@ -296,7 +344,17 @@ pub fn sweep_stale_unix_sockets(ipc_dir: &Path) -> usize {
         use std::os::unix::fs::FileTypeExt;
         owned_entries(ipc_dir, parse_socket_file_pid)
             .filter(|(_, meta, pid)| meta.file_type().is_socket() && !is_pid_alive(*pid))
-            .filter(|(path, _, _)| std::fs::remove_file(path).is_ok())
+            .filter(|(path, _, _)| match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    eprintln!(
+                        "[draki-devtools] warning: failed to sweep stale socket {}: {err}",
+                        path.display()
+                    );
+                    false
+                }
+            })
             .count()
     }
     #[cfg(not(unix))]
@@ -385,7 +443,10 @@ mod tests {
 
     #[test]
     fn filename_parsers_accept_only_devtools_patterns() {
-        assert_eq!(parse_instance_file_pid("draki-42-7.instance.json"), Some(42));
+        assert_eq!(
+            parse_instance_file_pid("draki-42-7.instance.json"),
+            Some(42)
+        );
         for bad in [
             "draki-42.instance.json",
             "draki-x-1.instance.json",
@@ -397,7 +458,10 @@ mod tests {
         }
 
         assert_eq!(parse_socket_file_pid("draki-gpui-123-4.sock"), Some(123));
-        assert_eq!(parse_socket_file_pid("draki-test-my-app-55-9.sock"), Some(55));
+        assert_eq!(
+            parse_socket_file_pid("draki-test-my-app-55-9.sock"),
+            Some(55)
+        );
         assert_eq!(parse_socket_file_pid("draki-77-2.sock"), Some(77));
         assert_eq!(parse_socket_file_pid("s88-1.sock"), Some(88));
         for bad in [
@@ -430,7 +494,10 @@ mod tests {
         let lease = InstanceLease::acquire(&registry, desc.clone()).expect("acquire lease");
         let path = lease.path().to_path_buf();
         assert!(path.exists());
-        let name = path.file_name().and_then(|n| n.to_str()).expect("utf8 name");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 name");
         assert_eq!(parse_instance_file_pid(name), Some(std::process::id()));
         assert_eq!(lease.descriptor(), &desc);
         #[cfg(unix)]
@@ -447,11 +514,57 @@ mod tests {
         }
 
         let listed = list_live_instances_in(&registry);
-        assert_eq!(listed, vec![desc]);
+        assert_eq!(listed, vec![desc.clone()]);
 
         drop(lease);
         assert!(!path.exists());
         assert!(list_live_instances_in(&registry).is_empty());
+
+        // Explicit release() unlinks regular lease files, succeeds idempotently on NotFound, and
+        // propagates InvalidInput if replaced by a directory or symlink without unlinking victims.
+        let explicit_lease =
+            InstanceLease::acquire(&registry, desc.clone()).expect("acquire explicit lease");
+        let explicit_path = explicit_lease.path().to_path_buf();
+        assert!(explicit_path.exists());
+        explicit_lease.release().expect("explicit release succeeds");
+        assert!(!explicit_path.exists());
+
+        let missing_lease =
+            InstanceLease::acquire(&registry, desc.clone()).expect("acquire missing lease");
+        std::fs::remove_file(missing_lease.path()).expect("pre-remove lease file");
+        missing_lease
+            .release()
+            .expect("release ignores already-removed lease file");
+
+        let tampered_lease =
+            InstanceLease::acquire(&registry, desc.clone()).expect("acquire tampered lease");
+        let tampered_path = tampered_lease.path().to_path_buf();
+        std::fs::remove_file(&tampered_path).expect("remove lease file before directory swap");
+        std::fs::create_dir(&tampered_path).expect("replace lease path with directory");
+        let release_err = tampered_lease
+            .release()
+            .expect_err("release must refuse to unlink a directory");
+        assert_eq!(release_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(tampered_path.is_dir());
+        std::fs::remove_dir(&tampered_path).expect("cleanup tampered directory");
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("symlink-victim.txt");
+            std::fs::write(&victim, b"keep").expect("write victim");
+            let symlink_lease =
+                InstanceLease::acquire(&registry, desc).expect("acquire symlink-tampered lease");
+            let symlink_path = symlink_lease.path().to_path_buf();
+            std::fs::remove_file(&symlink_path).expect("remove lease file before symlink swap");
+            std::os::unix::fs::symlink(&victim, &symlink_path).expect("replace lease with symlink");
+            let sym_err = symlink_lease
+                .release()
+                .expect_err("release must refuse to unlink a symlink");
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(std::fs::symlink_metadata(&symlink_path).is_ok());
+            assert_eq!(std::fs::read(&victim).expect("victim intact"), b"keep");
+            std::fs::remove_file(&symlink_path).expect("cleanup tampered symlink");
+        }
 
         // A registry path that is a regular file fails cleanly instead of panicking.
         let blocker = dir.path().join("blocker");
@@ -491,8 +604,11 @@ mod tests {
             &descriptor(dead, 1, "ipc://spoofed"),
         );
         // Corrupt live entry is skipped but kept; unrelated files are never touched.
-        std::fs::write(registry.join(format!("draki-{me}-903.instance.json")), b"{not json")
-            .expect("write corrupt");
+        std::fs::write(
+            registry.join(format!("draki-{me}-903.instance.json")),
+            b"{not json",
+        )
+        .expect("write corrupt");
         std::fs::write(registry.join("notes.txt"), b"keep").expect("write unrelated");
         std::fs::write(
             registry.join(format!("draki-{dead}-2.instance.json.bak")),
@@ -515,11 +631,27 @@ mod tests {
         let endpoints: Vec<&str> = listed.iter().map(|d| d.endpoint.as_str()).collect();
         assert_eq!(endpoints, vec!["ipc://early", "ipc://late"]);
 
-        assert!(!registry.join(format!("draki-{dead}-1.instance.json")).exists());
-        assert!(registry.join(format!("draki-{me}-902.instance.json")).exists());
-        assert!(registry.join(format!("draki-{me}-903.instance.json")).exists());
+        assert!(
+            !registry
+                .join(format!("draki-{dead}-1.instance.json"))
+                .exists()
+        );
+        assert!(
+            registry
+                .join(format!("draki-{me}-902.instance.json"))
+                .exists()
+        );
+        assert!(
+            registry
+                .join(format!("draki-{me}-903.instance.json"))
+                .exists()
+        );
         assert!(registry.join("notes.txt").exists());
-        assert!(registry.join(format!("draki-{dead}-2.instance.json.bak")).exists());
+        assert!(
+            registry
+                .join(format!("draki-{dead}-2.instance.json.bak"))
+                .exists()
+        );
         #[cfg(unix)]
         {
             let link = registry.join(format!("draki-{dead}-3.instance.json"));

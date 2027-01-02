@@ -2,6 +2,7 @@
 
 pub mod codemap;
 pub mod compositor;
+pub mod export;
 pub mod hub;
 pub mod macos_input;
 pub mod protocol;
@@ -20,9 +21,10 @@ mod sync;
 pub use xidl_jsonrpc;
 
 use std::io;
-#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+use std::time::Duration;
 
 /// Embedded OpenRPC schema for the DevTools JSON-RPC 2.0 protocol.
 ///
@@ -38,20 +40,24 @@ pub use codemap::{
 };
 pub use compositor::{
     VideoFormat, cached_ffmpeg_available, composite_pointer_overlay, decode_png_to_rgba,
-    downsample_rgba, encode_rgba_to_png, export_video_with_ffmpeg, is_ffmpeg_available,
-    warm_ffmpeg_availability_async,
+    downsample_rgba, encode_rgba_to_png, export_video_with_ffmpeg,
+    export_video_with_ffmpeg_cancellable, is_ffmpeg_available, warm_ffmpeg_availability_async,
+};
+pub use export::{
+    DEFAULT_EXPORT_CONCURRENCY, DEFAULT_EXPORT_QUEUE_CAPACITY, ExportCancelToken,
+    ExportCoordinator, ExportError, ExportTicket,
 };
 pub use hub::{
-    COMMAND_CHANNEL_CAPACITY, DevToolsHub, FRAME_TIMING_WINDOW, FrameNodeGuard,
-    InspectError, InspectorActiveGuard, JANK_THRESHOLD_MS, LivePollerGuard,
+    COMMAND_CHANNEL_CAPACITY, CommandDispatchError, DevToolsHub, FRAME_TIMING_WINDOW,
+    FrameNodeGuard, InspectError, InspectorActiveGuard, JANK_THRESHOLD_MS, LivePollerGuard,
     MAX_ACTION_LOG_ENTRIES, MAX_LIVE_NODES_PER_WINDOW, MAX_SUBSCRIBERS, PendingScreenshotRequest,
     ScreenshotRequestError,
 };
 pub use protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, DiagnosticsSnapshot,
-    InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot,
-    LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation,
-    StyleOverride, ThemeSnapshot, parse_hex_rgba, parse_pointer_button,
+    InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
+    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride, ThemeSnapshot,
+    parse_hex_rgba, parse_pointer_button,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,
@@ -74,15 +80,24 @@ pub use security::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub use server::{
     DEFAULT_CLIENT_MAX_FRAME_LEN, DEFAULT_DEVTOOLS_MAX_FRAME_LEN, DevToolsServer,
-    ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH, ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE,
-    ERR_WINDOW_NOT_FOUND, MAX_INPUT_TEXT_BYTES, diagnostics_from_dto, inspect_from_dto,
-    live_node_from_dto, live_nodes_from_dto,
+    ERR_CODEMAP_ERROR, ERR_CODEMAP_MISMATCH, ERR_COMMAND_QUEUE_CLOSED, ERR_COMMAND_QUEUE_FULL,
+    ERR_EXPORT_FAILED, ERR_SCREENSHOT_UNAVAILABLE, ERR_WINDOW_NOT_FOUND, MAX_INPUT_TEXT_BYTES,
+    diagnostics_from_dto, inspect_from_dto, live_node_from_dto, live_nodes_from_dto,
 };
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+const SESSION_DROP_EXPORT_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+struct AutoExportSubmission {
+    target: PathBuf,
+    ticket: Result<ExportTicket<PathBuf>, String>,
+}
 
 /// Active DevTools server session owned by the running Draki application shell.
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub struct DevToolsSession {
-    server: DevToolsServer,
+    server: Option<DevToolsServer>,
     auto_export_path: Option<PathBuf>,
 }
 
@@ -142,6 +157,10 @@ impl DevToolsSession {
 
     pub fn mode(&self) -> CapabilityMode {
         CapabilityMode::ReadOnly
+    }
+
+    pub fn close(self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
 }
 
@@ -310,7 +329,7 @@ impl DevToolsSession {
             server.mode().as_str()
         );
         Some(Self {
-            server,
+            server: Some(server),
             auto_export_path: env_record.output_path,
         })
     }
@@ -332,7 +351,7 @@ impl DevToolsSession {
         let _ = hub.load_codemap_from_env();
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
         Ok(Self {
-            server,
+            server: Some(server),
             auto_export_path: None,
         })
     }
@@ -350,7 +369,7 @@ impl DevToolsSession {
         Self::apply_default_redaction(&hub, mode);
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
         Ok(Self {
-            server,
+            server: Some(server),
             auto_export_path: None,
         })
     }
@@ -363,8 +382,8 @@ impl DevToolsSession {
     }
 
     fn apply_default_redaction(hub: &DevToolsHub, mode: CapabilityMode) {
-        let expose_state = std::env::var("DRAKI_DEVTOOLS_EXPOSE_STATE")
-            .is_ok_and(|v| security::is_truthy_env(&v));
+        let expose_state =
+            std::env::var("DRAKI_DEVTOOLS_EXPOSE_STATE").is_ok_and(|v| security::is_truthy_env(&v));
         hub.set_redact_sensitive(security::resolve_redact_sensitive(
             cfg!(debug_assertions),
             mode,
@@ -372,43 +391,155 @@ impl DevToolsSession {
         ));
     }
 
+    fn server_ref(&self) -> &DevToolsServer {
+        self.server
+            .as_ref()
+            .expect("DevToolsSession server is alive until close/drop")
+    }
+
     pub fn hub(&self) -> &Arc<DevToolsHub> {
-        self.server.hub()
+        self.server_ref().hub()
     }
 
     pub fn endpoint(&self) -> &str {
-        self.server.endpoint()
+        self.server_ref().endpoint()
     }
 
     pub fn mode(&self) -> CapabilityMode {
-        self.server.mode()
+        self.server_ref().mode()
+    }
+
+    /// Deterministically finalizes any configured `DRAKI_DEVTOOLS_RECORD_OUT` auto-export to
+    /// completion through [`ExportCoordinator`] and shuts down the embedded JSON-RPC server.
+    pub fn close(mut self) -> Result<Option<PathBuf>, String> {
+        let export_res = match self.begin_auto_export_ticket(None) {
+            Some(AutoExportSubmission {
+                target,
+                ticket: Ok(ticket),
+            }) => match ticket.wait() {
+                Ok(saved) => {
+                    eprintln!(
+                        "[draki-devtools] Auto-exported recording to {}",
+                        saved.display()
+                    );
+                    Ok(Some(saved))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    eprintln!(
+                        "[draki-devtools] Auto-export to {} failed: {msg}",
+                        target.display()
+                    );
+                    Err(msg)
+                }
+            },
+            Some(AutoExportSubmission {
+                target,
+                ticket: Err(msg),
+            }) => {
+                eprintln!(
+                    "[draki-devtools] Auto-export to {} failed: {msg}",
+                    target.display()
+                );
+                Err(msg)
+            }
+            None => Ok(None),
+        };
+        if let Some(mut server) = self.server.take() {
+            server.shutdown_inner(false);
+        }
+        export_res
+    }
+
+    /// Asynchronous variant of [`Self::close`] that awaits `DRAKI_DEVTOOLS_RECORD_OUT`
+    /// finalization and RPC server teardown without blocking any Tokio worker thread.
+    pub async fn close_async(mut self) -> Result<Option<PathBuf>, String> {
+        let export_res = match self.begin_auto_export_ticket(None) {
+            Some(AutoExportSubmission {
+                target,
+                ticket: Ok(ticket),
+            }) => match ticket.wait_async().await {
+                Ok(saved) => {
+                    eprintln!(
+                        "[draki-devtools] Auto-exported recording to {}",
+                        saved.display()
+                    );
+                    Ok(Some(saved))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    eprintln!(
+                        "[draki-devtools] Auto-export to {} failed: {msg}",
+                        target.display()
+                    );
+                    Err(msg)
+                }
+            },
+            Some(AutoExportSubmission {
+                target,
+                ticket: Err(msg),
+            }) => {
+                eprintln!(
+                    "[draki-devtools] Auto-export to {} failed: {msg}",
+                    target.display()
+                );
+                Err(msg)
+            }
+            None => Ok(None),
+        };
+        if let Some(mut server) = self.server.take() {
+            server.shutdown_inner_async(false).await;
+        }
+        export_res
+    }
+
+    fn begin_auto_export_ticket(
+        &mut self,
+        cancel: Option<ExportCancelToken>,
+    ) -> Option<AutoExportSubmission> {
+        let raw_path = self.auto_export_path.take()?;
+        let server = self.server.as_ref()?;
+        let status = server.hub().recorder_status();
+        if status.frame_count == 0 && status.event_count == 0 {
+            return None;
+        }
+        let (format, target) = recorder::resolve_auto_export_target(&raw_path);
+        let ticket =
+            server
+                .hub()
+                .submit_local_export(format.to_string(), target.clone(), true, cancel);
+        Some(AutoExportSubmission { target, ticket })
     }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 impl Drop for DevToolsSession {
     fn drop(&mut self) {
-        let Some(ref raw_path) = self.auto_export_path else {
-            return;
-        };
-        let status = self.server.hub().recorder_status();
-        if status.frame_count == 0 && status.event_count == 0 {
-            return;
+        let drop_cancel = ExportCancelToken::new();
+        if let Some(submitted) = self.begin_auto_export_ticket(Some(drop_cancel)) {
+            match submitted.ticket {
+                Ok(ticket) => match ticket.wait_timeout(SESSION_DROP_EXPORT_TIMEOUT) {
+                    Ok(saved) => eprintln!(
+                        "[draki-devtools] Auto-exported recording to {}",
+                        saved.display()
+                    ),
+                    Err(ExportError::TimedOut(budget)) => eprintln!(
+                        "[draki-devtools] Auto-export to {} exceeded Drop budget ({budget:?}) and was cancelled to avoid blocking UI shutdown; call DevToolsSession::close() for deterministic video finalization",
+                        submitted.target.display()
+                    ),
+                    Err(err) => eprintln!(
+                        "[draki-devtools] Auto-export to {} failed: {err}",
+                        submitted.target.display()
+                    ),
+                },
+                Err(err) => eprintln!(
+                    "[draki-devtools] Auto-export to {} failed: {err}",
+                    submitted.target.display()
+                ),
+            }
         }
-        let (format, target) = recorder::resolve_auto_export_target(raw_path);
-        match self
-            .server
-            .hub()
-            .export_recording_to_local_path(format, &target, true)
-        {
-            Ok(saved) => eprintln!(
-                "[draki-devtools] Auto-exported recording to {}",
-                saved.display()
-            ),
-            Err(err) => eprintln!(
-                "[draki-devtools] Auto-export to {} failed: {err}",
-                target.display()
-            ),
+        if let Some(mut server) = self.server.take() {
+            server.shutdown_inner(true);
         }
     }
 }
@@ -477,7 +608,7 @@ pub(crate) mod test_support {
         pub(crate) fn lock() -> Self {
             let lock = GLOBAL_RUNTIME_DEBUG_LOCK
                 .lock()
-                .expect("runtime debug test lock poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             reset_all();
             Self { _lock: lock }
         }
@@ -527,10 +658,8 @@ mod tests {
         }
 
         // Release build stays ReadOnly by default (including explicit falsy DRAKI_DEVTOOLS_CONTROL).
-        let release_ro = HashMap::from([
-            ("DRAKI_DEVTOOLS", "1"),
-            ("DRAKI_DEVTOOLS_CONTROL", "false"),
-        ]);
+        let release_ro =
+            HashMap::from([("DRAKI_DEVTOOLS", "1"), ("DRAKI_DEVTOOLS_CONTROL", "false")]);
         let ro_session =
             DevToolsSession::start_from_lookup(false, "gpui", "ReleaseRO", "{}", |k| {
                 release_ro.get(k).map(|s| (*s).to_string())
@@ -600,11 +729,10 @@ mod tests {
         ]);
 
         {
-            let session =
-                DevToolsSession::start_from_lookup(true, "gpui", "AutoDrop", "{}", |k| {
-                    env.get(k).cloned()
-                })
-                .expect("start session from DRAKI_DEVTOOLS_RECORD_OUT");
+            let session = DevToolsSession::start_from_lookup(true, "gpui", "AutoDrop", "{}", |k| {
+                env.get(k).cloned()
+            })
+            .expect("start session from DRAKI_DEVTOOLS_RECORD_OUT");
             assert_eq!(session.endpoint(), ep);
             assert!(
                 session.hub().is_recording(),
@@ -753,11 +881,10 @@ mod tests {
                     out_path.to_str().expect("utf8").to_string(),
                 ),
             ]);
-            let session =
-                DevToolsSession::start_from_lookup(false, "gpui", "ROFence", "{}", |k| {
-                    env.get(k).cloned()
-                })
-                .expect("release read_only session starts with DRAKI_DEVTOOLS=1");
+            let session = DevToolsSession::start_from_lookup(false, "gpui", "ROFence", "{}", |k| {
+                env.get(k).cloned()
+            })
+            .expect("release read_only session starts with DRAKI_DEVTOOLS=1");
             assert_eq!(session.mode(), CapabilityMode::ReadOnly);
             assert!(!session.hub().is_recording());
             assert!(!session.hub().is_overlay_enabled());
@@ -848,5 +975,218 @@ mod tests {
                 .expect("release session accepts loopback TCP with explicit opt-in");
             assert!(loopback_session.endpoint().starts_with("tcp://127.0.0.1:"));
         }
+    }
+
+    #[test]
+    fn session_drop_never_hangs_on_stalled_auto_export_while_explicit_close_completes() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        struct ReleaseOnDrop(flume::Sender<()>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        let dir = test_support::TempDirGuard::new("session-drop-bounded");
+
+        // 1. Implicit Drop cancels auto-export within bounded budget instead of hanging UI thread.
+        let stalled_out = dir.path().join("stalled-drop.draki-trace.json");
+        let ep_drop = security::default_ipc_endpoint("gpui");
+        let drop_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", ep_drop),
+            (
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                stalled_out.to_str().expect("utf8 path").to_string(),
+            ),
+        ]);
+        let session = DevToolsSession::start_from_lookup(true, "gpui", "BoundedDrop", "{}", |k| {
+            drop_env.get(k).cloned()
+        })
+        .expect("start session for bounded drop test");
+        session
+            .hub()
+            .record_pointer_down(15.0, 25.0, PointerButton::Left, Some("cta".into()));
+
+        let hub_for_cleanup = Arc::clone(session.hub());
+        let (entered_tx, entered_rx) = flume::bounded(1);
+        let (release_tx, release_rx) = flume::bounded(1);
+        let _guard = ReleaseOnDrop(release_tx.clone());
+        let blocker = hub_for_cleanup
+            .export_coordinator()
+            .submit_exclusive(None, move |_cancel| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            })
+            .expect("occupy export coordinator");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker running on export worker");
+
+        let drop_start = Instant::now();
+        drop(session);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(1200),
+            "DevToolsSession::drop must complete within bounded time, took {drop_elapsed:?}"
+        );
+
+        let _ = release_tx.try_send(());
+        blocker.wait().expect("blocker finished");
+        assert!(
+            hub_for_cleanup
+                .export_coordinator()
+                .wait_for_idle(Duration::from_secs(2))
+        );
+        assert!(
+            !stalled_out.exists(),
+            "cancelled timed-out Drop auto-export must not write stale artifact afterwards"
+        );
+
+        // 2. Explicit close() and close_async() wait deterministically past Drop's 200ms budget
+        // and shut down their embedded JSON-RPC servers.
+        let close_out = dir.path().join("explicit-close.draki-trace.json");
+        let ep_close = security::default_ipc_endpoint("gpui");
+        let close_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", ep_close.clone()),
+            (
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                close_out.to_str().expect("utf8 path").to_string(),
+            ),
+        ]);
+        let close_session =
+            DevToolsSession::start_from_lookup(true, "gpui", "ExplicitClose", "{}", |k| {
+                close_env.get(k).cloned()
+            })
+            .expect("start session for explicit close()");
+        let bound_close_ep = close_session.endpoint().to_string();
+        close_session.hub().record_pointer_down(
+            42.0,
+            64.0,
+            PointerButton::Right,
+            Some("finish-btn".into()),
+        );
+        let (c_entered_tx, c_entered_rx) = flume::bounded(1);
+        let (c_release_tx, c_release_rx) = flume::bounded(1);
+        let _c_guard = ReleaseOnDrop(c_release_tx.clone());
+        let slow_job = close_session
+            .hub()
+            .export_coordinator()
+            .submit_exclusive(None, move |_cancel| {
+                let _ = c_entered_tx.send(());
+                let _ = c_release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .expect("submit slow precursor job");
+        c_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow precursor running");
+
+        let (close_ready_tx, close_ready_rx) = flume::bounded(1);
+        let (close_done_tx, close_done_rx) = flume::bounded(1);
+        let close_thread = std::thread::spawn(move || {
+            let _ = close_ready_tx.send(());
+            let _ = close_done_tx.send(close_session.close());
+        });
+        close_ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close thread scheduled");
+        assert!(
+            matches!(
+                close_done_rx.recv_timeout(SESSION_DROP_EXPORT_TIMEOUT + Duration::from_millis(80)),
+                Err(flume::RecvTimeoutError::Timeout)
+            ),
+            "explicit close() must remain waiting past SESSION_DROP_EXPORT_TIMEOUT while precursor runs"
+        );
+        let _ = c_release_tx.try_send(());
+        let saved = close_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close() finishes after precursor releases")
+            .expect("explicit close() succeeds")
+            .expect("close() exported trace path");
+        close_thread.join().expect("join close thread");
+        slow_job.wait().expect("precursor ok");
+        assert_eq!(saved, close_out);
+        let loaded = DrakiTraceBundle::load_from_path(&close_out).expect("load closed trace");
+        assert_eq!(loaded.app_title, "ExplicitClose");
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].target_node.as_deref(), Some("finish-btn"));
+
+        // 3. Explicit close_async() also waits past Drop's 200ms budget and tears down RPC.
+        let async_out = dir.path().join("explicit-close-async.draki-trace.json");
+        let ep_async = security::default_ipc_endpoint("iced");
+        let async_env = HashMap::from([
+            ("DRAKI_DEVTOOLS_ENDPOINT", ep_async.clone()),
+            (
+                "DRAKI_DEVTOOLS_RECORD_OUT",
+                async_out.to_str().expect("utf8 path").to_string(),
+            ),
+        ]);
+        let async_session =
+            DevToolsSession::start_from_lookup(true, "iced", "AsyncClose", "{}", |k| {
+                async_env.get(k).cloned()
+            })
+            .expect("start session for close_async()");
+        let bound_async_ep = async_session.endpoint().to_string();
+        async_session.hub().record_pointer_down(
+            8.0,
+            12.0,
+            PointerButton::Left,
+            Some("async-btn".into()),
+        );
+        let (a_entered_tx, a_entered_rx) = flume::bounded(1);
+        let (a_release_tx, a_release_rx) = flume::bounded(1);
+        let _a_guard = ReleaseOnDrop(a_release_tx.clone());
+        let async_slow_job = async_session
+            .hub()
+            .export_coordinator()
+            .submit_exclusive(None, move |_cancel| {
+                let _ = a_entered_tx.send(());
+                let _ = a_release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .expect("submit async precursor job");
+        a_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("async precursor running");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        assert!(
+            rt.block_on(xidl_jsonrpc::connect(&bound_close_ep)).is_err(),
+            "close() must shut down embedded IPC server"
+        );
+
+        let mut close_fut = Box::pin(async_session.close_async());
+        assert!(
+            rt.block_on(async {
+                tokio::time::timeout(
+                    SESSION_DROP_EXPORT_TIMEOUT + Duration::from_millis(80),
+                    &mut close_fut,
+                )
+                .await
+                .is_err()
+            }),
+            "close_async() must remain pending past SESSION_DROP_EXPORT_TIMEOUT while precursor runs"
+        );
+        let _ = a_release_tx.try_send(());
+        let saved_async = rt
+            .block_on(close_fut)
+            .expect("close_async succeeds")
+            .expect("close_async exported path");
+        async_slow_job.wait().expect("async precursor ok");
+        assert_eq!(saved_async, async_out);
+        assert!(
+            rt.block_on(xidl_jsonrpc::connect(&bound_async_ep)).is_err(),
+            "close_async() must shut down embedded IPC server"
+        );
+        let async_bundle =
+            DrakiTraceBundle::load_from_path(&async_out).expect("load close_async trace");
+        assert_eq!(async_bundle.app_title, "AsyncClose");
+        assert_eq!(async_bundle.events.len(), 1);
     }
 }

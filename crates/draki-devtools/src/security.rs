@@ -316,7 +316,9 @@ pub fn validate_env_endpoint(
 #[cfg(not(target_arch = "wasm32"))]
 fn validate_release_ipc_target(target: &str) -> Result<(), String> {
     if target.is_empty() || target.chars().any(char::is_control) {
-        return Err("ipc:// endpoint must name a non-empty socket without control characters".into());
+        return Err(
+            "ipc:// endpoint must name a non-empty socket without control characters".into(),
+        );
     }
     #[cfg(unix)]
     {
@@ -346,7 +348,9 @@ fn validate_release_ipc_target(target: &str) -> Result<(), String> {
         check_unix_socket_path_len(sock_path)?;
         if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
             if meta.file_type().is_symlink() {
-                return Err(format!("ipc:// socket path must not be a symlink: {target}"));
+                return Err(format!(
+                    "ipc:// socket path must not be a symlink: {target}"
+                ));
             }
             if meta.is_dir() {
                 return Err(format!(
@@ -358,8 +362,12 @@ fn validate_release_ipc_target(target: &str) -> Result<(), String> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| format!("ipc:// socket path has no parent directory: {target}"))?;
-        let canonical_parent = ensure_secure_export_dir(parent)
-            .map_err(|err| format!("insecure ipc:// socket directory `{}`: {err}", parent.display()))?;
+        let canonical_parent = ensure_secure_export_dir(parent).map_err(|err| {
+            format!(
+                "insecure ipc:// socket directory `{}`: {err}",
+                parent.display()
+            )
+        })?;
         check_unix_socket_path_len(&canonical_parent.join(file_name))?;
     }
     Ok(())
@@ -367,7 +375,11 @@ fn validate_release_ipc_target(target: &str) -> Result<(), String> {
 
 /// Resolves whether RPC responses must redact page state, router query/hash values, and typed
 /// key labels: enabled in release [`CapabilityMode::ReadOnly`] unless `expose_state` is set.
-pub fn resolve_redact_sensitive(is_debug_build: bool, mode: CapabilityMode, expose_state: bool) -> bool {
+pub fn resolve_redact_sensitive(
+    is_debug_build: bool,
+    mode: CapabilityMode,
+    expose_state: bool,
+) -> bool {
     !is_debug_build && mode == CapabilityMode::ReadOnly && !expose_state
 }
 
@@ -1437,7 +1449,11 @@ mod tests {
                 format!("ipc://{}/../escape.sock", short_dir.display()),
                 format!("ipc://{}/", short_dir.display()),
                 format!("ipc://{}", short_dir.display()),
-                format!("ipc://{}/{}.sock", short_dir.display(), "a".repeat(SUN_PATH_MAX)),
+                format!(
+                    "ipc://{}/{}.sock",
+                    short_dir.display(),
+                    "a".repeat(SUN_PATH_MAX)
+                ),
             ] {
                 assert!(
                     validate_endpoint_for_release(&bad_ipc, false, false).is_err(),

@@ -9,7 +9,7 @@ use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::compositor::{VideoFormat, export_video_with_ffmpeg, is_ffmpeg_available};
+use crate::compositor::{VideoFormat, export_video_with_ffmpeg_cancellable, is_ffmpeg_available};
 use crate::hub::DevToolsHub;
 use crate::protocol::ActionLogEntry;
 
@@ -495,49 +495,64 @@ impl TestRecorderGuard {
         }
 
         let bundle = self.hub.stop_recording();
-
-        if std::fs::create_dir_all(&self.options.output_dir).is_err() {
-            return Vec::new();
-        }
-
+        let output_dir = self.options.output_dir.clone();
         let safe_name = sanitize_filename(&self.options.name);
-        let mut written = Vec::new();
+        let export_trace = self.options.export_trace;
+        let export_mp4 = self.options.export_mp4;
+        let export_gif = self.options.export_gif;
+        let draw_cursor = self.options.draw_cursor;
 
-        if self.options.export_trace {
-            let trace_path = self
-                .options
-                .output_dir
-                .join(format!("{safe_name}.draki-trace.json"));
-            if bundle.save_to_path(&trace_path).is_ok() {
-                written.push(trace_path);
-            }
-        }
+        self.hub
+            .export_coordinator()
+            .run_queued_blocking(None, move |cancel| {
+                std::fs::create_dir_all(&output_dir)
+                    .map_err(|err| format!("failed to create test output dir: {err}"))?;
+                let mut written = Vec::new();
 
-        if self.options.export_mp4 && !bundle.frames.is_empty() && is_ffmpeg_available() {
-            let mp4_path = self.options.output_dir.join(format!("{safe_name}.mp4"));
-            if let Ok(saved) = export_video_with_ffmpeg(
-                &bundle,
-                &mp4_path,
-                VideoFormat::Mp4,
-                self.options.draw_cursor,
-            ) {
-                written.push(saved);
-            }
-        }
+                if export_trace && !cancel.is_cancelled() {
+                    let trace_path = output_dir.join(format!("{safe_name}.draki-trace.json"));
+                    if bundle.save_to_path(&trace_path).is_ok() {
+                        written.push(trace_path);
+                    }
+                }
 
-        if self.options.export_gif && !bundle.frames.is_empty() && is_ffmpeg_available() {
-            let gif_path = self.options.output_dir.join(format!("{safe_name}.gif"));
-            if let Ok(saved) = export_video_with_ffmpeg(
-                &bundle,
-                &gif_path,
-                VideoFormat::Gif,
-                self.options.draw_cursor,
-            ) {
-                written.push(saved);
-            }
-        }
+                if export_mp4
+                    && !bundle.frames.is_empty()
+                    && !cancel.is_cancelled()
+                    && is_ffmpeg_available()
+                {
+                    let mp4_path = output_dir.join(format!("{safe_name}.mp4"));
+                    if let Ok(saved) = export_video_with_ffmpeg_cancellable(
+                        &bundle,
+                        &mp4_path,
+                        VideoFormat::Mp4,
+                        draw_cursor,
+                        Some(cancel),
+                    ) {
+                        written.push(saved);
+                    }
+                }
 
-        written
+                if export_gif
+                    && !bundle.frames.is_empty()
+                    && !cancel.is_cancelled()
+                    && is_ffmpeg_available()
+                {
+                    let gif_path = output_dir.join(format!("{safe_name}.gif"));
+                    if let Ok(saved) = export_video_with_ffmpeg_cancellable(
+                        &bundle,
+                        &gif_path,
+                        VideoFormat::Gif,
+                        draw_cursor,
+                        Some(cancel),
+                    ) {
+                        written.push(saved);
+                    }
+                }
+
+                Ok(written)
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1432,7 +1447,10 @@ mod tests {
                 let target = dir.path().join(dangerous);
                 assert_eq!(
                     resolve_auto_export_target(&target),
-                    ("trace", dir.path().join(format!("{dangerous}.draki-trace.json"))),
+                    (
+                        "trace",
+                        dir.path().join(format!("{dangerous}.draki-trace.json"))
+                    ),
                     "must append .draki-trace.json to {dangerous}"
                 );
             }

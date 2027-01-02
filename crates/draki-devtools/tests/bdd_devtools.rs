@@ -31,7 +31,7 @@ impl DebugResetGuard {
     fn lock() -> Self {
         let lock = GLOBAL_DEBUG_LOCK
             .lock()
-            .expect("global devtools debug lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         draki_runtime::anim_debug::reset_anim_debug();
         draki_runtime::chart_debug::clear_chart_override(None);
         draki_runtime::chart_debug::clear_live_charts();

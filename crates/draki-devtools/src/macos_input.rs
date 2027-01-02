@@ -684,7 +684,13 @@ mod appkit {
         if ns_view.is_null() {
             return false;
         }
-        unsafe { (*ns_view).class().name().to_string_lossy().contains("Winit") }
+        unsafe {
+            (*ns_view)
+                .class()
+                .name()
+                .to_string_lossy()
+                .contains("Winit")
+        }
     }
 
     unsafe fn dispatch_insert_text(ns_view: *mut AnyObject, text: &str) {

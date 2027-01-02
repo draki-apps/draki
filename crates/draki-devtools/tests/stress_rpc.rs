@@ -29,7 +29,7 @@ impl StressEnvGuard {
     fn acquire() -> Self {
         let lock = RPC_STRESS_LOCK
             .lock()
-            .expect("RPC stress serialization mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         draki_runtime::anim_debug::reset_anim_debug();
         draki_runtime::chart_debug::clear_chart_override(None);
         draki_runtime::chart_debug::clear_live_charts();

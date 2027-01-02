@@ -386,7 +386,9 @@ pub fn read_safe_codemap_file(path: &Path) -> Result<String, CodeMapError> {
         .ok_or_else(|| CodeMapError::InvalidPath("path must be valid UTF-8".to_string()))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CodeMapError::InvalidPath("path must not be empty".to_string()));
+        return Err(CodeMapError::InvalidPath(
+            "path must not be empty".to_string(),
+        ));
     }
     if trimmed.chars().any(char::is_control) {
         return Err(CodeMapError::InvalidPath(
@@ -621,7 +623,8 @@ pub fn build_inspect_snapshot(
                 _ => (0.0, 0.0),
             };
             let active_clip = inherited_clips[i].flatten();
-            let clipped = !zero_size && active_clip.is_some_and(|clip| is_clipped_by(child_rect, clip));
+            let clipped =
+                !zero_size && active_clip.is_some_and(|clip| is_clipped_by(child_rect, clip));
 
             let anomalies = LayoutAnomaly {
                 clipped,
@@ -648,9 +651,7 @@ pub fn build_inspect_snapshot(
                 .clone()
                 .or_else(|| cm_node.and_then(|m| m.test_id.clone()));
             let scope = cm_node.map(|m| m.scope.clone());
-            let tag = cm_node
-                .map(|m| m.tag.clone())
-                .or_else(|| raw.tag.clone());
+            let tag = cm_node.map(|m| m.tag.clone()).or_else(|| raw.tag.clone());
             let source = cm_node.and_then(|m| {
                 m.source.as_ref().map(|s| SourceLocation {
                     file: s.file.clone(),
@@ -863,16 +864,15 @@ mod tests {
             }
         ));
 
-        let assert_invalid_path = |path: &Path, expected_substr: &str| {
-            match CodeMap::load_from_path(path, None) {
+        let assert_invalid_path =
+            |path: &Path, expected_substr: &str| match CodeMap::load_from_path(path, None) {
                 Err(CodeMapError::InvalidPath(msg)) => assert!(
                     msg.contains(expected_substr),
                     "expected InvalidPath containing {expected_substr:?} for {}, got {msg:?}",
                     path.display()
                 ),
                 other => panic!("expected InvalidPath for {}, got {other:?}", path.display()),
-            }
-        };
+            };
 
         // Parent traversal `..` is rejected before touching disk (including verbatim Windows paths).
         for bad_traversal in [
@@ -930,8 +930,14 @@ mod tests {
 
         // Build ID hex/numeric parsing and UID node ID parsing edge cases.
         assert_eq!(parse_build_id_hex("0X00ff").expect("0X hex"), 0xff);
-        assert_eq!(parse_build_id_hex("  ABCDEF01  ").expect("uppercase hex"), 0xabcdef01);
-        assert!(matches!(parse_build_id_hex(""), Err(CodeMapError::InvalidBuildId(_))));
+        assert_eq!(
+            parse_build_id_hex("  ABCDEF01  ").expect("uppercase hex"),
+            0xabcdef01
+        );
+        assert!(matches!(
+            parse_build_id_hex(""),
+            Err(CodeMapError::InvalidBuildId(_))
+        ));
         assert!(matches!(
             parse_build_id_hex("10000000000000000"),
             Err(CodeMapError::InvalidBuildId(_))
@@ -1061,9 +1067,15 @@ mod tests {
                 col: Some(7),
             })
         );
-        assert_eq!(sym_inspect.nodes[1].class_name.as_deref(), Some("px-3 py-2"));
         assert_eq!(
-            sym_inspect.nodes[1].props.get("on_press").map(String::as_str),
+            sym_inspect.nodes[1].class_name.as_deref(),
+            Some("px-3 py-2")
+        );
+        assert_eq!(
+            sym_inspect.nodes[1]
+                .props
+                .get("on_press")
+                .map(String::as_str),
             Some("action:Open")
         );
     }
