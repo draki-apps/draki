@@ -677,11 +677,141 @@ pub fn parse_warm_build_response(raw_line: &str) -> Result<WarmBuildResponse> {
 
 const WARM_RUNNER_EOF_GRACE: Duration = Duration::from_millis(1500);
 
+struct WarmChildTree {
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<windows_job::WindowsJobObject>,
+}
+
+impl WarmChildTree {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let child = spawn_in_process_group(cmd)?;
+        #[cfg(windows)]
+        let job = windows_job::WindowsJobObject::attach(&child);
+        Ok(Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn take_stdio(&mut self) -> Result<(ChildStdin, ChildStdout)> {
+        let child = self
+            .child
+            .as_mut()
+            .context("warm TS runner child missing immediately after spawn")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("warm TS runner child was spawned without piped stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("warm TS runner child was spawned without piped stdout")?;
+        Ok((stdin, stdout))
+    }
+
+    fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn has_exited(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        #[cfg(unix)]
+        {
+            !matches!(poll_unix_child_unreaped(child), UnixChildPoll::Running)
+        }
+        #[cfg(not(unix))]
+        {
+            !matches!(child.try_wait(), Ok(None))
+        }
+    }
+
+    fn peek_exit_detail(&mut self) -> String {
+        let Some(child) = self.child.as_mut() else {
+            return String::new();
+        };
+        #[cfg(unix)]
+        {
+            match poll_unix_child_unreaped(child) {
+                UnixChildPoll::ExitedUnreaped { code, status } => {
+                    if code == libc::CLD_EXITED {
+                        format!(" (exited with exit status: {status})")
+                    } else {
+                        format!(" (terminated by signal: {status})")
+                    }
+                }
+                UnixChildPoll::Running | UnixChildPoll::ExitedAndReaped => String::new(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match child.try_wait() {
+                Ok(Some(status)) => format!(" (exited with {status})"),
+                _ => String::new(),
+            }
+        }
+    }
+
+    fn shutdown(&mut self, eof_grace: Duration) {
+        let Some(mut child) = self.child.take() else {
+            #[cfg(windows)]
+            if let Some(job) = self.job.take() {
+                job.terminate_and_wait(Duration::from_millis(500));
+            }
+            return;
+        };
+
+        #[cfg(unix)]
+        shutdown_warm_runner_unix(&mut child, eof_grace);
+
+        #[cfg(windows)]
+        shutdown_warm_runner_windows(&mut child, self.job.take(), eof_grace);
+
+        #[cfg(not(any(unix, windows)))]
+        shutdown_warm_runner_fallback(&mut child, eof_grace);
+    }
+}
+
+impl Drop for WarmChildTree {
+    fn drop(&mut self) {
+        self.shutdown(Duration::ZERO);
+    }
+}
+
 struct WarmRunnerProcess {
-    child: Child,
+    tree: WarmChildTree,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     line_buf: String,
+}
+
+impl WarmRunnerProcess {
+    fn child_pid(&self) -> Option<u32> {
+        self.tree.child_pid()
+    }
+
+    fn has_exited(&mut self) -> bool {
+        self.tree.has_exited()
+    }
+
+    fn peek_exit_detail(&mut self) -> String {
+        self.tree.peek_exit_detail()
+    }
+
+    fn shutdown(&mut self, eof_grace: Duration) {
+        // Close stdin first so `runner.ts --daemon` observes EOF and exits cleanly with code 0.
+        drop(self.stdin.take());
+        self.tree.shutdown(eof_grace);
+    }
+}
+
+impl Drop for WarmRunnerProcess {
+    fn drop(&mut self) {
+        self.shutdown(WARM_RUNNER_EOF_GRACE);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -752,7 +882,7 @@ impl WarmRunner {
 
     /// Returns the OS PID of the currently tracked daemon child process, if any.
     pub fn child_pid(&self) -> Option<u32> {
-        self.active.as_ref().map(|p| p.child.id())
+        self.active.as_ref().and_then(WarmRunnerProcess::child_pid)
     }
 
     /// Returns `true` when a live daemon child process is currently active.
@@ -760,10 +890,9 @@ impl WarmRunner {
         let exited = self
             .active
             .as_mut()
-            .is_some_and(|proc| !matches!(proc.child.try_wait(), Ok(None)));
+            .is_some_and(WarmRunnerProcess::has_exited);
         if exited {
-            // `try_wait()` already reaped the direct child; drop handles without signaling old PID.
-            self.active = None;
+            self.shutdown();
         }
         self.active.is_some()
     }
@@ -864,14 +993,13 @@ impl WarmRunner {
     }
 
     /// Gracefully closes `stdin` (allowing clean daemon EOF exit) and terminates/reaps the child
-    /// process tree if it does not exit within the shutdown grace window.
+    /// process tree (including any surviving grandchildren in its process group or Windows Job
+    /// Object) if any members outlive the leader or exceed the shutdown grace window.
     pub fn shutdown(&mut self) {
         let Some(mut proc) = self.active.take() else {
             return;
         };
-        // Drop stdin first so `runner.ts --daemon` sees EOF and exits cleanly with code 0.
-        drop(proc.stdin.take());
-        shutdown_warm_runner_child(&mut proc.child, WARM_RUNNER_EOF_GRACE);
+        proc.shutdown(WARM_RUNNER_EOF_GRACE);
     }
 
     fn spawn_daemon(&mut self) -> Result<()> {
@@ -903,7 +1031,7 @@ impl WarmRunner {
             cmd.env(key, value);
         }
 
-        let mut child = spawn_in_process_group(&mut cmd).map_err(|err| {
+        let mut tree = WarmChildTree::spawn(&mut cmd).map_err(|err| {
             let joined_args = std::mem::take(&mut args);
             format_program_spawn_error(
                 &program,
@@ -914,18 +1042,11 @@ impl WarmRunner {
             )
         })?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .context("warm TS runner child was spawned without piped stdin")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("warm TS runner child was spawned without piped stdout")?;
+        let (stdin, stdout) = tree.take_stdio()?;
 
         self.spawn_count = self.spawn_count.saturating_add(1);
         self.active = Some(WarmRunnerProcess {
-            child,
+            tree,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             line_buf: String::new(),
@@ -965,10 +1086,7 @@ impl WarmRunner {
                 .context("failed to read NDJSON response from warm TS runner")
                 .map_err(WarmAttemptError::Transport)?;
             if bytes_read == 0 {
-                let exit_detail = match proc.child.try_wait() {
-                    Ok(Some(status)) => format!(" (exited with {status})"),
-                    _ => String::new(),
-                };
+                let exit_detail = proc.peek_exit_detail();
                 return Err(WarmAttemptError::Transport(anyhow::anyhow!(
                     "warm TS runner closed stdout unexpectedly{exit_detail}"
                 )));
@@ -1005,9 +1123,355 @@ impl Drop for WarmRunner {
     }
 }
 
-fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnixChildPoll {
+    Running,
+    ExitedUnreaped {
+        code: libc::c_int,
+        status: libc::c_int,
+    },
+    ExitedAndReaped,
+}
+
+#[cfg(unix)]
+fn positive_pgid(pid: u32) -> Option<libc::pid_t> {
+    let pgid = libc::pid_t::try_from(pid).ok()?;
+    // Guard against 0 (caller's process group) and 1 (-1 signals every user process).
+    (pgid > 1).then_some(pgid)
+}
+
+#[cfg(unix)]
+fn process_group_has_members(pgid: libc::pid_t) -> bool {
+    // SAFETY: `positive_pgid` guarantees `pgid > 1`, so `-pgid <= -2` probes only the
+    // dedicated child process group with signal 0 (existence check).
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: `positive_pgid` guarantees `pgid > 1`, so `-pgid <= -2` never equals
+    // 0 (caller's process group) or -1 (all user processes).
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+#[cfg(unix)]
+fn poll_unix_child_unreaped(child: &mut Child) -> UnixChildPoll {
+    let child_id = child.id();
+    let Some(raw_pid) = positive_pgid(child_id) else {
+        return if matches!(child.try_wait(), Ok(None)) {
+            UnixChildPoll::Running
+        } else {
+            UnixChildPoll::ExitedAndReaped
+        };
+    };
+
+    loop {
+        // SAFETY: `siginfo_t` is plain C POD where all-zero bits indicate no reported child event.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)` checks whether `raw_pid` has
+        // terminated without reaping it, keeping `pgid == raw_pid` pinned in the kernel table.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child_id as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `waitid` returned 0 on zero-initialized `siginfo_t`; `si_pid`/`si_status`
+            // access the initialized `SIGCHLD` union fields when `si_signo == SIGCHLD`.
+            let exited_pid = unsafe { info.si_pid() };
+            if info.si_signo == libc::SIGCHLD && exited_pid == raw_pid {
+                let status = unsafe { info.si_status() };
+                return UnixChildPoll::ExitedUnreaped {
+                    code: info.si_code,
+                    status,
+                };
+            }
+            return UnixChildPoll::Running;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return if matches!(child.try_wait(), Ok(None)) {
+            UnixChildPoll::Running
+        } else {
+            UnixChildPoll::ExitedAndReaped
+        };
+    }
+}
+
+#[cfg(unix)]
+fn shutdown_warm_runner_unix(child: &mut Child, eof_grace: Duration) {
     const POLL_STEP: Duration = Duration::from_millis(5);
     const TERM_GRACE: Duration = Duration::from_millis(50);
+    const KILL_REAP_WAIT: Duration = Duration::from_millis(500);
+
+    let deadline = Instant::now() + eof_grace;
+    let mut reaped = false;
+    loop {
+        match poll_unix_child_unreaped(child) {
+            UnixChildPoll::ExitedUnreaped { .. } => break,
+            UnixChildPoll::ExitedAndReaped => {
+                reaped = true;
+                break;
+            }
+            UnixChildPoll::Running => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_STEP));
+    }
+
+    let Some(pgid) = positive_pgid(child.id()) else {
+        if !reaped && !matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    };
+
+    // Signal `-pgid` BEFORE reaping `child`: while `reaped == false` (both `Running` after
+    // `eof_grace` and `ExitedUnreaped` zombie after clean EOF or crash), POSIX pins `pgid` in the
+    // kernel process table so surviving grandchild workers receive SIGTERM without PID-reuse risk.
+    if !reaped || process_group_has_members(pgid) {
+        signal_process_group(pgid, libc::SIGTERM);
+    }
+
+    if !reaped && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+        reaped = true;
+    }
+    if reaped && !process_group_has_members(pgid) {
+        return;
+    }
+
+    let term_deadline = Instant::now() + TERM_GRACE;
+    loop {
+        if !reaped && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            reaped = true;
+        }
+        if reaped && !process_group_has_members(pgid) {
+            return;
+        }
+        let remaining = term_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_STEP));
+    }
+
+    if !reaped || process_group_has_members(pgid) {
+        signal_process_group(pgid, libc::SIGKILL);
+    }
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let kill_deadline = Instant::now() + KILL_REAP_WAIT;
+    while process_group_has_members(pgid) {
+        let remaining = kill_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_STEP));
+    }
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle as _, RawHandle};
+    use std::process::Child;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    type Bool = i32;
+    type Dword = u32;
+    type Uint = u32;
+
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: i32 = 1;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicAccountingInformation {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: Dword,
+        total_processes: Dword,
+        active_processes: Dword,
+        total_terminated_processes: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: Dword,
+        affinity: usize,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            info_class: i32,
+            info: *const c_void,
+            info_len: Dword,
+        ) -> Bool;
+        fn QueryInformationJobObject(
+            job: RawHandle,
+            info_class: i32,
+            info: *mut c_void,
+            info_len: Dword,
+            return_len: *mut Dword,
+        ) -> Bool;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> Bool;
+        fn TerminateJobObject(job: RawHandle, exit_code: Uint) -> Bool;
+        fn CloseHandle(object: RawHandle) -> Bool;
+    }
+
+    pub(super) struct WindowsJobObject {
+        handle: RawHandle,
+    }
+
+    // SAFETY: Win32 job object kernel handles are process-wide handles safe to transfer across threads.
+    unsafe impl Send for WindowsJobObject {}
+    // SAFETY: Win32 job object kernel operations are synchronized by the NT kernel.
+    unsafe impl Sync for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        pub(super) fn attach(child: &Child) -> Option<Self> {
+            // SAFETY: Anonymous uninheritable job object creation has no pointer preconditions.
+            let handle = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Self { handle };
+
+            let mut limits = JobObjectExtendedLimitInformation::default();
+            limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let info_len =
+                Dword::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>()).ok()?;
+
+            // SAFETY: `job.handle` is a valid job handle and `limits` points to `info_len` bytes.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const limits).cast::<c_void>(),
+                    info_len,
+                )
+            };
+            if configured == 0 {
+                return None;
+            }
+
+            // SAFETY: `job.handle` and `child.as_raw_handle()` are valid Win32 kernel handles.
+            let assigned = unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) };
+            if assigned == 0 {
+                return None;
+            }
+
+            Some(job)
+        }
+
+        fn active_processes(&self) -> Option<Dword> {
+            let mut info = JobObjectBasicAccountingInformation::default();
+            let info_len =
+                Dword::try_from(std::mem::size_of::<JobObjectBasicAccountingInformation>()).ok()?;
+            // SAFETY: `self.handle` is valid and `info` has exact byte length `info_len`.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                    (&raw mut info).cast::<c_void>(),
+                    info_len,
+                    ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(info.active_processes)
+        }
+
+        pub(super) fn terminate_and_wait(self, drain_timeout: Duration) {
+            const POLL_STEP: Duration = Duration::from_millis(5);
+            if self.active_processes() == Some(0) {
+                return;
+            }
+            // SAFETY: `self.handle` is a valid job handle owned by `self`.
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+            let deadline = Instant::now() + drain_timeout;
+            while self.active_processes().is_some_and(|count| count > 0) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(POLL_STEP));
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is owned exclusively by `WindowsJobObject` and closed once.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shutdown_warm_runner_windows(
+    child: &mut Child,
+    job: Option<windows_job::WindowsJobObject>,
+    eof_grace: Duration,
+) {
+    const POLL_STEP: Duration = Duration::from_millis(5);
+    const KILL_REAP_WAIT: Duration = Duration::from_millis(500);
 
     let deadline = Instant::now() + eof_grace;
     let mut reaped = false;
@@ -1023,46 +1487,11 @@ fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
         std::thread::sleep(remaining.min(POLL_STEP));
     }
 
-    if reaped {
-        return;
-    }
-
-    #[cfg(unix)]
-    {
-        if let Ok(pgid) = libc::pid_t::try_from(child.id())
-            && pgid > 1
-        {
-            // SAFETY: `child` has not been reaped yet (`reaped == false`), so POSIX pins `pgid`
-            // in the kernel process table and `-pgid <= -2` targets only the runner's group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-            let term_deadline = Instant::now() + TERM_GRACE;
-            loop {
-                if !reaped && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                    reaped = true;
-                }
-                let group_alive = unsafe { libc::kill(-pgid, 0) == 0 };
-                if reaped && !group_alive {
-                    return;
-                }
-                let remaining = term_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                std::thread::sleep(remaining.min(POLL_STEP));
-            }
-            // SAFETY: either `child` is still unreaped or `-pgid` still has live group members.
-            if !reaped || unsafe { libc::kill(-pgid, 0) == 0 } {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
+    // Always terminate the Windows Job Object (or fallback `taskkill /F /T`) even when the
+    // direct leader exited cleanly on stdin EOF or crashed, so surviving grandchildren are reaped.
+    if let Some(job) = job {
+        job.terminate_and_wait(KILL_REAP_WAIT);
+    } else {
         let pid = child.id();
         if pid > 0 {
             let _ = Command::new("taskkill")
@@ -1073,10 +1502,30 @@ fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
         }
     }
 
-    if !reaped {
+    if !reaped && !matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn shutdown_warm_runner_fallback(child: &mut Child, eof_grace: Duration) {
+    const POLL_STEP: Duration = Duration::from_millis(5);
+
+    let deadline = Instant::now() + eof_grace;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(POLL_STEP));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Executes a `cargo` subcommand (`build`, `run`, `add`, etc.) inside `project_dir`.
@@ -2297,5 +2746,457 @@ process.exit(99);
         );
         assert!(missing_toolchain_hint("wasm-bindgen", &nested).contains("wasm-bindgen-cli"));
         assert!(missing_toolchain_hint("pnpm.cmd", &nested).contains("corepack"));
+    }
+
+    #[test]
+    fn warm_runner_reaps_surviving_grandchildren_on_clean_eof_crash_and_between_builds_exit() {
+        use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SpawnedTreeRecord {
+            daemon_pid: u32,
+            grandchild_pid: u32,
+            port: u16,
+        }
+
+        struct TreeCleanupGuard {
+            records_file: PathBuf,
+            verified_upto: usize,
+        }
+
+        impl TreeCleanupGuard {
+            fn mark_verified_upto(&mut self, count: usize) {
+                self.verified_upto = self.verified_upto.max(count);
+            }
+        }
+
+        impl Drop for TreeCleanupGuard {
+            fn drop(&mut self) {
+                let Ok(raw) = fs::read_to_string(&self.records_file) else {
+                    return;
+                };
+                for line in raw
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .skip(self.verified_upto)
+                {
+                    let Ok(rec) = serde_json::from_str::<SpawnedTreeRecord>(line) else {
+                        continue;
+                    };
+                    #[cfg(unix)]
+                    {
+                        if let Some(pgid) = positive_pgid(rec.daemon_pid)
+                            && process_group_has_members(pgid)
+                        {
+                            signal_process_group(pgid, libc::SIGKILL);
+                        }
+                        if let Some(grandchild_pid) = positive_pgid(rec.grandchild_pid)
+                            && is_unix_pid_alive(grandchild_pid)
+                        {
+                            // SAFETY: `grandchild_pid > 1` and verified still present in kernel table.
+                            unsafe {
+                                libc::kill(grandchild_pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        for pid in [rec.daemon_pid, rec.grandchild_pid] {
+                            if is_windows_pid_alive(pid) {
+                                let _ = Command::new("taskkill")
+                                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        fn is_unix_pid_alive(pid: libc::pid_t) -> bool {
+            // SAFETY: `pid > 1` is validated by `positive_pgid`; signal 0 probes kernel existence.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        #[cfg(windows)]
+        fn is_windows_pid_alive(pid: u32) -> bool {
+            use std::ffi::c_void;
+            type Bool = i32;
+            type Dword = u32;
+            type RawHandle = *mut c_void;
+
+            const PROCESS_SYNCHRONIZE: Dword = 0x0010_0000;
+            const WAIT_TIMEOUT: Dword = 0x0000_0102;
+
+            unsafe extern "system" {
+                fn OpenProcess(
+                    desired_access: Dword,
+                    inherit_handle: Bool,
+                    process_id: Dword,
+                ) -> RawHandle;
+                fn WaitForSingleObject(handle: RawHandle, milliseconds: Dword) -> Dword;
+                fn CloseHandle(object: RawHandle) -> Bool;
+            }
+
+            if pid == 0 {
+                return false;
+            }
+            // SAFETY: `OpenProcess` probes kernel PID state with read-only synchronization access.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            // SAFETY: `handle` is valid; `0` ms performs a non-blocking signaled-state probe.
+            let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+            // SAFETY: `handle` is owned locally and closed once.
+            unsafe {
+                CloseHandle(handle);
+            }
+            wait_rc == WAIT_TIMEOUT
+        }
+
+        fn is_port_accepting(port: u16) -> bool {
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            TcpStream::connect_timeout(&addr.into(), Duration::from_millis(500)).is_ok()
+        }
+
+        fn is_port_unbound(port: u16) -> bool {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        }
+
+        fn assert_tree_terminated(rec: &SpawnedTreeRecord, context: &str) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+
+            #[cfg(unix)]
+            {
+                let daemon_pid = positive_pgid(rec.daemon_pid).expect("valid daemon pgid");
+                let grandchild_pid =
+                    positive_pgid(rec.grandchild_pid).expect("valid grandchild pid");
+                while (!is_port_unbound(rec.port)
+                    || process_group_has_members(daemon_pid)
+                    || is_unix_pid_alive(daemon_pid)
+                    || is_unix_pid_alive(grandchild_pid))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !is_unix_pid_alive(daemon_pid),
+                    "{context}: daemon leader PID {} survived WarmRunner teardown",
+                    rec.daemon_pid
+                );
+                assert!(
+                    !process_group_has_members(daemon_pid),
+                    "{context}: process group -{daemon_pid} still has surviving members"
+                );
+                assert!(
+                    !is_unix_pid_alive(grandchild_pid),
+                    "{context}: grandchild PID {grandchild_pid} survived WarmRunner teardown"
+                );
+            }
+
+            #[cfg(windows)]
+            {
+                while (!is_port_unbound(rec.port)
+                    || is_windows_pid_alive(rec.daemon_pid)
+                    || is_windows_pid_alive(rec.grandchild_pid))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !is_windows_pid_alive(rec.daemon_pid),
+                    "{context}: daemon leader PID {} survived WarmRunner teardown",
+                    rec.daemon_pid
+                );
+                assert!(
+                    !is_windows_pid_alive(rec.grandchild_pid),
+                    "{context}: grandchild PID {} survived WarmRunner teardown",
+                    rec.grandchild_pid
+                );
+            }
+
+            #[cfg(not(any(unix, windows)))]
+            while !is_port_unbound(rec.port) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            assert!(
+                is_port_unbound(rec.port),
+                "{context}: grandchild worker PID {} kept TCP port {} bound after WarmRunner teardown",
+                rec.grandchild_pid,
+                rec.port
+            );
+        }
+
+        fn read_records(path: &Path) -> Vec<SpawnedTreeRecord> {
+            fs::read_to_string(path)
+                .expect("read spawned tree records")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("parse SpawnedTreeRecord"))
+                .collect()
+        }
+
+        #[cfg(unix)]
+        {
+            assert_eq!(positive_pgid(0), None);
+            assert_eq!(positive_pgid(1), None);
+            assert_eq!(positive_pgid(2), Some(2));
+            assert_eq!(positive_pgid(i32::MAX as u32), Some(i32::MAX));
+            assert_eq!(positive_pgid((i32::MAX as u32) + 1), None);
+            assert_eq!(positive_pgid(u32::MAX), None);
+        }
+
+        let project = tempfile::tempdir().expect("temp project");
+        let dist_dir = project.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&dist_dir).expect("create mock dist dir");
+        let cfg_path = project.path().join("draki.json");
+        fs::write(&cfg_path, r#"{"engine":"gpui"}"#).expect("write draki.json");
+
+        let records_file = project.path().join("trees.ndjson");
+        let mut cleanup_guard = TreeCleanupGuard {
+            records_file: records_file.clone(),
+            verified_upto: 0,
+        };
+
+        fs::write(
+            dist_dir.join("runner.js"),
+            r#"import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import * as readline from "node:readline";
+
+const ignoreGrandchildSigterm =
+  !existsSync("crashed_once.flag") || existsSync("second_exited.flag");
+const grandchild = spawn(
+  process.execPath,
+  [
+    "-e",
+    [
+      'const net = require("node:net");',
+      ignoreGrandchildSigterm ? 'process.on("SIGTERM", () => {});' : "",
+      "const srv = net.createServer();",
+      'srv.listen(0, "127.0.0.1", () => {',
+      "  process.send({ grandchildPid: process.pid, port: srv.address().port });",
+      "});",
+      "setInterval(() => {}, 1000);",
+    ].join(" "),
+  ],
+  { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+);
+
+const info = await new Promise((resolve, reject) => {
+  grandchild.once("message", resolve);
+  grandchild.once("error", reject);
+  grandchild.once("exit", (code, signal) => {
+    reject(new Error(`grandchild exited before ready (code=${code}, signal=${signal})`));
+  });
+});
+grandchild.disconnect();
+grandchild.unref();
+appendFileSync(
+  "trees.ndjson",
+  JSON.stringify({ daemonPid: process.pid, ...info }) + "\n",
+);
+
+if (!existsSync("crashed_once.flag")) {
+  writeFileSync("crashed_once.flag", "1");
+  process.exit(1);
+}
+
+let handled = 0;
+let eofReached = false;
+process.on("SIGTERM", () => {
+  writeFileSync("unexpected_daemon_sigterm.txt", `sigterm:${handled}`);
+  process.exit(143);
+});
+process.on("exit", (code) => {
+  if (eofReached) {
+    writeFileSync("clean_eof.txt", `eof:${handled}:code:${code}`);
+  }
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const req = JSON.parse(trimmed);
+  handled += 1;
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      id: req.id,
+      projectDir: req.rootDir,
+      targets: ["gpui"],
+      files: [`out-${handled}.rs`],
+    }) + "\n",
+  );
+  if (req.codemapOut === "exit-between-builds") {
+    writeFileSync("second_exited.flag", "1");
+    process.exit(0);
+  }
+}
+eofReached = true;
+"#,
+        )
+        .expect("write mock runner.js");
+
+        {
+            let mut warm = WarmRunner::new(project.path());
+
+            // 1. Spawn #1 spawns SIGTERM-ignoring Grandchild #1 and crashes (`process.exit(1)`).
+            //    `WarmRunner::build` must escalate to SIGKILL / TerminateJobObject on Spawn #1's
+            //    orphaned group and recover cleanly on Spawn #2 with fresh request ID 2.
+            let resp1 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    ..WarmBuildRequest::default()
+                })
+                .expect("crash-restart must recover on second spawn");
+            assert_eq!(
+                resp1.id,
+                Some(2),
+                "crash retry must allocate fresh request id 2"
+            );
+            assert_eq!(resp1.files, vec!["out-1.rs"]);
+            assert_eq!(warm.spawn_count(), 2);
+
+            let records_after_crash = read_records(&records_file);
+            assert_eq!(records_after_crash.len(), 2);
+            assert_tree_terminated(&records_after_crash[0], "mid-request crash recovery");
+            cleanup_guard.mark_verified_upto(1);
+            assert!(
+                is_port_accepting(records_after_crash[1].port),
+                "respawned warm daemon's grandchild must remain untouched while Spawn #2 is active"
+            );
+
+            // 2. Spawn #2 serves build #2 warm in-memory and exits between builds while leaving
+            //    Grandchild #2 running. `WarmRunner::is_warm()` must detect leader exit and reap it.
+            let resp2 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    codemap_out: Some("exit-between-builds".to_string()),
+                    ..WarmBuildRequest::default()
+                })
+                .expect("build before between-builds exit succeeds");
+            assert_eq!(resp2.id, Some(3));
+            assert_eq!(resp2.files, vec!["out-2.rs"]);
+
+            let between_deadline = Instant::now() + Duration::from_secs(2);
+            while warm.is_warm() && Instant::now() < between_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!warm.is_warm(), "WarmRunner must observe Spawn #2 exit");
+            assert_tree_terminated(&records_after_crash[1], "between-builds daemon exit");
+            cleanup_guard.mark_verified_upto(2);
+
+            // 3. Spawn #3 starts fresh with a SIGTERM-ignoring Grandchild #3, serves build #1,
+            //    and exits cleanly with code 0 on stdin EOF when `warm` drops — without receiving
+            //    SIGTERM before EOF drain — while still reaping Grandchild #3 via SIGKILL / Job Object.
+            let resp3 = warm
+                .build(&WarmBuildRequest {
+                    config: Some(cfg_path.to_string_lossy().into_owned()),
+                    ..WarmBuildRequest::default()
+                })
+                .expect("respawn after between-builds exit succeeds");
+            assert_eq!(resp3.id, Some(4));
+            assert_eq!(resp3.files, vec!["out-1.rs"]);
+            assert_eq!(warm.spawn_count(), 3);
+
+            let records_before_drop = read_records(&records_file);
+            assert_eq!(records_before_drop.len(), 3);
+            assert!(is_port_accepting(records_before_drop[2].port));
+        }
+
+        let final_records = read_records(&records_file);
+        assert_eq!(final_records.len(), 3);
+        assert!(
+            !project
+                .path()
+                .join("unexpected_daemon_sigterm.txt")
+                .exists(),
+            "daemon leader must exit cleanly on stdin EOF rather than timing out into SIGTERM"
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("clean_eof.txt"))
+                .expect("clean_eof.txt written on actual process exit after stdin EOF"),
+            "eof:1:code:0",
+            "graceful Drop must let leader complete clean code-0 exit before group teardown"
+        );
+        assert_tree_terminated(&final_records[2], "clean stdin-EOF Drop shutdown");
+        cleanup_guard.mark_verified_upto(3);
+
+        // 4. Persistent crash on both initial spawn and crash-restart retry must reap BOTH
+        //    orphaned grandchild trees immediately before returning Err (while `failing_warm` stays alive).
+        let persistent = tempfile::tempdir().expect("temp persistent crash tree project");
+        let persistent_dist = persistent.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&persistent_dist).expect("create persistent mock dist dir");
+        let persistent_cfg = persistent.path().join("draki.json");
+        fs::write(&persistent_cfg, r#"{"engine":"gpui"}"#).expect("write persistent draki.json");
+        let persistent_records_file = persistent.path().join("trees.ndjson");
+        let mut persistent_guard = TreeCleanupGuard {
+            records_file: persistent_records_file.clone(),
+            verified_upto: 0,
+        };
+        fs::write(
+            persistent_dist.join("runner.js"),
+            r#"import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+
+const grandchild = spawn(
+  process.execPath,
+  [
+    "-e",
+    [
+      'const net = require("node:net");',
+      'process.on("SIGTERM", () => {});',
+      "const srv = net.createServer();",
+      'srv.listen(0, "127.0.0.1", () => {',
+      "  process.send({ grandchildPid: process.pid, port: srv.address().port });",
+      "});",
+      "setInterval(() => {}, 1000);",
+    ].join(" "),
+  ],
+  { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+);
+const info = await new Promise((resolve, reject) => {
+  grandchild.once("message", resolve);
+  grandchild.once("error", reject);
+  grandchild.once("exit", (code, signal) => {
+    reject(new Error(`grandchild exited early (code=${code}, signal=${signal})`));
+  });
+});
+grandchild.disconnect();
+grandchild.unref();
+appendFileSync(
+  "trees.ndjson",
+  JSON.stringify({ daemonPid: process.pid, ...info }) + "\n",
+);
+process.exit(99);
+"#,
+        )
+        .expect("write persistent crash runner.js");
+
+        let mut failing_warm = WarmRunner::new(persistent.path());
+        let err = failing_warm
+            .build(&WarmBuildRequest {
+                config: Some(persistent_cfg.to_string_lossy().into_owned()),
+                ..WarmBuildRequest::default()
+            })
+            .expect_err("persistent daemon crash must return Err after single retry");
+        assert!(format!("{err:#}").contains("after crash-restart retry"));
+        assert_eq!(failing_warm.spawn_count(), 2);
+        assert!(!failing_warm.is_warm());
+
+        let persistent_records = read_records(&persistent_records_file);
+        assert_eq!(persistent_records.len(), 2);
+        assert_tree_terminated(&persistent_records[0], "persistent crash initial attempt");
+        persistent_guard.mark_verified_upto(1);
+        assert_tree_terminated(&persistent_records[1], "persistent crash retry attempt");
+        persistent_guard.mark_verified_upto(2);
     }
 }

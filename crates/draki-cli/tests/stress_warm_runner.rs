@@ -91,7 +91,7 @@ fn is_process_group_alive(pgid: u32) -> bool {
 
 #[cfg(unix)]
 fn assert_pid_and_group_reaped(pid: u32, context: &str) {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(2);
     while (is_pid_alive_or_zombie(pid) || is_process_group_alive(pid)) && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(10));
@@ -106,7 +106,45 @@ fn assert_pid_and_group_reaped(pid: u32, context: &str) {
     );
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn assert_pid_and_group_reaped(pid: u32, context: &str) {
+    use std::ffi::c_void;
+
+    type Bool = i32;
+    type Dword = u32;
+    type RawHandle = *mut c_void;
+
+    const PROCESS_SYNCHRONIZE: Dword = 0x0010_0000;
+    const WAIT_TIMEOUT: Dword = 0x0000_0102;
+
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: Dword, inherit_handle: Bool, process_id: Dword)
+        -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: Dword) -> Dword;
+        fn CloseHandle(object: RawHandle) -> Bool;
+    }
+
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: `OpenProcess` probes kernel PID existence with read-only synchronization access.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is valid; waits up to 2,000ms for the process to enter signaled state.
+    let wait_rc = unsafe { WaitForSingleObject(handle, 2_000) };
+    // SAFETY: `handle` is owned locally and closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    assert_ne!(
+        wait_rc, WAIT_TIMEOUT,
+        "{context}: Windows daemon/child PID {pid} survived WarmRunner Job Object shutdown"
+    );
+}
+
+#[cfg(not(any(unix, windows)))]
 fn assert_pid_and_group_reaped(_pid: u32, _context: &str) {}
 
 fn valid_page_tsx(cycle: usize) -> String {
@@ -467,6 +505,7 @@ import * as readline from "node:readline";
 const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
   stdio: "ignore",
 });
+grandchild.unref();
 appendFileSync("pids.log", `daemon:${process.pid}\n`);
 if (grandchild.pid) {
   appendFileSync("pids.log", `grandchild:${grandchild.pid}\n`);
@@ -520,6 +559,60 @@ for await (const rawLine of rl) {
 "#,
     )
     .expect("write NDJSON storm runner.js");
+
+    struct PidLogCleanupGuard {
+        pids_log: PathBuf,
+        disarmed: bool,
+    }
+
+    impl Drop for PidLogCleanupGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            let Ok(raw) = fs::read_to_string(&self.pids_log) else {
+                return;
+            };
+            for line in raw.lines() {
+                let Some((_, pid_str)) = line.split_once(':') else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.trim().parse::<u32>() else {
+                    continue;
+                };
+                #[cfg(unix)]
+                if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+                    && raw_pid > 1
+                {
+                    if is_process_group_alive(pid) {
+                        // SAFETY: `raw_pid > 1`, so `-raw_pid <= -2` targets only the leaked group.
+                        unsafe {
+                            libc::kill(-raw_pid, libc::SIGKILL);
+                        }
+                    }
+                    if is_pid_alive_or_zombie(pid) {
+                        // SAFETY: `raw_pid > 1` and confirmed still present.
+                        unsafe {
+                            libc::kill(raw_pid, libc::SIGKILL);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                if pid > 0 {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    let mut pid_cleanup_guard = PidLogCleanupGuard {
+        pids_log: project.path().join("pids.log"),
+        disarmed: false,
+    };
 
     let mut samples_us = Vec::with_capacity(cycles);
     let mut crash_recoveries = 0usize;
@@ -588,6 +681,7 @@ for await (const rawLine of rl) {
         verified_pids >= 2 * (1 + crash_recoveries),
         "expected both daemon and grandchild PIDs to be logged and verified"
     );
+    pid_cleanup_guard.disarmed = true;
 
     let stats = LatencyStatsMs::from_micros(samples_us);
     println!(
