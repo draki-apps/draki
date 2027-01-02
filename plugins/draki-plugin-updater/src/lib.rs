@@ -3,6 +3,8 @@
 mod differential;
 mod manifest;
 mod mock;
+#[cfg(all(feature = "native-installer", not(target_arch = "wasm32")))]
+mod native_installer;
 
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,9 +39,18 @@ pub use manifest::{
 pub use mock::{
     MockIoUpdateInstaller, MockIoUpdateTransport, MockUpdateTransport, RecordingUpdateInstaller,
 };
+#[cfg(all(feature = "native-installer", not(target_arch = "wasm32")))]
+pub use native_installer::NativeUpdateInstaller;
 pub use updater_plus::{
-    BlockMap, BlockMapArtifact, BlockMapFile, ByteRange, ChunkerConfig, DownloadPlan,
+    BlockMap, BlockMapArtifact, BlockMapFile, ByteRange, ChunkerConfig, DownloadPlan, FastCdc,
     PlanOperation, PlanOptions,
+};
+#[cfg(feature = "engine")]
+pub use updater_plus::{ByteRangeParser, ByteRangePart};
+#[cfg(all(feature = "native-installer", not(target_arch = "wasm32")))]
+pub use updater_plus::{
+    DesktopInstaller, InstallContext, MacosCodeSignVerifier, MacosSigningRequirement,
+    PlatformInstaller, WindowsConfig, WindowsInstallMode, WindowsInstallerFlavor,
 };
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
@@ -53,6 +64,10 @@ pub const DEFAULT_FULL_DOWNLOAD_THRESHOLD: f64 = 0.85;
 
 /// Default maximum accepted artifact or blockmap `total_size` (512 MiB).
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Hard upper bound on `.blockmap` wire payloads (64 MiB, aligned with `updater-plus` 0.8.1's
+/// `MAX_BLOCKMAP_JSON_BYTES` streaming decompression guard).
+pub const MAX_BLOCKMAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Typed errors produced during update discovery, verification, download, and installation.
 #[derive(Debug, Error)]
@@ -776,11 +791,12 @@ impl UpdaterEngine {
         baseline_file: &mut File,
     ) -> Result<VerifiedArtifact, UpdaterError> {
         let blockmap_bytes = self.transport.download_blockmap(blockmap_url)?;
-        if blockmap_bytes.len() as u64 > self.config.max_artifact_bytes {
+        let max_blockmap_bytes = self.config.max_artifact_bytes.min(MAX_BLOCKMAP_BYTES);
+        if blockmap_bytes.len() as u64 > max_blockmap_bytes {
             return Err(UpdaterError::InvalidManifest(format!(
-                "blockmap size {} exceeds max artifact bytes {}",
+                "blockmap size {} exceeds max blockmap bytes {}",
                 blockmap_bytes.len(),
-                self.config.max_artifact_bytes
+                max_blockmap_bytes
             )));
         }
         if let Some(expected_bm_sha) = update.release.blockmap_sha256.as_deref() {
@@ -799,7 +815,7 @@ impl UpdaterEngine {
         baseline_file.seek(SeekFrom::Start(0)).map_err(|err| {
             UpdaterError::DifferentialFailed(format!("failed rewinding baseline file: {err}"))
         })?;
-        let chunker = remote_map.chunker.unwrap_or_default();
+        let chunker = remote_map.chunker_config();
         let local_artifact = BlockMap::generate(&mut *baseline_file, "file", chunker)
             .map_err(|err| UpdaterError::DifferentialFailed(err.to_string()))?;
 
@@ -1162,11 +1178,13 @@ impl DrakiPlugin for UpdaterPlugin {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
         };
-        if plugin_event.plugin != PLUGIN_NAME {
-            return;
-        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = plugin_event;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if plugin_event.plugin != PLUGIN_NAME {
+                return;
+            }
             let job = match plugin_event.kind.as_str() {
                 "check" => UpdaterWorkerJob::Check,
                 "check_and_install" => UpdaterWorkerJob::CheckAndInstall,

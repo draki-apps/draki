@@ -30,7 +30,7 @@ tauri-icns = "0.1"
 tempfile = "3"
 thiserror = "2"
 udif = "0.7"
-updater-plus = { version = "0.7", default-features = false }
+updater-plus = { version = "0.8.1", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

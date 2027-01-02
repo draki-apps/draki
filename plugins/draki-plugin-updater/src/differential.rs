@@ -668,7 +668,9 @@ mod desktop_impl {
                 continue;
             }
             if name_str.ends_with(".pkg") || name_str.ends_with(".meta.json") {
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                prepare_overwrite_target(&path);
+                let _ = fs::remove_file(path);
             }
         }
     }
@@ -1334,6 +1336,98 @@ mod desktop_impl {
                     Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("symlinked")
                 ));
                 assert_eq!(fs::read(&outside).unwrap(), b"keep-safe");
+            }
+        }
+
+        #[test]
+        fn baseline_cache_rejects_symlinked_dirs_and_entries_and_prunes_readonly_stale_files() {
+            let tmp = TempDir::new().unwrap();
+            let v1 = Version::new(1, 0, 0);
+            let v2 = Version::new(2, 0, 0);
+            let platform = "aarch64-apple-darwin";
+
+            let mut sample_file = tempfile::tempfile().unwrap();
+            sample_file.write_all(b"verified-baseline-bytes").unwrap();
+
+            // Non-directory file path as cache_dir is rejected by both store and load.
+            let file_as_dir = tmp.path().join("not-a-directory");
+            fs::write(&file_as_dir, b"regular-file").unwrap();
+            assert!(matches!(
+                store_baseline_package(&file_as_dir, &v1, platform, &mut sample_file),
+                Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("non-directory")
+            ));
+            assert!(matches!(
+                load_baseline_package(&file_as_dir, &v1, platform),
+                Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("unsafe baseline cache directory")
+            ));
+
+            // Read-only stale v1 (.pkg and .meta.json) is cleanly pruned when v2 is promoted.
+            let cache_dir = tmp.path().join("readonly-prune-cache");
+            let v1_pkg =
+                store_baseline_package(&cache_dir, &v1, platform, &mut sample_file).unwrap();
+            let v1_meta = cache_dir.join(format!("baseline-{platform}-{v1}.meta.json"));
+            for p in [&v1_pkg, &v1_meta] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(p, perms).unwrap();
+            }
+            let v2_pkg =
+                store_baseline_package(&cache_dir, &v2, platform, &mut sample_file).unwrap();
+            assert!(v2_pkg.is_file());
+            assert!(!v1_pkg.exists(), "read-only stale .pkg must be pruned");
+            assert!(
+                !v1_meta.exists(),
+                "read-only stale .meta.json must be pruned"
+            );
+
+            #[cfg(unix)]
+            {
+                // 1. Symlinked cache_dir is rejected on both store and load without touching target dir.
+                let real_outside_dir = tmp.path().join("real-outside-dir");
+                fs::create_dir_all(&real_outside_dir).unwrap();
+                let symlink_cache_dir = tmp.path().join("symlink-cache-dir");
+                std::os::unix::fs::symlink(&real_outside_dir, &symlink_cache_dir).unwrap();
+
+                assert!(matches!(
+                    store_baseline_package(&symlink_cache_dir, &v1, platform, &mut sample_file),
+                    Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("symlinked")
+                ));
+                assert!(matches!(
+                    load_baseline_package(&symlink_cache_dir, &v1, platform),
+                    Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("unsafe baseline cache directory")
+                ));
+                assert!(fs::read_dir(&real_outside_dir).unwrap().next().is_none());
+
+                // 2. Symlinked .meta.json and symlinked .pkg are rejected on load/store without harming outside file.
+                let outside_meta = tmp.path().join("outside-meta.json");
+                fs::write(&outside_meta, b"{\"keep\":true}").unwrap();
+                let v2_meta = cache_dir.join(format!("baseline-{platform}-{v2}.meta.json"));
+                fs::remove_file(&v2_meta).unwrap();
+                std::os::unix::fs::symlink(&outside_meta, &v2_meta).unwrap();
+
+                assert!(matches!(
+                    load_baseline_package(&cache_dir, &v2, platform),
+                    Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("symlinked")
+                ));
+                assert!(matches!(
+                    store_baseline_package(&cache_dir, &v2, platform, &mut sample_file),
+                    Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("symlinked")
+                ));
+                assert_eq!(fs::read(&outside_meta).unwrap(), b"{\"keep\":true}");
+
+                // Restore valid meta, then replace .pkg with a symlink and verify load rejects without evicting target.
+                fs::remove_file(&v2_meta).unwrap();
+                store_baseline_package(&cache_dir, &v2, platform, &mut sample_file).unwrap();
+                let outside_pkg = tmp.path().join("outside-pkg.bin");
+                fs::write(&outside_pkg, b"precious-outside-binary").unwrap();
+                fs::remove_file(&v2_pkg).unwrap();
+                std::os::unix::fs::symlink(&outside_pkg, &v2_pkg).unwrap();
+
+                assert!(matches!(
+                    load_baseline_package(&cache_dir, &v2, platform),
+                    Err(UpdaterError::DifferentialFailed(ref m)) if m.contains("symlinked")
+                ));
+                assert_eq!(fs::read(&outside_pkg).unwrap(), b"precious-outside-binary");
             }
         }
     }

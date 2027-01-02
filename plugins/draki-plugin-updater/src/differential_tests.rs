@@ -1360,3 +1360,187 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
     assert_eq!(transport_v3.full_download_count(), 0);
     assert_eq!(installer_v3.payloads(), vec![(Version::new(3, 0, 0), v3)]);
 }
+
+#[test]
+fn malformed_and_oversized_0_8_1_blockmaps_are_rejected_without_range_requests() {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let gzip_encode = |raw: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).expect("gzip write");
+        enc.finish().expect("gzip finish")
+    };
+
+    assert_eq!(crate::MAX_BLOCKMAP_BYTES, 64 * 1024 * 1024);
+
+    let v1 = deterministic_bytes(ARTIFACT_LEN, 0x0801_BA5E_0000_0001);
+    let mut v2 = v1.clone();
+    for byte in &mut v2[64 * 1024..66 * 1024] {
+        *byte ^= 0x5c;
+    }
+
+    let valid_bm = BlockMap::generate(Cursor::new(&v2), "file", ChunkerConfig::default())
+        .unwrap()
+        .blockmap;
+    let valid_bm_gz = valid_bm.to_gzip_bytes().unwrap();
+
+    // 1. 65 MiB gzip decompression bomb (~65 KiB on the wire, > 64 MiB MAX_BLOCKMAP_JSON_BYTES uncompressed).
+    let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    bomb_enc.write_all(b"{\"version\":2,\"files\":[]").unwrap();
+    let spaces = vec![b' '; 1024 * 1024];
+    for _ in 0..65 {
+        bomb_enc.write_all(&spaces).unwrap();
+    }
+    bomb_enc.write_all(b"}").unwrap();
+    let gzip_bomb = bomb_enc.finish().unwrap();
+    assert!(
+        (gzip_bomb.len() as u64) < crate::MAX_BLOCKMAP_BYTES,
+        "bomb wire size ({}) must be well under 64 MiB to exercise streaming gzip cap",
+        gzip_bomb.len()
+    );
+
+    // 2. Oversized ChunkerConfig.max_size (32 MiB > updater-plus 0.8.1's 16 MiB MAX_CHUNKER_BLOCK_SIZE).
+    let oversized_chunker_gz = gzip_encode(
+        format!(
+            r#"{{"version":2,"files":[{{"name":"file","offset":0,"checksums":["aaaaaaaa"],"sizes":[{}]}}],"chunker":{{"minSize":16384,"avgSize":65536,"maxSize":{}}}}}"#,
+            ARTIFACT_LEN,
+            32 * 1024 * 1024
+        )
+        .as_bytes(),
+    );
+
+    // 3. Oversized individual block size (16 MiB + 1 > MAX_CHUNKER_BLOCK_SIZE).
+    let oversized_block_gz = gzip_encode(
+        format!(
+            r#"{{"version":2,"files":[{{"name":"file","offset":0,"checksums":["aaaaaaaa"],"sizes":[{}]}}]}}"#,
+            16 * 1024 * 1024 + 1
+        )
+        .as_bytes(),
+    );
+
+    // 4. Zero-sized block and blank/whitespace checksum.
+    let zero_block_gz = gzip_encode(
+        br#"{"version":2,"files":[{"name":"file","offset":0,"checksums":["aaaaaaaa"],"sizes":[0]}]}"#,
+    );
+    let blank_checksum_gz = gzip_encode(
+        format!(
+            r#"{{"version":2,"files":[{{"name":"file","offset":0,"checksums":["   "],"sizes":[{}]}}]}}"#,
+            ARTIFACT_LEN
+        )
+        .as_bytes(),
+    );
+
+    // 5. Sparse/exabyte offset exceeding updater-plus 0.8.1's 64 GiB MAX_BLOCKMAP_ARTIFACT_BYTES cap.
+    let sparse_offset_gz = gzip_encode(
+        format!(
+            r#"{{"version":2,"files":[{{"name":"file","offset":{},"checksums":["aaaaaaaa"],"sizes":[1024]}}]}}"#,
+            128_u64 * 1024 * 1024 * 1024
+        )
+        .as_bytes(),
+    );
+
+    // 6. Corrupted gzip CRC-32 trailer and trailing garbage bytes after valid gzip stream.
+    let mut bad_crc_gz = valid_bm_gz.clone();
+    let crc_idx = bad_crc_gz.len() - 8;
+    bad_crc_gz[crc_idx] ^= 0xff;
+
+    let mut trailing_garbage_gz = valid_bm_gz;
+    trailing_garbage_gz.extend_from_slice(b"trailing-non-gzip-bytes");
+
+    // 7. Wire-oversized blockmap payload exceeding `max_artifact_bytes.min(MAX_BLOCKMAP_BYTES)`.
+    let wire_oversized_bm = vec![0x1f_u8; ARTIFACT_LEN + 1024];
+
+    let (key_pair, pub_key) = deterministic_keypair();
+
+    for (label, bad_bm) in [
+        ("65 MiB gzip decompression bomb", gzip_bomb.clone()),
+        ("oversized ChunkerConfig.max_size", oversized_chunker_gz),
+        ("oversized single block > 16 MiB", oversized_block_gz),
+        ("zero-sized block", zero_block_gz),
+        ("blank whitespace checksum", blank_checksum_gz),
+        ("128 GiB sparse file offset", sparse_offset_gz),
+        ("corrupted gzip CRC-32 trailer", bad_crc_gz),
+        ("trailing bytes after gzip stream", trailing_garbage_gz),
+        ("wire-oversized blockmap payload", wire_oversized_bm),
+    ] {
+        // Also assert direct `BlockMap::from_bytes` rejection for all structural/gzip cases.
+        if label != "wire-oversized blockmap payload" {
+            assert!(
+                BlockMap::from_bytes(&bad_bm).is_err(),
+                "updater-plus 0.8.1 BlockMap::from_bytes must reject {label}"
+            );
+        }
+
+        let bm_sha = compute_sha256_hex(&bad_bm);
+        let update = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha), &key_pair);
+        let transport = Arc::new(DifferentialMockTransport::new(bad_bm, v2.clone()));
+        let installer = Arc::new(RecordingInstaller::new());
+        let engine = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key(PLATFORM)
+                .with_verifying_key(pub_key)
+                .with_max_artifact_bytes(ARTIFACT_LEN as u64),
+            Arc::clone(&transport) as Arc<dyn UpdateTransport>,
+            Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+
+        let summary = engine
+            .download_and_install_differential(&update, Some(&v1))
+            .unwrap_or_else(|err| {
+                panic!("{label} must reject differential path and fall back cleanly, got {err}")
+            });
+        assert!(
+            !summary.used_differential,
+            "{label} must not succeed on differential path"
+        );
+        assert_eq!(
+            transport.blockmap_count(),
+            1,
+            "{label} should fetch blockmap once"
+        );
+        assert_eq!(
+            transport.range_count(),
+            0,
+            "{label} must be rejected before issuing any byte-range request"
+        );
+        assert_eq!(
+            transport.full_download_count(),
+            1,
+            "{label} must fall back to verified full download"
+        );
+        assert_eq!(
+            installer.payloads(),
+            vec![(Version::new(2, 0, 0), v2.clone())],
+            "{label}"
+        );
+    }
+
+    // Fail-closed check: 65 MiB gzip bomb blockmap + tampered full fallback artifact -> zero installs.
+    let mut tampered_v2 = v2.clone();
+    tampered_v2[0] ^= 0xff;
+    let bomb_sha = compute_sha256_hex(&gzip_bomb);
+    let bomb_update = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bomb_sha), &key_pair);
+    let double_bad_transport =
+        Arc::new(DifferentialMockTransport::new(gzip_bomb, v2).with_full_artifact(tampered_v2));
+    let double_bad_installer = Arc::new(RecordingInstaller::new());
+    let double_bad_engine = UpdaterEngine::new(
+        UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key(PLATFORM)
+            .with_verifying_key(pub_key),
+        Arc::clone(&double_bad_transport) as Arc<dyn UpdateTransport>,
+        Arc::clone(&double_bad_installer) as Arc<dyn UpdateInstaller>,
+        Arc::new(DummyUpdateListener),
+    );
+    assert!(matches!(
+        double_bad_engine.download_and_install_differential(&bomb_update, Some(&v1)),
+        Err(UpdaterError::IntegrityMismatch { .. })
+    ));
+    assert_eq!(double_bad_transport.range_count(), 0);
+    assert_eq!(double_bad_installer.call_count(), 0);
+}
