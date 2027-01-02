@@ -13,8 +13,8 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::PluginEventPump;
 use draki_runtime::{
-    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, PluginEvent, SystemEvent,
-    TargetPlatform, WindowHandleRef, extract_plugin_correlation_id, json_escape_string,
+    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, PluginEvent,
+    StructuredPluginError, SystemEvent, TargetPlatform, WindowHandleRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -240,23 +240,12 @@ impl MenuPlugin {
     }
 }
 
-fn quote_json(value: &str) -> String {
-    format!("\"{}\"", json_escape_string(value))
-}
-
 fn plugin_protocol_error_payload(kind: &str, error: &str, raw_payload: &str) -> String {
-    let mut json = format!(
-        "{{\"kind\":{},\"error\":{}}}",
-        quote_json(kind),
-        quote_json(error),
-    );
-    if let Some(correlation_id) = extract_plugin_correlation_id(raw_payload) {
-        json.pop();
-        json.push_str(",\"correlationId\":");
-        json.push_str(&quote_json(&correlation_id));
-        json.push('}');
-    }
-    json
+    StructuredPluginError::new(error)
+        .with_kind(kind)
+        .with_command(kind)
+        .with_correlation_from_payload(raw_payload)
+        .to_json_string()
 }
 
 impl Drop for MenuPlugin {
@@ -308,8 +297,7 @@ impl DrakiPlugin for MenuPlugin {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (pump, inline_source) = if !ctx.target().is_desktop()
-        {
+        let (pump, inline_source) = if !ctx.target().is_desktop() {
             (
                 None,
                 attach_inline(&mut created.handle, created.event_source),
@@ -1199,8 +1187,6 @@ mod tests {
                     })
                 ));
             }
-
-
         }
 
         let mut wasm_host = AppLifecycle::with_target_and_capacity(

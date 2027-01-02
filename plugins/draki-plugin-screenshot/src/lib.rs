@@ -12,9 +12,12 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::PluginTaskWorker;
 use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
-    BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata, SystemEvent, TargetPlatform,
+    AppHandle, BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata, SystemEvent,
+    TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -172,6 +175,8 @@ pub struct ScreenshotPlugin {
     /// `capture_primary` events through deterministic mock output instead of the host FS.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     mock_hub: Option<Arc<MockIoHub>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: PluginTaskWorker,
 }
 
 impl ScreenshotPlugin {
@@ -205,6 +210,8 @@ impl ScreenshotPlugin {
             permission_reason: DEFAULT_PERMISSION_REASON.to_string(),
             allowed_output_dir: None,
             mock_hub: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: PluginTaskWorker::new("draki-screenshot-worker"),
         }
     }
 
@@ -592,101 +599,126 @@ impl DrakiPlugin for ScreenshotPlugin {
         }
 
         let use_in_memory = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
-        if use_in_memory {
-            let outcome = self.capture_primary().and_then(|captured| {
-                let png = captured.to_png_bytes()?;
-                Ok(WebCapturedPayload {
-                    width: captured.width,
-                    height: captured.height,
-                    byte_len: png.len(),
-                    png_base64: encode_base64_std(&png),
-                })
-            });
-            match outcome {
-                Ok(web_payload) => match serde_json::to_string(&web_payload) {
-                    Ok(serialized) => {
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
-                    }
-                    Err(err) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "error",
-                            format!("failed to serialize web screenshot payload: {err}"),
-                        );
-                    }
-                },
-                Err(err) => {
-                    let _ = ctx
-                        .handle()
-                        .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
-                }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let client = self.client.clone();
+            let handle = ctx.handle().clone();
+            let mock_hub = self.mock_hub.clone();
+            let allowed_dir = self.allowed_output_dir();
+            let payload = plugin_event.payload.clone();
+            if let Err(err) = self.worker.submit(move || {
+                execute_capture_primary(
+                    &client,
+                    &handle,
+                    use_in_memory,
+                    mock_hub.as_deref(),
+                    &allowed_dir,
+                    &payload,
+                );
+            }) {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
             }
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if let Some(hub) = self.mock_hub.as_deref() {
-                    match capture_primary_via_mock_hub(hub) {
-                        Ok(location) => {
-                            let serialized =
-                                format!("\"{}\"", draki_runtime::json_escape_string(&location));
-                            let _ =
-                                ctx.handle()
-                                    .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
-                        }
-                        Err(err) => {
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "error",
-                                err.to_string(),
-                            );
-                        }
-                    }
-                    return;
-                }
+        }
 
-                let (target_path, is_auto) = match resolve_and_validate_output_path(
-                    &self.allowed_output_dir(),
-                    &plugin_event.payload,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(err) => {
-                        let _ =
-                            ctx.handle()
-                                .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
-                        return;
-                    }
-                };
+        #[cfg(target_arch = "wasm32")]
+        {
+            execute_in_memory_capture_primary(&self.client, ctx.handle());
+        }
+    }
 
-                let write_result = self
-                    .capture_primary()
-                    .and_then(|captured| captured.to_png_bytes())
-                    .and_then(|bytes| write_png_no_symlink_follow(&target_path, is_auto, &bytes));
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
+    }
+}
 
-                match write_result {
-                    Ok(()) => {
-                        let Some(path_text) = target_path.to_str() else {
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "error",
-                                "failed to serialize screenshot path: path is not valid UTF-8",
-                            );
-                            return;
-                        };
-                        let serialized =
-                            format!("\"{}\"", draki_runtime::json_escape_string(path_text));
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "captured", serialized);
-                    }
-                    Err(err) => {
-                        let _ =
-                            ctx.handle()
-                                .emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
-                    }
-                }
+fn execute_in_memory_capture_primary(client: &ScreenshotClient, handle: &AppHandle) {
+    let outcome = client.capture_primary().and_then(|captured| {
+        let png = captured.to_png_bytes()?;
+        Ok(WebCapturedPayload {
+            width: captured.width,
+            height: captured.height,
+            byte_len: png.len(),
+            png_base64: encode_base64_std(&png),
+        })
+    });
+    match outcome {
+        Ok(web_payload) => match serde_json::to_string(&web_payload) {
+            Ok(serialized) => {
+                let _ = handle.emit_plugin_event(PLUGIN_NAME, "captured", serialized);
             }
+            Err(err) => {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format!("failed to serialize web screenshot payload: {err}"),
+                );
+            }
+        },
+        Err(err) => {
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_capture_primary(
+    client: &ScreenshotClient,
+    handle: &AppHandle,
+    use_in_memory: bool,
+    mock_hub: Option<&MockIoHub>,
+    allowed_dir: &Path,
+    payload: &str,
+) {
+    if use_in_memory {
+        execute_in_memory_capture_primary(client, handle);
+        return;
+    }
+
+    if let Some(hub) = mock_hub {
+        match capture_primary_via_mock_hub(hub) {
+            Ok(location) => {
+                let serialized = format!("\"{}\"", draki_runtime::json_escape_string(&location));
+                let _ = handle.emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+            }
+            Err(err) => {
+                let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+            }
+        }
+        return;
+    }
+
+    let (target_path, is_auto) = match resolve_and_validate_output_path(allowed_dir, payload) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+            return;
+        }
+    };
+
+    let write_result = client
+        .capture_primary()
+        .and_then(|captured| captured.to_png_bytes())
+        .and_then(|bytes| write_png_no_symlink_follow(&target_path, is_auto, &bytes));
+
+    match write_result {
+        Ok(()) => {
+            let Some(path_text) = target_path.to_str() else {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    "failed to serialize screenshot path: path is not valid UTF-8",
+                );
+                return;
+            };
+            let serialized = format!("\"{}\"", draki_runtime::json_escape_string(path_text));
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "captured", serialized);
+        }
+        Err(err) => {
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
         }
     }
 }
@@ -1151,7 +1183,10 @@ mod tests {
             "capture_primary",
             "",
         )));
-        match denied_rx.try_recv().expect("expected web permission error") {
+        match denied_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected web permission error")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1189,7 +1224,10 @@ mod tests {
             !non_created_path.exists(),
             "web capture_primary must never write to filesystem"
         );
-        match cmd_rx.try_recv().expect("expected web captured event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected web captured event")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1297,7 +1335,10 @@ mod tests {
             format!("  {}  ", explicit_path.display()),
         )));
 
-        match cmd_rx.try_recv().expect("expected captured event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected captured event")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1325,7 +1366,10 @@ mod tests {
             "capture_primary",
             "captures/shot.png",
         )));
-        match cmd_rx.try_recv().expect("expected nested captured event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected nested captured event")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1348,7 +1392,10 @@ mod tests {
                 "capture_primary",
                 filename,
             )));
-            match cmd_rx.try_recv().expect("expected relative captured event") {
+            match cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected relative captured event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -1371,7 +1418,10 @@ mod tests {
             "capture_primary",
             "   ",
         )));
-        let first_auto_path: PathBuf = match cmd_rx.try_recv().expect("expected auto captured") {
+        let first_auto_path: PathBuf = match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected auto captured")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1396,7 +1446,9 @@ mod tests {
             "capture_primary",
             "",
         )));
-        let second_auto_path: PathBuf = match cmd_rx.try_recv().expect("expected 2nd auto captured")
+        let second_auto_path: PathBuf = match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected 2nd auto captured")
         {
             AppCommand::Plugin(PluginEvent {
                 plugin,
@@ -1475,7 +1527,10 @@ mod tests {
             unused_path.to_string_lossy(),
         )));
 
-        match cmd_rx.try_recv().expect("expected error event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected error event")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -1581,7 +1636,10 @@ mod tests {
                 "capture_primary",
                 payload.clone(),
             )));
-            match cmd_rx.try_recv().expect("expected rejection error event") {
+            match cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected rejection error event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -1627,7 +1685,10 @@ mod tests {
                     "capture_primary",
                     payload,
                 )));
-                match cmd_rx.try_recv().expect("expected symlink rejection error") {
+                match cmd_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("expected symlink rejection error")
+                {
                     AppCommand::Plugin(PluginEvent {
                         plugin,
                         kind,
@@ -1759,6 +1820,99 @@ mod tests {
                     target: TargetPlatform::Wasm,
                 })
             ));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn on_event_offloads_capture_and_png_write_without_stalling_caller_thread() {
+        struct GatedCaptureBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            image: CapturedImage,
+        }
+
+        impl CaptureBackend for GatedCaptureBackend {
+            fn list_monitors(&self) -> Result<Vec<MonitorInfo>, ScreenshotError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok(vec![MonitorInfo {
+                    id: 1,
+                    name: "Primary".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: self.image.width,
+                    height: self.image.height,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                }])
+            }
+
+            fn capture_monitor(&self, _monitor_id: u32) -> Result<CapturedImage, ScreenshotError> {
+                Ok(self.image.clone())
+            }
+
+            fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
+                Ok(Vec::new())
+            }
+
+            fn capture_window(&self, window_id: u32) -> Result<CapturedImage, ScreenshotError> {
+                Err(ScreenshotError::WindowNotFound { id: window_id })
+            }
+
+            fn has_screen_permission(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = unique_temp_dir("nonblocking-shot");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "NonBlockingShot",
+            "dev.draki.nonblocking.shot",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(
+            ScreenshotPlugin::with_backend(Arc::new(GatedCaptureBackend {
+                entered_tx,
+                release_rx: std::sync::Mutex::new(release_rx),
+                image: sample_image_4x3(),
+            }))
+            .with_allowed_output_dir(&dir),
+        )
+        .unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "capture_primary",
+            "gated.png",
+        )));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must enter capture while UI caller thread is already free");
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        release_tx.send(()).unwrap();
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("captured event must arrive once released")
+        {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, PLUGIN_NAME);
+                assert_eq!(ev.kind, "captured");
+                let emitted: PathBuf = serde_json::from_str(&ev.payload).unwrap();
+                assert!(emitted.is_file());
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
     }
 }

@@ -98,13 +98,25 @@ pub fn parse_plugin_result_payload(payload: &str) -> String {
 /// Returns `true` when `kind` represents a plugin result event.
 ///
 /// Matches the canonical generic kinds (`"result"`, `"picked"`, `"saved"`,
-/// `"captured"`) and command-scoped `<command>_result` kinds with a non-empty
-/// command prefix.
+/// `"captured"`, `"opened"`, `"revealed"`, `"delivered"`, `"up_to_date"`,
+/// `"available"`, `"installed"`) and command-scoped `<command>_result` kinds
+/// with a non-empty command prefix.
 pub fn is_plugin_result_kind(kind: &str) -> bool {
-    matches!(kind, "result" | "picked" | "saved" | "captured")
-        || kind
-            .strip_suffix("_result")
-            .is_some_and(|prefix| !prefix.is_empty())
+    matches!(
+        kind,
+        "result"
+            | "picked"
+            | "saved"
+            | "captured"
+            | "opened"
+            | "revealed"
+            | "delivered"
+            | "up_to_date"
+            | "available"
+            | "installed"
+    ) || kind
+        .strip_suffix("_result")
+        .is_some_and(|prefix| !prefix.is_empty())
 }
 
 /// Returns `true` when `kind` represents a plugin error event.
@@ -118,12 +130,91 @@ pub fn is_plugin_error_kind(kind: &str) -> bool {
             .is_some_and(|prefix| !prefix.is_empty())
 }
 
+/// Canonical structured JSON error payload emitted by plugins on `"error"` / `"failed"` events.
+///
+/// Preserves the mandatory `"error"` message string expected by existing consumers while
+/// standardizing optional `"code"`, `"kind"`, `"command"`, and `"correlationId"` metadata.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredPluginError {
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+}
+
+impl StructuredPluginError {
+    /// Creates a structured plugin error with the primary `error` message.
+    pub fn new(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            code: None,
+            kind: None,
+            command: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Attaches a machine-readable error code (for example `"invalid_payload"` or `"busy"`).
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Attaches an error category or originating event kind.
+    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    /// Attaches the command name that failed.
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    /// Attaches an optional correlation id.
+    pub fn with_correlation_id(mut self, correlation_id: Option<String>) -> Self {
+        self.correlation_id = correlation_id;
+        self
+    }
+
+    /// Extracts and attaches any top-level correlation id from a JSON request `payload`.
+    pub fn with_correlation_from_payload(mut self, payload: &str) -> Self {
+        self.correlation_id = extract_plugin_correlation_id(payload);
+        self
+    }
+
+    /// Serializes this error payload into a compact JSON object string.
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| format!("{{\"error\":\"{}\"}}", json_escape_string(&self.error)))
+    }
+
+    /// Parses a structured JSON error payload, falling back to wrapping a plain/JSON-string error.
+    pub fn from_json_or_plain(payload: &str) -> Self {
+        let trimmed = payload.trim();
+        if trimmed.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Self>(trimmed)
+        {
+            return parsed;
+        }
+        Self::new(parse_plugin_result_payload(payload))
+    }
+}
+
 /// Returns `true` when plugin event `kind` can resolve a pending `command`.
 ///
 /// Command-scoped `<cmd>_result` / `<cmd>_error` events match only when
 /// `cmd == command`. Generic result/error kinds (`"result"`, `"picked"`,
-/// `"saved"`, `"captured"`, `"error"`, `"failed"`) match any pending command
-/// on the same plugin. Non-result/non-error kinds never match.
+/// `"saved"`, `"captured"`, `"opened"`, `"revealed"`, `"delivered"`,
+/// `"up_to_date"`, `"available"`, `"installed"`, `"error"`, `"failed"`)
+/// match any pending command on the same plugin. Non-result/non-error kinds never match.
 pub fn plugin_event_matches_command(kind: &str, command: &str) -> bool {
     if !is_plugin_result_kind(kind) && !is_plugin_error_kind(kind) {
         return false;
@@ -311,6 +402,153 @@ impl PluginEventPump {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for PluginEventPump {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Default bounded queue capacity for [`PluginTaskWorker`].
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_PLUGIN_WORKER_CAPACITY: usize = 64;
+
+/// Error returned when submitting an offloaded job to [`PluginTaskWorker`] fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PluginTaskSubmitError {
+    #[error("plugin worker queue is full")]
+    QueueFull,
+    #[error("failed to spawn plugin worker thread: {0}")]
+    SpawnFailed(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type BoxedPluginTask = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerSlot {
+    tx: Option<flume::Sender<BoxedPluginTask>>,
+    done_rx: Option<flume::Receiver<()>>,
+}
+
+/// Bounded, panic-isolated background worker for offloading blocking OS/IPC plugin operations
+/// off synchronous `on_event` / UI lifecycle threads.
+///
+/// Spawns its background OS thread lazily on the first submitted task so idle plugins incur
+/// zero thread overhead, propagates any caller-scoped [`crate::mock_io::MockIoHub`] to the
+/// worker thread, and isolates task panics via `catch_unwind`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PluginTaskWorker {
+    thread_name: String,
+    capacity: usize,
+    shutdown_timeout: std::time::Duration,
+    slot: std::sync::Mutex<WorkerSlot>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PluginTaskWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginTaskWorker")
+            .field("thread_name", &self.thread_name)
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PluginTaskWorker {
+    /// Creates a lazy worker with [`DEFAULT_PLUGIN_WORKER_CAPACITY`].
+    pub fn new(thread_name: impl Into<String>) -> Self {
+        Self::with_capacity(thread_name, DEFAULT_PLUGIN_WORKER_CAPACITY)
+    }
+
+    /// Creates a lazy worker with an explicit bounded task queue `capacity` (clamped to `>= 1`).
+    pub fn with_capacity(thread_name: impl Into<String>, capacity: usize) -> Self {
+        Self {
+            thread_name: thread_name.into(),
+            capacity: capacity.max(1),
+            shutdown_timeout: std::time::Duration::from_millis(500),
+            slot: std::sync::Mutex::new(WorkerSlot {
+                tx: None,
+                done_rx: None,
+            }),
+        }
+    }
+
+    /// Configures how long [`Self::stop`] waits for in-flight tasks before detaching.
+    pub fn with_shutdown_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
+    fn spawn_channel(
+        &self,
+    ) -> Result<(flume::Sender<BoxedPluginTask>, flume::Receiver<()>), PluginTaskSubmitError> {
+        let (tx, rx) = flume::bounded::<BoxedPluginTask>(self.capacity);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+        std::thread::Builder::new()
+            .name(self.thread_name.clone())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+                let _ = done_tx.try_send(());
+            })
+            .map_err(|err| PluginTaskSubmitError::SpawnFailed(err.to_string()))?;
+        Ok((tx, done_rx))
+    }
+
+    /// Enqueues `task` onto the bounded background worker without blocking the caller.
+    pub fn submit<F>(&self, task: F) -> Result<(), PluginTaskSubmitError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let scoped_hub = crate::mock_io::scoped_hub();
+        let wrapped: BoxedPluginTask = Box::new(move || {
+            let _mock_guard = scoped_hub.map(crate::mock_io::install_scoped);
+            task();
+        });
+
+        let mut slot = crate::sync::lock_or_recover(&self.slot);
+        if slot.tx.is_none() {
+            let (tx, done_rx) = self.spawn_channel()?;
+            slot.tx = Some(tx);
+            slot.done_rx = Some(done_rx);
+        }
+
+        let send_res = slot
+            .tx
+            .as_ref()
+            .expect("worker sender initialized")
+            .try_send(wrapped);
+        match send_res {
+            Ok(()) => Ok(()),
+            Err(flume::TrySendError::Full(_)) => Err(PluginTaskSubmitError::QueueFull),
+            Err(flume::TrySendError::Disconnected(job)) => {
+                let (tx, done_rx) = self.spawn_channel()?;
+                tx.try_send(job)
+                    .map_err(|_| PluginTaskSubmitError::QueueFull)?;
+                slot.tx = Some(tx);
+                slot.done_rx = Some(done_rx);
+                Ok(())
+            }
+        }
+    }
+
+    /// Closes the task queue and waits up to `shutdown_timeout` for queued work to drain.
+    pub fn stop(&self) {
+        let (tx, done_rx) = {
+            let mut slot = crate::sync::lock_or_recover(&self.slot);
+            (slot.tx.take(), slot.done_rx.take())
+        };
+        drop(tx);
+        if let Some(done_rx) = done_rx {
+            let _ = done_rx.recv_timeout(self.shutdown_timeout);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PluginTaskWorker {
     fn drop(&mut self) {
         self.stop();
     }
@@ -678,20 +916,43 @@ mod tests {
             "picked",
             "saved",
             "captured",
+            "opened",
+            "revealed",
+            "delivered",
+            "up_to_date",
+            "available",
+            "installed",
             "pick_file_result",
             "get_result",
         ] {
             assert!(is_plugin_result_kind(kind), "expected result kind: {kind}");
             assert!(!is_plugin_error_kind(kind), "unexpected error kind: {kind}");
+            assert!(
+                plugin_event_matches_command(kind, kind.strip_suffix("_result").unwrap_or("cmd")),
+                "expected command match for result kind: {kind}"
+            );
         }
 
         for kind in ["error", "failed", "pick_file_error", "persist_error"] {
             assert!(is_plugin_error_kind(kind), "expected error kind: {kind}");
-            assert!(!is_plugin_result_kind(kind), "unexpected result kind: {kind}");
+            assert!(
+                !is_plugin_result_kind(kind),
+                "unexpected result kind: {kind}"
+            );
         }
 
-        for kind in ["", "_result", "_error", "pick_file", "left_click", "changed"] {
-            assert!(!is_plugin_result_kind(kind), "unexpected result kind: {kind}");
+        for kind in [
+            "",
+            "_result",
+            "_error",
+            "pick_file",
+            "left_click",
+            "changed",
+        ] {
+            assert!(
+                !is_plugin_result_kind(kind),
+                "unexpected result kind: {kind}"
+            );
             assert!(!is_plugin_error_kind(kind), "unexpected error kind: {kind}");
             assert!(
                 !plugin_event_matches_command(kind, "pick_file"),
@@ -699,10 +960,19 @@ mod tests {
             );
         }
 
-        assert!(plugin_event_matches_command("pick_file_result", "pick_file"));
+        assert!(plugin_event_matches_command(
+            "pick_file_result",
+            "pick_file"
+        ));
         assert!(plugin_event_matches_command("pick_file_error", "pick_file"));
-        assert!(!plugin_event_matches_command("pick_file_result", "save_file"));
-        assert!(!plugin_event_matches_command("pick_file_error", "save_file"));
+        assert!(!plugin_event_matches_command(
+            "pick_file_result",
+            "save_file"
+        ));
+        assert!(!plugin_event_matches_command(
+            "pick_file_error",
+            "save_file"
+        ));
 
         assert!(plugin_event_matches_command("result", "read"));
         assert!(plugin_event_matches_command("picked", "pick_file"));
@@ -822,5 +1092,65 @@ mod tests {
         .expect("spawn pump");
         drop(pump);
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn structured_plugin_error_roundtrips_and_extracts_correlation_id() {
+        let payload = StructuredPluginError::new("no active drag")
+            .with_code("no_active_drag")
+            .with_kind("cancel")
+            .with_command("cancel")
+            .with_correlation_from_payload(r#"{"correlationId":"req-77"}"#);
+        let encoded = payload.to_json_string();
+        let value: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
+        assert_eq!(value["error"], "no active drag");
+        assert_eq!(value["code"], "no_active_drag");
+        assert_eq!(value["kind"], "cancel");
+        assert_eq!(value["command"], "cancel");
+        assert_eq!(value["correlationId"], "req-77");
+        assert_eq!(StructuredPluginError::from_json_or_plain(&encoded), payload);
+        assert_eq!(
+            StructuredPluginError::from_json_or_plain(r#""plain error""#),
+            StructuredPluginError::new("plain error")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plugin_task_worker_propagates_scoped_mock_io_and_isolates_panics() {
+        use crate::mock_io::{
+            ClipboardMockState, MockIoHub, MockIoSeed, global_hub, install_scoped,
+        };
+        use std::time::Duration;
+
+        let worker = PluginTaskWorker::with_capacity("draki-worker-test", 4);
+        let hub = std::sync::Arc::new(MockIoHub::from_seed(MockIoSeed {
+            clipboard: ClipboardMockState {
+                text: "scoped-on-worker".to_string(),
+            },
+            ..Default::default()
+        }));
+
+        let (tx, rx) = flume::bounded(2);
+        {
+            let _guard = install_scoped(std::sync::Arc::clone(&hub));
+            worker
+                .submit(|| {
+                    panic!("worker task panic must be isolated");
+                })
+                .expect("submit panicking task");
+            worker
+                .submit(move || {
+                    let observed = global_hub().map(|h| h.clipboard_read());
+                    tx.send(observed).expect("send observed");
+                })
+                .expect("submit follow-up task");
+        }
+
+        let observed = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must survive prior task panic");
+        assert_eq!(observed.as_deref(), Some("scoped-on-worker"));
+        worker.stop();
     }
 }

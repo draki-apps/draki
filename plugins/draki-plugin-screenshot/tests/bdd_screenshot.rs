@@ -234,7 +234,8 @@ impl ScreenshotWorld {
                         scale_factor: 1.0,
                         is_primary,
                     });
-                    self.monitor_images.insert(id, synthetic_image(width, height));
+                    self.monitor_images
+                        .insert(id, synthetic_image(width, height));
                 }
                 return;
             }
@@ -250,7 +251,8 @@ impl ScreenshotWorld {
                         width,
                         height,
                     });
-                    self.window_images.insert(id, synthetic_image(width, height));
+                    self.window_images
+                        .insert(id, synthetic_image(width, height));
                 }
                 return;
             }
@@ -384,7 +386,10 @@ impl ScreenshotWorld {
             }
             "the emitted plugin event \"captured\" contains a valid desktop PathBuf PNG on disk" => {
                 let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-                match rx.try_recv().expect("expected captured plugin event") {
+                match rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("expected captured plugin event")
+                {
                     AppCommand::Plugin(PluginEvent {
                         plugin,
                         kind,
@@ -424,9 +429,13 @@ impl ScreenshotWorld {
                 }
                 return;
             }
-            "the emitted plugin event \"error\" matches PermissionDenied and no file was created" => {
+            "the emitted plugin event \"error\" matches PermissionDenied and no file was created" =>
+            {
                 let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-                match rx.try_recv().expect("expected error plugin event") {
+                match rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("expected error plugin event")
+                {
                     AppCommand::Plugin(PluginEvent {
                         plugin,
                         kind,
@@ -448,7 +457,8 @@ impl ScreenshotWorld {
                 self.web_backend = Some(Arc::new(WebCanvasCaptureBackend::with_surface(surface)));
                 return;
             }
-            "the emitted plugin event \"captured\" contains a valid WebCapturedPayload matching 4x3 PNG without touching disk" => {
+            "the emitted plugin event \"captured\" contains a valid WebCapturedPayload matching 4x3 PNG without touching disk" =>
+            {
                 let path = self.last_explicit_path.as_ref().expect("explicit path");
                 assert!(
                     !path.exists(),
@@ -461,7 +471,10 @@ impl ScreenshotWorld {
                     .to_png_bytes()
                     .unwrap();
                 let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-                match rx.try_recv().expect("expected web captured event") {
+                match rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("expected web captured event")
+                {
                     AppCommand::Plugin(PluginEvent {
                         plugin,
                         kind,
@@ -490,7 +503,8 @@ impl ScreenshotWorld {
                 );
                 return;
             }
-            "ScreenshotPlugin enforces GUI_ENGINES compatibility on web and NATIVE_GUI_ENGINES on native backends" => {
+            "ScreenshotPlugin enforces GUI_ENGINES compatibility on web and NATIVE_GUI_ENGINES on native backends" =>
+            {
                 let probe = ScreenshotPlugin::web();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), GUI_ENGINES);
@@ -540,12 +554,7 @@ impl ScreenshotWorld {
 
         if let Some(rest) = text.strip_prefix("monitor listing returns ") {
             let parts: Vec<&str> = rest.split('"').collect();
-            let count: usize = parts[0]
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap();
+            let count: usize = parts[0].split_whitespace().next().unwrap().parse().unwrap();
             let expected_ids: Vec<u32> = parts[1].split(',').map(|s| s.parse().unwrap()).collect();
             assert_eq!(self.listed_monitors.len(), count);
             let actual_ids: Vec<u32> = self.listed_monitors.iter().map(|m| m.id).collect();
@@ -555,12 +564,7 @@ impl ScreenshotWorld {
 
         if let Some(rest) = text.strip_prefix("window listing returns 1 window with id ") {
             let parts: Vec<&str> = rest.split('"').collect();
-            let expected_id: u32 = parts[0]
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap();
+            let expected_id: u32 = parts[0].split_whitespace().next().unwrap().parse().unwrap();
             let expected_title = parts[1];
             assert_eq!(self.listed_windows.len(), 1);
             assert_eq!(self.listed_windows[0].id, expected_id);
@@ -590,11 +594,16 @@ impl ScreenshotWorld {
                 .expect("capture result")
                 .as_ref()
                 .expect("capture must succeed");
-            assert_eq!((img.width, img.height), (w.parse().unwrap(), h.parse().unwrap()));
+            assert_eq!(
+                (img.width, img.height),
+                (w.parse().unwrap(), h.parse().unwrap())
+            );
             return;
         }
 
-        if let Some(rest) = text.strip_prefix("the screenshot operation fails with MonitorNotFound ") {
+        if let Some(rest) =
+            text.strip_prefix("the screenshot operation fails with MonitorNotFound ")
+        {
             let expected_id: u32 = rest.parse().unwrap();
             assert!(matches!(
                 self.last_capture.as_ref().expect("capture result"),
@@ -603,7 +612,8 @@ impl ScreenshotWorld {
             return;
         }
 
-        if let Some(rest) = text.strip_prefix("the screenshot operation fails with WindowNotFound ") {
+        if let Some(rest) = text.strip_prefix("the screenshot operation fails with WindowNotFound ")
+        {
             let expected_id: u32 = rest.parse().unwrap();
             assert!(matches!(
                 self.last_capture.as_ref().expect("capture result"),
@@ -635,8 +645,13 @@ impl ScreenshotWorld {
             let quoted: Vec<&str> = text.split('"').collect();
             let engine = parse_engine(quoted[1]);
             let target = parse_target(quoted[3]);
-            let mut host =
-                AppLifecycle::with_target_and_capacity("SnapBdd", "dev.draki.snap.bdd", engine, target, 16);
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "SnapBdd",
+                "dev.draki.snap.bdd",
+                engine,
+                target,
+                16,
+            );
             let rx = host.command_receiver();
             host.register_plugin(self.build_plugin())
                 .expect("register ScreenshotPlugin");
@@ -689,5 +704,8 @@ fn bdd_plugin_screenshot_scenarios() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<ScreenshotWorld>(&feature, |world, step| world.exec_step(step));
-    assert_eq!(executed, 9, "expected all 9 screenshot BDD scenarios to execute");
+    assert_eq!(
+        executed, 9,
+        "expected all 9 screenshot BDD scenarios to execute"
+    );
 }

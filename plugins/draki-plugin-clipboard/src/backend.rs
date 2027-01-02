@@ -425,7 +425,7 @@ impl ClipboardBackend for SystemClipboard {
         match &self.inner {
             SystemClipboardInner::Mock(mock) => mock.read_text(),
             SystemClipboardInner::Os(os) => {
-                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(os);
                 guard.get_text().map_err(map_arboard_error)
             }
         }
@@ -435,7 +435,7 @@ impl ClipboardBackend for SystemClipboard {
         match &self.inner {
             SystemClipboardInner::Mock(mock) => mock.write_text(text),
             SystemClipboardInner::Os(os) => {
-                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(os);
                 guard.set_text(text).map_err(map_arboard_error)
             }
         }
@@ -446,7 +446,7 @@ impl ClipboardBackend for SystemClipboard {
             SystemClipboardInner::Mock(mock) => mock.read_image(),
             SystemClipboardInner::Os(os) => {
                 let image = {
-                    let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                    let mut guard = draki_runtime::lock_or_recover(os);
                     guard.get_image().map_err(map_arboard_error)?
                 };
                 ClipboardImage::new(image.width, image.height, image.bytes.into_owned())
@@ -464,7 +464,7 @@ impl ClipboardBackend for SystemClipboard {
                     height: image.height,
                     bytes: std::borrow::Cow::Borrowed(&image.rgba),
                 };
-                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(os);
                 guard.set_image(data).map_err(map_arboard_error)
             }
         }
@@ -474,7 +474,7 @@ impl ClipboardBackend for SystemClipboard {
         match &self.inner {
             SystemClipboardInner::Mock(mock) => mock.clear(),
             SystemClipboardInner::Os(os) => {
-                let mut guard = os.lock().expect("system clipboard mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(os);
                 guard.clear().map_err(map_arboard_error)
             }
         }

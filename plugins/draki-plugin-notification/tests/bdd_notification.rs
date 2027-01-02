@@ -48,6 +48,8 @@ struct NotificationWorld {
     mock: Option<Arc<MockNotificationBackend>>,
     host: Option<AppLifecycle>,
     rx: Option<CommandReceiver>,
+    pending_bus_events: usize,
+    buffered_events: Vec<PluginEvent>,
     web_plugin: Option<NotificationPlugin<WebNotificationBackend>>,
     last_register_result: Option<Result<(), PluginError>>,
 }
@@ -100,7 +102,9 @@ fn parse_quoted_two<'a>(
     Some((first, second))
 }
 
-fn parse_full_notification_clause(rest: &str) -> (&str, &str, &str, &str, u32, NotificationUrgency) {
+fn parse_full_notification_clause(
+    rest: &str,
+) -> (&str, &str, &str, &str, u32, NotificationUrgency) {
     // Format: `"<title>", body "<body>", subtitle "<sub >", sound "<snd>", timeout <ms>, and urgency "<urg>"`
     let rest = rest.strip_prefix('"').expect("opening title quote");
     let (title, rest) = rest.split_once("\", body \"").expect("body");
@@ -219,6 +223,9 @@ fn execute_step(world: &mut NotificationWorld, step: &Step) {
                 kind,
                 payload,
             )));
+        if kind == "send" {
+            world.pending_bus_events += 1;
+        }
         return;
     }
 
@@ -237,6 +244,9 @@ fn execute_step(world: &mut NotificationWorld, step: &Step) {
                 kind,
                 raw_payload,
             )));
+        if kind == "send" {
+            world.pending_bus_events += 1;
+        }
         return;
     }
 
@@ -244,6 +254,18 @@ fn execute_step(world: &mut NotificationWorld, step: &Step) {
         .strip_prefix("the mock notification backend is configured to fail with \"")
         .and_then(|s| s.strip_suffix('"'))
     {
+        if let Some(rx) = world.rx.as_ref() {
+            while world.pending_bus_events > 0 {
+                if let Ok(AppCommand::Plugin(ev)) =
+                    rx.recv_timeout(std::time::Duration::from_secs(2))
+                {
+                    world.buffered_events.push(ev);
+                    world.pending_bus_events -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         world.mock.as_ref().expect("mock").set_fail(Some(msg));
         return;
     }
@@ -280,7 +302,12 @@ fn execute_step(world: &mut NotificationWorld, step: &Step) {
         .strip_prefix("the mock notification backend delivered 1 notification titled \"")
         .and_then(|s| s.strip_suffix('"'))
     {
-        let sent = world.mock.as_ref().expect("mock").delivered();
+        let mock = world.mock.as_ref().expect("mock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mock.delivered().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let sent = mock.delivered();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].title(), expected_title);
         return;
@@ -288,14 +315,20 @@ fn execute_step(world: &mut NotificationWorld, step: &Step) {
 
     if text == "the emitted notification events match:" {
         let rx = world.rx.as_ref().expect("rx");
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
         let expected = step.table_maps();
+        let mut events = std::mem::take(&mut world.buffered_events);
+        world.pending_bus_events = 0;
+        while events.len() < expected.len() {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(AppCommand::Plugin(ev)) => events.push(ev),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        events.extend(rx.try_iter().filter_map(|cmd| match cmd {
+            AppCommand::Plugin(ev) => Some(ev),
+            _ => None,
+        }));
         assert_eq!(events.len(), expected.len(), "events: {events:?}");
         for (ev, row) in events.iter().zip(expected.iter()) {
             assert_eq!(ev.plugin, PLUGIN_NAME);

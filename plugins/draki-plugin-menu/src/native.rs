@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
 use draki_runtime::{
-    EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef, with_menu_event_handler_lock,
+    EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef, lock_or_recover,
+    with_menu_event_handler_lock,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use muda::ContextMenu;
@@ -17,12 +18,8 @@ use crate::{MenuError, MenuEvent};
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 128;
 
-fn lock_for_drop<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Option<MutexGuard<'a, T>> {
-    match mutex.lock() {
-        Ok(guard) => Some(guard),
-        Err(_) if std::thread::panicking() => None,
-        Err(poisoned) => panic!("{label} mutex poisoned: {poisoned}"),
-    }
+fn lock_for_drop<'a, T>(mutex: &'a Mutex<T>, _label: &str) -> Option<MutexGuard<'a, T>> {
+    Some(lock_or_recover(mutex))
 }
 
 #[derive(Clone)]
@@ -45,10 +42,7 @@ impl NativeMenuRouter {
         check_ids: &HashSet<String>,
         tx: flume::Sender<MenuEvent>,
     ) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native menu router mutex poisoned");
+        let mut guard = lock_or_recover(&self.routes);
         for item_id in item_ids {
             guard.entry(item_id.clone()).or_default().push(RouteEntry {
                 handle_id,
@@ -74,10 +68,7 @@ impl NativeMenuRouter {
     fn dispatch_menu_event(&self, event: &muda::MenuEvent) -> bool {
         let item_id = event.id().as_ref();
         let routes: Vec<RouteEntry> = {
-            let guard = self
-                .routes
-                .lock()
-                .expect("native menu router mutex poisoned");
+            let guard = lock_or_recover(&self.routes);
             let Some(entries) = guard.get(item_id) else {
                 return false;
             };
@@ -192,10 +183,7 @@ struct PendingMenuReaps {
 
 impl PendingMenuReaps {
     fn record_owner(&self, handle_id: u64, owner_thread: ThreadId) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native menu pending reap mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.owners.insert(handle_id, owner_thread);
     }
 
@@ -222,10 +210,7 @@ impl PendingMenuReaps {
     }
 
     fn take_for_thread(&self, thread_id: ThreadId) -> Vec<u64> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("native menu pending reap mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.pending.remove(&thread_id).unwrap_or_default()
     }
 
@@ -539,9 +524,10 @@ impl MenuHandle for NativeMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
-        let _popup_guard = NativePopupGuard::try_enter()?;
-        // Clone the handle and resolve the live target inside TLS, then release the RefMut borrow
-        // before entering the blocking OS modal context menu runloop.
+        let popup_guard = NativePopupGuard::try_enter()?;
+        // Validate `menu_id` and active attached window handle synchronously under TLS, then
+        // defer the modal OS context-menu tracking loop onto the next main/UI runloop turn so
+        // `MenuPlugin::on_event` returns immediately without holding `Mutex<AppLifecycle>`.
         let (menu, target) = self.with_store(|store| {
             let Some(menu) = store.context_menus.get(menu_id) else {
                 return Err(MenuError::ContextMenuNotFound {
@@ -551,18 +537,16 @@ impl MenuHandle for NativeMenuHandle {
             let target = resolve_popup_target(store)?;
             Ok((menu.clone(), target))
         })?;
-        show_platform_context_menu(&menu, target, position)?;
 
-        let (x, y) = match position {
-            Some((px, py)) => (Some(px), Some(py)),
-            None => (None, None),
-        };
-        let _ = self.event_tx.try_send(MenuEvent::ContextMenuOpened {
-            id: menu_id.to_string(),
-            x,
-            y,
-        });
-        Ok(())
+        schedule_deferred_platform_context_menu(
+            self.handle_id,
+            menu_id.to_string(),
+            menu,
+            target,
+            position,
+            self.event_tx.clone(),
+            popup_guard,
+        )
     }
 
     fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError> {
@@ -704,9 +688,12 @@ fn detach_platform_window(store: &mut NativeMenuStore, window_id: &str) {
 }
 
 #[cfg(target_os = "macos")]
-struct PopupTarget(*const std::ffi::c_void);
+struct PopupTarget {
+    window_id: String,
+    nsview: *const std::ffi::c_void,
+}
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 fn resolve_live_nsview(store: &NativeMenuStore) -> Result<*const std::ffi::c_void, MenuError> {
     store.nsviews.active().map(|(_, ptr)| ptr).ok_or_else(|| {
         MenuError::BackendFailed(
@@ -718,28 +705,120 @@ fn resolve_live_nsview(store: &NativeMenuStore) -> Result<*const std::ffi::c_voi
 
 #[cfg(target_os = "macos")]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
-    resolve_live_nsview(store).map(PopupTarget)
+    let (win_id, nsview) = store.nsviews.active().ok_or_else(|| {
+        MenuError::BackendFailed(
+            "no live native NSView attached; call on_window_ready before popping up a context menu"
+                .to_string(),
+        )
+    })?;
+    Ok(PopupTarget {
+        window_id: win_id.to_string(),
+        nsview,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn show_platform_context_menu(
-    menu: &muda::Menu,
-    PopupTarget(nsview): PopupTarget,
+fn schedule_deferred_platform_context_menu(
+    handle_id: u64,
+    menu_id: String,
+    menu: muda::Menu,
+    target: PopupTarget,
     position: Option<(f32, f32)>,
+    event_tx: flume::Sender<MenuEvent>,
+    popup_guard: NativePopupGuard,
 ) -> Result<(), MenuError> {
-    let pos =
-        position.map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
-    // SAFETY: `nsview` belongs to a still-open AppKit window tracked in `store.nsviews` on the main thread.
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    struct DeferredMacPopup {
+        handle_id: u64,
+        menu_id: String,
+        menu: muda::Menu,
+        window_id: String,
+        nsview_addr: usize,
+        position: Option<(f32, f32)>,
+        event_tx: flume::Sender<MenuEvent>,
+        _popup_guard: NativePopupGuard,
+    }
+
+    unsafe extern "C" fn run_deferred_mac_popup(raw_ctx: *mut c_void) {
+        // SAFETY: `raw_ctx` was allocated via `Box::into_raw` in `schedule_deferred_platform_context_menu`
+        // and runs on the AppKit main queue where `muda::Menu` and `NativePopupGuard` are thread-affine.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let payload = unsafe { Box::from_raw(raw_ctx.cast::<DeferredMacPopup>()) };
+            let nsview = payload.nsview_addr as *const c_void;
+            let still_attached = MAIN_THREAD_MENUS
+                .try_with(|tls| {
+                    let Ok(borrow) = tls.try_borrow() else {
+                        return false;
+                    };
+                    borrow
+                        .stores
+                        .get(&payload.handle_id)
+                        .and_then(|st| st.nsviews.handles.get(&payload.window_id).copied())
+                        == Some(nsview)
+                })
+                .unwrap_or(false);
+            if !still_attached {
+                return;
+            }
+            let pos = payload
+                .position
+                .map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
+            // SAFETY: `nsview` was verified still attached in `MAIN_THREAD_MENUS` on the main queue,
+            // and `Mutex<AppLifecycle>` has already been released by the preceding `on_event` turn.
+            unsafe {
+                payload.menu.show_context_menu_for_nsview(nsview, pos);
+            }
+            let (x, y) = match payload.position {
+                Some((px, py)) => (Some(px), Some(py)),
+                None => (None, None),
+            };
+            let _ = payload.event_tx.try_send(MenuEvent::ContextMenuOpened {
+                id: payload.menu_id.clone(),
+                x,
+                y,
+            });
+        }));
+    }
+
+    let boxed = Box::new(DeferredMacPopup {
+        handle_id,
+        menu_id,
+        menu,
+        window_id: target.window_id,
+        nsview_addr: target.nsview as usize,
+        position,
+        event_tx,
+        _popup_guard: popup_guard,
+    });
+    // SAFETY: `_dispatch_main_q` is GCD's static main queue symbol in libSystem, and `boxed`
+    // transfers exclusive ownership to `run_deferred_mac_popup`.
     unsafe {
-        menu.show_context_menu_for_nsview(nsview, pos);
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q),
+            Box::into_raw(boxed).cast::<c_void>(),
+            run_deferred_mac_popup,
+        );
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-struct PopupTarget(isize);
+struct PopupTarget {
+    window_id: String,
+    hwnd: isize,
+}
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
     store.hwnds.active().map(|(_, hwnd)| hwnd).ok_or_else(|| {
         MenuError::BackendFailed(
@@ -751,21 +830,131 @@ fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
 
 #[cfg(target_os = "windows")]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
-    resolve_live_hwnd(store).map(PopupTarget)
+    let (win_id, hwnd) = store.hwnds.active().ok_or_else(|| {
+        MenuError::BackendFailed(
+            "no live native Win32 HWND attached; call on_window_ready before popping up a context menu"
+                .to_string(),
+        )
+    })?;
+    Ok(PopupTarget {
+        window_id: win_id.to_string(),
+        hwnd,
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn show_platform_context_menu(
-    menu: &muda::Menu,
-    PopupTarget(hwnd): PopupTarget,
+struct DeferredWinPopup {
+    handle_id: u64,
+    menu_id: String,
+    menu: muda::Menu,
+    window_id: String,
+    hwnd: isize,
     position: Option<(f32, f32)>,
+    event_tx: flume::Sender<MenuEvent>,
+    _popup_guard: NativePopupGuard,
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static DEFERRED_WIN_POPUPS: RefCell<HashMap<usize, DeferredWinPopup>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_deferred_platform_context_menu(
+    handle_id: u64,
+    menu_id: String,
+    menu: muda::Menu,
+    target: PopupTarget,
+    position: Option<(f32, f32)>,
+    event_tx: flume::Sender<MenuEvent>,
+    popup_guard: NativePopupGuard,
 ) -> Result<(), MenuError> {
-    let pos =
-        position.map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
-    // SAFETY: `hwnd` belongs to a still-open Win32 window tracked in `store.hwnds` on the UI thread.
-    unsafe {
-        menu.show_context_menu_for_hwnd(hwnd, pos);
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetTimer(
+            hwnd: isize,
+            id_event: usize,
+            elapse: u32,
+            timer_func: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
+        ) -> usize;
+        fn KillTimer(hwnd: isize, id_event: usize) -> i32;
     }
+
+    unsafe extern "system" fn run_deferred_win_popup(
+        _hwnd: isize,
+        _msg: u32,
+        id_event: usize,
+        _time: u32,
+    ) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `id_event` is the thread timer identifier returned by `SetTimer(0, ...)`.
+            unsafe {
+                let _ = KillTimer(0, id_event);
+            }
+            let maybe_payload = DEFERRED_WIN_POPUPS
+                .try_with(|tls| tls.borrow_mut().remove(&id_event))
+                .ok()
+                .flatten();
+            let Some(payload) = maybe_payload else {
+                return;
+            };
+            let still_attached = MAIN_THREAD_MENUS
+                .try_with(|tls| {
+                    let Ok(borrow) = tls.try_borrow() else {
+                        return false;
+                    };
+                    borrow
+                        .stores
+                        .get(&payload.handle_id)
+                        .and_then(|st| st.hwnds.handles.get(&payload.window_id).copied())
+                        == Some(payload.hwnd)
+                })
+                .unwrap_or(false);
+            if !still_attached {
+                return;
+            }
+            let pos = payload
+                .position
+                .map(|(x, y)| muda::dpi::LogicalPosition::new(f64::from(x), f64::from(y)).into());
+            // SAFETY: `payload.hwnd` was verified still attached on the UI thread after `on_event` returned.
+            unsafe {
+                payload.menu.show_context_menu_for_hwnd(payload.hwnd, pos);
+            }
+            let (x, y) = match payload.position {
+                Some((px, py)) => (Some(px), Some(py)),
+                None => (None, None),
+            };
+            let _ = payload.event_tx.try_send(MenuEvent::ContextMenuOpened {
+                id: payload.menu_id.clone(),
+                x,
+                y,
+            });
+        }));
+    }
+
+    // SAFETY: `SetTimer(0, 0, 10, ...)` posts `WM_TIMER` to the calling UI thread's message queue.
+    let timer_id = unsafe { SetTimer(0, 0, 10, Some(run_deferred_win_popup)) };
+    if timer_id == 0 {
+        return Err(MenuError::BackendFailed(
+            "failed to schedule deferred Win32 context menu popup timer".to_string(),
+        ));
+    }
+    DEFERRED_WIN_POPUPS.with(|tls| {
+        tls.borrow_mut().insert(
+            timer_id,
+            DeferredWinPopup {
+                handle_id,
+                menu_id,
+                menu,
+                window_id: target.window_id,
+                hwnd: target.hwnd,
+                position,
+                event_tx,
+                _popup_guard: popup_guard,
+            },
+        );
+    });
     Ok(())
 }
 
@@ -784,10 +973,14 @@ fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuErro
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn show_platform_context_menu(
-    _menu: &muda::Menu,
+fn schedule_deferred_platform_context_menu(
+    _handle_id: u64,
+    _menu_id: String,
+    _menu: muda::Menu,
     _target: PopupTarget,
     _position: Option<(f32, f32)>,
+    _event_tx: flume::Sender<MenuEvent>,
+    _popup_guard: NativePopupGuard,
 ) -> Result<(), MenuError> {
     Err(MenuError::BackendFailed(
         "native context menu popup is not supported for raw-window-handle on Linux".to_string(),

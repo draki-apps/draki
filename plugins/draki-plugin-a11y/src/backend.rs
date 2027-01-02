@@ -353,10 +353,7 @@ impl WebAriaBackend {
 
     /// Returns the latest ARIA attribute snapshot keyed by [`accesskit::NodeId`].
     pub fn aria_snapshots(&self) -> BTreeMap<accesskit::NodeId, BTreeMap<String, String>> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.aria_snapshots.clone()
     }
 
@@ -365,19 +362,13 @@ impl WebAriaBackend {
         &self,
         node_id: accesskit::NodeId,
     ) -> Option<BTreeMap<String, String>> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.aria_snapshots.get(&node_id).cloned()
     }
 
     /// Returns the recorded ARIA attributes for the node matching `author_id` (`data-a11y-id`).
     pub fn author_aria_attributes(&self, author_id: &str) -> Option<BTreeMap<String, String>> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         let node_id = guard.author_index.get(author_id)?;
         guard.aria_snapshots.get(node_id).cloned()
     }
@@ -385,19 +376,13 @@ impl WebAriaBackend {
     /// Returns the DOM attribute diffs computed during the most recent `push_tree_update`,
     /// including removed stale attributes.
     pub fn last_dom_diffs(&self) -> Vec<DomAriaSyncDiff> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.last_dom_diffs.clone()
     }
 
     /// Returns the last text written to the DOM live region for `politeness`, if any.
     pub fn last_live_region_text(&self, politeness: A11yLivePoliteness) -> Option<String> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         match politeness {
             A11yLivePoliteness::Off => None,
             A11yLivePoliteness::Polite => guard.last_live_polite_text.clone(),
@@ -407,28 +392,19 @@ impl WebAriaBackend {
 
     /// Returns the most recently pushed [`accesskit::TreeUpdate`].
     pub fn latest_tree_update(&self) -> Option<accesskit::TreeUpdate> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.latest_tree_update.clone()
     }
 
     /// Returns bounded live-region announcements recorded by this backend.
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.announcements.iter().cloned().collect()
     }
 
     /// Returns the latest accessibility preferences applied to this backend.
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = self
-            .state
-            .lock()
-            .expect("web aria backend mutex poisoned");
+        let guard = self.state.lock().expect("web aria backend mutex poisoned");
         guard.preferences
     }
 
@@ -502,10 +478,7 @@ impl A11yBackend for WebAriaBackend {
         }
 
         let dom_diffs = {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web aria backend mutex poisoned");
+            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
             let diffs = compute_dom_aria_diffs(&mut guard.synced_dom_keys, &dom_targets);
             guard.aria_snapshots = aria_snapshots;
             guard.author_index = author_index;
@@ -527,10 +500,7 @@ impl A11yBackend for WebAriaBackend {
 
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
         let rendered_text = {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web aria backend mutex poisoned");
+            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
             if guard.announcements.len() == guard.max_announcements {
                 guard.announcements.pop_front();
             }
@@ -568,10 +538,7 @@ impl A11yBackend for WebAriaBackend {
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web aria backend mutex poisoned");
+            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
             guard.preferences = prefs;
         }
 
@@ -796,7 +763,11 @@ fn sync_preferences_to_dom(prefs: A11yPreferences) {
     };
     let _ = doc_el.set_attribute(
         "data-a11y-reduced-motion",
-        if prefs.reduced_motion { "true" } else { "false" },
+        if prefs.reduced_motion {
+            "true"
+        } else {
+            "false"
+        },
     );
     let _ = doc_el.set_attribute(
         "data-a11y-high-contrast",

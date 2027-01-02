@@ -164,7 +164,9 @@ impl NotificationRequestBuilder {
 
 /// Draki plugin delivering system notifications directly or via `"notification"` plugin events.
 pub struct NotificationPlugin<B: NotificationBackend = NativeNotificationBackend> {
-    backend: B,
+    backend: std::sync::Arc<B>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: draki_runtime::PluginTaskWorker,
 }
 
 impl NotificationPlugin<NativeNotificationBackend> {
@@ -187,7 +189,11 @@ impl NotificationPlugin<WebNotificationBackend> {
 impl<B: NotificationBackend> NotificationPlugin<B> {
     /// Creates a notification plugin using a custom [`NotificationBackend`].
     pub fn with_backend(backend: B) -> Self {
-        Self { backend }
+        Self {
+            backend: std::sync::Arc::new(backend),
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: draki_runtime::PluginTaskWorker::new(PLUGIN_NAME),
+        }
     }
 
     pub fn backend(&self) -> &B {
@@ -220,6 +226,11 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
         self.backend.supported_engines()
     }
 
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
+    }
+
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
@@ -228,22 +239,46 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
             return;
         }
 
-        let outcome = NotificationRequest::from_json(&plugin_event.payload)
-            .and_then(|req| self.send(&req).map(|()| req));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = std::sync::Arc::clone(&self.backend);
+            let payload = plugin_event.payload.clone();
+            let handle = ctx.handle().clone();
+            if let Err(err) = self.worker.submit(move || {
+                deliver_notification_payload(&*backend, &payload, &handle);
+            }) {
+                let fail_payload = serde_json::json!({ "error": err.to_string() }).to_string();
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "failed", fail_payload);
+            }
+        }
 
-        match outcome {
-            Ok(req) => {
-                let payload = serde_json::json!({ "title": req.title() }).to_string();
-                let _ = ctx
-                    .handle()
-                    .emit_plugin_event(PLUGIN_NAME, "delivered", payload);
-            }
-            Err(err) => {
-                let payload = serde_json::json!({ "error": err.to_string() }).to_string();
-                let _ = ctx
-                    .handle()
-                    .emit_plugin_event(PLUGIN_NAME, "failed", payload);
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            deliver_notification_payload(&*self.backend, &plugin_event.payload, ctx.handle());
+        }
+    }
+}
+
+fn deliver_notification_payload<B: NotificationBackend>(
+    backend: &B,
+    raw_payload: &str,
+    handle: &draki_runtime::AppHandle,
+) {
+    let outcome = NotificationRequest::from_json(raw_payload).and_then(|req| {
+        req.validate()?;
+        backend.send(&req).map(|()| req)
+    });
+
+    match outcome {
+        Ok(req) => {
+            let payload = serde_json::json!({ "title": req.title() }).to_string();
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "delivered", payload);
+        }
+        Err(err) => {
+            let payload = serde_json::json!({ "error": err.to_string() }).to_string();
+            let _ = handle.emit_plugin_event(PLUGIN_NAME, "failed", payload);
         }
     }
 }
@@ -436,10 +471,10 @@ mod tests {
             r#"{"title": "Ignored"}"#,
         )));
 
-        let sent = delivered.lock().expect("delivered mutex poisoned").clone();
-        assert_eq!(sent, vec![direct_req, event_req]);
-
-        match cmd_rx.try_recv().expect("expected delivered event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected delivered event")
+        {
             AppCommand::Plugin(pe) => {
                 assert_eq!(pe.plugin, PLUGIN_NAME);
                 assert_eq!(pe.kind, "delivered");
@@ -449,7 +484,10 @@ mod tests {
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
 
-        match cmd_rx.try_recv().expect("expected malformed-json failure") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected malformed-json failure")
+        {
             AppCommand::Plugin(pe) => {
                 assert_eq!(pe.plugin, PLUGIN_NAME);
                 assert_eq!(pe.kind, "failed");
@@ -462,7 +500,10 @@ mod tests {
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
 
-        match cmd_rx.try_recv().expect("expected empty-title failure") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected empty-title failure")
+        {
             AppCommand::Plugin(pe) => {
                 assert_eq!(pe.plugin, PLUGIN_NAME);
                 assert_eq!(pe.kind, "failed");
@@ -474,6 +515,9 @@ mod tests {
             }
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
+
+        let sent = draki_runtime::lock_or_recover(&delivered).clone();
+        assert_eq!(sent, vec![direct_req, event_req]);
 
         assert_eq!(
             cmd_rx.try_recv(),
@@ -511,7 +555,10 @@ mod tests {
             serde_json::to_string(&req).unwrap(),
         )));
 
-        match cmd_rx.try_recv().expect("expected failed bus event") {
+        match cmd_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected failed bus event")
+        {
             AppCommand::Plugin(pe) => {
                 assert_eq!(pe.plugin, PLUGIN_NAME);
                 assert_eq!(pe.kind, "failed");
@@ -611,5 +658,64 @@ mod tests {
                 target: TargetPlatform::Wasm,
             })
         ));
+    }
+
+    #[test]
+    fn on_event_offloads_blocking_notification_delivery_without_stalling_caller_thread() {
+        struct GatedNotifyBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl NotificationBackend for GatedNotifyBackend {
+            fn send(&self, _request: &NotificationRequest) -> Result<(), NotificationError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let backend = GatedNotifyBackend {
+            entered_tx,
+            release_rx: std::sync::Mutex::new(release_rx),
+        };
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "NotifyOffload",
+            "dev.draki.notify.offload",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(NotificationPlugin::with_backend(backend))
+            .unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "send",
+            r#"{"title":"Async Alert"}"#,
+        )));
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must enter notification backend without stalling caller");
+        assert!(rx.try_recv().is_err());
+
+        release_tx.send(()).expect("release worker");
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("delivered event")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                assert_eq!(pe.kind, "delivered");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        host.shutdown();
     }
 }

@@ -112,7 +112,8 @@ impl AutostartWorld {
                 }
                 return;
             }
-            "AutostartConfig deduplicates \"--hidden\" in effective_args and verifies existing executables" => {
+            "AutostartConfig deduplicates \"--hidden\" in effective_args and verifies existing executables" =>
+            {
                 let valid_exe = cross_platform_abs_path("draki-bin");
                 let injected = AutostartConfig::new("Draki", &valid_exe)
                     .unwrap()
@@ -186,8 +187,14 @@ impl AutostartWorld {
             let exe = cross_platform_abs_path("draki-bin");
             let cfg_a = AutostartConfig::new(quoted[1], &exe).unwrap();
             let cfg_b = AutostartConfig::new(quoted[3], &exe).unwrap();
-            self.app_a = Some(AutostartPlugin::with_backend(cfg_a, Arc::clone(&self.backend)));
-            self.app_b = Some(AutostartPlugin::with_backend(cfg_b, Arc::clone(&self.backend)));
+            self.app_a = Some(AutostartPlugin::with_backend(
+                cfg_a,
+                Arc::clone(&self.backend),
+            ));
+            self.app_b = Some(AutostartPlugin::with_backend(
+                cfg_b,
+                Arc::clone(&self.backend),
+            ));
             return;
         }
 
@@ -247,7 +254,8 @@ impl AutostartWorld {
         }
 
         if text == "I boot AutostartPlugin with desired_on_boot true"
-            || text == "I boot a second AutostartPlugin with desired_on_boot false on the same backend"
+            || text
+                == "I boot a second AutostartPlugin with desired_on_boot false on the same backend"
         {
             let desired = text.contains("true");
             let cfg = AutostartConfig::new(
@@ -284,7 +292,10 @@ impl AutostartWorld {
                 AutostartConfig::new(app_name, cross_platform_abs_path("draki-reconcile")).unwrap();
             assert_eq!(self.backend.is_enabled(&cfg).unwrap(), expected);
             let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-            match rx.try_recv().expect("expected status event") {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected status event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -320,8 +331,11 @@ impl AutostartWorld {
                 16,
             );
             let rx = host.command_receiver();
-            host.register_plugin(AutostartPlugin::with_backend(cfg, Arc::clone(&self.backend)))
-                .unwrap();
+            host.register_plugin(AutostartPlugin::with_backend(
+                cfg,
+                Arc::clone(&self.backend),
+            ))
+            .unwrap();
             host.boot().unwrap();
             self.host = Some(host);
             self.cmd_rx = Some(rx);
@@ -370,7 +384,10 @@ impl AutostartWorld {
                 .parse()
                 .unwrap();
             let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-            match rx.try_recv().expect("expected status event") {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected status event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -390,7 +407,10 @@ impl AutostartWorld {
                 other => panic!("expected AppCommand::Plugin status, got {other:?}"),
             }
             let expected_result_kind = format!("{}_result", self.last_command);
-            match rx.try_recv().expect("expected command result event") {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected command result event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -410,7 +430,10 @@ impl AutostartWorld {
             && let Some(needle) = rest.strip_suffix('"')
         {
             let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-            match rx.try_recv().expect("expected error event") {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected error event")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -440,5 +463,8 @@ fn bdd_plugin_autostart_scenarios() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<AutostartWorld>(&feature, |world, step| world.exec_step(step));
-    assert_eq!(executed, 5, "expected all 5 autostart BDD scenarios to execute");
+    assert_eq!(
+        executed, 5,
+        "expected all 5 autostart BDD scenarios to execute"
+    );
 }

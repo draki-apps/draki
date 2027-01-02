@@ -675,13 +675,8 @@ mod tests {
 
     #[test]
     fn shortcut_binding_resolves_cmd_or_ctrl_per_platform_and_respects_guards() {
-        let binding = ShortcutBinding::new(
-            ShortcutModifiers::SHIFT,
-            true,
-            KeyCode::KeyP,
-            false,
-            false,
-        );
+        let binding =
+            ShortcutBinding::new(ShortcutModifiers::SHIFT, true, KeyCode::KeyP, false, false);
 
         let mac_press = ShortcutKeyEvent::new(
             Shortcut::new(
@@ -761,8 +756,13 @@ mod tests {
         ));
 
         // Asymmetric guards: repeat=true must still reject focused/captured inputs when allow_in_input=false.
-        let repeat_no_input =
-            ShortcutBinding::new(ShortcutModifiers::NONE, false, KeyCode::ArrowDown, false, true);
+        let repeat_no_input = ShortcutBinding::new(
+            ShortcutModifiers::NONE,
+            false,
+            KeyCode::ArrowDown,
+            false,
+            true,
+        );
         let down_repeat = ShortcutKeyEvent::new(
             Shortcut::new(ShortcutModifiers::NONE, KeyCode::ArrowDown),
             true,
@@ -784,13 +784,8 @@ mod tests {
             TargetPlatform::Linux
         ));
 
-        let permissive = ShortcutBinding::new(
-            ShortcutModifiers::NONE,
-            false,
-            KeyCode::Escape,
-            true,
-            true,
-        );
+        let permissive =
+            ShortcutBinding::new(ShortcutModifiers::NONE, false, KeyCode::Escape, true, true);
         assert!(permissive.matches_event_for_platform(
             ShortcutKeyEvent::new(esc_once.shortcut, true, true),
             true,
@@ -821,17 +816,45 @@ mod tests {
 
         let cases = [
             ("Ctrl+Shift", TargetPlatform::Macos, "non-modifier main key"),
-            ("Ctrl+Control+A", TargetPlatform::Macos, "duplicate modifier"),
-            ("CmdOrCtrl+Cmd+S", TargetPlatform::Macos, "duplicate modifier"),
-            ("CmdOrCtrl+Cmd+S", TargetPlatform::Linux, "duplicate modifier"),
-            ("CmdOrCtrl+Ctrl+S", TargetPlatform::Macos, "duplicate modifier"),
-            ("CmdOrCtrl+Ctrl+S", TargetPlatform::Linux, "duplicate modifier"),
+            (
+                "Ctrl+Control+A",
+                TargetPlatform::Macos,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Cmd+S",
+                TargetPlatform::Macos,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Cmd+S",
+                TargetPlatform::Linux,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Ctrl+S",
+                TargetPlatform::Macos,
+                "duplicate modifier",
+            ),
+            (
+                "CmdOrCtrl+Ctrl+S",
+                TargetPlatform::Linux,
+                "duplicate modifier",
+            ),
             ("Ctrl+A+B", TargetPlatform::Macos, "multiple main keys"),
-            ("Ctrl+A+Shift", TargetPlatform::Macos, "must appear before the main key"),
+            (
+                "Ctrl+A+Shift",
+                TargetPlatform::Macos,
+                "must appear before the main key",
+            ),
             ("Ctrl++A", TargetPlatform::Macos, "empty token"),
             ("+A", TargetPlatform::Macos, "empty token"),
             ("Ctrl+A+", TargetPlatform::Macos, "empty token"),
-            ("Ctrl+UnknownKey", TargetPlatform::Macos, "unrecognized modifier or key"),
+            (
+                "Ctrl+UnknownKey",
+                TargetPlatform::Macos,
+                "unrecognized modifier or key",
+            ),
         ];
         for (invalid, platform, expected_reason) in cases {
             match Shortcut::parse_for_platform(invalid, platform) {

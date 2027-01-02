@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::mock_io::MockIoHub;
-use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef};
+use draki_runtime::{
+    ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef, lock_or_recover,
+};
 
 use crate::accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
 use crate::config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem};
@@ -154,42 +156,27 @@ impl InMemoryMenuBackend {
     }
 
     pub fn is_active(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.active
     }
 
     pub fn create_count(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.create_count
     }
 
     pub fn item_state(&self, id: &str) -> Option<InMemoryItemState> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.items.get(id).cloned()
     }
 
     pub fn popup_history(&self) -> Vec<ContextMenuPopupRecord> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.popup_history.clone()
     }
 
     pub fn attached_windows(&self) -> Vec<String> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.attached_windows.clone()
     }
 
@@ -198,10 +185,7 @@ impl InMemoryMenuBackend {
     /// Returns `Ok(true)` if an event was emitted, or `Ok(false)` if the item is disabled.
     pub fn trigger_item(&self, id: &str) -> Result<bool, MenuError> {
         let (tx, event) = {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("in-memory menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             if !guard.active {
                 return Err(MenuError::NotInitialized);
             }
@@ -253,10 +237,7 @@ impl MenuBackend for InMemoryMenuBackend {
         }
 
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("in-memory menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.active = true;
             guard.create_count += 1;
             guard.items = items;
@@ -280,45 +261,31 @@ struct InMemoryMenuHandle {
 
 impl Drop for InMemoryMenuHandle {
     fn drop(&mut self) {
-        match self.state.lock() {
-            Ok(mut guard) => {
-                guard.active = false;
-                guard.attached_windows.clear();
-                guard.event_tx = None;
-            }
-            Err(_) if std::thread::panicking() => {}
-            Err(poisoned) => panic!("in-memory menu state mutex poisoned: {poisoned}"),
-        }
+        let mut guard = lock_or_recover(&self.state);
+        guard.active = false;
+        guard.attached_windows.clear();
+        guard.event_tx = None;
     }
 }
 
 impl MenuHandle for InMemoryMenuHandle {
     fn attach_window(&mut self, window: &WindowHandleRef<'_>) -> Result<(), MenuError> {
         let id = window.window_id().to_string();
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.attached_windows.retain(|existing| existing != &id);
         guard.attached_windows.push(id);
         Ok(())
     }
 
     fn detach_window(&mut self, window_id: &str) {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard
             .attached_windows
             .retain(|existing| existing != window_id);
     }
 
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -327,10 +294,7 @@ impl MenuHandle for InMemoryMenuHandle {
     }
 
     fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -345,10 +309,7 @@ impl MenuHandle for InMemoryMenuHandle {
         if label.trim().is_empty() {
             return Err(MenuError::EmptyLabel { id: id.to_string() });
         }
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -362,10 +323,7 @@ impl MenuHandle for InMemoryMenuHandle {
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
         let tx = {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("in-memory menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             if !guard.context_menus.contains(menu_id) {
                 return Err(MenuError::ContextMenuNotFound {
                     id: menu_id.to_string(),
@@ -662,54 +620,54 @@ impl WebMenuBackend {
     where
         F: Fn(&MenuEvent) + Send + Sync + 'static,
     {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.callbacks.push(Arc::new(callback));
     }
 
     pub fn is_active(&self) -> bool {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.active
     }
 
     pub fn menu_bar(&self) -> Option<MenuBarConfig> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.menu_bar.clone()
     }
 
     pub fn context_menus(&self) -> Vec<ContextMenuConfig> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.context_menus.clone()
     }
 
     pub fn context_menu(&self, id: &str) -> Option<ContextMenuConfig> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.context_menus.iter().find(|m| m.id == id).cloned()
     }
 
     pub fn item_state(&self, id: &str) -> Option<InMemoryItemState> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.items.get(id).cloned()
     }
 
     pub fn popup_history(&self) -> Vec<ContextMenuPopupRecord> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.popup_history.iter().cloned().collect()
     }
 
     pub fn active_context_menu(&self) -> Option<ContextMenuPopupRecord> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.active_context_menu.clone()
     }
 
     pub fn dismiss_context_menu(&self) {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.active_context_menu = None;
     }
 
     /// Returns the ID of the effectively enabled menu item (checking every ancestor submenu)
     /// bound to `accelerator`, if any.
     pub fn match_accelerator(&self, accelerator: Accelerator) -> Option<String> {
-        let guard = self.state.lock().expect("web menu state mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         let item_id = guard.accelerators.get(&accelerator)?;
         guard
             .is_effectively_enabled(item_id)
@@ -750,7 +708,7 @@ impl WebMenuBackend {
         }
 
         let (tx, callbacks, inline_dispatcher, event) = {
-            let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             if !guard.active {
                 return Err(MenuError::NotInitialized);
             }
@@ -832,7 +790,7 @@ impl MenuBackend for WebMenuBackend {
         }
 
         {
-            let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.active = true;
             guard.menu_bar = config.menu_bar.clone();
             guard.context_menus = config.context_menus.clone();
@@ -867,22 +825,17 @@ struct WebMenuHandle {
 
 impl Drop for WebMenuHandle {
     fn drop(&mut self) {
-        match self.state.lock() {
-            Ok(mut guard) => {
-                guard.active = false;
-                guard.active_context_menu = None;
-                guard.inline_dispatcher = None;
-                guard.event_tx = None;
-            }
-            Err(_) if std::thread::panicking() => {}
-            Err(poisoned) => panic!("web menu state mutex poisoned: {poisoned}"),
-        }
+        let mut guard = lock_or_recover(&self.state);
+        guard.active = false;
+        guard.active_context_menu = None;
+        guard.inline_dispatcher = None;
+        guard.event_tx = None;
     }
 }
 
 impl MenuHandle for WebMenuHandle {
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -897,7 +850,7 @@ impl MenuHandle for WebMenuHandle {
     }
 
     fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError> {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -918,7 +871,7 @@ impl MenuHandle for WebMenuHandle {
         if label.trim().is_empty() {
             return Err(MenuError::EmptyLabel { id: id.to_string() });
         }
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
         };
@@ -938,7 +891,7 @@ impl MenuHandle for WebMenuHandle {
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
         let (tx, callbacks, inline_dispatcher, event) = {
-            let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             if !guard.context_menus.iter().any(|m| m.id == menu_id) {
                 return Err(MenuError::ContextMenuNotFound {
                     id: menu_id.to_string(),
@@ -987,7 +940,7 @@ impl MenuHandle for WebMenuHandle {
     }
 
     fn set_inline_dispatcher(&mut self, dispatcher: Option<InlineMenuDispatcher>) -> bool {
-        let mut guard = self.state.lock().expect("web menu state mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.inline_dispatcher = dispatcher;
         true
     }

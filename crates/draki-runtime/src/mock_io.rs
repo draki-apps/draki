@@ -49,7 +49,102 @@ thread_local! {
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::lock_or_recover(mutex)
+}
+
+/// Returns any thread-local scoped [`MockIoHub`] installed on the calling thread.
+/// Returns the thread-local [`MockIoHub`] installed via [`install_scoped`], if any.
+pub fn scoped_hub() -> Option<Arc<MockIoHub>> {
+    SCOPED_HUB.with(|slot| slot.borrow().clone())
+}
+
+/// Heterogeneous typed extension map allowing third-party or future plugins to attach
+/// mock state to [`MockIoHub`] without adding hardcoded fields inside `draki-runtime`.
+#[derive(Default)]
+pub struct TypeMap {
+    entries: HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for TypeMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeMap")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl TypeMap {
+    /// Creates an empty [`TypeMap`].
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Returns the number of distinct extension types currently stored.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no extension values are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Removes all stored extension values.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Returns `true` when an extension of type `T` is present.
+    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+        self.entries.contains_key(&std::any::TypeId::of::<T>())
+    }
+
+    /// Inserts `value` keyed by `T`, returning any previous value of type `T`.
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
+        self.entries
+            .insert(std::any::TypeId::of::<T>(), Box::new(value))
+            .and_then(|prev| prev.downcast::<T>().ok().map(|boxed| *boxed))
+    }
+
+    /// Returns a shared reference to the stored extension of type `T`, if present.
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.entries
+            .get(&std::any::TypeId::of::<T>())
+            .and_then(|boxed| boxed.downcast_ref::<T>())
+    }
+
+    /// Returns an exclusive reference to the stored extension of type `T`, if present.
+    pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+        self.entries
+            .get_mut(&std::any::TypeId::of::<T>())
+            .and_then(|boxed| boxed.downcast_mut::<T>())
+    }
+
+    /// Returns a mutable reference to `T`, initializing it with `init` if absent.
+    pub fn get_or_insert_with<T: Send + Sync + 'static>(
+        &mut self,
+        init: impl FnOnce() -> T,
+    ) -> &mut T {
+        self.entries
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Box::new(init()))
+            .downcast_mut::<T>()
+            .expect("TypeMap entry type matches TypeId")
+    }
+
+    /// Returns a mutable reference to `T`, initializing it with `T::default()` if absent.
+    pub fn entry_or_default<T: Default + Send + Sync + 'static>(&mut self) -> &mut T {
+        self.get_or_insert_with(T::default)
+    }
+
+    /// Removes and returns the stored extension of type `T`, if present.
+    pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+        self.entries
+            .remove(&std::any::TypeId::of::<T>())
+            .and_then(|prev| prev.downcast::<T>().ok().map(|boxed| *boxed))
+    }
 }
 
 /// RAII guard restoring the previous thread-local [`MockIoHub`] on drop.
@@ -96,7 +191,7 @@ pub fn set_process_hub(hub: Option<Arc<MockIoHub>>) {
 /// Returns the active [`MockIoHub`] according to activation precedence, or `None` when
 /// Mock IO is inactive.
 pub fn global_hub() -> Option<Arc<MockIoHub>> {
-    if let Some(scoped) = SCOPED_HUB.with(|slot| slot.borrow().clone()) {
+    if let Some(scoped) = scoped_hub() {
         return Some(scoped);
     }
     if let Some(process) = lock_unpoisoned(&PROCESS_HUB).clone() {
@@ -470,6 +565,7 @@ pub struct MockIoHub {
     window: Mutex<WindowMockState>,
     deep_link: Mutex<DeepLinkMockState>,
     a11y: Mutex<A11yMockState>,
+    extensions: Mutex<TypeMap>,
     journal_seq: AtomicU64,
     journal: Mutex<Vec<MockIoJournalEntry>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -515,6 +611,7 @@ impl MockIoHub {
             window: Mutex::new(seed.window),
             deep_link: Mutex::new(seed.deep_link),
             a11y: Mutex::new(seed.a11y),
+            extensions: Mutex::new(TypeMap::new()),
             journal_seq: AtomicU64::new(0),
             journal: Mutex::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1000,12 +1097,7 @@ impl MockIoHub {
     /// Enables mock autostart and journals the mutation.
     pub fn autostart_enable(&self) {
         lock_unpoisoned(&self.autostart).enabled = true;
-        self.record_journal(
-            "autostart",
-            "enable",
-            json!({}),
-            json!({ "enabled": true }),
-        );
+        self.record_journal("autostart", "enable", json!({}), json!({ "enabled": true }));
     }
 
     /// Disables mock autostart and journals the mutation.
@@ -1451,6 +1543,67 @@ impl MockIoHub {
     pub fn a11y_snapshot(&self) -> A11yMockState {
         lock_unpoisoned(&self.a11y).clone()
     }
+
+    // -------------------------------------------------------------------------
+    // Typed Plugin Extensions (TypeMap)
+    // -------------------------------------------------------------------------
+
+    /// Inserts a typed mock extension value `T`, returning any previous value of type `T`.
+    pub fn insert_extension<T: Send + Sync + 'static>(&self, value: T) -> Option<T> {
+        lock_unpoisoned(&self.extensions).insert(value)
+    }
+
+    /// Removes and returns the typed mock extension value `T`, if present.
+    pub fn remove_extension<T: Send + Sync + 'static>(&self) -> Option<T> {
+        lock_unpoisoned(&self.extensions).remove::<T>()
+    }
+
+    /// Returns `true` when an extension value of type `T` is currently stored.
+    pub fn has_extension<T: Send + Sync + 'static>(&self) -> bool {
+        lock_unpoisoned(&self.extensions).contains::<T>()
+    }
+
+    /// Clones and returns the stored extension value of type `T`, if present.
+    pub fn extension_cloned<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+        lock_unpoisoned(&self.extensions).get::<T>().cloned()
+    }
+
+    /// Runs `f` with a shared reference to extension `T`, returning `None` if absent.
+    pub fn with_extension<T: Send + Sync + 'static, R>(
+        &self,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        lock_unpoisoned(&self.extensions).get::<T>().map(f)
+    }
+
+    /// Runs `f` with a mutable reference to extension `T`, returning `None` if absent.
+    pub fn with_extension_mut<T: Send + Sync + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        lock_unpoisoned(&self.extensions).get_mut::<T>().map(f)
+    }
+
+    /// Runs `f` with a mutable reference to extension `T`, inserting `T::default()` if absent.
+    pub fn with_extension_or_default<T: Default + Send + Sync + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        let mut guard = lock_unpoisoned(&self.extensions);
+        f(guard.entry_or_default::<T>())
+    }
+
+    /// Runs `f` against the shared [`TypeMap`] extension container.
+    pub fn with_extensions<R>(&self, f: impl FnOnce(&TypeMap) -> R) -> R {
+        let guard = lock_unpoisoned(&self.extensions);
+        f(&guard)
+    }
+
+    /// Runs `f` against the mutable [`TypeMap`] extension container.
+    pub fn with_extensions_mut<R>(&self, f: impl FnOnce(&mut TypeMap) -> R) -> R {
+        let mut guard = lock_unpoisoned(&self.extensions);
+        f(&mut guard)
+    }
 }
 
 fn secret_composite_key(service: &str, key: &str) -> String {
@@ -1572,11 +1725,10 @@ mod tests {
             assert_eq!(global_hub().unwrap().clipboard_read(), "outer");
 
             // A fresh worker thread does not inherit the thread-local override.
-            let other_thread_text = std::thread::spawn(|| {
-                global_hub().map(|h| h.clipboard_snapshot().text)
-            })
-            .join()
-            .expect("join thread");
+            let other_thread_text =
+                std::thread::spawn(|| global_hub().map(|h| h.clipboard_snapshot().text))
+                    .join()
+                    .expect("join thread");
             assert_ne!(other_thread_text.as_deref(), Some("outer"));
 
             {
@@ -1700,7 +1852,8 @@ mod tests {
             "simulated notification outage"
         );
         assert!(hub.notification_snapshot().sent.is_empty());
-        hub.notification_send(notif.clone()).expect("second succeeds");
+        hub.notification_send(notif.clone())
+            .expect("second succeeds");
         assert_eq!(hub.notification_snapshot().sent, vec![notif]);
 
         // Opener
@@ -1771,7 +1924,10 @@ mod tests {
 
         hub.menu_register("context");
         hub.menu_popup("context");
-        assert_eq!(hub.menu_snapshot().registered_menus, vec!["main-menu", "context"]);
+        assert_eq!(
+            hub.menu_snapshot().registered_menus,
+            vec!["main-menu", "context"]
+        );
         assert_eq!(hub.menu_snapshot().popups, vec!["context"]);
 
         // Global hotkey
@@ -1801,15 +1957,9 @@ mod tests {
         assert_eq!(hub.updater_snapshot().installed_versions, vec!["2.0.0"]);
 
         // Window
-        assert_eq!(
-            hub.window_load_state().as_deref(),
-            Some("{\"width\":1200}")
-        );
+        assert_eq!(hub.window_load_state().as_deref(), Some("{\"width\":1200}"));
         hub.window_save_state("{\"width\":1440}");
-        assert_eq!(
-            hub.window_load_state().as_deref(),
-            Some("{\"width\":1440}")
-        );
+        assert_eq!(hub.window_load_state().as_deref(), Some("{\"width\":1440}"));
         hub.window_set_vibrancy("main", "mica");
         assert_eq!(
             hub.window_snapshot().vibrancy_effects,
@@ -1817,7 +1967,10 @@ mod tests {
         );
 
         // Deep link
-        assert_eq!(hub.deep_link_take_initial_urls(), vec!["draki://open/note-1"]);
+        assert_eq!(
+            hub.deep_link_take_initial_urls(),
+            vec!["draki://open/note-1"]
+        );
         assert!(hub.deep_link_take_initial_urls().is_empty());
 
         // A11y
@@ -1835,10 +1988,26 @@ mod tests {
 
         // Journal monotonicity & secret redaction
         let journal = hub.journal();
-        assert!(journal.iter().any(|e| e.plugin == "secret_store" && e.op == "set"));
-        assert!(journal.iter().any(|e| e.plugin == "secret_store" && e.op == "get"));
-        assert!(journal.iter().any(|e| e.plugin == "secret_store" && e.op == "delete"));
-        assert!(journal.iter().any(|e| e.plugin == "secret_store" && e.op == "has"));
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "secret_store" && e.op == "set")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "secret_store" && e.op == "get")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "secret_store" && e.op == "delete")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "secret_store" && e.op == "has")
+        );
         for (idx, entry) in journal.iter().enumerate() {
             assert_eq!(entry.seq, (idx as u64) + 1);
             let serialized = serde_json::to_string(entry).unwrap();
@@ -1910,7 +2079,10 @@ mod tests {
 
         hub.clipboard_write("hello");
         let cap = hub.screenshot_capture("main");
-        assert_eq!(PathBuf::from(&cap.path), output_dir.join("screenshot-0001.png"));
+        assert_eq!(
+            PathBuf::from(&cap.path),
+            output_dir.join("screenshot-0001.png")
+        );
 
         // A failed notification must NOT be written to the TSV notification log.
         hub.notification_set_fail_next(Some("transient failure".to_string()));
@@ -2017,11 +2189,61 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn truthy_env_values_match_spec_case_insensitively() {
-        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "on", "On", "  true "] {
+        for truthy in [
+            "1", "true", "TRUE", "True", "yes", "YES", "on", "On", "  true ",
+        ] {
             assert!(is_truthy_env_value(truthy), "expected truthy: {truthy:?}");
         }
         for falsy in ["", "0", "false", "no", "off", "maybe", "2"] {
             assert!(!is_truthy_env_value(falsy), "expected falsy: {falsy:?}");
         }
+    }
+
+    #[test]
+    fn mock_io_hub_typemap_extensions_isolate_multiple_plugin_states() {
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        struct CustomCameraMock {
+            frames_captured: usize,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct CustomBiometricMock {
+            granted: bool,
+        }
+
+        let hub = MockIoHub::new();
+        assert!(!hub.has_extension::<CustomCameraMock>());
+        assert_eq!(hub.extension_cloned::<CustomCameraMock>(), None);
+
+        let count = hub.with_extension_or_default::<CustomCameraMock, _>(|cam| {
+            cam.frames_captured += 2;
+            cam.frames_captured
+        });
+        assert_eq!(count, 2);
+        assert!(hub.has_extension::<CustomCameraMock>());
+
+        assert_eq!(
+            hub.insert_extension(CustomBiometricMock { granted: true }),
+            None
+        );
+        assert_eq!(
+            hub.with_extension::<CustomBiometricMock, _>(|bio| bio.granted),
+            Some(true)
+        );
+        hub.with_extension_mut::<CustomBiometricMock, _>(|bio| bio.granted = false);
+        assert_eq!(
+            hub.extension_cloned::<CustomBiometricMock>(),
+            Some(CustomBiometricMock { granted: false })
+        );
+        assert_eq!(hub.with_extensions(|map| map.len()), 2);
+
+        assert_eq!(
+            hub.remove_extension::<CustomCameraMock>(),
+            Some(CustomCameraMock { frames_captured: 2 })
+        );
+        assert!(!hub.has_extension::<CustomCameraMock>());
+        assert_eq!(hub.with_extensions(|map| map.len()), 1);
+        hub.with_extensions_mut(|map| map.clear());
+        assert!(hub.with_extensions(|map| map.is_empty()));
     }
 }

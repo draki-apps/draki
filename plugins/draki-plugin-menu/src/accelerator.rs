@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use draki_runtime::TargetPlatform;
+use draki_runtime::{KeyCode, Shortcut, ShortcutModifiers, ShortcutParseError, TargetPlatform};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::MenuError;
@@ -194,83 +194,81 @@ impl AcceleratorKey {
         }
     }
 
-    fn parse_token(upper: &str) -> Option<Self> {
-        match upper {
-            "A" | "KEYA" => Some(Self::KeyA),
-            "B" | "KEYB" => Some(Self::KeyB),
-            "C" | "KEYC" => Some(Self::KeyC),
-            "D" | "KEYD" => Some(Self::KeyD),
-            "E" | "KEYE" => Some(Self::KeyE),
-            "F" | "KEYF" => Some(Self::KeyF),
-            "G" | "KEYG" => Some(Self::KeyG),
-            "H" | "KEYH" => Some(Self::KeyH),
-            "I" | "KEYI" => Some(Self::KeyI),
-            "J" | "KEYJ" => Some(Self::KeyJ),
-            "K" | "KEYK" => Some(Self::KeyK),
-            "L" | "KEYL" => Some(Self::KeyL),
-            "M" | "KEYM" => Some(Self::KeyM),
-            "N" | "KEYN" => Some(Self::KeyN),
-            "O" | "KEYO" => Some(Self::KeyO),
-            "P" | "KEYP" => Some(Self::KeyP),
-            "Q" | "KEYQ" => Some(Self::KeyQ),
-            "R" | "KEYR" => Some(Self::KeyR),
-            "S" | "KEYS" => Some(Self::KeyS),
-            "T" | "KEYT" => Some(Self::KeyT),
-            "U" | "KEYU" => Some(Self::KeyU),
-            "V" | "KEYV" => Some(Self::KeyV),
-            "W" | "KEYW" => Some(Self::KeyW),
-            "X" | "KEYX" => Some(Self::KeyX),
-            "Y" | "KEYY" => Some(Self::KeyY),
-            "Z" | "KEYZ" => Some(Self::KeyZ),
-            "0" | "DIGIT0" => Some(Self::Digit0),
-            "1" | "DIGIT1" => Some(Self::Digit1),
-            "2" | "DIGIT2" => Some(Self::Digit2),
-            "3" | "DIGIT3" => Some(Self::Digit3),
-            "4" | "DIGIT4" => Some(Self::Digit4),
-            "5" | "DIGIT5" => Some(Self::Digit5),
-            "6" | "DIGIT6" => Some(Self::Digit6),
-            "7" | "DIGIT7" => Some(Self::Digit7),
-            "8" | "DIGIT8" => Some(Self::Digit8),
-            "9" | "DIGIT9" => Some(Self::Digit9),
-            "F1" => Some(Self::F1),
-            "F2" => Some(Self::F2),
-            "F3" => Some(Self::F3),
-            "F4" => Some(Self::F4),
-            "F5" => Some(Self::F5),
-            "F6" => Some(Self::F6),
-            "F7" => Some(Self::F7),
-            "F8" => Some(Self::F8),
-            "F9" => Some(Self::F9),
-            "F10" => Some(Self::F10),
-            "F11" => Some(Self::F11),
-            "F12" => Some(Self::F12),
-            "SPACE" => Some(Self::Space),
-            "ENTER" | "RETURN" => Some(Self::Enter),
-            "ESCAPE" | "ESC" => Some(Self::Escape),
-            "TAB" => Some(Self::Tab),
-            "BACKSPACE" => Some(Self::Backspace),
-            "DELETE" | "DEL" => Some(Self::Delete),
-            "INSERT" | "INS" => Some(Self::Insert),
-            "HOME" => Some(Self::Home),
-            "END" => Some(Self::End),
-            "PAGEUP" => Some(Self::PageUp),
-            "PAGEDOWN" => Some(Self::PageDown),
-            "ARROWUP" | "UP" => Some(Self::ArrowUp),
-            "ARROWDOWN" | "DOWN" => Some(Self::ArrowDown),
-            "ARROWLEFT" | "LEFT" => Some(Self::ArrowLeft),
-            "ARROWRIGHT" | "RIGHT" => Some(Self::ArrowRight),
-            "MINUS" | "-" => Some(Self::Minus),
-            "EQUAL" | "=" => Some(Self::Equal),
-            "COMMA" | "," => Some(Self::Comma),
-            "PERIOD" | "." => Some(Self::Period),
-            "SLASH" | "/" => Some(Self::Slash),
-            "BACKSLASH" | "\\" => Some(Self::Backslash),
-            "BRACKETLEFT" | "[" => Some(Self::BracketLeft),
-            "BRACKETRIGHT" | "]" => Some(Self::BracketRight),
-            "SEMICOLON" | ";" => Some(Self::Semicolon),
-            "QUOTE" | "'" => Some(Self::Quote),
-            "BACKQUOTE" | "`" => Some(Self::Backquote),
-            _ => None,
+    const fn from_runtime_key(key: KeyCode) -> Self {
+        match key {
+            KeyCode::KeyA => Self::KeyA,
+            KeyCode::KeyB => Self::KeyB,
+            KeyCode::KeyC => Self::KeyC,
+            KeyCode::KeyD => Self::KeyD,
+            KeyCode::KeyE => Self::KeyE,
+            KeyCode::KeyF => Self::KeyF,
+            KeyCode::KeyG => Self::KeyG,
+            KeyCode::KeyH => Self::KeyH,
+            KeyCode::KeyI => Self::KeyI,
+            KeyCode::KeyJ => Self::KeyJ,
+            KeyCode::KeyK => Self::KeyK,
+            KeyCode::KeyL => Self::KeyL,
+            KeyCode::KeyM => Self::KeyM,
+            KeyCode::KeyN => Self::KeyN,
+            KeyCode::KeyO => Self::KeyO,
+            KeyCode::KeyP => Self::KeyP,
+            KeyCode::KeyQ => Self::KeyQ,
+            KeyCode::KeyR => Self::KeyR,
+            KeyCode::KeyS => Self::KeyS,
+            KeyCode::KeyT => Self::KeyT,
+            KeyCode::KeyU => Self::KeyU,
+            KeyCode::KeyV => Self::KeyV,
+            KeyCode::KeyW => Self::KeyW,
+            KeyCode::KeyX => Self::KeyX,
+            KeyCode::KeyY => Self::KeyY,
+            KeyCode::KeyZ => Self::KeyZ,
+            KeyCode::Digit0 => Self::Digit0,
+            KeyCode::Digit1 => Self::Digit1,
+            KeyCode::Digit2 => Self::Digit2,
+            KeyCode::Digit3 => Self::Digit3,
+            KeyCode::Digit4 => Self::Digit4,
+            KeyCode::Digit5 => Self::Digit5,
+            KeyCode::Digit6 => Self::Digit6,
+            KeyCode::Digit7 => Self::Digit7,
+            KeyCode::Digit8 => Self::Digit8,
+            KeyCode::Digit9 => Self::Digit9,
+            KeyCode::F1 => Self::F1,
+            KeyCode::F2 => Self::F2,
+            KeyCode::F3 => Self::F3,
+            KeyCode::F4 => Self::F4,
+            KeyCode::F5 => Self::F5,
+            KeyCode::F6 => Self::F6,
+            KeyCode::F7 => Self::F7,
+            KeyCode::F8 => Self::F8,
+            KeyCode::F9 => Self::F9,
+            KeyCode::F10 => Self::F10,
+            KeyCode::F11 => Self::F11,
+            KeyCode::F12 => Self::F12,
+            KeyCode::Space => Self::Space,
+            KeyCode::Enter => Self::Enter,
+            KeyCode::Escape => Self::Escape,
+            KeyCode::Tab => Self::Tab,
+            KeyCode::Backspace => Self::Backspace,
+            KeyCode::Delete => Self::Delete,
+            KeyCode::Home => Self::Home,
+            KeyCode::End => Self::End,
+            KeyCode::PageUp => Self::PageUp,
+            KeyCode::PageDown => Self::PageDown,
+            KeyCode::ArrowUp => Self::ArrowUp,
+            KeyCode::ArrowDown => Self::ArrowDown,
+            KeyCode::ArrowLeft => Self::ArrowLeft,
+            KeyCode::ArrowRight => Self::ArrowRight,
+            KeyCode::Minus => Self::Minus,
+            KeyCode::Equal => Self::Equal,
+            KeyCode::Comma => Self::Comma,
+            KeyCode::Period => Self::Period,
+            KeyCode::Slash => Self::Slash,
+            KeyCode::Backslash => Self::Backslash,
+            KeyCode::BracketLeft => Self::BracketLeft,
+            KeyCode::BracketRight => Self::BracketRight,
+            KeyCode::Semicolon => Self::Semicolon,
+            KeyCode::Quote => Self::Quote,
+            KeyCode::Backquote => Self::Backquote,
         }
     }
 
@@ -382,68 +380,40 @@ impl Accelerator {
     }
 
     /// Parses an accelerator string resolving `CmdOrCtrl` for an explicit [`TargetPlatform`].
+    ///
+    /// Delegates modifier and key grammar validation to [`draki_runtime::Shortcut::parse_for_platform`]
+    /// while additionally supporting the native menu `Insert` / `Ins` key.
     pub fn parse_for_platform(input: &str, platform: TargetPlatform) -> Result<Self, MenuError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(MenuError::EmptyAccelerator);
         }
 
-        let mut modifiers = AcceleratorModifiers::NONE;
-        let mut key: Option<AcceleratorKey> = None;
-
-        for raw_token in trimmed.split('+') {
-            let token = raw_token.trim();
-            if token.is_empty() {
-                return Err(MenuError::InvalidAccelerator {
+        match Shortcut::parse_for_platform(input, platform) {
+            Ok(shortcut) => Ok(Self::from(shortcut)),
+            Err(ShortcutParseError::EmptyShortcut) => Err(MenuError::EmptyAccelerator),
+            Err(ShortcutParseError::InvalidShortcut { reason, .. }) => {
+                if let Some((rewritten, insert_token)) = rewrite_insert_key_token(trimmed) {
+                    return match Shortcut::parse_for_platform(&rewritten, platform) {
+                        Ok(shortcut) => Ok(Self::new(
+                            AcceleratorModifiers::from(shortcut.modifiers()),
+                            AcceleratorKey::Insert,
+                        )),
+                        Err(ShortcutParseError::EmptyShortcut) => Err(MenuError::EmptyAccelerator),
+                        Err(ShortcutParseError::InvalidShortcut { reason, .. }) => {
+                            Err(MenuError::InvalidAccelerator {
+                                input: input.to_string(),
+                                reason: reason.replace("`Delete`", &format!("`{insert_token}`")),
+                            })
+                        }
+                    };
+                }
+                Err(MenuError::InvalidAccelerator {
                     input: input.to_string(),
-                    reason: "contains an empty token between `+` separators".to_string(),
-                });
+                    reason,
+                })
             }
-
-            let upper = token.to_ascii_uppercase();
-            if let Some(modifier) = parse_modifier(&upper, platform) {
-                if key.is_some() {
-                    return Err(MenuError::InvalidAccelerator {
-                        input: input.to_string(),
-                        reason: format!("modifier `{token}` must appear before the main key"),
-                    });
-                }
-                if modifiers.contains(modifier) {
-                    return Err(MenuError::InvalidAccelerator {
-                        input: input.to_string(),
-                        reason: format!("duplicate modifier `{token}`"),
-                    });
-                }
-                modifiers.insert(modifier);
-                continue;
-            }
-
-            if let Some(parsed_key) = AcceleratorKey::parse_token(&upper) {
-                if key.is_some() {
-                    return Err(MenuError::InvalidAccelerator {
-                        input: input.to_string(),
-                        reason: format!("multiple main keys specified (`{token}`)"),
-                    });
-                }
-                key = Some(parsed_key);
-                continue;
-            }
-
-            return Err(MenuError::InvalidAccelerator {
-                input: input.to_string(),
-                reason: format!("unrecognized modifier or key `{token}`"),
-            });
         }
-
-        let main_key = key.ok_or_else(|| MenuError::InvalidAccelerator {
-            input: input.to_string(),
-            reason: "accelerator must include a non-modifier main key".to_string(),
-        })?;
-
-        Ok(Self {
-            modifiers,
-            key: main_key,
-        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -465,6 +435,55 @@ impl Accelerator {
         }
         muda::accelerator::Accelerator::new(mods, self.key.to_muda_code())
     }
+}
+
+impl From<ShortcutModifiers> for AcceleratorModifiers {
+    fn from(mods: ShortcutModifiers) -> Self {
+        let mut out = Self::NONE;
+        if mods.contains(ShortcutModifiers::CONTROL) {
+            out.insert(Self::CONTROL);
+        }
+        if mods.contains(ShortcutModifiers::SHIFT) {
+            out.insert(Self::SHIFT);
+        }
+        if mods.contains(ShortcutModifiers::ALT) {
+            out.insert(Self::ALT);
+        }
+        if mods.contains(ShortcutModifiers::META) {
+            out.insert(Self::META);
+        }
+        out
+    }
+}
+
+impl From<KeyCode> for AcceleratorKey {
+    fn from(key: KeyCode) -> Self {
+        Self::from_runtime_key(key)
+    }
+}
+
+impl From<Shortcut> for Accelerator {
+    fn from(shortcut: Shortcut) -> Self {
+        Self::new(
+            AcceleratorModifiers::from(shortcut.modifiers()),
+            AcceleratorKey::from(shortcut.key()),
+        )
+    }
+}
+
+fn rewrite_insert_key_token(trimmed: &str) -> Option<(String, &str)> {
+    let mut saw_insert: Option<&str> = None;
+    let mut parts = Vec::new();
+    for raw in trimmed.split('+') {
+        let tok = raw.trim();
+        if tok.eq_ignore_ascii_case("insert") || tok.eq_ignore_ascii_case("ins") {
+            saw_insert.get_or_insert(tok);
+            parts.push("Delete");
+        } else {
+            parts.push(raw);
+        }
+    }
+    saw_insert.map(|orig| (parts.join("+"), orig))
 }
 
 impl FromStr for Accelerator {
@@ -504,21 +523,5 @@ impl fmt::Display for Accelerator {
             }
         }
         f.write_str(self.key.as_str())
-    }
-}
-
-fn parse_modifier(upper: &str, platform: TargetPlatform) -> Option<AcceleratorModifiers> {
-    match upper {
-        "CMD" | "COMMAND" | "SUPER" | "META" => Some(AcceleratorModifiers::META),
-        "CTRL" | "CONTROL" => Some(AcceleratorModifiers::CONTROL),
-        "ALT" | "OPTION" => Some(AcceleratorModifiers::ALT),
-        "SHIFT" => Some(AcceleratorModifiers::SHIFT),
-        "CMDORCTRL" | "COMMANDORCONTROL" | "CMDORCONTROL" | "COMMANDORCTRL" => match platform {
-            TargetPlatform::Macos => Some(AcceleratorModifiers::META),
-            TargetPlatform::Linux | TargetPlatform::Windows | TargetPlatform::Wasm => {
-                Some(AcceleratorModifiers::CONTROL)
-            }
-        },
-        _ => None,
     }
 }

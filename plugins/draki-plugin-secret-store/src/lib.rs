@@ -220,7 +220,7 @@ fn map_keyring_error(
 
 fn os_keyring_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().expect("os keyring operation lock poisoned")
+    draki_runtime::lock_or_recover(&LOCK)
 }
 
 impl OsKeyringBackend {
@@ -398,10 +398,7 @@ impl fmt::Debug for WebSessionSecretBackend {
                 .finish();
         }
         let count = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("web session secret backend mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.len()
         };
         let storage_mode = if self.use_session_storage {
@@ -460,10 +457,7 @@ impl SecretBackend for WebSessionSecretBackend {
         }
 
         let found = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("web session secret backend mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.get(&namespaced).cloned()
         };
         namespaced.zeroize();
@@ -496,10 +490,7 @@ impl SecretBackend for WebSessionSecretBackend {
 
         let secret = value.clone();
         let _replaced = {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("web session secret backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.insert(namespaced.clone(), secret)
         };
         namespaced.zeroize();
@@ -551,10 +542,7 @@ impl SecretBackend for WebSessionSecretBackend {
         }
 
         let removed = {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("web session secret backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.remove(&namespaced)
         };
         namespaced.zeroize();
@@ -592,10 +580,7 @@ impl InMemorySecretBackend {
 impl fmt::Debug for InMemorySecretBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("in-memory secret backend mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.len()
         };
         f.debug_struct("InMemorySecretBackend")
@@ -607,10 +592,7 @@ impl fmt::Debug for InMemorySecretBackend {
 impl SecretBackend for InMemorySecretBackend {
     fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
         let found = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("in-memory secret backend mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.get(&(service.to_string(), key.to_string())).cloned()
         };
         found.ok_or_else(|| SecretStoreError::NotFound {
@@ -623,10 +605,7 @@ impl SecretBackend for InMemorySecretBackend {
         let entry_key = (service.to_string(), key.to_string());
         let secret = value.clone();
         let _replaced = {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("in-memory secret backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.insert(entry_key, secret)
         };
         Ok(())
@@ -638,10 +617,7 @@ impl SecretBackend for InMemorySecretBackend {
         key: &str,
         value: &SecretValue,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .expect("in-memory secret backend mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.entries);
         let entry_key = (service.to_string(), key.to_string());
         let previous = guard.get(&entry_key).cloned();
         guard.insert(entry_key, value.clone());
@@ -650,10 +626,7 @@ impl SecretBackend for InMemorySecretBackend {
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
         let removed = {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("in-memory secret backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.remove(&(service.to_string(), key.to_string()))
         };
         if removed.is_some() {
@@ -906,10 +879,12 @@ impl<B: SecretBackend> SecretStore<B> {
 
 /// Desktop plugin integrating [`SecretStore`] and optional macOS Keychain access group metadata.
 pub struct SecretStorePlugin<B: SecretBackend = SystemOrMockSecretBackend> {
-    store: SecretStore<B>,
+    store: Arc<SecretStore<B>>,
     keychain_access_group: Option<String>,
     allow_event_get: bool,
     allow_event_write: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: draki_runtime::PluginTaskWorker,
 }
 
 impl SecretStorePlugin<SystemOrMockSecretBackend> {
@@ -934,10 +909,12 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
 
     pub fn from_store(store: SecretStore<B>) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
             keychain_access_group: None,
             allow_event_get: false,
             allow_event_write: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: draki_runtime::PluginTaskWorker::new(PLUGIN_NAME),
         }
     }
 
@@ -1435,6 +1412,11 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
         meta
     }
 
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
+    }
+
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
@@ -1442,21 +1424,107 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
         if plugin_event.plugin != PLUGIN_NAME {
             return;
         }
+        if !matches!(plugin_event.kind.as_str(), "has" | "get" | "set" | "delete") {
+            return;
+        }
 
-        let correlation_id = extract_correlation_id(&plugin_event.payload);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let store = Arc::clone(&self.store);
+            let handle = ctx.handle().clone();
+            let allow_get = self.allow_event_get;
+            let allow_write = self.allow_event_write;
+            let kind = plugin_event.kind.clone();
+            let payload = Zeroizing::new(plugin_event.payload.clone());
+            if let Err(err) = self.worker.submit(move || {
+                dispatch_secret_store_event(
+                    &store,
+                    allow_get,
+                    allow_write,
+                    &handle,
+                    &kind,
+                    payload.as_str(),
+                );
+            }) {
+                let correlation_id = extract_correlation_id(&plugin_event.payload);
+                let _ = ctx.handle().emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format_error_reply(&err.to_string(), correlation_id.as_ref()),
+                );
+            }
+        }
 
-        match plugin_event.kind.as_str() {
-            "has" => match parse_key_payload(&plugin_event.payload) {
-                Ok(key) => match self.store.exists(&key) {
-                    Ok(exists) => {
-                        let reply = format_bool_reply("exists", exists, correlation_id.as_ref());
-                        let _ = ctx
-                            .handle()
-                            .emit_plugin_event(PLUGIN_NAME, "has_result", reply);
+        #[cfg(target_arch = "wasm32")]
+        {
+            dispatch_secret_store_event(
+                &self.store,
+                self.allow_event_get,
+                self.allow_event_write,
+                ctx.handle(),
+                &plugin_event.kind,
+                &plugin_event.payload,
+            );
+        }
+    }
+}
+
+fn dispatch_secret_store_event<B: SecretBackend>(
+    store: &SecretStore<B>,
+    allow_event_get: bool,
+    allow_event_write: bool,
+    handle: &draki_runtime::AppHandle,
+    kind: &str,
+    payload: &str,
+) {
+    let correlation_id = extract_correlation_id(payload);
+
+    match kind {
+        "has" => match parse_key_payload(payload) {
+            Ok(key) => match store.exists(&key) {
+                Ok(exists) => {
+                    let reply = format_bool_reply("exists", exists, correlation_id.as_ref());
+                    let _ = handle.emit_plugin_event(PLUGIN_NAME, "has_result", reply);
+                }
+                Err(err) => {
+                    let sanitized = sanitize_error_message(&err.to_string(), None);
+                    let _ = handle.emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        format_error_reply(&sanitized, correlation_id.as_ref()),
+                    );
+                }
+            },
+            Err(reason) => {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format_error_reply(reason, correlation_id.as_ref()),
+                );
+            }
+        },
+        "get" => {
+            if !allow_event_get {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format_error_reply(
+                        "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)",
+                        correlation_id.as_ref(),
+                    ),
+                );
+                return;
+            }
+            match parse_key_payload(payload) {
+                Ok(key) => match store.get(&key) {
+                    Ok(secret) => {
+                        let encoded = format_secret_reply(&secret, correlation_id.as_ref());
+                        let _ =
+                            handle.emit_plugin_event(PLUGIN_NAME, "get_result", encoded.as_str());
                     }
                     Err(err) => {
                         let sanitized = sanitize_error_message(&err.to_string(), None);
-                        let _ = ctx.handle().emit_plugin_event(
+                        let _ = handle.emit_plugin_event(
                             PLUGIN_NAME,
                             "error",
                             format_error_reply(&sanitized, correlation_id.as_ref()),
@@ -1464,133 +1532,87 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
                     }
                 },
                 Err(reason) => {
-                    let _ = ctx.handle().emit_plugin_event(
+                    let _ = handle.emit_plugin_event(
                         PLUGIN_NAME,
                         "error",
                         format_error_reply(reason, correlation_id.as_ref()),
                     );
                 }
-            },
-            "get" => {
-                if !self.allow_event_get {
-                    let _ = ctx.handle().emit_plugin_event(
-                        PLUGIN_NAME,
-                        "error",
-                        format_error_reply(
-                            "secret-store `get` over broadcast plugin events is disabled; use SecretStore::get() directly or enable via with_allow_event_get(true)",
-                            correlation_id.as_ref(),
-                        ),
-                    );
-                    return;
-                }
-                match parse_key_payload(&plugin_event.payload) {
-                    Ok(key) => match self.store.get(&key) {
-                        Ok(secret) => {
-                            let encoded = format_secret_reply(&secret, correlation_id.as_ref());
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "get_result",
-                                encoded.as_str(),
-                            );
-                        }
-                        Err(err) => {
-                            let sanitized = sanitize_error_message(&err.to_string(), None);
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "error",
-                                format_error_reply(&sanitized, correlation_id.as_ref()),
-                            );
-                        }
-                    },
-                    Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "error",
-                            format_error_reply(reason, correlation_id.as_ref()),
-                        );
-                    }
-                }
             }
-            "set" => {
-                if !self.allow_event_write {
-                    let _ = ctx.handle().emit_plugin_event(
-                        PLUGIN_NAME,
-                        "error",
-                        format_error_reply(
-                            "secret-store `set` over broadcast plugin events is disabled; use SecretStore::set() directly or enable via with_allow_event_write(true)",
-                            correlation_id.as_ref(),
-                        ),
-                    );
-                    return;
-                }
-                match parse_set_payload(&plugin_event.payload) {
-                    Ok((key, secret)) => match self.store.set(&key, secret.clone()) {
-                        Ok(()) => {
-                            let reply = format_bool_reply("ok", true, correlation_id.as_ref());
-                            let _ = ctx
-                                .handle()
-                                .emit_plugin_event(PLUGIN_NAME, "set_result", reply);
-                        }
-                        Err(err) => {
-                            let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "error",
-                                format_error_reply(&sanitized, correlation_id.as_ref()),
-                            );
-                        }
-                    },
-                    Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "error",
-                            format_error_reply(reason, correlation_id.as_ref()),
-                        );
-                    }
-                }
-            }
-            "delete" => {
-                if !self.allow_event_write {
-                    let _ = ctx.handle().emit_plugin_event(
-                        PLUGIN_NAME,
-                        "error",
-                        format_error_reply(
-                            "secret-store `delete` over broadcast plugin events is disabled; use SecretStore::delete() directly or enable via with_allow_event_write(true)",
-                            correlation_id.as_ref(),
-                        ),
-                    );
-                    return;
-                }
-                match parse_key_payload(&plugin_event.payload) {
-                    Ok(key) => match self.store.delete(&key) {
-                        Ok(()) => {
-                            let reply = format_bool_reply("ok", true, correlation_id.as_ref());
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "delete_result",
-                                reply,
-                            );
-                        }
-                        Err(err) => {
-                            let sanitized = sanitize_error_message(&err.to_string(), None);
-                            let _ = ctx.handle().emit_plugin_event(
-                                PLUGIN_NAME,
-                                "error",
-                                format_error_reply(&sanitized, correlation_id.as_ref()),
-                            );
-                        }
-                    },
-                    Err(reason) => {
-                        let _ = ctx.handle().emit_plugin_event(
-                            PLUGIN_NAME,
-                            "error",
-                            format_error_reply(reason, correlation_id.as_ref()),
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
+        "set" => {
+            if !allow_event_write {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format_error_reply(
+                        "secret-store `set` over broadcast plugin events is disabled; use SecretStore::set() directly or enable via with_allow_event_write(true)",
+                        correlation_id.as_ref(),
+                    ),
+                );
+                return;
+            }
+            match parse_set_payload(payload) {
+                Ok((key, secret)) => match store.set(&key, secret.clone()) {
+                    Ok(()) => {
+                        let reply = format_bool_reply("ok", true, correlation_id.as_ref());
+                        let _ = handle.emit_plugin_event(PLUGIN_NAME, "set_result", reply);
+                    }
+                    Err(err) => {
+                        let sanitized = sanitize_error_message(&err.to_string(), Some(&secret));
+                        let _ = handle.emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            format_error_reply(&sanitized, correlation_id.as_ref()),
+                        );
+                    }
+                },
+                Err(reason) => {
+                    let _ = handle.emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        format_error_reply(reason, correlation_id.as_ref()),
+                    );
+                }
+            }
+        }
+        "delete" => {
+            if !allow_event_write {
+                let _ = handle.emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    format_error_reply(
+                        "secret-store `delete` over broadcast plugin events is disabled; use SecretStore::delete() directly or enable via with_allow_event_write(true)",
+                        correlation_id.as_ref(),
+                    ),
+                );
+                return;
+            }
+            match parse_key_payload(payload) {
+                Ok(key) => match store.delete(&key) {
+                    Ok(()) => {
+                        let reply = format_bool_reply("ok", true, correlation_id.as_ref());
+                        let _ = handle.emit_plugin_event(PLUGIN_NAME, "delete_result", reply);
+                    }
+                    Err(err) => {
+                        let sanitized = sanitize_error_message(&err.to_string(), None);
+                        let _ = handle.emit_plugin_event(
+                            PLUGIN_NAME,
+                            "error",
+                            format_error_reply(&sanitized, correlation_id.as_ref()),
+                        );
+                    }
+                },
+                Err(reason) => {
+                    let _ = handle.emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        format_error_reply(reason, correlation_id.as_ref()),
+                    );
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2039,7 +2061,9 @@ mod tests {
             "private_key",
         )));
         assert_eq!(
-            default_rx.try_recv().unwrap(),
+            default_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2071,7 +2095,9 @@ mod tests {
             "api_token",
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "false"))
         );
 
@@ -2082,7 +2108,9 @@ mod tests {
             r#"{"key":"api_token","value":"tok-\"line1\"\n\\end"}"#,
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "set_result", "true"))
         );
         assert_eq!(
@@ -2100,7 +2128,9 @@ mod tests {
             r#"{"key":"api_token"}"#,
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "true"))
         );
 
@@ -2111,7 +2141,9 @@ mod tests {
             r#""api_token""#,
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "get_result",
@@ -2126,7 +2158,9 @@ mod tests {
             "api_token",
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "delete_result", "true"))
         );
         assert!(matches!(
@@ -2140,7 +2174,9 @@ mod tests {
             "api_token",
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(PLUGIN_NAME, "has_result", "false"))
         );
 
@@ -2150,7 +2186,9 @@ mod tests {
             "api_token",
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2202,7 +2240,9 @@ mod tests {
             format!(r#"{{"key":"token","value":"{sensitive}"}}"#),
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2230,7 +2270,9 @@ mod tests {
             format!(r#"{{"key":"token","value":"{sensitive}"#),
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2245,7 +2287,9 @@ mod tests {
             r#"{"key":"token"}"#,
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2259,7 +2303,9 @@ mod tests {
             " bad_key ",
         )));
         assert_eq!(
-            cmd_rx.try_recv().unwrap(),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2396,7 +2442,7 @@ mod tests {
             r#"{"key":"api_key","correlationId":1}"#,
         )));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "has_result",
@@ -2410,7 +2456,7 @@ mod tests {
             r#"{"key":"api_key","value":"s3cr3t","requestId":2}"#,
         )));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "set_result",
@@ -2424,7 +2470,7 @@ mod tests {
             r#"{"key":"api_key","correlationId":3}"#,
         )));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "get_result",
@@ -2438,7 +2484,7 @@ mod tests {
             r#"{"key":"api_key","correlation_id":"req-4"}"#,
         )));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "delete_result",
@@ -2453,7 +2499,7 @@ mod tests {
             r#"{"key":"api_key","correlationId":5}"#,
         )));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             AppCommand::Plugin(PluginEvent::new(
                 PLUGIN_NAME,
                 "error",
@@ -2479,5 +2525,94 @@ mod tests {
         assert_eq!(ops, vec!["has", "set", "get", "delete", "get", "set"]);
         let seqs: Vec<u64> = journal.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn on_event_offloads_blocking_keyring_io_without_stalling_caller_thread() {
+        struct GatedSecretBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl SecretBackend for GatedSecretBackend {
+            fn get(&self, _service: &str, _key: &str) -> Result<SecretValue, SecretStoreError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok(SecretValue::new("offloaded-token"))
+            }
+
+            fn set(
+                &self,
+                _service: &str,
+                _key: &str,
+                _value: &SecretValue,
+            ) -> Result<(), SecretStoreError> {
+                Ok(())
+            }
+
+            fn delete(&self, _service: &str, _key: &str) -> Result<(), SecretStoreError> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let backend = GatedSecretBackend {
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        };
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "OffloadSecret",
+            "dev.draki.secret.offload",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        let rx = host.command_receiver();
+        let plugin = SecretStorePlugin::with_backend("dev.draki.secret.offload", backend)
+            .expect("valid service")
+            .with_allow_event_get(true);
+        host.register_plugin(plugin).expect("register");
+        host.boot().expect("boot");
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "get",
+            r#"{"key":"session","correlationId":"req-offload"}"#,
+        )));
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker thread must enter backend without blocking caller");
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        release_tx.send(()).expect("release worker");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected offloaded get_result"),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "get_result",
+                r#"{"value":"offloaded-token","correlationId":"req-offload"}"#
+            ))
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn cargo_manifest_gates_linux_secret_service_strictly_to_linux_target() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
+            "Linux secret-service dependencies must be strictly gated under target_os = \"linux\""
+        );
+        let mac_section = manifest
+            .split(r#"[target.'cfg(target_os = "macos")'.dependencies]"#)
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("macos dependency section");
+        assert!(!mac_section.contains("sync-secret-service"));
+        assert!(!mac_section.contains("vendored"));
     }
 }

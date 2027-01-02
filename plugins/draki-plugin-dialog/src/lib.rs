@@ -5,7 +5,10 @@ mod error;
 mod options;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::PluginTaskWorker;
 use draki_runtime::{
     AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent, TargetPlatform,
 };
@@ -23,8 +26,10 @@ pub use options::{
 
 /// Cross-platform dialog plugin with runtime filter validation and `AppHandle` result dispatch.
 pub struct DialogPlugin<B: DialogBackend = NativeDialogBackend> {
-    backend: B,
+    backend: Arc<B>,
     handle: Option<AppHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: PluginTaskWorker,
 }
 
 impl DialogPlugin<NativeDialogBackend> {
@@ -48,8 +53,10 @@ impl DialogPlugin<WebDialogBackend> {
 impl<B: DialogBackend> DialogPlugin<B> {
     pub fn new(backend: B) -> Self {
         Self {
-            backend,
+            backend: Arc::new(backend),
             handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: PluginTaskWorker::new("draki-dialog-worker"),
         }
     }
 
@@ -165,6 +172,55 @@ fn emit_result<T: Serialize>(handle: &AppHandle, kind: &str, value: &T) -> Resul
     Ok(())
 }
 
+fn execute_dialog_command<B: DialogBackend>(
+    backend: &B,
+    handle: &AppHandle,
+    kind: &str,
+    payload: &str,
+) {
+    let outcome: Result<(), DialogError> = match kind {
+        "pick_file" => serde_json::from_str::<FileDialogOptions>(payload)
+            .map_err(DialogError::from)
+            .and_then(|opts| opts.validated())
+            .and_then(|validated| {
+                let res = backend.pick_file_offloaded(&validated)?;
+                emit_result(handle, "pick_file_result", &res)
+            }),
+        "pick_files" => serde_json::from_str::<FileDialogOptions>(payload)
+            .map_err(DialogError::from)
+            .and_then(|opts| opts.validated())
+            .and_then(|validated| {
+                let res = backend.pick_files_offloaded(&validated)?;
+                emit_result(handle, "pick_files_result", &res)
+            }),
+        "pick_folder" => serde_json::from_str::<FileDialogOptions>(payload)
+            .map_err(DialogError::from)
+            .and_then(|opts| opts.validated())
+            .and_then(|validated| {
+                let res = backend.pick_folder_offloaded(&validated)?;
+                emit_result(handle, "pick_folder_result", &res)
+            }),
+        "save_file" => serde_json::from_str::<FileDialogOptions>(payload)
+            .map_err(DialogError::from)
+            .and_then(|opts| opts.validated())
+            .and_then(|validated| {
+                let res = backend.save_file_offloaded(&validated)?;
+                emit_result(handle, "save_file_result", &res)
+            }),
+        "message" => serde_json::from_str::<MessageDialogOptions>(payload)
+            .map_err(DialogError::from)
+            .and_then(|opts| {
+                let res = backend.message_offloaded(&opts)?;
+                emit_result(handle, "message_result", &res)
+            }),
+        _ => return,
+    };
+
+    if let Err(err) = outcome {
+        let _ = handle.emit_plugin_event("dialog", "error", err.to_string());
+    }
+}
+
 impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
     fn name(&self) -> &'static str {
         "dialog"
@@ -190,34 +246,42 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
         if plugin_event.plugin != self.name() {
             return;
         }
+        if !matches!(
+            plugin_event.kind.as_str(),
+            "pick_file" | "pick_files" | "pick_folder" | "save_file" | "message"
+        ) {
+            return;
+        }
 
-        let outcome: Result<(), DialogError> = match plugin_event.kind.as_str() {
-            "pick_file" => serde_json::from_str::<FileDialogOptions>(&plugin_event.payload)
-                .map_err(DialogError::from)
-                .and_then(|opts| self.pick_file_and_emit(ctx.handle(), &opts).map(|_| ())),
-            "pick_files" => serde_json::from_str::<FileDialogOptions>(&plugin_event.payload)
-                .map_err(DialogError::from)
-                .and_then(|opts| self.pick_files_and_emit(ctx.handle(), &opts).map(|_| ())),
-            "pick_folder" => serde_json::from_str::<FileDialogOptions>(&plugin_event.payload)
-                .map_err(DialogError::from)
-                .and_then(|opts| self.pick_folder_and_emit(ctx.handle(), &opts).map(|_| ())),
-            "save_file" => serde_json::from_str::<FileDialogOptions>(&plugin_event.payload)
-                .map_err(DialogError::from)
-                .and_then(|opts| self.save_file_and_emit(ctx.handle(), &opts).map(|_| ())),
-            "message" => serde_json::from_str::<MessageDialogOptions>(&plugin_event.payload)
-                .map_err(DialogError::from)
-                .and_then(|opts| self.message_and_emit(ctx.handle(), &opts).map(|_| ())),
-            _ => return,
-        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = Arc::clone(&self.backend);
+            let handle = ctx.handle().clone();
+            let kind = plugin_event.kind.clone();
+            let payload = plugin_event.payload.clone();
+            if let Err(err) = self.worker.submit(move || {
+                execute_dialog_command(&*backend, &handle, &kind, &payload);
+            }) {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event("dialog", "error", err.to_string());
+            }
+        }
 
-        if let Err(err) = outcome {
-            let _ = ctx
-                .handle()
-                .emit_plugin_event("dialog", "error", err.to_string());
+        #[cfg(target_arch = "wasm32")]
+        {
+            execute_dialog_command(
+                &*self.backend,
+                ctx.handle(),
+                &plugin_event.kind,
+                &plugin_event.payload,
+            );
         }
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
         self.handle = None;
     }
 }
@@ -592,6 +656,20 @@ mod tests {
             msg_payload,
         )));
 
+        let recv_dialog_events = |count: usize| -> Vec<PluginEvent> {
+            let mut out = Vec::with_capacity(count);
+            while out.len() < count {
+                if let AppCommand::Plugin(ev) = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("expected offloaded dialog event")
+                {
+                    out.push(ev);
+                }
+            }
+            out
+        };
+
+        let mut events = recv_dialog_events(5);
         let backend_calls_before_errors = mock.recorded_file_options().len();
 
         // Malformed JSON and invalid filter payloads must emit `"error"` without calling backend.
@@ -611,6 +689,7 @@ mod tests {
             "pick_file",
             bad_filter_payload,
         )));
+        events.extend(recv_dialog_events(2));
         assert_eq!(
             mock.recorded_file_options().len(),
             backend_calls_before_errors
@@ -636,13 +715,8 @@ mod tests {
             "{}",
         )));
 
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
+        events.extend(recv_dialog_events(1));
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
 
         assert_eq!(events.len(), 8);
         assert!(events.iter().all(|ev| ev.plugin == "dialog"));
@@ -883,5 +957,97 @@ mod tests {
         let web = DialogPlugin::web();
         assert_eq!(web.supported_targets(), ALL_TARGETS);
         assert_eq!(web.supported_engines(), ALL_ENGINES);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn on_event_offloads_blocking_modal_dialog_without_stalling_caller_thread() {
+        struct GatedDialogBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl DialogBackend for GatedDialogBackend {
+            fn pick_file(
+                &self,
+                _options: &FileDialogOptions,
+            ) -> Result<Option<PathBuf>, DialogError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok(Some(PathBuf::from("/mock/unblocked.txt")))
+            }
+
+            fn pick_files(
+                &self,
+                _options: &FileDialogOptions,
+            ) -> Result<Option<Vec<PathBuf>>, DialogError> {
+                Ok(None)
+            }
+
+            fn pick_folder(
+                &self,
+                _options: &FileDialogOptions,
+            ) -> Result<Option<PathBuf>, DialogError> {
+                Ok(None)
+            }
+
+            fn save_file(
+                &self,
+                _options: &FileDialogOptions,
+            ) -> Result<Option<PathBuf>, DialogError> {
+                Ok(None)
+            }
+
+            fn message(
+                &self,
+                _options: &MessageDialogOptions,
+            ) -> Result<MessageDialogResult, DialogError> {
+                Ok(MessageDialogResult::Ok)
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "NonBlockingDialog",
+            "dev.draki.nonblocking.dialog",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(DialogPlugin::new(GatedDialogBackend {
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        }))
+        .unwrap();
+        host.boot().unwrap();
+
+        // `dispatch_event` must return immediately while the worker thread blocks on `release_rx`!
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "dialog",
+            "pick_file",
+            "{}",
+        )));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker thread must enter pick_file while caller thread is already free");
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        release_tx.send(()).unwrap();
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("dialog completion event must arrive after release")
+        {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, "dialog");
+                assert_eq!(ev.kind, "pick_file_result");
+                assert_eq!(
+                    serde_json::from_str::<Option<PathBuf>>(&ev.payload).unwrap(),
+                    Some(PathBuf::from("/mock/unblocked.txt"))
+                );
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
     }
 }

@@ -31,12 +31,17 @@ fn captured_payloads(hub: Arc<MockIoHub>, requests: usize, payload: &str) -> Vec
             payload,
         )));
     }
-    rx.try_iter()
-        .filter_map(|cmd| match cmd {
-            AppCommand::Plugin(ev) if ev.plugin == "screenshot" => Some((ev.kind, ev.payload)),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::with_capacity(requests);
+    while out.len() < requests {
+        if let AppCommand::Plugin(ev) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("timed out waiting for mock screenshot event")
+            && ev.plugin == "screenshot"
+        {
+            out.push((ev.kind, ev.payload));
+        }
+    }
+    out
 }
 
 #[test]

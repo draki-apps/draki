@@ -24,19 +24,19 @@ impl DndRegistry {
     }
 
     pub fn attach_handle(&self, handle: AppHandle) {
-        let mut guard = self.app_handle.lock().expect("dnd app_handle mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.app_handle);
         *guard = Some(handle);
     }
 
     pub fn detach_handle(&self) {
-        let mut guard = self.app_handle.lock().expect("dnd app_handle mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.app_handle);
         *guard = None;
     }
 
     /// Creates or retrieves an isolated [`DndEngine`] by `config.id`.
     pub fn get_or_create(&self, config: DndConfig) -> Arc<Mutex<DndEngine>> {
         let id = config.id.clone();
-        let mut guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.contexts);
         Arc::clone(guard.entry(id).or_insert_with(|| {
             let mut engine = DndEngine::new(config);
             engine.set_listener(Arc::new(HostBusEventBridge {
@@ -48,19 +48,19 @@ impl DndRegistry {
 
     /// Looks up an existing context by id.
     pub fn get(&self, context_id: &str) -> Option<Arc<Mutex<DndEngine>>> {
-        let guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.contexts);
         guard.get(context_id).cloned()
     }
 
     /// Returns snapshots for all registered contexts.
     pub fn snapshots(&self) -> Vec<DndSnapshot> {
         let engines: Vec<Arc<Mutex<DndEngine>>> = {
-            let guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.contexts);
             guard.values().cloned().collect()
         };
         engines
             .into_iter()
-            .map(|e| e.lock().expect("dnd engine mutex poisoned").snapshot())
+            .map(|e| draki_runtime::lock_or_recover(&e).snapshot())
             .collect()
     }
 
@@ -71,11 +71,14 @@ impl DndRegistry {
         reason: DragCancelReason,
     ) -> Result<Vec<DndEvent>, DndError> {
         let targets: Vec<Arc<Mutex<DndEngine>>> = {
-            let guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.contexts);
             if let Some(id) = context_id {
-                let engine = guard.get(id).cloned().ok_or_else(|| DndError::ContextNotFound {
-                    context_id: id.to_string(),
-                })?;
+                let engine = guard
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| DndError::ContextNotFound {
+                        context_id: id.to_string(),
+                    })?;
                 vec![engine]
             } else {
                 guard.values().cloned().collect()
@@ -85,7 +88,7 @@ impl DndRegistry {
         let mut cancelled = Vec::new();
         for engine in targets {
             let (events, listener) = {
-                let mut eng = engine.lock().expect("dnd engine mutex poisoned");
+                let mut eng = draki_runtime::lock_or_recover(&engine);
                 eng.cancel_detached(reason)
             };
             for ev in &events {
@@ -99,12 +102,12 @@ impl DndRegistry {
     /// Removes a context by id, cancelling any active drag first.
     pub fn remove(&self, context_id: &str) -> bool {
         let removed = {
-            let mut guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.contexts);
             guard.remove(context_id)
         };
         if let Some(engine) = removed {
             let (events, listener) = {
-                let mut eng = engine.lock().expect("dnd engine mutex poisoned");
+                let mut eng = draki_runtime::lock_or_recover(&engine);
                 eng.cancel_detached(DragCancelReason::ContextReset)
             };
             for ev in &events {
@@ -119,14 +122,14 @@ impl DndRegistry {
     /// Cancels and clears every registered context.
     pub fn clear(&self) {
         let engines: Vec<Arc<Mutex<DndEngine>>> = {
-            let mut guard = self.contexts.lock().expect("dnd contexts mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.contexts);
             let list = guard.values().cloned().collect();
             guard.clear();
             list
         };
         for engine in engines {
             let (events, listener) = {
-                let mut eng = engine.lock().expect("dnd engine mutex poisoned");
+                let mut eng = draki_runtime::lock_or_recover(&engine);
                 eng.cancel_detached(DragCancelReason::ContextReset)
             };
             for ev in &events {
@@ -142,12 +145,7 @@ struct HostBusEventBridge {
 
 impl DndEventListener for HostBusEventBridge {
     fn on_dnd_event(&self, event: &DndEvent) {
-        let handle = {
-            self.handle
-                .lock()
-                .expect("dnd app_handle mutex poisoned")
-                .clone()
-        };
+        let handle = { draki_runtime::lock_or_recover(&self.handle).clone() };
         let Some(handle) = handle else {
             return;
         };
@@ -219,11 +217,31 @@ impl DrakiPlugin for DndPlugin {
 
         match plugin_ev.kind.as_str() {
             "cancel" => {
-                let target_ctx = (!plugin_ev.payload.trim().is_empty())
-                    .then(|| plugin_ev.payload.trim());
-                let _ = self
-                    .registry
-                    .cancel(target_ctx, DragCancelReason::Programmatic);
+                let parsed_target = parse_dnd_target_context(&plugin_ev.payload);
+                match parsed_target {
+                    Ok(target_ctx) => {
+                        if let Err(err) = self
+                            .registry
+                            .cancel(target_ctx.as_deref(), DragCancelReason::Programmatic)
+                        {
+                            let err_payload =
+                                draki_runtime::StructuredPluginError::new(err.to_string())
+                                    .with_kind("cancel")
+                                    .with_command("cancel")
+                                    .with_correlation_from_payload(&plugin_ev.payload)
+                                    .to_json_string();
+                            let _ = ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                        }
+                    }
+                    Err(msg) => {
+                        let err_payload = draki_runtime::StructuredPluginError::new(msg)
+                            .with_kind("cancel")
+                            .with_command("cancel")
+                            .with_correlation_from_payload(&plugin_ev.payload)
+                            .to_json_string();
+                        let _ = ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                    }
+                }
             }
             "reset" => {
                 let trimmed = plugin_ev.payload.trim();
@@ -249,6 +267,32 @@ impl DrakiPlugin for DndPlugin {
         self.registry.clear();
         self.registry.detach_handle();
     }
+}
+
+fn parse_dnd_target_context(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid dnd `cancel` JSON payload: {err}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "dnd `cancel` JSON payload must be an object".to_string())?;
+        if let Some(ctx_val) = obj.get("contextId").or_else(|| obj.get("context_id")) {
+            if ctx_val.is_null() {
+                return Ok(None);
+            }
+            let id = ctx_val
+                .as_str()
+                .ok_or_else(|| "`contextId` in dnd `cancel` payload must be a string".to_string())?
+                .trim();
+            return Ok((!id.is_empty()).then(|| id.to_string()));
+        }
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 #[cfg(test)]
@@ -298,7 +342,7 @@ mod tests {
 
             let start_drag = |ctx_id: &str, card_id: &str| {
                 let engine = registry.get_or_create(DndConfig::new(ctx_id));
-                let mut eng = engine.lock().expect("dnd engine mutex poisoned");
+                let mut eng = draki_runtime::lock_or_recover(&engine);
                 eng.set_listener(Arc::clone(&listener));
                 eng.register_draggable(DraggableNode::new(
                     card_id,
@@ -364,7 +408,7 @@ mod tests {
         let registry = DndRegistry::new();
         let pre_boot_engine = registry.get_or_create(DndConfig::new("pre-boot-board"));
         {
-            let mut eng = pre_boot_engine.lock().expect("dnd engine mutex poisoned");
+            let mut eng = draki_runtime::lock_or_recover(&pre_boot_engine);
             eng.register_draggable(DraggableNode::new(
                 "card-1",
                 Rect::new(0.0, 0.0, 60.0, 40.0),
@@ -391,7 +435,7 @@ mod tests {
 
         // Trigger a drag on the pre-boot context now that the plugin has booted.
         {
-            let mut eng = pre_boot_engine.lock().expect("dnd engine mutex poisoned");
+            let mut eng = draki_runtime::lock_or_recover(&pre_boot_engine);
             let started = eng.on_pointer_down(Point::new(10.0, 10.0), 100);
             assert!(matches!(
                 started.as_slice(),
@@ -399,7 +443,10 @@ mod tests {
             ));
         }
 
-        match cmd_rx.try_recv().expect("pre-boot context must emit drag_start") {
+        match cmd_rx
+            .try_recv()
+            .expect("pre-boot context must emit drag_start")
+        {
             AppCommand::Plugin(pe) => {
                 assert_eq!(pe.plugin, "dnd");
                 assert_eq!(pe.kind, "drag_start");
@@ -432,7 +479,7 @@ mod tests {
 
         // Subsequent drag on the detached engine emits nothing on the old AppHandle.
         {
-            let mut eng = pre_boot_engine.lock().expect("dnd engine mutex poisoned");
+            let mut eng = draki_runtime::lock_or_recover(&pre_boot_engine);
             let started = eng.on_pointer_down(Point::new(10.0, 10.0), 200);
             assert!(matches!(
                 started.as_slice(),
@@ -440,5 +487,48 @@ mod tests {
             ));
         }
         assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
+    }
+
+    #[test]
+    fn cancel_on_unknown_context_or_malformed_json_emits_structured_error_instead_of_swallowing() {
+        let mut host = AppLifecycle::new("DndCancelErr", "dev.draki.dnd.err", EngineKind::Gpui);
+        let rx = host.command_receiver();
+        host.register_plugin(DndPlugin::new()).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(draki_runtime::PluginEvent::new(
+            "dnd",
+            "cancel",
+            r#"{"contextId":"missing-board","correlationId":"dnd-404"}"#,
+        )));
+
+        match rx.try_recv().expect("expected dnd error event") {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, "dnd");
+                assert_eq!(ev.kind, "error");
+                let json: serde_json::Value = serde_json::from_str(&ev.payload).unwrap();
+                assert_eq!(json["kind"], "cancel");
+                assert_eq!(json["command"], "cancel");
+                assert_eq!(json["correlationId"], "dnd-404");
+                assert!(json["error"].as_str().unwrap().contains("missing-board"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        host.dispatch_event(&SystemEvent::Plugin(draki_runtime::PluginEvent::new(
+            "dnd",
+            "cancel",
+            "{broken-json",
+        )));
+        match rx.try_recv().expect("expected malformed json error") {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, "dnd");
+                assert_eq!(ev.kind, "error");
+                let json: serde_json::Value = serde_json::from_str(&ev.payload).unwrap();
+                assert_eq!(json["kind"], "cancel");
+                assert_eq!(json["command"], "cancel");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

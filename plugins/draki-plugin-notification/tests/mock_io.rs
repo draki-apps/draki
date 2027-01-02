@@ -89,8 +89,11 @@ fn send_events_deliver_through_hub_under_app_lifecycle() {
         r#"{"title":"Via event"}"#,
     )));
 
-    let kinds: Vec<String> = rx
-        .try_iter()
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("delivered event");
+    let kinds: Vec<String> = std::iter::once(first)
+        .chain(rx.try_iter())
         .filter_map(|cmd| match cmd {
             AppCommand::Plugin(ev) => Some(ev.kind),
             _ => None,

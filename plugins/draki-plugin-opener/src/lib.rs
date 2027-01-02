@@ -5,6 +5,7 @@ mod error;
 mod policy;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use draki_runtime::{BootContext, DrakiPlugin, EngineKind, SystemEvent, TargetPlatform};
 
@@ -19,9 +20,11 @@ pub use policy::{
 
 /// Cross-platform opener plugin enforcing URL scheme allowlists and local path existence checks.
 pub struct OpenerPlugin<B: OpenerBackend = SystemOpener> {
-    backend: B,
+    backend: Arc<B>,
     allowed_schemes: AllowedSchemes,
     path_policy: PathPolicy,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: draki_runtime::PluginTaskWorker,
 }
 
 impl OpenerPlugin<SystemOpener> {
@@ -46,9 +49,11 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
     pub fn new(backend: B) -> Self {
         let allowed_schemes = backend.initial_allowed_schemes().unwrap_or_default();
         Self {
-            backend,
+            backend: Arc::new(backend),
             allowed_schemes,
             path_policy: PathPolicy::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: draki_runtime::PluginTaskWorker::new("opener"),
         }
     }
 
@@ -60,16 +65,17 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
 
     /// Opts in to opening executable and script paths. Blocked by default.
     pub fn allow_executable_paths(mut self, allow: bool) -> Self {
-        self.path_policy.allow_executables = allow;
+        self.path_policy = self.path_policy.allow_executables(allow);
         self
     }
 
-    /// Restricts local opens and reveals to `roots` after canonicalization.
+    /// Enables fail-closed root sandboxing and restricts local opens and reveals to `roots`
+    /// after canonicalization. Passing an empty list denies all local paths.
     pub fn with_allowed_roots(
         mut self,
         roots: impl IntoIterator<Item = impl Into<PathBuf>>,
     ) -> Self {
-        self.path_policy.allowed_roots = roots.into_iter().map(Into::into).collect();
+        self.path_policy = self.path_policy.with_allowed_roots(roots);
         self
     }
 
@@ -79,13 +85,17 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
 
     pub fn with_allowed_schemes(mut self, allowed_schemes: AllowedSchemes) -> Self {
         self.allowed_schemes = allowed_schemes;
-        self.backend.sync_allowed_schemes(&self.allowed_schemes);
+        if let Some(backend) = Arc::get_mut(&mut self.backend) {
+            backend.sync_allowed_schemes(&self.allowed_schemes);
+        }
         self
     }
 
     pub fn allow_scheme(mut self, scheme: impl AsRef<str>) -> Self {
         self.allowed_schemes = self.allowed_schemes.allow(scheme);
-        self.backend.sync_allowed_schemes(&self.allowed_schemes);
+        if let Some(backend) = Arc::get_mut(&mut self.backend) {
+            backend.sync_allowed_schemes(&self.allowed_schemes);
+        }
         self
     }
 
@@ -99,36 +109,88 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
 
     /// Validates `raw_url` against [`AllowedSchemes`] before delegating to the backend.
     pub fn open_url(&self, raw_url: &str) -> Result<(), OpenerError> {
-        let parsed = self.allowed_schemes.validate_url(raw_url)?;
-        self.backend.open_url_validated(&parsed)
+        open_url_with(&*self.backend, &self.allowed_schemes, raw_url)
     }
 
     /// Verifies that `path` exists on disk (when the backend supports local paths) before
     /// delegating to the backend.
     pub fn open_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
-        let path = path.as_ref();
-        self.prepare_local_path(path)?;
-        self.backend.open_path(path)
+        open_path_with(&*self.backend, &self.path_policy, path.as_ref())
     }
 
     /// Verifies that `path` exists on disk (when the backend supports local paths) before
     /// revealing it in the OS file manager.
     pub fn reveal_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
-        let path = path.as_ref();
-        self.prepare_local_path(path)?;
-        self.backend.reveal_in_file_manager(path)
+        reveal_path_with(&*self.backend, &self.path_policy, path.as_ref())
     }
+}
 
-    fn prepare_local_path(&self, path: &Path) -> Result<(), OpenerError> {
-        if !self.backend.supports_local_paths() {
-            return Ok(());
+fn open_url_with<B: OpenerBackend>(
+    backend: &B,
+    allowed_schemes: &AllowedSchemes,
+    raw_url: &str,
+) -> Result<(), OpenerError> {
+    let parsed = allowed_schemes.validate_url(raw_url)?;
+    backend.open_url_validated(&parsed)
+}
+
+fn prepare_local_path_with<B: OpenerBackend>(
+    backend: &B,
+    path_policy: &PathPolicy,
+    path: &Path,
+) -> Result<(), OpenerError> {
+    if !backend.supports_local_paths() {
+        return Ok(());
+    }
+    if !backend.path_exists(path) {
+        return Err(OpenerError::PathNotFound {
+            path: path.to_path_buf(),
+        });
+    }
+    path_policy.validate_with_backend(path, backend)
+}
+
+fn open_path_with<B: OpenerBackend>(
+    backend: &B,
+    path_policy: &PathPolicy,
+    path: &Path,
+) -> Result<(), OpenerError> {
+    prepare_local_path_with(backend, path_policy, path)?;
+    backend.open_path(path)
+}
+
+fn reveal_path_with<B: OpenerBackend>(
+    backend: &B,
+    path_policy: &PathPolicy,
+    path: &Path,
+) -> Result<(), OpenerError> {
+    prepare_local_path_with(backend, path_policy, path)?;
+    backend.reveal_in_file_manager(path)
+}
+
+fn execute_opener_command<B: OpenerBackend>(
+    backend: &B,
+    allowed_schemes: &AllowedSchemes,
+    path_policy: &PathPolicy,
+    success_kind: &'static str,
+    kind: &str,
+    payload: &str,
+    handle: &draki_runtime::AppHandle,
+) {
+    let result = match kind {
+        "open_url" => open_url_with(backend, allowed_schemes, payload),
+        "open_path" => open_path_with(backend, path_policy, Path::new(payload)),
+        "reveal_path" => reveal_path_with(backend, path_policy, Path::new(payload)),
+        _ => return,
+    };
+
+    match result {
+        Ok(()) => {
+            let _ = handle.emit_plugin_event("opener", success_kind, payload);
         }
-        if !self.backend.path_exists(path) {
-            return Err(OpenerError::PathNotFound {
-                path: path.to_path_buf(),
-            });
+        Err(err) => {
+            let _ = handle.emit_plugin_event("opener", "error", err.to_string());
         }
-        self.path_policy.validate_with_backend(path, &self.backend)
     }
 }
 
@@ -145,6 +207,11 @@ impl<B: OpenerBackend + 'static> DrakiPlugin for OpenerPlugin<B> {
         self.backend.supported_engines()
     }
 
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
+    }
+
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
@@ -153,26 +220,48 @@ impl<B: OpenerBackend + 'static> DrakiPlugin for OpenerPlugin<B> {
             return;
         }
 
-        let (success_kind, result) = match plugin_event.kind.as_str() {
-            "open_url" => ("opened", self.open_url(&plugin_event.payload)),
-            "open_path" => ("opened", self.open_path(&plugin_event.payload)),
-            "reveal_path" => ("revealed", self.reveal_path(&plugin_event.payload)),
+        let success_kind = match plugin_event.kind.as_str() {
+            "open_url" | "open_path" => "opened",
+            "reveal_path" => "revealed",
             _ => return,
         };
 
-        match result {
-            Ok(()) => {
-                let _ = ctx.handle().emit_plugin_event(
-                    "opener",
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = Arc::clone(&self.backend);
+            let allowed_schemes = self.allowed_schemes.clone();
+            let path_policy = self.path_policy.clone();
+            let kind = plugin_event.kind.clone();
+            let payload = plugin_event.payload.clone();
+            let handle = ctx.handle().clone();
+            if let Err(err) = self.worker.submit(move || {
+                execute_opener_command(
+                    &*backend,
+                    &allowed_schemes,
+                    &path_policy,
                     success_kind,
-                    plugin_event.payload.as_str(),
+                    &kind,
+                    &payload,
+                    &handle,
                 );
-            }
-            Err(err) => {
+            }) {
                 let _ = ctx
                     .handle()
                     .emit_plugin_event("opener", "error", err.to_string());
             }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            execute_opener_command(
+                &*self.backend,
+                &self.allowed_schemes,
+                &self.path_policy,
+                success_kind,
+                &plugin_event.kind,
+                &plugin_event.payload,
+                ctx.handle(),
+            );
         }
     }
 }
@@ -443,6 +532,16 @@ mod tests {
             missing_path.to_string_lossy().as_ref(),
         )));
 
+        let mut events = Vec::with_capacity(6);
+        for _ in 0..5 {
+            if let AppCommand::Plugin(ev) = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected opener reply before error injection")
+            {
+                events.push(ev);
+            }
+        }
+
         mock.set_next_error(Some("launcher crashed"));
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             "opener",
@@ -462,13 +561,13 @@ mod tests {
             "https://example.com",
         )));
 
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
+        if let AppCommand::Plugin(ev) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected 6th opener reply")
+        {
+            events.push(ev);
+        }
+        assert!(rx.try_recv().is_err());
 
         assert_eq!(events.len(), 6);
         assert!(events.iter().all(|ev| ev.plugin == "opener"));
@@ -763,5 +862,100 @@ mod tests {
                 "symlink escaping the allowed root must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn empty_or_blank_allowed_roots_fail_closed_on_real_and_mock_backends() {
+        let dir = TempDir::new().expect("tempdir");
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "hello").expect("write note");
+
+        let mock = Arc::new(RecordingOpenerBackend::new());
+        let empty_roots_plugin =
+            OpenerPlugin::new(Arc::clone(&mock)).with_allowed_roots(Vec::<PathBuf>::new());
+        assert!(empty_roots_plugin.path_policy().is_root_restricted());
+        assert!(matches!(
+            empty_roots_plugin.open_path(&note),
+            Err(OpenerError::OutsideAllowedRoot { .. })
+        ));
+        assert!(matches!(
+            empty_roots_plugin.reveal_path(&note),
+            Err(OpenerError::OutsideAllowedRoot { .. })
+        ));
+
+        let blank_root_plugin = OpenerPlugin::new(Arc::clone(&mock)).with_allowed_roots([""]);
+        assert!(matches!(
+            blank_root_plugin.open_path(&note),
+            Err(OpenerError::OutsideAllowedRoot { .. })
+        ));
+        assert!(mock.actions().is_empty());
+
+        let unrestricted = OpenerPlugin::new(Arc::clone(&mock)).with_path_policy(
+            PathPolicy::new()
+                .deny_all_roots()
+                .without_root_restriction(),
+        );
+        assert!(!unrestricted.path_policy().is_root_restricted());
+        unrestricted
+            .open_path(&note)
+            .expect("explicit without_root_restriction restores non-root-sandboxed mode");
+    }
+
+    #[test]
+    fn on_event_offloads_blocking_os_launch_without_stalling_caller_thread() {
+        struct GatedOpenerBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl OpenerBackend for GatedOpenerBackend {
+            fn open_url(&self, _url: &Url) -> Result<(), OpenerError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok(())
+            }
+
+            fn open_path(&self, _path: &Path) -> Result<(), OpenerError> {
+                Ok(())
+            }
+
+            fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), OpenerError> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let backend = GatedOpenerBackend {
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        };
+
+        let mut host = AppLifecycle::new(
+            "OpenerOffload",
+            "dev.draki.opener.offload",
+            EngineKind::Gpui,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(OpenerPlugin::new(backend)).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "opener",
+            "open_url",
+            "https://draki.dev",
+        )));
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must enter backend without blocking caller");
+        assert!(rx.try_recv().is_err());
+
+        release_tx.send(()).expect("release worker");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            AppCommand::Plugin(PluginEvent::new("opener", "opened", "https://draki.dev"))
+        );
+        host.shutdown();
     }
 }

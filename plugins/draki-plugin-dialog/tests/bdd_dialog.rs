@@ -99,10 +99,7 @@ impl DialogBackend for MockDialogBackend {
         Ok(guard.next_save.clone())
     }
 
-    fn message(
-        &self,
-        _options: &MessageDialogOptions,
-    ) -> Result<MessageDialogResult, DialogError> {
+    fn message(&self, _options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
         let mut guard = self.state.lock().expect("mock dialog mutex");
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
@@ -252,9 +249,10 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
                 other => panic!("unknown invalid filter case `{other}`"),
             }
             .expect_err("invalid FileFilter must fail");
-            world
-                .invalid_filter_results
-                .push((error_variant(&err).to_string(), row["expected_error"].clone()));
+            world.invalid_filter_results.push((
+                error_variant(&err).to_string(),
+                row["expected_error"].clone(),
+            ));
         }
         return;
     }
@@ -330,7 +328,9 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
             .host
             .as_mut()
             .expect("host must exist")
-            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new("dialog", kind, payload)));
+            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                "dialog", kind, payload,
+            )));
         return;
     }
 
@@ -346,7 +346,9 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
             .host
             .as_mut()
             .expect("host must exist")
-            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new("dialog", kind, payload)));
+            .dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                "dialog", kind, payload,
+            )));
         return;
     }
 
@@ -384,14 +386,16 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
 
     if text == "the dialog result events match:" {
         let rx = world.rx.as_ref().expect("rx must exist");
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
         let expected = step.table_maps();
+        let mut events: Vec<PluginEvent> = Vec::with_capacity(expected.len());
+        while events.len() < expected.len() {
+            if let AppCommand::Plugin(ev) = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("timed out waiting for dialog result event")
+            {
+                events.push(ev);
+            }
+        }
         assert_eq!(events.len(), expected.len(), "events: {events:?}");
         for (ev, row) in events.iter().zip(expected.iter()) {
             assert_eq!(ev.plugin, "dialog");
@@ -434,14 +438,16 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
 
     if text == "the emitted dialog error events contain:" {
         let rx = world.rx.as_ref().expect("rx must exist");
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
         let expected = step.table_column("substring");
+        let mut events: Vec<PluginEvent> = Vec::with_capacity(expected.len());
+        while events.len() < expected.len() {
+            if let AppCommand::Plugin(ev) = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("timed out waiting for dialog error event")
+            {
+                events.push(ev);
+            }
+        }
         assert_eq!(events.len(), expected.len(), "events: {events:?}");
         for (ev, needle) in events.iter().zip(expected.iter()) {
             assert_eq!(ev.plugin, "dialog");
@@ -518,7 +524,9 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
         return;
     }
 
-    if text == "web filesystem dialog operations pick_file, pick_files, pick_folder, and save_file all fail with \"Unsupported\"" {
+    if text
+        == "web filesystem dialog operations pick_file, pick_files, pick_folder, and save_file all fail with \"Unsupported\""
+    {
         let plugin = world.web_plugin.as_ref().expect("web_plugin must exist");
         let opts = FileDialogOptions::new();
         assert_eq!(
@@ -526,11 +534,19 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
             "Unsupported"
         );
         assert_eq!(
-            error_variant(&plugin.pick_files(&opts).expect_err("pick_files unsupported")),
+            error_variant(
+                &plugin
+                    .pick_files(&opts)
+                    .expect_err("pick_files unsupported")
+            ),
             "Unsupported"
         );
         assert_eq!(
-            error_variant(&plugin.pick_folder(&opts).expect_err("pick_folder unsupported")),
+            error_variant(
+                &plugin
+                    .pick_folder(&opts)
+                    .expect_err("pick_folder unsupported")
+            ),
             "Unsupported"
         );
         assert_eq!(
@@ -561,7 +577,11 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
             Ok(())
         });
         host.boot().expect("boot host");
-        let ctx = captured.lock().expect("ctx mutex").take().expect("boot ctx");
+        let ctx = captured
+            .lock()
+            .expect("ctx mutex")
+            .take()
+            .expect("boot ctx");
         let mut plugin = DialogPlugin::new(Arc::clone(&mock));
         plugin.on_boot(&ctx).expect("boot dialog plugin");
 

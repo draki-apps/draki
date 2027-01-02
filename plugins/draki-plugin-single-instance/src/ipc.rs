@@ -24,20 +24,28 @@ const MAX_ACK_BYTES: u64 = 16;
 #[cfg(any(unix, windows))]
 const ACK_MESSAGE: &[u8] = b"OK\n";
 #[cfg(any(unix, windows))]
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(any(unix, windows))]
-const CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
+const CONNECTION_DEADLINE: Duration = Duration::from_millis(500);
 #[cfg(any(unix, windows))]
 const MAX_INFLIGHT_CONNECTIONS: usize = 4;
 #[cfg(any(unix, windows))]
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(any(unix, windows))]
-const MAX_BIND_ATTEMPTS: usize = 3;
+const MAX_BIND_ATTEMPTS: usize = 2;
+#[cfg(unix)]
+const INIT_LOCK_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const DROP_LOCK_DEADLINE: Duration = Duration::from_millis(50);
+#[cfg(unix)]
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(any(unix, windows))]
+const READY_WAIT_TIMEOUT: Duration = Duration::from_millis(150);
 
 #[cfg(windows)]
-const WINDOWS_ADDR_POLL_ATTEMPTS: usize = 40;
+const WINDOWS_ADDR_POLL_ATTEMPTS: usize = 15;
 #[cfg(windows)]
-const WINDOWS_ADDR_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WINDOWS_ADDR_POLL_INTERVAL: Duration = Duration::from_millis(15);
 #[cfg(windows)]
 const WINDOWS_OPEN_RETRY_ATTEMPTS: usize = 10;
 #[cfg(windows)]
@@ -83,7 +91,8 @@ impl Drop for ActiveTransport {
 
         // Acquire the inode-verified init lock BEFORE stopping the listener and unlinking so
         // another starting process cannot bind a replacement socket while we tear down.
-        let _drop_lock = acquire_unix_init_lock(&self.init_lock_path).ok();
+        let _drop_lock =
+            acquire_unix_init_lock_bounded(&self.init_lock_path, DROP_LOCK_DEADLINE).ok();
 
         let _ = self.stop_tx.try_send(());
         if let Some(handle) = self.thread.take() {
@@ -461,10 +470,20 @@ fn probe_existing_unix_socket(
 
 #[cfg(unix)]
 fn acquire_unix_init_lock(lock_path: &Path) -> Result<std::fs::File, SingleInstanceError> {
+    acquire_unix_init_lock_bounded(lock_path, INIT_LOCK_DEADLINE)
+}
+
+#[cfg(unix)]
+fn acquire_unix_init_lock_bounded(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<std::fs::File, SingleInstanceError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    // Re-open and re-lock until our locked file descriptor matches the current directory entry,
-    // avoiding the classic flock-on-unlinked-inode race when another holder unlinks the lock file.
+    let deadline = Instant::now() + timeout;
+    // Re-open and non-blockingly try_lock within `timeout` until our locked file descriptor
+    // matches the current directory entry, preventing indefinite UI-thread hangs if another
+    // wedged process holds `.lock`.
     loop {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -477,11 +496,31 @@ fn acquire_unix_init_lock(lock_path: &Path) -> Result<std::fs::File, SingleInsta
                 path: lock_path.to_path_buf(),
                 source,
             })?;
-        file.lock()
-            .map_err(|source| SingleInstanceError::LockFailed {
-                path: lock_path.to_path_buf(),
-                source,
-            })?;
+
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(SingleInstanceError::LockFailed {
+                            path: lock_path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for single-instance init lock",
+                            ),
+                        });
+                    }
+                    thread::sleep(LOCK_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+                }
+                Err(std::fs::TryLockError::Error(source)) => {
+                    return Err(SingleInstanceError::LockFailed {
+                        path: lock_path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
 
         let fd_meta = file
             .metadata()
@@ -494,6 +533,15 @@ fn acquire_unix_init_lock(lock_path: &Path) -> Result<std::fs::File, SingleInsta
                 if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() =>
             {
                 return Ok(file);
+            }
+            Ok(_) | Err(_) if Instant::now() >= deadline => {
+                return Err(SingleInstanceError::LockFailed {
+                    path: lock_path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out reconciling single-instance init lock inode",
+                    ),
+                });
             }
             Ok(_) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -660,7 +708,7 @@ fn spawn_unix_listener(
             }
         })?;
 
-    let _ = ready_rx.recv();
+    let _ = ready_rx.recv_timeout(READY_WAIT_TIMEOUT);
 
     Ok(ActiveTransport {
         stop_tx,
@@ -1085,7 +1133,7 @@ fn spawn_windows_listener(
         }
     };
 
-    let _ = ready_rx.recv();
+    let _ = ready_rx.recv_timeout(READY_WAIT_TIMEOUT);
 
     Ok(ActiveTransport {
         stop_tx,
@@ -1393,6 +1441,32 @@ mod tests {
                 .expect_err("symlink addr path must be rejected");
             assert!(matches!(err, SingleInstanceError::LockFailed { .. }));
             assert_eq!(std::fs::read_to_string(&addr).unwrap(), "45123 deadbeef\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contended_unix_init_lock_times_out_cleanly_without_stalling_boot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("wedged.lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock");
+        holder.try_lock().expect("exclusive flock");
+
+        let start = Instant::now();
+        let err = acquire_unix_init_lock_bounded(&lock_path, Duration::from_millis(40))
+            .expect_err("wedged lock must time out without hanging");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        match err {
+            SingleInstanceError::LockFailed { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected LockFailed(TimedOut), got {other:?}"),
         }
     }
 }

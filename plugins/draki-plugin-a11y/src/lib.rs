@@ -120,7 +120,7 @@ impl<'a> DeliveryTurn<'a> {
 
     fn enter(&mut self) -> MutexGuard<'a, A11yPluginState> {
         let current = std::thread::current().id();
-        let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(self.state);
         while let Some((owner, _)) = guard.active_delivery {
             if owner == current {
                 break;
@@ -128,7 +128,7 @@ impl<'a> DeliveryTurn<'a> {
             guard = self
                 .cv
                 .wait(guard)
-                .expect("a11y plugin state mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         match &mut guard.active_delivery {
             Some((_, depth)) => *depth += 1,
@@ -318,7 +318,7 @@ impl<B: A11yBackend> A11yPlugin<B> {
 
     pub fn with_tree(self, tree: A11yTree) -> Self {
         {
-            let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             guard.tree = tree;
             guard.focus = FocusManager::new();
         }
@@ -393,12 +393,12 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn tree_snapshot(&self) -> A11yTree {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.tree.clone()
     }
 
     pub fn to_accesskit_update(&self) -> accesskit::TreeUpdate {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.tree.to_accesskit_update()
     }
 
@@ -413,17 +413,17 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn focused_node(&self) -> Option<A11yNodeId> {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.focus.focused().cloned()
     }
 
     pub fn active_trap(&self) -> Option<A11yNodeId> {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.focus.active_trap().cloned()
     }
 
     pub fn trap_depth(&self) -> usize {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.focus.trap_depth()
     }
 
@@ -502,10 +502,9 @@ impl<B: A11yBackend> A11yPlugin<B> {
 
     pub fn focus_node(&self, id: &A11yNodeId) -> Result<A11yNodeId, A11yError> {
         let already_focused = self.focused_node().as_ref() == Some(id);
-        let focused = self.apply_focus_transition(false, |tree, focus| focus.focus_node(tree, id))?;
-        if already_focused
-            && let Some(hub) = draki_runtime::mock_io::global_hub()
-        {
+        let focused =
+            self.apply_focus_transition(false, |tree, focus| focus.focus_node(tree, id))?;
+        if already_focused && let Some(hub) = draki_runtime::mock_io::global_hub() {
             hub.a11y_focus(focused.as_str());
         }
         Ok(focused)
@@ -583,12 +582,12 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.announcer.history().iter().cloned().collect()
     }
 
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.preferences
     }
 
@@ -832,7 +831,7 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
         }
 
         {
-            let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             if guard.app_handle.is_none() {
                 guard.app_handle = Some(ctx.handle().clone());
             }
@@ -841,11 +840,11 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
         if let Some(Err(err)) =
             self.dispatch_plugin_command(&plugin_event.kind, &plugin_event.payload)
         {
-            let payload = serde_json::json!({
-                "command": plugin_event.kind,
-                "error": err.to_string(),
-            })
-            .to_string();
+            let payload = draki_runtime::StructuredPluginError::new(err.to_string())
+                .with_kind(&plugin_event.kind)
+                .with_command(&plugin_event.kind)
+                .with_correlation_from_payload(&plugin_event.payload)
+                .to_json_string();
             let _ = ctx
                 .handle()
                 .emit_plugin_event(PLUGIN_NAME, "failed", payload);
@@ -854,7 +853,7 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         {
-            let mut guard = self.state.lock().expect("a11y plugin state mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             guard.app_handle = None;
         }
         self.backend.shutdown();
@@ -969,7 +968,8 @@ mod mock_io_tests {
 
         let root_id = A11yNodeId::new("root").unwrap();
         let save_id = A11yNodeId::new("save-btn").unwrap();
-        let mut tree = A11yTree::new(A11yNode::new(root_id.clone(), A11yRole::Window).with_label("App"));
+        let mut tree =
+            A11yTree::new(A11yNode::new(root_id.clone(), A11yRole::Window).with_label("App"));
         tree.insert_child(
             &root_id,
             A11yNode::new(save_id.clone(), A11yRole::Button).with_label("Save"),

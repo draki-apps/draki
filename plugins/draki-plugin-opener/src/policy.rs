@@ -110,11 +110,19 @@ pub const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
 
 /// Local-path policy for [`crate::OpenerPlugin::open_path`] and [`crate::OpenerPlugin::reveal_path`].
 ///
-/// Executable and script extensions are blocked by default. When `allowed_roots` is non-empty,
-/// the canonical path must stay inside one of those roots (symlink escapes are rejected).
+/// By default ([`PathPolicy::default`]), executable and script extensions (as well as executable
+/// permission bits after symlink resolution) are blocked across local paths, while directory-root
+/// sandboxing is inactive (`is_root_restricted() == false`).
+///
+/// Calling [`PathPolicy::with_allowed_roots`] (or [`PathPolicy::deny_all_roots`]) enables
+/// **fail-closed** root sandboxing (`is_root_restricted() == true`): the canonicalized target must
+/// reside inside at least one non-empty, non-symlink canonical root. Passing an empty root list
+/// (or roots that are empty, symlinks, or fail canonicalization) rejects every local path with
+/// [`OpenerError::OutsideAllowedRoot`] instead of silently disabling the sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathPolicy {
     pub(crate) allow_executables: bool,
+    pub(crate) roots_restricted: bool,
     pub(crate) allowed_roots: Vec<PathBuf>,
 }
 
@@ -129,17 +137,39 @@ impl PathPolicy {
         self
     }
 
-    /// Restricts local opens to `roots`. An empty list disables the root check.
+    /// Enables fail-closed root sandboxing and restricts local opens/reveals to `roots`.
+    ///
+    /// If `roots` is empty (or none of the roots can be canonicalized as a non-symlink directory),
+    /// every local path validation fails closed with [`OpenerError::OutsideAllowedRoot`]. Use
+    /// [`Self::without_root_restriction`] to explicitly opt out of root sandboxing.
     pub fn with_allowed_roots(
         mut self,
         roots: impl IntoIterator<Item = impl Into<PathBuf>>,
     ) -> Self {
+        self.roots_restricted = true;
         self.allowed_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enables fail-closed root sandboxing with zero permitted roots, denying all local paths.
+    pub fn deny_all_roots(self) -> Self {
+        self.with_allowed_roots(std::iter::empty::<PathBuf>())
+    }
+
+    /// Explicitly disables directory-root sandboxing while preserving executable restrictions.
+    pub fn without_root_restriction(mut self) -> Self {
+        self.roots_restricted = false;
+        self.allowed_roots.clear();
         self
     }
 
     pub fn allows_executables(&self) -> bool {
         self.allow_executables
+    }
+
+    /// Returns `true` when fail-closed directory-root sandboxing is active.
+    pub fn is_root_restricted(&self) -> bool {
+        self.roots_restricted
     }
 
     pub fn allowed_roots(&self) -> &[PathBuf] {
@@ -167,12 +197,19 @@ impl PathPolicy {
             });
         }
 
+        let enforce_roots = self.roots_restricted || !self.allowed_roots.is_empty();
+        if enforce_roots && self.allowed_roots.is_empty() {
+            return Err(OpenerError::OutsideAllowedRoot {
+                path: path.to_path_buf(),
+            });
+        }
+
         // Canonicalize whenever possible so symlinks (e.g. `safe.txt -> evil.sh`)
         // cannot bypass the executable extension or Unix mode-bit checks.
         let canonical = match fs.canonicalize(path) {
             Ok(resolved) => Some(resolved),
             Err(source) => {
-                if !self.allowed_roots.is_empty() {
+                if enforce_roots {
                     return Err(if source.kind() == std::io::ErrorKind::NotFound {
                         OpenerError::PathNotFound {
                             path: path.to_path_buf(),
@@ -197,15 +234,18 @@ impl PathPolicy {
                 });
             }
 
-            if !self.allowed_roots.is_empty() {
+            if enforce_roots {
                 let inside = self.allowed_roots.iter().any(|root| {
-                    if fs.is_symlink(root) {
+                    if root.as_os_str().is_empty()
+                        || root.to_string_lossy().trim().is_empty()
+                        || fs.is_symlink(root)
+                    {
                         return false;
                     }
                     let Ok(canonical_root) = fs.canonicalize(root) else {
                         return false;
                     };
-                    candidate.starts_with(&canonical_root)
+                    !canonical_root.as_os_str().is_empty() && candidate.starts_with(&canonical_root)
                 });
                 if !inside {
                     return Err(OpenerError::OutsideAllowedRoot {

@@ -383,11 +383,52 @@ impl<'a> WindowHandleRef<'a> {
     }
 }
 
+/// Policy controlling host application behavior when the last window closes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosePolicy {
+    /// Exit the host application when the last open window closes (default).
+    #[default]
+    QuitOnLastWindow,
+    /// Keep the host application event loop running after the last window closes
+    /// (for example tray/menubar apps or multi-window background hosts).
+    KeepRunningOnLastWindow,
+}
+
+impl ClosePolicy {
+    /// Returns `true` when closing the last window should terminate the application.
+    pub const fn quits_on_last_window(self) -> bool {
+        matches!(self, Self::QuitOnLastWindow)
+    }
+
+    /// Returns `true` when the application should stay alive after the last window closes.
+    pub const fn keeps_running_on_last_window(self) -> bool {
+        matches!(self, Self::KeepRunningOnLastWindow)
+    }
+
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::QuitOnLastWindow => 0,
+            Self::KeepRunningOnLastWindow => 1,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::KeepRunningOnLastWindow,
+            _ => Self::QuitOnLastWindow,
+        }
+    }
+}
+
 /// Read-only context passed to plugin and user lifecycle hooks.
 #[derive(Debug, Clone)]
 pub struct BootContext {
     handle: AppHandle,
 }
+
+/// Type alias exposing [`BootContext`] as the runtime lifecycle context.
+pub type RuntimeContext = BootContext;
 
 impl BootContext {
     pub(crate) fn new(handle: AppHandle) -> Self {
@@ -412,6 +453,16 @@ impl BootContext {
 
     pub fn app_id(&self) -> &str {
         self.handle.app_id()
+    }
+
+    /// Returns the active [`ClosePolicy`] for the host application.
+    pub fn close_policy(&self) -> ClosePolicy {
+        self.handle.close_policy()
+    }
+
+    /// Updates the active [`ClosePolicy`] for the host application.
+    pub fn set_close_policy(&self, policy: ClosePolicy) {
+        self.handle.set_close_policy(policy);
     }
 }
 
@@ -510,6 +561,15 @@ pub trait DrakiPlugin: Send + 'static {
         }
     }
 
+    /// Optional [`ClosePolicy`] requested when this plugin is registered on [`crate::AppLifecycle`].
+    ///
+    /// Plugins that manage secondary/background windows or tray residency can override this
+    /// to return `Some(ClosePolicy::KeepRunningOnLastWindow)` instead of requiring engines
+    /// to hardcode plugin names.
+    fn requested_close_policy(&self) -> Option<ClosePolicy> {
+        None
+    }
+
     /// Invoked on the host main thread during application boot.
     fn on_boot(&mut self, _ctx: &BootContext) -> Result<(), PluginError> {
         Ok(())
@@ -540,6 +600,6 @@ pub trait DrakiPlugin: Send + 'static {
 pub fn with_menu_event_handler_lock<R>(install: impl FnOnce() -> R) -> R {
     use std::sync::Mutex;
     static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::sync::lock_or_recover(&LOCK);
     install()
 }

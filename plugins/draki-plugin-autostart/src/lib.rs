@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
-    ALL_TARGETS, AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin,
-    EngineKind, PluginError, SystemEvent, TargetPlatform, validate_app_id,
+    ALL_TARGETS, AppHandle, BootContext, DESKTOP_ENGINES, DESKTOP_TARGETS, DrakiPlugin, EngineKind,
+    PluginError, SystemEvent, TargetPlatform, validate_app_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -254,6 +254,8 @@ impl SystemAutostartBackend {
             .set_app_path(app_path)
             .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
             .set_args(&effective_args);
+        #[cfg(target_os = "macos")]
+        builder.set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent);
         builder
             .build()
             .map_err(|err| AutostartError::BackendFailed {
@@ -341,10 +343,7 @@ impl InMemoryAutostartBackend {
 
     /// Returns a snapshot of the stored configuration for `app_name`, if enabled.
     pub fn registered_config(&self, app_name: &str) -> Option<AutostartConfig> {
-        let guard = self
-            .entries
-            .lock()
-            .expect("in-memory autostart backend mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.entries);
         guard.get(app_name).cloned()
     }
 }
@@ -354,10 +353,7 @@ impl AutostartBackend for InMemoryAutostartBackend {
         let key = config.app_name().to_string();
         let value = config.clone();
         {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("in-memory autostart backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.insert(key, value);
         }
         Ok(())
@@ -365,10 +361,7 @@ impl AutostartBackend for InMemoryAutostartBackend {
 
     fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
         {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("in-memory autostart backend mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.remove(config.app_name());
         }
         Ok(())
@@ -376,10 +369,7 @@ impl AutostartBackend for InMemoryAutostartBackend {
 
     fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
         let enabled = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("in-memory autostart backend mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.contains_key(config.app_name())
         };
         Ok(enabled)
@@ -486,11 +476,19 @@ pub struct AutostartStatus {
     pub enabled: bool,
 }
 
+/// Default maximum wait for [`AutostartPlugin::with_desired_on_boot`] during [`DrakiPlugin::on_boot`]
+/// before letting slow OS launch-item IPC complete asynchronously on the background worker.
+pub const DEFAULT_BOOT_RECONCILE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(150);
+
 /// Desktop plugin managing OS launch-at-login state and reacting to runtime autostart events.
 pub struct AutostartPlugin<B: AutostartBackend = SystemOrMockAutostartBackend> {
     config: AutostartConfig,
-    backend: B,
+    backend: Arc<B>,
     desired_on_boot: Option<bool>,
+    boot_reconcile_timeout: std::time::Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: draki_runtime::PluginTaskWorker,
 }
 
 impl AutostartPlugin<SystemOrMockAutostartBackend> {
@@ -503,8 +501,11 @@ impl<B: AutostartBackend> AutostartPlugin<B> {
     pub fn with_backend(config: AutostartConfig, backend: B) -> Self {
         Self {
             config,
-            backend,
+            backend: Arc::new(backend),
             desired_on_boot: None,
+            boot_reconcile_timeout: DEFAULT_BOOT_RECONCILE_TIMEOUT,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: draki_runtime::PluginTaskWorker::new(PLUGIN_NAME),
         }
     }
 
@@ -514,56 +515,128 @@ impl<B: AutostartBackend> AutostartPlugin<B> {
         self
     }
 
+    /// Sets the maximum time [`DrakiPlugin::on_boot`] waits synchronously for OS autostart
+    /// reconciliation before letting it finish asynchronously on the background worker.
+    pub fn with_boot_reconcile_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.boot_reconcile_timeout = timeout;
+        self
+    }
+
     pub fn config(&self) -> &AutostartConfig {
         &self.config
     }
 
     pub fn enable(&self) -> Result<(), AutostartError> {
-        self.config.validate()?;
-        self.backend.enable(&self.config)
+        enable_with(&*self.backend, &self.config)
     }
 
     pub fn disable(&self) -> Result<(), AutostartError> {
-        self.config.validate()?;
-        self.backend.disable(&self.config)
+        disable_with(&*self.backend, &self.config)
     }
 
     pub fn is_enabled(&self) -> Result<bool, AutostartError> {
-        self.config.validate()?;
-        self.backend.is_enabled(&self.config)
+        is_enabled_with(&*self.backend, &self.config)
     }
 
     pub fn toggle(&self) -> Result<bool, AutostartError> {
-        let currently_enabled = self.is_enabled()?;
-        if currently_enabled {
-            self.disable()?;
-            Ok(false)
-        } else {
-            self.enable()?;
-            Ok(true)
+        toggle_with(&*self.backend, &self.config)
+    }
+}
+
+fn enable_with<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+) -> Result<(), AutostartError> {
+    config.validate()?;
+    backend.enable(config)
+}
+
+fn disable_with<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+) -> Result<(), AutostartError> {
+    config.validate()?;
+    backend.disable(config)
+}
+
+fn is_enabled_with<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+) -> Result<bool, AutostartError> {
+    config.validate()?;
+    backend.is_enabled(config)
+}
+
+fn toggle_with<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+) -> Result<bool, AutostartError> {
+    let currently_enabled = is_enabled_with(backend, config)?;
+    if currently_enabled {
+        disable_with(backend, config)?;
+        Ok(false)
+    } else {
+        enable_with(backend, config)?;
+        Ok(true)
+    }
+}
+
+fn reconcile_autostart<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+    desired: bool,
+) -> Result<(), AutostartError> {
+    let current = is_enabled_with(backend, config)?;
+    if desired && !current {
+        enable_with(backend, config)?;
+    } else if !desired && current {
+        disable_with(backend, config)?;
+    }
+    Ok(())
+}
+
+fn emit_autostart_status(config: &AutostartConfig, handle: &AppHandle, enabled: bool) {
+    let payload = AutostartStatus {
+        app_name: config.app_name().to_string(),
+        enabled,
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_STATUS, json);
+    }
+}
+
+fn emit_autostart_command_result(handle: &AppHandle, result_kind: &str, enabled: bool) {
+    let _ = handle.emit_plugin_event(
+        PLUGIN_NAME,
+        result_kind,
+        if enabled { "true" } else { "false" },
+    );
+}
+
+fn emit_autostart_error(handle: &AppHandle, err: &AutostartError) {
+    let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_ERROR, err.to_string());
+}
+
+fn execute_autostart_command<B: AutostartBackend>(
+    backend: &B,
+    config: &AutostartConfig,
+    kind: &str,
+    result_kind: &'static str,
+    handle: &AppHandle,
+) {
+    let outcome = match kind {
+        CMD_ENABLE => enable_with(backend, config).map(|()| true),
+        CMD_DISABLE => disable_with(backend, config).map(|()| false),
+        CMD_TOGGLE => toggle_with(backend, config),
+        CMD_QUERY => is_enabled_with(backend, config),
+        _ => return,
+    };
+    match outcome {
+        Ok(enabled) => {
+            emit_autostart_status(config, handle, enabled);
+            emit_autostart_command_result(handle, result_kind, enabled);
         }
-    }
-
-    fn emit_status(&self, handle: &AppHandle, enabled: bool) {
-        let payload = AutostartStatus {
-            app_name: self.config.app_name().to_string(),
-            enabled,
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_STATUS, json);
-        }
-    }
-
-    fn emit_command_result(&self, handle: &AppHandle, result_kind: &str, enabled: bool) {
-        let _ = handle.emit_plugin_event(
-            PLUGIN_NAME,
-            result_kind,
-            if enabled { "true" } else { "false" },
-        );
-    }
-
-    fn emit_error(&self, handle: &AppHandle, err: &AutostartError) {
-        let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_ERROR, err.to_string());
+        Err(err) => emit_autostart_error(handle, &err),
     }
 }
 
@@ -584,23 +657,81 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
         let Some(desired) = self.desired_on_boot else {
             return Ok(());
         };
-        let current = self.is_enabled().map_err(|err| PluginError::InitFailed {
-            plugin: PLUGIN_NAME,
-            message: err.to_string(),
-        })?;
-        if desired && !current {
-            self.enable().map_err(|err| PluginError::InitFailed {
+        self.config
+            .validate()
+            .map_err(|err| PluginError::InitFailed {
                 plugin: PLUGIN_NAME,
                 message: err.to_string(),
             })?;
-        } else if !desired && current {
-            self.disable().map_err(|err| PluginError::InitFailed {
-                plugin: PLUGIN_NAME,
-                message: err.to_string(),
-            })?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = Arc::clone(&self.backend);
+            let config = self.config.clone();
+            let handle = ctx.handle().clone();
+            let timed_out_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let timed_out_worker = Arc::clone(&timed_out_flag);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<(), AutostartError>>(1);
+
+            self.worker
+                .submit(move || {
+                    let res = reconcile_autostart(&*backend, &config, desired);
+                    if timed_out_worker.load(std::sync::atomic::Ordering::Acquire) {
+                        match &res {
+                            Ok(()) => emit_autostart_status(&config, &handle, desired),
+                            Err(err) => emit_autostart_error(&handle, err),
+                        }
+                    } else if let Err(std::sync::mpsc::SendError(unsent)) = done_tx.send(res) {
+                        match &unsent {
+                            Ok(()) => emit_autostart_status(&config, &handle, desired),
+                            Err(err) => emit_autostart_error(&handle, err),
+                        }
+                    }
+                })
+                .map_err(|err| PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })?;
+
+            match done_rx.recv_timeout(self.boot_reconcile_timeout) {
+                Ok(Ok(())) => {
+                    emit_autostart_status(&self.config, ctx.handle(), desired);
+                    Ok(())
+                }
+                Ok(Err(err)) => Err(PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                }),
+                Err(_) => {
+                    timed_out_flag.store(true, std::sync::atomic::Ordering::Release);
+                    // Drain late arrival if worker sent right before store so status isn't dropped.
+                    if let Ok(late) = done_rx.try_recv() {
+                        match late {
+                            Ok(()) => emit_autostart_status(&self.config, ctx.handle(), desired),
+                            Err(err) => emit_autostart_error(ctx.handle(), &err),
+                        }
+                    }
+                    Ok(())
+                }
+            }
         }
-        self.emit_status(ctx.handle(), desired);
-        Ok(())
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            reconcile_autostart(&*self.backend, &self.config, desired).map_err(|err| {
+                PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                }
+            })?;
+            emit_autostart_status(&self.config, ctx.handle(), desired);
+            Ok(())
+        }
+    }
+
+    fn on_shutdown(&mut self, _ctx: &BootContext) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -610,19 +741,38 @@ impl<B: AutostartBackend + 'static> DrakiPlugin for AutostartPlugin<B> {
         if plugin_event.plugin != PLUGIN_NAME {
             return;
         }
-        let (result_kind, outcome) = match plugin_event.kind.as_str() {
-            CMD_ENABLE => (EVENT_ENABLE_RESULT, self.enable().map(|()| true)),
-            CMD_DISABLE => (EVENT_DISABLE_RESULT, self.disable().map(|()| false)),
-            CMD_TOGGLE => (EVENT_TOGGLE_RESULT, self.toggle()),
-            CMD_QUERY => (EVENT_QUERY_RESULT, self.is_enabled()),
+        let result_kind = match plugin_event.kind.as_str() {
+            CMD_ENABLE => EVENT_ENABLE_RESULT,
+            CMD_DISABLE => EVENT_DISABLE_RESULT,
+            CMD_TOGGLE => EVENT_TOGGLE_RESULT,
+            CMD_QUERY => EVENT_QUERY_RESULT,
             _ => return,
         };
-        match outcome {
-            Ok(enabled) => {
-                self.emit_status(ctx.handle(), enabled);
-                self.emit_command_result(ctx.handle(), result_kind, enabled);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = Arc::clone(&self.backend);
+            let config = self.config.clone();
+            let kind = plugin_event.kind.clone();
+            let handle = ctx.handle().clone();
+            if let Err(err) = self.worker.submit(move || {
+                execute_autostart_command(&*backend, &config, &kind, result_kind, &handle);
+            }) {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, EVENT_ERROR, err.to_string());
             }
-            Err(err) => self.emit_error(ctx.handle(), &err),
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            execute_autostart_command(
+                &*self.backend,
+                &self.config,
+                &plugin_event.kind,
+                result_kind,
+                ctx.handle(),
+            );
         }
     }
 }
@@ -898,58 +1048,76 @@ mod tests {
             .expect("boot must reconcile autostart to enabled");
 
         assert!(backend.is_enabled(&cfg).unwrap());
-        assert_status_event(cmd_rx.try_recv().expect("boot status event"), "Draki", true);
+        assert_status_event(
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("boot status event"),
+            "Draki",
+            true,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             CMD_TOGGLE,
             "",
         )));
-        assert!(!backend.is_enabled(&cfg).unwrap());
         assert_status_event(
-            cmd_rx.try_recv().expect("toggle status event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("toggle status event"),
             "Draki",
             false,
         );
         assert_result_event(
-            cmd_rx.try_recv().expect("toggle result event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("toggle result event"),
             EVENT_TOGGLE_RESULT,
             false,
         );
+        assert!(!backend.is_enabled(&cfg).unwrap());
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             CMD_ENABLE,
             "",
         )));
-        assert!(backend.is_enabled(&cfg).unwrap());
         assert_status_event(
-            cmd_rx.try_recv().expect("enable status event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("enable status event"),
             "Draki",
             true,
         );
         assert_result_event(
-            cmd_rx.try_recv().expect("enable result event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("enable result event"),
             EVENT_ENABLE_RESULT,
             true,
         );
+        assert!(backend.is_enabled(&cfg).unwrap());
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             CMD_DISABLE,
             "",
         )));
-        assert!(!backend.is_enabled(&cfg).unwrap());
         assert_status_event(
-            cmd_rx.try_recv().expect("disable status event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("disable status event"),
             "Draki",
             false,
         );
         assert_result_event(
-            cmd_rx.try_recv().expect("disable result event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("disable result event"),
             EVENT_DISABLE_RESULT,
             false,
         );
+        assert!(!backend.is_enabled(&cfg).unwrap());
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
@@ -957,12 +1125,16 @@ mod tests {
             "",
         )));
         assert_status_event(
-            cmd_rx.try_recv().expect("query status event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("query status event"),
             "Draki",
             false,
         );
         assert_result_event(
-            cmd_rx.try_recv().expect("query result event"),
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("query result event"),
             EVENT_QUERY_RESULT,
             false,
         );
@@ -1007,7 +1179,9 @@ mod tests {
         disable_on_boot_host.boot().unwrap();
         assert!(!backend.is_enabled(&cfg).unwrap());
         assert_status_event(
-            disable_rx.try_recv().expect("disable-on-boot status event"),
+            disable_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("disable-on-boot status event"),
             "Draki",
             false,
         );
@@ -1032,7 +1206,9 @@ mod tests {
         assert_eq!(already_enabled.enable_calls.load(Ordering::Relaxed), 0);
         assert_eq!(already_enabled.disable_calls.load(Ordering::Relaxed), 0);
         assert_status_event(
-            noop_rx.try_recv().expect("idempotent status event"),
+            noop_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("idempotent status event"),
             "Draki",
             true,
         );
@@ -1188,7 +1364,10 @@ mod tests {
                 cmd,
                 "",
             )));
-            match fail_rx.try_recv().expect("error event must be emitted") {
+            match fail_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("error event must be emitted")
+            {
                 AppCommand::Plugin(PluginEvent {
                     plugin,
                     kind,
@@ -1413,16 +1592,32 @@ mod tests {
             CMD_QUERY,
             "",
         )));
-        assert_status_event(rx.try_recv().unwrap(), "MockDraki", false);
-        assert_result_event(rx.try_recv().unwrap(), EVENT_QUERY_RESULT, false);
+        assert_status_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "MockDraki",
+            false,
+        );
+        assert_result_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            EVENT_QUERY_RESULT,
+            false,
+        );
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             CMD_ENABLE,
             "",
         )));
-        assert_status_event(rx.try_recv().unwrap(), "MockDraki", true);
-        assert_result_event(rx.try_recv().unwrap(), EVENT_ENABLE_RESULT, true);
+        assert_status_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "MockDraki",
+            true,
+        );
+        assert_result_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            EVENT_ENABLE_RESULT,
+            true,
+        );
         assert!(hub.autostart_snapshot().enabled);
 
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
@@ -1430,8 +1625,16 @@ mod tests {
             CMD_DISABLE,
             "",
         )));
-        assert_status_event(rx.try_recv().unwrap(), "MockDraki", false);
-        assert_result_event(rx.try_recv().unwrap(), EVENT_DISABLE_RESULT, false);
+        assert_status_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "MockDraki",
+            false,
+        );
+        assert_result_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            EVENT_DISABLE_RESULT,
+            false,
+        );
         assert!(!hub.autostart_snapshot().enabled);
 
         let journal = hub.journal();
@@ -1442,5 +1645,94 @@ mod tests {
         assert_eq!(journal[0].op, "is_enabled");
         assert_eq!(journal[1].op, "enable");
         assert_eq!(journal[2].op, "disable");
+    }
+
+    #[test]
+    fn on_event_and_stalled_on_boot_do_not_stall_ui_thread() {
+        struct GatedAutostartBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            state: AtomicBool,
+        }
+
+        impl AutostartBackend for GatedAutostartBackend {
+            fn enable(&self, _config: &AutostartConfig) -> Result<(), AutostartError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                self.state.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn disable(&self, _config: &AutostartConfig) -> Result<(), AutostartError> {
+                self.state.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn is_enabled(&self, _config: &AutostartConfig) -> Result<bool, AutostartError> {
+                Ok(self.state.load(Ordering::SeqCst))
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(2);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(2);
+        let backend = Arc::new(GatedAutostartBackend {
+            entered_tx,
+            release_rx: std::sync::Mutex::new(release_rx),
+            state: AtomicBool::new(false),
+        });
+
+        let config = AutostartConfig::new("DrakiOffload", sample_abs_path()).unwrap();
+        let plugin = AutostartPlugin::with_backend(config, Arc::clone(&backend))
+            .with_desired_on_boot(true)
+            .with_boot_reconcile_timeout(std::time::Duration::from_millis(25));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "AutostartOffload",
+            "dev.draki.autostart.offload",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+
+        let boot_start = std::time::Instant::now();
+        host.boot()
+            .expect("stalled backend must not fail or hang UI boot");
+        assert!(boot_start.elapsed() < std::time::Duration::from_millis(500));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker entered boot enable");
+        release_tx.send(()).unwrap();
+        assert_status_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "DrakiOffload",
+            true,
+        );
+
+        // Now reset state=false and test non-blocking on_event("enable").
+        backend.state.store(false, Ordering::SeqCst);
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            CMD_ENABLE,
+            "",
+        )));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker entered on_event enable without stalling caller");
+        assert!(rx.try_recv().is_err());
+
+        release_tx.send(()).unwrap();
+        assert_status_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "DrakiOffload",
+            true,
+        );
+        assert_result_event(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            EVENT_ENABLE_RESULT,
+            true,
+        );
+        host.shutdown();
     }
 }

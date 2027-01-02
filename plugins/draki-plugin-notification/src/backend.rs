@@ -140,19 +140,13 @@ impl WebNotificationBackend {
 
     /// Returns bounded notification requests successfully delivered through this backend.
     pub fn delivered(&self) -> Vec<NotificationRequest> {
-        let guard = self
-            .delivered
-            .lock()
-            .expect("web notification backend mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.delivered);
         guard.iter().cloned().collect()
     }
 
     /// Clears the recorded notification log.
     pub fn clear_delivered(&self) {
-        let mut guard = self
-            .delivered
-            .lock()
-            .expect("web notification backend mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.delivered);
         guard.clear();
     }
 }
@@ -188,10 +182,7 @@ impl NotificationBackend for WebNotificationBackend {
             })?;
         }
 
-        let mut guard = self
-            .delivered
-            .lock()
-            .expect("web notification backend mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.delivered);
         while guard.len() >= self.max_delivered {
             guard.pop_front();
         }

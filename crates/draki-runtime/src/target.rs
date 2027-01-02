@@ -276,11 +276,9 @@ impl EngineKind {
             return &[];
         }
         match target {
-            TargetPlatform::Macos => &[
-                BundleFormat::App,
-                BundleFormat::AppTarGz,
-                BundleFormat::Dmg,
-            ],
+            TargetPlatform::Macos => {
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg]
+            }
             TargetPlatform::Linux => {
                 &[BundleFormat::Deb, BundleFormat::Rpm, BundleFormat::AppImage]
             }
@@ -299,11 +297,9 @@ impl EngineKind {
             return &[];
         }
         match target {
-            TargetPlatform::Macos => &[
-                BundleFormat::App,
-                BundleFormat::AppTarGz,
-                BundleFormat::Dmg,
-            ],
+            TargetPlatform::Macos => {
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg]
+            }
             TargetPlatform::Linux => &[BundleFormat::Deb, BundleFormat::AppImage],
             TargetPlatform::Windows => &[BundleFormat::PortableZip, BundleFormat::Nsis],
             TargetPlatform::Wasm => &[BundleFormat::Wasm],
@@ -508,19 +504,11 @@ mod tests {
             assert!(engine.supports_target(TargetPlatform::Windows));
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Macos),
-                &[
-                    BundleFormat::App,
-                    BundleFormat::AppTarGz,
-                    BundleFormat::Dmg,
-                ]
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
             );
             assert_eq!(
                 engine.default_bundles(TargetPlatform::Macos),
-                &[
-                    BundleFormat::App,
-                    BundleFormat::AppTarGz,
-                    BundleFormat::Dmg,
-                ]
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
             );
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Linux),
@@ -591,10 +579,7 @@ mod tests {
 
     #[test]
     fn engine_rustc_cfg_flags_emit_both_kv_and_bare_cfg_with_check_cfg() {
-        assert_eq!(
-            EngineKind::all(),
-            &[EngineKind::Iced, EngineKind::Gpui]
-        );
+        assert_eq!(EngineKind::all(), &[EngineKind::Iced, EngineKind::Gpui]);
 
         let expected_check_cfgs = [
             "--check-cfg",
@@ -605,10 +590,7 @@ mod tests {
             "cfg(gpui)",
         ];
 
-        for (engine, name) in [
-            (EngineKind::Iced, "iced"),
-            (EngineKind::Gpui, "gpui"),
-        ] {
+        for (engine, name) in [(EngineKind::Iced, "iced"), (EngineKind::Gpui, "gpui")] {
             let mut expected = vec![
                 "--cfg".to_string(),
                 format!("engine=\"{name}\""),

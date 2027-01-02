@@ -85,6 +85,8 @@ struct OpenerWorld {
     missing_file: Option<PathBuf>,
     last_result: Option<Result<(), OpenerError>>,
     last_register_result: Option<Result<(), PluginError>>,
+    pending_bus_events: usize,
+    buffered_events: Vec<PluginEvent>,
 }
 
 fn parse_engine(raw: &str) -> EngineKind {
@@ -295,6 +297,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
             .dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
                 "opener", kind, payload,
             )));
+        world.pending_bus_events += 1;
         return;
     }
 
@@ -313,6 +316,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
             .as_mut()
             .expect("host")
             .dispatch_event(&SystemEvent::Plugin(PluginEvent::new("opener", kind, path)));
+        world.pending_bus_events += 1;
         return;
     }
 
@@ -331,6 +335,7 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
             .as_mut()
             .expect("host")
             .dispatch_event(&SystemEvent::Plugin(PluginEvent::new("opener", kind, path)));
+        world.pending_bus_events += 1;
         return;
     }
 
@@ -338,6 +343,18 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
         .strip_prefix("the mock opener backend is configured to fail with \"")
         .and_then(|s| s.strip_suffix('"'))
     {
+        if let Some(rx) = world.rx.as_ref() {
+            while world.pending_bus_events > 0 {
+                if let Ok(AppCommand::Plugin(ev)) =
+                    rx.recv_timeout(std::time::Duration::from_secs(2))
+                {
+                    world.buffered_events.push(ev);
+                    world.pending_bus_events -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         world.mock.as_ref().expect("mock").set_next_error(Some(msg));
         return;
     }
@@ -367,14 +384,20 @@ fn execute_step(world: &mut OpenerWorld, step: &Step) {
 
     if text == "the emitted opener plugin events match:" {
         let rx = world.rx.as_ref().expect("rx");
-        let events: Vec<PluginEvent> = rx
-            .try_iter()
-            .filter_map(|cmd| match cmd {
-                AppCommand::Plugin(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
         let expected = step.table_maps();
+        let mut events = std::mem::take(&mut world.buffered_events);
+        world.pending_bus_events = 0;
+        while events.len() < expected.len() {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(AppCommand::Plugin(ev)) => events.push(ev),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        events.extend(rx.try_iter().filter_map(|cmd| match cmd {
+            AppCommand::Plugin(ev) => Some(ev),
+            _ => None,
+        }));
         let existing_file = world.existing_file.as_ref().expect("existing file");
         let missing_file = world.missing_file.as_ref().expect("missing file");
         let existing_str = existing_file.to_string_lossy();

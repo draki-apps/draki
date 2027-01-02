@@ -87,8 +87,16 @@ fn plugin_events_round_trip_with_correlation_ids() {
     )));
     send(&mut host, "read_text_result", "");
 
-    let events: Vec<(String, serde_json::Value)> = rx
-        .try_iter()
+    let mut raw_cmds = Vec::with_capacity(6);
+    while raw_cmds.len() < 6 {
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(cmd) => raw_cmds.push(cmd),
+            Err(_) => break,
+        }
+    }
+    raw_cmds.extend(rx.try_iter());
+    let events: Vec<(String, serde_json::Value)> = raw_cmds
+        .into_iter()
         .filter_map(|cmd| match cmd {
             AppCommand::Plugin(ev) if ev.plugin == "clipboard" => Some((
                 ev.kind.clone(),

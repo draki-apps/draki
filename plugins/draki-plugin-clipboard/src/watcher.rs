@@ -58,14 +58,16 @@ impl ClipboardWatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Capture the initial clipboard baseline synchronously before spawning so any write
-            // performed immediately after `start()` returns is guaranteed to trigger a change.
-            let mut last_seen = backend.peek_text().ok();
             let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+            let (ready_tx, ready_rx) = flume::bounded::<()>(1);
+            let parent_hub = draki_runtime::mock_io::scoped_hub();
 
             let worker = std::thread::Builder::new()
                 .name("draki-clipboard-watcher".to_string())
                 .spawn(move || {
+                    let _hub_guard = parent_hub.map(draki_runtime::mock_io::install_scoped);
+                    let mut last_seen = backend.peek_text().ok();
+                    let _ = ready_tx.try_send(());
                     loop {
                         match stop_rx.recv_timeout(poll_interval) {
                             Ok(()) | Err(flume::RecvTimeoutError::Disconnected) => break,
@@ -92,6 +94,9 @@ impl ClipboardWatcher {
                     }
                 })
                 .map_err(ClipboardError::ThreadSpawn)?;
+
+            // Wait briefly for fast baseline capture while bounding slow pasteboard owners (<50ms).
+            let _ = ready_rx.recv_timeout(Duration::from_millis(50));
 
             Ok(Self {
                 stop_tx,

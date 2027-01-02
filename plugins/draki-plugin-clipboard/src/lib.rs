@@ -32,6 +32,8 @@ where
     listener: Arc<L>,
     watch_interval: Option<Duration>,
     watcher: Option<ClipboardWatcher>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: draki_runtime::PluginTaskWorker,
 }
 
 impl ClipboardPlugin<SystemClipboard, DummyClipboardListener> {
@@ -61,6 +63,8 @@ where
             listener: Arc::new(DummyClipboardListener),
             watch_interval: None,
             watcher: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: draki_runtime::PluginTaskWorker::new("clipboard"),
         }
     }
 }
@@ -79,6 +83,8 @@ where
             listener,
             watch_interval: self.watch_interval,
             watcher: self.watcher,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: self.worker,
         }
     }
 
@@ -175,47 +181,87 @@ where
         if plugin_event.plugin != self.name() {
             return;
         }
-        let kind = plugin_event.kind.as_str();
-        let raw = plugin_event.payload.as_str();
-
-        let outcome: Result<String, ClipboardError> = match kind {
-            "read_text" => match self.read_text() {
-                Ok(text) => Ok(format!("\"text\":\"{}\"", json_escape_string(&text))),
-                Err(ClipboardError::Empty) => Ok("\"text\":null".to_string()),
-                Err(err) => Err(err),
-            },
-            "write_text" => parse_write_text_payload(raw)
-                .and_then(|text| self.write_text(&text))
-                .map(|()| "\"ok\":true".to_string()),
-            "clear" => self.clear().map(|()| "\"ok\":true".to_string()),
-            _ => return,
-        };
-
-        let (result_kind, body) = match outcome {
-            Ok(body) => (format!("{kind}_result"), body),
-            Err(err) => (
-                "error".to_string(),
-                format!(
-                    "\"kind\":\"{kind}\",\"error\":\"{}\"",
-                    json_escape_string(&err.to_string())
-                ),
-            ),
-        };
-        let mut payload = format!("{{{body}");
-        if let Some(correlation_id) = extract_plugin_correlation_id(raw) {
-            payload.push_str(",\"correlationId\":\"");
-            payload.push_str(&json_escape_string(&correlation_id));
-            payload.push('"');
+        if !matches!(
+            plugin_event.kind.as_str(),
+            "read_text" | "write_text" | "clear"
+        ) {
+            return;
         }
-        payload.push('}');
-        let _ = ctx
-            .handle()
-            .emit_plugin_event(self.name(), result_kind, payload);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let backend = Arc::clone(&self.backend);
+            let kind = plugin_event.kind.clone();
+            let raw = plugin_event.payload.clone();
+            let handle = ctx.handle().clone();
+            if let Err(err) = self.worker.submit(move || {
+                dispatch_clipboard_command(&*backend, &kind, &raw, &handle);
+            }) {
+                let err_payload = draki_runtime::StructuredPluginError::new(err.to_string())
+                    .with_kind(&plugin_event.kind)
+                    .with_correlation_from_payload(&plugin_event.payload)
+                    .to_json_string();
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event("clipboard", "error", err_payload);
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            dispatch_clipboard_command(
+                &*self.backend,
+                &plugin_event.kind,
+                &plugin_event.payload,
+                ctx.handle(),
+            );
+        }
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         self.watcher.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.worker.stop();
     }
+}
+
+fn dispatch_clipboard_command<B: ClipboardBackend + ?Sized>(
+    backend: &B,
+    kind: &str,
+    raw: &str,
+    handle: &draki_runtime::AppHandle,
+) {
+    let outcome: Result<String, ClipboardError> = match kind {
+        "read_text" => match backend.read_text() {
+            Ok(text) => Ok(format!("\"text\":\"{}\"", json_escape_string(&text))),
+            Err(ClipboardError::Empty) => Ok("\"text\":null".to_string()),
+            Err(err) => Err(err),
+        },
+        "write_text" => parse_write_text_payload(raw)
+            .and_then(|text| backend.write_text(&text))
+            .map(|()| "\"ok\":true".to_string()),
+        "clear" => backend.clear().map(|()| "\"ok\":true".to_string()),
+        _ => return,
+    };
+
+    let (result_kind, body) = match outcome {
+        Ok(body) => (format!("{kind}_result"), body),
+        Err(err) => (
+            "error".to_string(),
+            format!(
+                "\"kind\":\"{kind}\",\"error\":\"{}\"",
+                json_escape_string(&err.to_string())
+            ),
+        ),
+    };
+    let mut payload = format!("{{{body}");
+    if let Some(correlation_id) = extract_plugin_correlation_id(raw) {
+        payload.push_str(",\"correlationId\":\"");
+        payload.push_str(&json_escape_string(&correlation_id));
+        payload.push('"');
+    }
+    payload.push('}');
+    let _ = handle.emit_plugin_event("clipboard", result_kind, payload);
 }
 
 /// Extracts the text from a `write_text` payload: a JSON string, or an object with a string
@@ -834,5 +880,74 @@ mod tests {
         // Verify SystemClipboard's declared capabilities deterministically without touching live OS I/O.
         assert_eq!(SystemClipboard::SUPPORTED_TARGETS, DESKTOP_TARGETS);
         assert_eq!(SystemClipboard::SUPPORTED_ENGINES, DESKTOP_ENGINES);
+    }
+
+    #[test]
+    fn on_event_offloads_blocking_pasteboard_io_without_stalling_caller_thread() {
+        struct GatedClipboardBackend {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl ClipboardBackend for GatedClipboardBackend {
+            fn read_text(&self) -> Result<String, ClipboardError> {
+                let _ = self.entered_tx.send(());
+                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                Ok("offloaded-clip".to_string())
+            }
+
+            fn write_text(&self, _text: &str) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+
+            fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+                Err(ClipboardError::Empty)
+            }
+
+            fn write_image(&self, _image: &ClipboardImage) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+
+            fn clear(&self) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let backend = Arc::new(GatedClipboardBackend {
+            entered_tx,
+            release_rx: std::sync::Mutex::new(release_rx),
+        });
+
+        let mut host = AppLifecycle::new("ClipOffload", "dev.draki.clip.offload", EngineKind::Gpui);
+        let rx = host.command_receiver();
+        host.register_plugin(ClipboardPlugin::new(backend)).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "clipboard",
+            "read_text",
+            r#"{"correlationId":"c-async"}"#,
+        )));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered read_text without blocking caller");
+        assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
+
+        release_tx.send(()).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AppCommand::Plugin(ev) => {
+                assert_eq!(ev.plugin, "clipboard");
+                assert_eq!(ev.kind, "read_text_result");
+                assert_eq!(
+                    ev.payload,
+                    r#"{"text":"offloaded-clip","correlationId":"c-async"}"#
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        host.shutdown();
     }
 }

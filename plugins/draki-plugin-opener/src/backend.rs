@@ -353,7 +353,7 @@ impl WebOpener {
     }
 
     pub fn opened_urls(&self) -> Vec<String> {
-        let guard = self.opened_urls.lock().expect("web opener mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.opened_urls);
         guard.iter().cloned().collect()
     }
 
@@ -386,7 +386,7 @@ impl WebOpener {
                 })?;
         }
 
-        let mut guard = self.opened_urls.lock().expect("web opener mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.opened_urls);
         while guard.len() >= self.max_opened_urls {
             guard.pop_front();
         }
@@ -573,41 +573,25 @@ impl RecordingOpenerBackend {
 
     /// Returns all recorded actions in call order.
     pub fn actions(&self) -> Vec<RecordedOpenerAction> {
-        self.actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        draki_runtime::lock_or_recover(&self.actions).clone()
     }
 
     /// Drops all recorded actions.
     pub fn clear(&self) {
-        self.actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        draki_runtime::lock_or_recover(&self.actions).clear();
     }
 
     /// Arms (or clears with `None`) a persistent error returned by every subsequent launch.
     pub fn set_next_error(&self, error: Option<&str>) {
-        *self
-            .next_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = error.map(str::to_string);
+        *draki_runtime::lock_or_recover(&self.next_error) = error.map(str::to_string);
     }
 
     fn record(&self, target: String, action: RecordedOpenerAction) -> Result<(), OpenerError> {
-        let armed = self
-            .next_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let armed = draki_runtime::lock_or_recover(&self.next_error).clone();
         if let Some(message) = armed {
             return Err(OpenerError::ExecutionFailed { target, message });
         }
-        self.actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(action);
+        draki_runtime::lock_or_recover(&self.actions).push(action);
         Ok(())
     }
 }

@@ -295,17 +295,13 @@ fn live_charts_store() -> &'static RwLock<LiveChartsRegistry> {
 }
 
 pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
-    let mut reg = overrides_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut reg = overrides_store().write().unwrap_or_else(|e| e.into_inner());
     reg.upsert(chart_id, patch, MAX_CHART_OVERRIDES);
     HAS_CHART_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
 }
 
 pub fn clear_chart_override(chart_id: Option<&str>) {
-    let mut reg = overrides_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut reg = overrides_store().write().unwrap_or_else(|e| e.into_inner());
     match chart_id {
         Some(id) => {
             reg.entries.remove(id);
@@ -322,16 +318,12 @@ pub fn get_chart_override(chart_id: &str) -> Option<ChartOverride> {
     if !HAS_CHART_OVERRIDES.load(Ordering::Acquire) {
         return None;
     }
-    let reg = overrides_store()
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let reg = overrides_store().read().unwrap_or_else(|e| e.into_inner());
     reg.entries.get(chart_id).map(|entry| entry.patch.clone())
 }
 
 pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
-    let reg = overrides_store()
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let reg = overrides_store().read().unwrap_or_else(|e| e.into_inner());
     reg.entries
         .iter()
         .map(|(id, entry)| (id.clone(), entry.patch.clone()))
@@ -534,7 +526,11 @@ mod tests {
         report_live_chart(sample_snapshot("chart-new-b"));
         let after_second = live_charts();
         assert_eq!(after_second.len(), MAX_LIVE_CHARTS);
-        assert!(after_second.iter().any(|s| s.chart_id == "chart-0000" && !s.smooth));
+        assert!(
+            after_second
+                .iter()
+                .any(|s| s.chart_id == "chart-0000" && !s.smooth)
+        );
         assert!(!after_second.iter().any(|s| s.chart_id == "chart-0001"));
         assert!(after_second.iter().any(|s| s.chart_id == "chart-0002"));
         assert!(after_second.iter().any(|s| s.chart_id == "chart-new-b"));
@@ -661,7 +657,9 @@ mod tests {
         assert!(!live_charts_store().is_poisoned());
         let poisoned = std::thread::spawn(|| {
             let _ov = overrides_store().write().unwrap_or_else(|e| e.into_inner());
-            let _live = live_charts_store().write().unwrap_or_else(|e| e.into_inner());
+            let _live = live_charts_store()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             panic!("simulated panic holding chart_debug locks");
         })
         .join();

@@ -1,6 +1,9 @@
 //! Application lifecycle host, bounded command handle, and engine-agnostic window config.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,13 +11,24 @@ use derive_more::Debug as DeriveDebug;
 use thiserror::Error;
 
 use crate::plugin::{
-    AppCommand, BootContext, DrakiPlugin, PluginBundleMetadata, PluginError, PluginEvent,
-    PluginMetadata, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
+    AppCommand, BootContext, ClosePolicy, DrakiPlugin, PluginBundleMetadata, PluginError,
+    PluginEvent, PluginMetadata, SystemEvent, SystemEventListener, WindowCommand, WindowHandleRef,
     WindowOpenOptions,
 };
 use crate::router::Location;
+use crate::sync::lock_or_recover;
 use crate::target::{EngineKind, TargetPlatform};
 use crate::theme::ThemeMessage;
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&'static str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
 
 /// Bounded command queue capacity preventing unbounded memory growth from noisy producers.
 pub const DEFAULT_COMMAND_CAPACITY: usize = 256;
@@ -83,6 +97,7 @@ struct AppHandleInner {
     app_id: String,
     engine: EngineKind,
     target: TargetPlatform,
+    close_policy: AtomicU8,
     #[debug(skip)]
     tx: flume::Sender<AppCommand>,
     next_listener_id: AtomicU64,
@@ -117,6 +132,7 @@ impl AppHandle {
                 app_id,
                 engine,
                 target,
+                close_policy: AtomicU8::new(ClosePolicy::QuitOnLastWindow.to_u8()),
                 tx,
                 next_listener_id: AtomicU64::new(1),
                 listeners: Mutex::new(Vec::new()),
@@ -140,6 +156,18 @@ impl AppHandle {
         self.inner.target
     }
 
+    /// Returns the active [`ClosePolicy`] controlling whether closing the last window exits.
+    pub fn close_policy(&self) -> ClosePolicy {
+        ClosePolicy::from_u8(self.inner.close_policy.load(Ordering::Acquire))
+    }
+
+    /// Updates the active [`ClosePolicy`] for the running application.
+    pub fn set_close_policy(&self, policy: ClosePolicy) {
+        self.inner
+            .close_policy
+            .store(policy.to_u8(), Ordering::Release);
+    }
+
     /// Registers an observer notified whenever [`AppLifecycle::dispatch_event`] fires.
     ///
     /// The returned [`ListenerId`] can be passed to [`Self::remove_listener`]. Ignoring the
@@ -147,22 +175,14 @@ impl AppHandle {
     /// [`Self::add_listener_guarded`] when the subscription should end with a scope.
     pub fn add_listener(&self, listener: Arc<dyn SystemEventListener>) -> ListenerId {
         let id = ListenerId(self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed));
-        let mut guard = self
-            .inner
-            .listeners
-            .lock()
-            .expect("app handle listeners mutex poisoned");
+        let mut guard = lock_or_recover(&self.inner.listeners);
         guard.push((id, listener));
         id
     }
 
     /// Removes a previously registered listener. Returns `true` when an entry was removed.
     pub fn remove_listener(&self, id: ListenerId) -> bool {
-        let mut guard = self
-            .inner
-            .listeners
-            .lock()
-            .expect("app handle listeners mutex poisoned");
+        let mut guard = lock_or_recover(&self.inner.listeners);
         let before = guard.len();
         guard.retain(|(existing, _)| *existing != id);
         guard.len() != before
@@ -291,11 +311,7 @@ impl AppHandle {
 
     fn notify_listeners(&self, event: &SystemEvent) {
         let snapshot: Vec<Arc<dyn SystemEventListener>> = {
-            let guard = self
-                .inner
-                .listeners
-                .lock()
-                .expect("app handle listeners mutex poisoned");
+            let guard = lock_or_recover(&self.inner.listeners);
             if guard.is_empty() {
                 return;
             }
@@ -305,7 +321,14 @@ impl AppHandle {
                 .collect()
         };
         for listener in snapshot {
-            listener.on_system_event(event);
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                listener.on_system_event(event);
+            })) {
+                eprintln!(
+                    "draki_runtime::lifecycle: SystemEventListener panicked during dispatch: {}",
+                    panic_payload_message(panic.as_ref())
+                );
+            }
         }
     }
 }
@@ -385,6 +408,8 @@ pub struct AppLifecycle {
     window_ready_hooks: Vec<WindowReadyHook>,
     event_hooks: Vec<EventHook>,
     shutdown_hooks: Vec<ShutdownHook>,
+    dispatching: bool,
+    pending_events: VecDeque<SystemEvent>,
     booted: bool,
     shut_down: bool,
 }
@@ -423,9 +448,28 @@ impl AppLifecycle {
             window_ready_hooks: Vec::new(),
             event_hooks: Vec::new(),
             shutdown_hooks: Vec::new(),
+            dispatching: false,
+            pending_events: VecDeque::new(),
             booted: false,
             shut_down: false,
         }
+    }
+
+    /// Builder helper configuring the initial [`ClosePolicy`] on this lifecycle host.
+    pub fn with_close_policy(self, policy: ClosePolicy) -> Self {
+        self.handle.set_close_policy(policy);
+        self
+    }
+
+    /// Returns the active [`ClosePolicy`] configured on this lifecycle host.
+    pub fn close_policy(&self) -> ClosePolicy {
+        self.handle.close_policy()
+    }
+
+    /// Updates the active [`ClosePolicy`] configured on this lifecycle host.
+    pub fn set_close_policy(&mut self, policy: ClosePolicy) -> &mut Self {
+        self.handle.set_close_policy(policy);
+        self
     }
 
     pub fn handle(&self) -> AppHandle {
@@ -457,6 +501,9 @@ impl AppLifecycle {
                 plugin: name,
                 engine,
             });
+        }
+        if let Some(policy) = plugin.requested_close_policy() {
+            self.handle.set_close_policy(policy);
         }
         self.plugins.push(Box::new(plugin));
         Ok(self)
@@ -546,17 +593,51 @@ impl AppLifecycle {
         }
         let ctx = BootContext::new(self.handle.clone());
         for idx in 0..self.plugins.len() {
-            if let Err(err) = self.plugins[idx].on_boot(&ctx) {
+            let name = self.plugins[idx].name();
+            let boot_res = match catch_unwind(AssertUnwindSafe(|| self.plugins[idx].on_boot(&ctx)))
+            {
+                Ok(res) => res,
+                Err(panic) => Err(PluginError::InitFailed {
+                    plugin: name,
+                    message: format!(
+                        "plugin `{name}` panicked during on_boot: {}",
+                        panic_payload_message(panic.as_ref())
+                    ),
+                }),
+            };
+            if let Err(err) = boot_res {
                 for prev in self.plugins[..idx].iter_mut().rev() {
-                    prev.on_shutdown(&ctx);
+                    let prev_name = prev.name();
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| prev.on_shutdown(&ctx))) {
+                        eprintln!(
+                            "draki_runtime::lifecycle: plugin `{prev_name}` panicked during boot rollback: {}",
+                            panic_payload_message(panic.as_ref())
+                        );
+                    }
                 }
                 return Err(err);
             }
         }
         for hook in &mut self.boot_hooks {
-            if let Err(err) = hook(&ctx) {
+            let hook_res = match catch_unwind(AssertUnwindSafe(|| hook(&ctx))) {
+                Ok(res) => res,
+                Err(panic) => Err(PluginError::InitFailed {
+                    plugin: "lifecycle",
+                    message: format!(
+                        "boot hook panicked: {}",
+                        panic_payload_message(panic.as_ref())
+                    ),
+                }),
+            };
+            if let Err(err) = hook_res {
                 for prev in self.plugins.iter_mut().rev() {
-                    prev.on_shutdown(&ctx);
+                    let prev_name = prev.name();
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| prev.on_shutdown(&ctx))) {
+                        eprintln!(
+                            "draki_runtime::lifecycle: plugin `{prev_name}` panicked during boot rollback: {}",
+                            panic_payload_message(panic.as_ref())
+                        );
+                    }
                 }
                 return Err(err);
             }
@@ -585,10 +666,35 @@ impl AppLifecycle {
         }
         let ctx = BootContext::new(self.handle.clone());
         for plugin in &mut self.plugins {
-            plugin.on_window_ready(&ctx, window)?;
+            let name = plugin.name();
+            match catch_unwind(AssertUnwindSafe(|| plugin.on_window_ready(&ctx, window))) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(panic) => {
+                    return Err(PluginError::OperationFailed {
+                        plugin: name,
+                        message: format!(
+                            "plugin `{name}` panicked during on_window_ready: {}",
+                            panic_payload_message(panic.as_ref())
+                        ),
+                    });
+                }
+            }
         }
         for hook in &mut self.window_ready_hooks {
-            hook(&ctx, window)?;
+            match catch_unwind(AssertUnwindSafe(|| hook(&ctx, window))) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(panic) => {
+                    return Err(PluginError::OperationFailed {
+                        plugin: "lifecycle",
+                        message: format!(
+                            "window_ready hook panicked: {}",
+                            panic_payload_message(panic.as_ref())
+                        ),
+                    });
+                }
+            }
         }
         self.dispatch_event(&SystemEvent::WindowReady {
             window_id: window.window_id().to_string(),
@@ -596,18 +702,91 @@ impl AppLifecycle {
         Ok(())
     }
 
-    /// Broadcasts a [`SystemEvent`] to all plugins, user hooks, and registered listeners.
-    pub fn dispatch_event(&mut self, event: &SystemEvent) {
-        if !self.plugins.is_empty() || !self.event_hooks.is_empty() {
-            let ctx = BootContext::new(self.handle.clone());
-            for plugin in &mut self.plugins {
-                plugin.on_event(&ctx, event);
+    fn dispatch_slices(
+        handle: &AppHandle,
+        plugins: &mut [Box<dyn DrakiPlugin>],
+        event_hooks: &mut [EventHook],
+        event: &SystemEvent,
+    ) {
+        if !plugins.is_empty() || !event_hooks.is_empty() {
+            let ctx = BootContext::new(handle.clone());
+            for plugin in plugins {
+                let name = plugin.name();
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                    plugin.on_event(&ctx, event);
+                })) {
+                    eprintln!(
+                        "draki_runtime::lifecycle: plugin `{name}` panicked during on_event: {}",
+                        panic_payload_message(panic.as_ref())
+                    );
+                }
             }
-            for hook in &mut self.event_hooks {
-                hook(&ctx, event);
+            for hook in event_hooks {
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                    hook(&ctx, event);
+                })) {
+                    eprintln!(
+                        "draki_runtime::lifecycle: event hook panicked during on_event: {}",
+                        panic_payload_message(panic.as_ref())
+                    );
+                }
             }
         }
-        self.handle.notify_listeners(event);
+        handle.notify_listeners(event);
+    }
+
+    /// Broadcasts a [`SystemEvent`] to all plugins, user hooks, and registered listeners.
+    pub fn dispatch_event(&mut self, event: &SystemEvent) {
+        Self::dispatch_slices(
+            &self.handle,
+            &mut self.plugins,
+            &mut self.event_hooks,
+            event,
+        );
+    }
+
+    /// Dispatches `event` on a shared `Mutex<AppLifecycle>` while releasing the mutex guard
+    /// during plugin `on_event`, user event hooks, and [`SystemEventListener`] callbacks.
+    ///
+    /// Re-entrant `dispatch_shared` calls enqueue FIFO without self-deadlocking.
+    pub fn dispatch_shared(lifecycle: &Mutex<Self>, event: &SystemEvent) {
+        let (handle, mut plugins, mut event_hooks) = {
+            let mut guard = lock_or_recover(lifecycle);
+            if guard.dispatching {
+                guard.pending_events.push_back(event.clone());
+                return;
+            }
+            guard.dispatching = true;
+            (
+                guard.handle.clone(),
+                std::mem::take(&mut guard.plugins),
+                std::mem::take(&mut guard.event_hooks),
+            )
+        };
+
+        Self::dispatch_slices(&handle, &mut plugins, &mut event_hooks, event);
+
+        loop {
+            let next_event = {
+                let mut guard = lock_or_recover(lifecycle);
+                if !guard.plugins.is_empty() {
+                    plugins.append(&mut guard.plugins);
+                }
+                if !guard.event_hooks.is_empty() {
+                    event_hooks.append(&mut guard.event_hooks);
+                }
+                match guard.pending_events.pop_front() {
+                    Some(ev) => ev,
+                    None => {
+                        guard.plugins = plugins;
+                        guard.event_hooks = event_hooks;
+                        guard.dispatching = false;
+                        break;
+                    }
+                }
+            };
+            Self::dispatch_slices(&handle, &mut plugins, &mut event_hooks, &next_event);
+        }
     }
 
     /// Executes shutdown hooks in reverse order (idempotent; also triggered on [`Drop`]).
@@ -622,10 +801,25 @@ impl AppLifecycle {
         self.dispatch_event(&SystemEvent::ShuttingDown);
         let ctx = BootContext::new(self.handle.clone());
         for hook in self.shutdown_hooks.iter_mut().rev() {
-            hook(&ctx);
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                hook(&ctx);
+            })) {
+                eprintln!(
+                    "draki_runtime::lifecycle: shutdown hook panicked: {}",
+                    panic_payload_message(panic.as_ref())
+                );
+            }
         }
         for plugin in self.plugins.iter_mut().rev() {
-            plugin.on_shutdown(&ctx);
+            let name = plugin.name();
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                plugin.on_shutdown(&ctx);
+            })) {
+                eprintln!(
+                    "draki_runtime::lifecycle: plugin `{name}` panicked during on_shutdown: {}",
+                    panic_payload_message(panic.as_ref())
+                );
+            }
         }
     }
 }
@@ -670,11 +864,7 @@ mod tests {
         }
 
         fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
-            self.log.lock().expect("log mutex poisoned").push(format!(
-                "boot:{}:{}",
-                self.name,
-                ctx.app_id()
-            ));
+            lock_or_recover(&self.log).push(format!("boot:{}:{}", self.name, ctx.app_id()));
             if self.fail_boot {
                 return Err(PluginError::InitFailed {
                     plugin: self.name,
@@ -689,28 +879,18 @@ mod tests {
             _ctx: &BootContext,
             window: &WindowHandleRef<'_>,
         ) -> Result<(), PluginError> {
-            self.log.lock().expect("log mutex poisoned").push(format!(
-                "window:{}:{}",
-                self.name,
-                window.window_id()
-            ));
+            lock_or_recover(&self.log).push(format!("window:{}:{}", self.name, window.window_id()));
             Ok(())
         }
 
         fn on_event(&mut self, _ctx: &BootContext, event: &SystemEvent) {
             if let SystemEvent::RouteChanged { pathname } = event {
-                self.log
-                    .lock()
-                    .expect("log mutex poisoned")
-                    .push(format!("route:{}:{pathname}", self.name));
+                lock_or_recover(&self.log).push(format!("route:{}:{pathname}", self.name));
             }
         }
 
         fn on_shutdown(&mut self, _ctx: &BootContext) {
-            self.log
-                .lock()
-                .expect("log mutex poisoned")
-                .push(format!("shutdown:{}", self.name));
+            lock_or_recover(&self.log).push(format!("shutdown:{}", self.name));
         }
     }
 
@@ -718,10 +898,7 @@ mod tests {
 
     impl SystemEventListener for VecListener {
         fn on_system_event(&self, event: &SystemEvent) {
-            self.0
-                .lock()
-                .expect("events mutex poisoned")
-                .push(event.clone());
+            lock_or_recover(&self.0).push(event.clone());
         }
     }
 
@@ -768,18 +945,12 @@ mod tests {
 
             let user_log = Arc::clone(&log);
             host.on_boot(move |_ctx| {
-                user_log
-                    .lock()
-                    .expect("log mutex poisoned")
-                    .push("boot:user".to_string());
+                lock_or_recover(&user_log).push("boot:user".to_string());
                 Ok(())
             });
             let shutdown_log = Arc::clone(&log);
             host.on_shutdown(move |_ctx| {
-                shutdown_log
-                    .lock()
-                    .expect("log mutex poisoned")
-                    .push("shutdown:user".to_string());
+                lock_or_recover(&shutdown_log).push("shutdown:user".to_string());
             });
 
             let meta = host.merged_bundle_metadata();
@@ -797,7 +968,7 @@ mod tests {
             host.dispatch_event(&SystemEvent::ThemeChanged(ThemeMode::Dark));
         }
 
-        let entries = log.lock().expect("log mutex poisoned").clone();
+        let entries = lock_or_recover(&log).clone();
         assert_eq!(
             entries,
             vec![
@@ -814,7 +985,7 @@ mod tests {
             ]
         );
 
-        let events = observed.lock().expect("events mutex poisoned").clone();
+        let events = lock_or_recover(&observed).clone();
         assert!(events.contains(&SystemEvent::Booted));
         assert!(events.contains(&SystemEvent::WindowReady {
             window_id: "main".to_string()
@@ -857,7 +1028,7 @@ mod tests {
         host.shutdown();
         drop(host);
         assert_eq!(
-            *log.lock().expect("log mutex poisoned"),
+            *lock_or_recover(&log),
             vec![
                 "boot:alpha:dev.draki.app",
                 "boot:beta:dev.draki.app",
@@ -899,7 +1070,7 @@ mod tests {
             PluginError::InitFailed { plugin: "user", .. }
         ));
         assert_eq!(
-            *log.lock().expect("log mutex poisoned"),
+            *lock_or_recover(&log),
             vec!["boot:alpha:dev.draki.app", "shutdown:alpha"]
         );
 
@@ -1169,7 +1340,7 @@ mod tests {
         host.dispatch_event(&SystemEvent::WindowClosed {
             window_id: "inspector".to_string(),
         });
-        let events = observed.lock().expect("events mutex poisoned");
+        let events = lock_or_recover(&observed);
         assert_eq!(
             *events,
             vec![
@@ -1349,5 +1520,250 @@ mod tests {
             }
         ));
         assert!(after.to_string().contains("after shutdown"));
+    }
+
+    #[test]
+    fn panic_isolation_catches_panicking_plugins_hooks_and_listeners_without_aborting() {
+        struct PanickingPlugin {
+            name: &'static str,
+            panic_on_boot: bool,
+            panic_on_event: bool,
+            panic_on_shutdown: bool,
+        }
+
+        impl DrakiPlugin for PanickingPlugin {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn supported_targets(&self) -> &'static [TargetPlatform] {
+                ALL_TARGETS
+            }
+
+            fn on_boot(&mut self, _ctx: &BootContext) -> Result<(), PluginError> {
+                if self.panic_on_boot {
+                    panic!("boom in on_boot");
+                }
+                Ok(())
+            }
+
+            fn on_event(&mut self, _ctx: &BootContext, event: &SystemEvent) {
+                if self.panic_on_event && matches!(event, SystemEvent::CloseRequested) {
+                    panic!("boom in on_event");
+                }
+            }
+
+            fn on_shutdown(&mut self, _ctx: &BootContext) {
+                if self.panic_on_shutdown {
+                    panic!("boom in on_shutdown");
+                }
+            }
+        }
+
+        struct PanickingListener;
+        impl SystemEventListener for PanickingListener {
+            fn on_system_event(&self, event: &SystemEvent) {
+                if matches!(event, SystemEvent::CloseRequested) {
+                    panic!("boom in SystemEventListener");
+                }
+            }
+        }
+
+        // 1. Panicking on_boot converts to InitFailed and rolls back prior plugins cleanly.
+        let boot_log = Arc::new(Mutex::new(Vec::new()));
+        let mut boot_host = AppLifecycle::with_target_and_capacity(
+            "PanicBoot",
+            "dev.draki.panic.boot",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            8,
+        );
+        boot_host
+            .register_plugin(RecordingPlugin {
+                name: "survivor-before",
+                targets: ALL_TARGETS,
+                fail_boot: false,
+                log: Arc::clone(&boot_log),
+                meta: PluginBundleMetadata::default(),
+            })
+            .unwrap();
+        boot_host
+            .register_plugin(PanickingPlugin {
+                name: "bad-boot",
+                panic_on_boot: true,
+                panic_on_event: false,
+                panic_on_shutdown: false,
+            })
+            .unwrap();
+
+        let boot_err = boot_host
+            .boot()
+            .expect_err("panicking on_boot must return InitFailed");
+        assert!(matches!(
+            boot_err,
+            PluginError::InitFailed {
+                plugin: "bad-boot",
+                ref message
+            } if message.contains("boom in on_boot")
+        ));
+        assert_eq!(
+            *lock_or_recover(&boot_log),
+            vec![
+                "boot:survivor-before:dev.draki.panic.boot",
+                "shutdown:survivor-before",
+            ]
+        );
+
+        // 2. Panicking on_event, event_hook, listener, and on_shutdown never abort or skip peers.
+        let survivor_log = Arc::new(Mutex::new(Vec::new()));
+        let listener_events = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "PanicDispatch",
+            "dev.draki.panic.dispatch",
+            EngineKind::Iced,
+            TargetPlatform::Linux,
+            8,
+        );
+        host.register_plugin(PanickingPlugin {
+            name: "flaky",
+            panic_on_boot: false,
+            panic_on_event: true,
+            panic_on_shutdown: true,
+        })
+        .unwrap();
+        host.register_plugin(RecordingPlugin {
+            name: "healthy",
+            targets: ALL_TARGETS,
+            fail_boot: false,
+            log: Arc::clone(&survivor_log),
+            meta: PluginBundleMetadata::default(),
+        })
+        .unwrap();
+        host.on_event(|_ctx, ev| {
+            if matches!(ev, SystemEvent::CloseRequested) {
+                panic!("boom in user event hook");
+            }
+        });
+        host.add_listener(Arc::new(PanickingListener));
+        host.add_listener(Arc::new(VecListener(Arc::clone(&listener_events))));
+
+        host.boot().expect("boot succeeds");
+        host.dispatch_event(&SystemEvent::CloseRequested);
+        host.dispatch_event(&SystemEvent::RouteChanged {
+            pathname: "/still-alive".to_string(),
+        });
+        host.shutdown();
+
+        let recorded = lock_or_recover(&survivor_log).clone();
+        assert!(recorded.contains(&"route:healthy:/still-alive".to_string()));
+        assert!(recorded.contains(&"shutdown:healthy".to_string()));
+        assert!(
+            lock_or_recover(&listener_events).contains(&SystemEvent::CloseRequested),
+            "subsequent listener must still receive CloseRequested after earlier listener panic"
+        );
+    }
+
+    #[test]
+    fn app_handle_recovers_from_poisoned_listeners_mutex_and_shared_dispatch_is_reentrant() {
+        let host = Arc::new(Mutex::new(AppLifecycle::with_target_and_capacity(
+            "SharedHost",
+            "dev.draki.shared",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        )));
+
+        // Poison the internal listeners mutex directly and verify add/notify/remove still succeed.
+        let handle = lock_or_recover(&host).handle();
+        let handle_for_poison = handle.clone();
+        let join = std::thread::spawn(move || {
+            let _guard = handle_for_poison.inner.listeners.lock().unwrap();
+            panic!("poison listeners mutex");
+        });
+        assert!(join.join().is_err());
+        assert!(handle.inner.listeners.is_poisoned());
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let listener_id = handle.add_listener(Arc::new(VecListener(Arc::clone(&observed))));
+
+        // Register an event hook that re-enters `AppLifecycle::dispatch_shared` and inspects `host`.
+        let host_in_hook = Arc::clone(&host);
+        lock_or_recover(&host).on_event(move |_ctx, ev| {
+            if matches!(ev, SystemEvent::CloseRequested) {
+                // Locking `host` inside `dispatch_shared` must NOT self-deadlock!
+                assert_eq!(
+                    lock_or_recover(&host_in_hook).close_policy(),
+                    ClosePolicy::QuitOnLastWindow
+                );
+                AppLifecycle::dispatch_shared(
+                    &host_in_hook,
+                    &SystemEvent::RouteChanged {
+                        pathname: "/reentrant".to_string(),
+                    },
+                );
+            }
+        });
+
+        lock_or_recover(&host).boot().expect("boot");
+        AppLifecycle::dispatch_shared(&host, &SystemEvent::CloseRequested);
+
+        let seen = lock_or_recover(&observed).clone();
+        assert_eq!(
+            seen,
+            vec![
+                SystemEvent::Booted,
+                SystemEvent::CloseRequested,
+                SystemEvent::RouteChanged {
+                    pathname: "/reentrant".to_string(),
+                },
+            ]
+        );
+        assert!(handle.remove_listener(listener_id));
+    }
+
+    #[test]
+    fn close_policy_defaults_to_quit_and_honors_plugin_or_runtime_overrides() {
+        struct BackgroundHostPlugin;
+
+        impl DrakiPlugin for BackgroundHostPlugin {
+            fn name(&self) -> &'static str {
+                "background-host"
+            }
+
+            fn supported_targets(&self) -> &'static [TargetPlatform] {
+                ALL_TARGETS
+            }
+
+            fn requested_close_policy(&self) -> Option<ClosePolicy> {
+                Some(ClosePolicy::KeepRunningOnLastWindow)
+            }
+        }
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "PolicyApp",
+            "dev.draki.policy",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            4,
+        );
+        assert_eq!(host.close_policy(), ClosePolicy::QuitOnLastWindow);
+        assert!(host.close_policy().quits_on_last_window());
+        assert!(!host.close_policy().keeps_running_on_last_window());
+
+        host.register_plugin(BackgroundHostPlugin).unwrap();
+        assert_eq!(host.close_policy(), ClosePolicy::KeepRunningOnLastWindow);
+        assert!(host.close_policy().keeps_running_on_last_window());
+        assert_eq!(
+            host.handle().close_policy(),
+            ClosePolicy::KeepRunningOnLastWindow
+        );
+
+        host.on_boot(|ctx| {
+            assert_eq!(ctx.close_policy(), ClosePolicy::KeepRunningOnLastWindow);
+            ctx.set_close_policy(ClosePolicy::QuitOnLastWindow);
+            Ok(())
+        });
+        host.boot().unwrap();
+        assert_eq!(host.close_policy(), ClosePolicy::QuitOnLastWindow);
     }
 }

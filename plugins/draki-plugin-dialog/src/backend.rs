@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use draki_runtime::mock_io::{self, MockIoHub};
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform,
+    lock_or_recover,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +25,46 @@ pub trait DialogBackend: Send + Sync {
     fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError>;
     fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError>;
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError>;
+
+    /// Background-worker entrypoints invoked when `DialogPlugin::on_event` offloads modal work.
+    ///
+    /// Defaults to the synchronous trait methods; [`NativeDialogBackend`] overrides these to
+    /// drive `rfd::AsyncFileDialog` / `rfd::AsyncMessageDialog` so AppKit / Win32 / XDG Portal
+    /// dispatch safely from a worker thread without blocking or re-entering `Mutex<AppLifecycle>`.
+    fn pick_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        self.pick_file(options)
+    }
+
+    fn pick_files_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        self.pick_files(options)
+    }
+
+    fn pick_folder_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        self.pick_folder(options)
+    }
+
+    fn save_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        self.save_file(options)
+    }
+
+    fn message_offloaded(
+        &self,
+        options: &MessageDialogOptions,
+    ) -> Result<MessageDialogResult, DialogError> {
+        self.message(options)
+    }
 
     /// Declares the target platforms supported by this backend.
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -55,6 +96,41 @@ impl<B: DialogBackend + ?Sized> DialogBackend for Arc<B> {
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
         (**self).message(options)
+    }
+
+    fn pick_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        (**self).pick_file_offloaded(options)
+    }
+
+    fn pick_files_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        (**self).pick_files_offloaded(options)
+    }
+
+    fn pick_folder_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        (**self).pick_folder_offloaded(options)
+    }
+
+    fn save_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        (**self).save_file_offloaded(options)
+    }
+
+    fn message_offloaded(
+        &self,
+        options: &MessageDialogOptions,
+    ) -> Result<MessageDialogResult, DialogError> {
+        (**self).message_offloaded(options)
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -289,6 +365,31 @@ fn build_async_message_dialog(options: &MessageDialogOptions) -> rfd::AsyncMessa
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn block_on_dialog_future<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadUnparkWaker(std::thread::Thread);
+    impl Wake for ThreadUnparkWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadUnparkWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn map_rfd_message_result(result: rfd::MessageDialogResult) -> MessageDialogResult {
     match result {
         rfd::MessageDialogResult::Yes => MessageDialogResult::Yes,
@@ -336,6 +437,41 @@ impl DialogBackend for NativeDialogBackend {
         Ok(map_rfd_message_result(
             build_sync_message_dialog(options).show(),
         ))
+    }
+
+    fn pick_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        block_on_dialog_future(self.pick_file_async(options))
+    }
+
+    fn pick_files_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<Vec<PathBuf>>, DialogError> {
+        block_on_dialog_future(self.pick_files_async(options))
+    }
+
+    fn pick_folder_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        block_on_dialog_future(self.pick_folder_async(options))
+    }
+
+    fn save_file_offloaded(
+        &self,
+        options: &FileDialogOptions,
+    ) -> Result<Option<PathBuf>, DialogError> {
+        block_on_dialog_future(self.save_file_async(options))
+    }
+
+    fn message_offloaded(
+        &self,
+        options: &MessageDialogOptions,
+    ) -> Result<MessageDialogResult, DialogError> {
+        block_on_dialog_future(self.message_async(options))
     }
 
     fn supported_targets(&self) -> &'static [TargetPlatform] {
@@ -438,12 +574,12 @@ impl WebDialogBackend {
 
     /// Returns bounded message dialog requests successfully shown through this backend.
     pub fn history(&self) -> Vec<MessageDialogOptions> {
-        let guard = self.history.lock().expect("web dialog mutex poisoned");
+        let guard = lock_or_recover(&self.history);
         guard.iter().cloned().collect()
     }
 
     fn record_history(&self, options: &MessageDialogOptions) {
-        let mut guard = self.history.lock().expect("web dialog mutex poisoned");
+        let mut guard = lock_or_recover(&self.history);
         while guard.len() >= self.max_history {
             guard.pop_front();
         }
@@ -648,9 +784,7 @@ impl ScriptedDialogBackend {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ScriptedState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_or_recover(&self.state)
     }
 
     pub fn set_next_file(&self, path: Option<PathBuf>) {

@@ -1242,12 +1242,18 @@ mod tests {
         assert_eq!(normalize_pathname("/admin%2fusers"), "/admin/users");
         assert_eq!(normalize_pathname("/public%2F..%2Fadmin"), "/admin");
         assert_eq!(normalize_pathname("/public%5c..%5Cadmin"), "/admin");
-        assert_eq!(normalize_pathname("\\public\\..\\admin\\users"), "/admin/users");
+        assert_eq!(
+            normalize_pathname("\\public\\..\\admin\\users"),
+            "/admin/users"
+        );
         assert_eq!(normalize_pathname("  /admin/users  "), "/admin/users");
         assert_eq!(normalize_pathname("/pub\tlic/..\r\n/admin"), "/admin");
         assert_eq!(normalize_pathname("/public/%2\te%2e/admin"), "/admin");
         assert_eq!(normalize_pathname("   \t\r\n  "), "/");
-        assert_eq!(normalize_pathname("/café/100%20ok/%2e%2e/用户"), "/café/用户");
+        assert_eq!(
+            normalize_pathname("/café/100%20ok/%2e%2e/用户"),
+            "/café/用户"
+        );
         assert_eq!(normalize_pathname("/100%"), "/100%");
         assert_eq!(normalize_pathname("/100%2"), "/100%2");
 

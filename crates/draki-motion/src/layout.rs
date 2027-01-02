@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use draki_runtime::sync::lock_or_recover;
+
 use crate::spring::{ChannelTolerance, SpringParams};
 
 /// Engine-agnostic logical pixel rectangle reported by layout passes.
@@ -35,7 +37,10 @@ impl LayoutRect {
     /// Returns `false` when any edge is NaN or infinite so layout springs stay finite.
     #[inline]
     pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.width.is_finite() && self.height.is_finite()
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
     }
 }
 
@@ -192,18 +197,14 @@ impl SharedLayoutRegistry {
         if !rect.is_finite() {
             return None;
         }
-        let mut guard = Self::store()
-            .lock()
-            .expect("shared layout registry mutex poisoned");
+        let mut guard = lock_or_recover(Self::store());
         guard.record(layout_id, rect, MAX_SHARED_LAYOUT_ENTRIES)
     }
 
     /// Peeks the last known bounds for `layout_id` without modifying the registry.
     pub fn last(layout_id: &str) -> Option<LayoutRect> {
         let store = SHARED_BOUNDS.get()?;
-        let guard = store
-            .lock()
-            .expect("shared layout registry mutex poisoned");
+        let guard = lock_or_recover(store);
         guard.entries.get(layout_id).map(|entry| entry.rect)
     }
 
@@ -212,9 +213,7 @@ impl SharedLayoutRegistry {
         let Some(store) = SHARED_BOUNDS.get() else {
             return false;
         };
-        let mut guard = store
-            .lock()
-            .expect("shared layout registry mutex poisoned");
+        let mut guard = lock_or_recover(store);
         guard.remove(layout_id)
     }
 
@@ -223,9 +222,7 @@ impl SharedLayoutRegistry {
         let Some(store) = SHARED_BOUNDS.get() else {
             return 0;
         };
-        let guard = store
-            .lock()
-            .expect("shared layout registry mutex poisoned");
+        let guard = lock_or_recover(store);
         guard.entries.len()
     }
 
@@ -237,9 +234,7 @@ impl SharedLayoutRegistry {
     /// Clears all stored entries (primarily for isolated tests or window resets).
     pub fn clear() {
         if let Some(store) = SHARED_BOUNDS.get() {
-            let mut guard = store
-                .lock()
-                .expect("shared layout registry mutex poisoned");
+            let mut guard = lock_or_recover(store);
             guard.clear();
         }
     }
@@ -316,8 +311,7 @@ impl LayoutTracker {
             self.delta.scale_x = (self.delta.scale_x * (prev.width / rect.width)).clamp(0.2, 5.0);
         }
         if rect.height > 1.0 && prev.height > 1.0 {
-            self.delta.scale_y =
-                (self.delta.scale_y * (prev.height / rect.height)).clamp(0.2, 5.0);
+            self.delta.scale_y = (self.delta.scale_y * (prev.height / rect.height)).clamp(0.2, 5.0);
         }
         self.animating = !self.delta.is_identity();
         self.animating
@@ -333,10 +327,8 @@ impl LayoutTracker {
         let scale_tol = ChannelTolerance::new(0.001, 0.01);
         let (dx, vx, sdx) = spring.step_scalar(self.delta.dx, 0.0, self.vx, dt, px_tol);
         let (dy, vy, sdy) = spring.step_scalar(self.delta.dy, 0.0, self.vy, dt, px_tol);
-        let (sx, vsx, ssx) =
-            spring.step_scalar(self.delta.scale_x, 1.0, self.vsx, dt, scale_tol);
-        let (sy, vsy, ssy) =
-            spring.step_scalar(self.delta.scale_y, 1.0, self.vsy, dt, scale_tol);
+        let (sx, vsx, ssx) = spring.step_scalar(self.delta.scale_x, 1.0, self.vsx, dt, scale_tol);
+        let (sy, vsy, ssy) = spring.step_scalar(self.delta.scale_y, 1.0, self.vsy, dt, scale_tol);
 
         self.delta = LayoutDelta {
             dx,
@@ -375,7 +367,7 @@ mod tests {
     impl SharedLayoutGuard {
         fn lock() -> Self {
             static LOCK: Mutex<()> = Mutex::new(());
-            let guard = LOCK.lock().expect("shared layout test lock poisoned");
+            let guard = lock_or_recover(&LOCK);
             SharedLayoutRegistry::clear();
             Self { _guard: guard }
         }
@@ -441,7 +433,10 @@ mod tests {
 
         let win_a = SharedLayoutRegistry::scoped_key("win:a", "tab-pill");
         let win_b = SharedLayoutRegistry::scoped_key("win", "a:tab-pill");
-        assert_ne!(win_a, win_b, "scoped keys must not collide across delimiter boundaries");
+        assert_ne!(
+            win_a, win_b,
+            "scoped keys must not collide across delimiter boundaries"
+        );
         assert_ne!(
             SharedLayoutRegistry::scoped_key("", "1:a"),
             SharedLayoutRegistry::scoped_key("1", "a"),
@@ -501,31 +496,52 @@ mod tests {
         // Inserting two new keys must evict entries 1 and 2 while retaining entry 0 and entry 3.
         let rect_new_a = LayoutRect::new(1.0, 2.0, 30.0, 30.0);
         let rect_new_b = LayoutRect::new(3.0, 4.0, 30.0, 30.0);
-        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-a", rect_new_a), None);
-        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-b", rect_new_b), None);
+        assert_eq!(
+            SharedLayoutRegistry::record("dynamic-card-new-a", rect_new_a),
+            None
+        );
+        assert_eq!(
+            SharedLayoutRegistry::record("dynamic-card-new-b", rect_new_b),
+            None
+        );
 
         assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
-        assert_eq!(SharedLayoutRegistry::last("dynamic-card-0000"), Some(refreshed));
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-0000"),
+            Some(refreshed)
+        );
         assert_eq!(SharedLayoutRegistry::last("dynamic-card-0001"), None);
         assert_eq!(SharedLayoutRegistry::last("dynamic-card-0002"), None);
         assert_eq!(
             SharedLayoutRegistry::last("dynamic-card-0003"),
             Some(LayoutRect::new(3.0, 0.0, 40.0, 40.0))
         );
-        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-a"), Some(rect_new_a));
-        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-b"), Some(rect_new_b));
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-new-a"),
+            Some(rect_new_a)
+        );
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-new-b"),
+            Some(rect_new_b)
+        );
 
         // Removing an entry at capacity frees a slot so the next insert evicts nothing.
         assert!(SharedLayoutRegistry::remove("dynamic-card-new-b"));
         assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES - 1);
         let rect_new_c = LayoutRect::new(5.0, 6.0, 30.0, 30.0);
-        assert_eq!(SharedLayoutRegistry::record("dynamic-card-new-c", rect_new_c), None);
+        assert_eq!(
+            SharedLayoutRegistry::record("dynamic-card-new-c", rect_new_c),
+            None
+        );
         assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
         assert_eq!(
             SharedLayoutRegistry::last("dynamic-card-0003"),
             Some(LayoutRect::new(3.0, 0.0, 40.0, 40.0))
         );
-        assert_eq!(SharedLayoutRegistry::last("dynamic-card-new-c"), Some(rect_new_c));
+        assert_eq!(
+            SharedLayoutRegistry::last("dynamic-card-new-c"),
+            Some(rect_new_c)
+        );
     }
 
     #[test]
@@ -569,10 +585,41 @@ mod tests {
         assert!(!tracker.observe(good, Some("poison")));
         assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
 
-        assert!(!tracker.observe(LayoutRect::new(f32::INFINITY, 8.0, 40.0, 16.0), Some("poison")));
+        assert!(!tracker.observe(
+            LayoutRect::new(f32::INFINITY, 8.0, 40.0, 16.0),
+            Some("poison")
+        ));
         assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
         assert!(!tracker.is_animating());
-        assert!(SharedLayoutRegistry::record("poison", LayoutRect::new(1.0, f32::NAN, 2.0, 2.0)).is_none());
+        assert!(
+            SharedLayoutRegistry::record("poison", LayoutRect::new(1.0, f32::NAN, 2.0, 2.0))
+                .is_none()
+        );
         assert_eq!(SharedLayoutRegistry::last("poison"), Some(good));
+    }
+
+    #[test]
+    fn shared_layout_registry_recovers_if_internal_mutex_is_poisoned() {
+        let _g = SharedLayoutGuard::lock();
+        let seeded = LayoutRect::new(12.0, 24.0, 96.0, 36.0);
+        SharedLayoutRegistry::record("poison-survivor", seeded);
+
+        let store = SharedLayoutRegistry::store();
+        let join = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("simulated layout mutex holder panic");
+        });
+        assert!(join.join().is_err());
+        assert!(store.is_poisoned());
+
+        assert_eq!(SharedLayoutRegistry::last("poison-survivor"), Some(seeded));
+        assert_eq!(SharedLayoutRegistry::len(), 1);
+        let updated = LayoutRect::new(48.0, 24.0, 96.0, 36.0);
+        assert_eq!(
+            SharedLayoutRegistry::record("poison-survivor", updated),
+            Some(seeded)
+        );
+        assert!(SharedLayoutRegistry::remove("poison-survivor"));
+        assert!(SharedLayoutRegistry::is_empty());
     }
 }
