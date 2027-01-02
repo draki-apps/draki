@@ -6,8 +6,8 @@ import {
   dndEventRustType,
   emitAutoScrollRust,
   emitCollisionRust,
-  emitDragDataRust,
   emitModifiersRust,
+  emitNodeDragDataRust,
   emitSensorsRust,
   emitSortingStrategyRust,
   formatRustFloat,
@@ -38,7 +38,6 @@ function emitIcedCallback(
     payloadExpr,
   });
 }
-
 
 function finishIcedDnd(expr: string, node: IrNode, helpers: EngineEmitHelpers): string {
   return wrapDndStyle(expr, node, "iced", helpers);
@@ -87,14 +86,15 @@ export function emitIcedDndNode(
       if (node.props.disabled) {
         expr += `.disabled(${helpers.emitBoolExpr(node.props.disabled)})`;
       }
-      if (node.props.handle_only?.kind === "boolean") {
-        expr += `.handle_only(${node.props.handle_only.value})`;
+      if (node.props.handle_only) {
+        expr += `.handle_only(${helpers.emitBoolExpr(node.props.handle_only)})`;
       }
       if (node.props.dragging_opacity?.kind === "number") {
         expr += `.dragging_opacity(${formatRustFloat(node.props.dragging_opacity.value)})`;
       }
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
-      if (data) expr += `.data(${emitDragDataRust(data)})`;
+      const dataExpr = emitNodeDragDataRust(node, data, helpers);
+      if (dataExpr) expr += `.data(${dataExpr})`;
       return finishIcedDnd(expr, node, helpers);
     }
 
@@ -118,7 +118,8 @@ export function emitIcedDndNode(
         expr += `.accepts(${helpers.emitStringListExpr(node.props.accepts)})`;
       }
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
-      if (data) expr += `.data(${emitDragDataRust(data)})`;
+      const dataExpr = emitNodeDragDataRust(node, data, helpers);
+      if (dataExpr) expr += `.data(${dataExpr})`;
       const onDrop = emitIcedCallback(node, "on_drop", "onDrop", "drop", helpers);
       if (onDrop) expr += `.on_drop(${onDrop})`;
       return finishIcedDnd(expr, node, helpers);
@@ -144,15 +145,21 @@ export function emitIcedDndNode(
       const disabledExpr = node.props.disabled
         ? helpers.emitBoolExpr(node.props.disabled)
         : "false";
-      const handleOnly =
-        node.props.handle_only?.kind === "boolean" ? node.props.handle_only.value : false;
+      const handleOnlyExpr = node.props.handle_only
+        ? helpers.emitBoolExpr(node.props.handle_only)
+        : "false";
       const opacity =
         node.props.dragging_opacity?.kind === "number"
           ? formatRustFloat(node.props.dragging_opacity.value)
           : "0.35_f32";
       const data = readPluginData<DragDataInput>(node, "dnd_data", "drag_data");
-      const dataExpr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::default()";
-      return finishIcedDnd(`${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnly}, ${opacity}, ${dataExpr}, ${child})`, node, helpers);
+      const dataExpr =
+        emitNodeDragDataRust(node, data, helpers) ?? "draki_plugin_dnd::DragData::default()";
+      return finishIcedDnd(
+        `${NS}::SortableItem::with_options(${idExpr}, ${disabledExpr}, ${handleOnlyExpr}, ${opacity}, ${dataExpr}, ${child})`,
+        node,
+        helpers,
+      );
     }
 
     case "DragOverlay": {

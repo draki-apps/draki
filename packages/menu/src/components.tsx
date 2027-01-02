@@ -21,6 +21,10 @@ import {
   type StrInput,
 } from "@draki/core";
 import {
+  formatAccelerator,
+  type AcceleratorPlatform,
+} from "./accelerator.ts";
+import {
   validateMenuBarConfig,
   type MenuBarConfig,
   type MenuItemSpec,
@@ -68,6 +72,8 @@ export type MenuBarItemClickHandler = (itemId: string) => EventHandler;
 
 export interface MenuBarProps {
   config: MenuBarConfig;
+  /** Optional target OS for human-readable shortcut formatting (`"macos"` | `"windows"` | `"linux"` | `"wasm"`). */
+  platform?: AcceleratorPlatform;
   onItemClick?: MenuBarItemClickHandler;
   class?: string;
   className?: string;
@@ -75,14 +81,17 @@ export interface MenuBarProps {
   darkStyle?: ContainerProps["darkStyle"];
   itemClass?: string;
   itemStyle?: ButtonProps["style"];
+  itemDarkStyle?: ButtonProps["darkStyle"];
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
   [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 interface ItemRenderContext {
+  readonly platform: AcceleratorPlatform | undefined;
   readonly onItemClick: MenuBarItemClickHandler | undefined;
   readonly itemClass: string | undefined;
   readonly resolvedItemStyle: ButtonProps["style"];
+  readonly resolvedItemDarkStyle: ButtonProps["darkStyle"];
 }
 
 const PREDEFINED_DISPLAY_LABELS: Record<PredefinedMenuItemKind, string> = {
@@ -150,6 +159,31 @@ function tokenizeClassStrings(
   return tokens;
 }
 
+function hasAnyDefinedKey(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): boolean {
+  if (!obj) return false;
+  return keys.some((key) => obj[key] !== undefined);
+}
+
+function isBorderColorCssProp(prop: string): boolean {
+  return (
+    prop === "border-color" ||
+    prop === "border" ||
+    (prop.startsWith("border-") && prop.endsWith("-color"))
+  );
+}
+
+function isBorderWidthCssProp(prop: string): boolean {
+  return (
+    prop === "border-width" ||
+    prop === "border-style" ||
+    prop === "border" ||
+    (prop.startsWith("border-") && prop.endsWith("-width"))
+  );
+}
+
 function resolveMenuBarStyles(
   classAttr: string | undefined,
   className: string | undefined,
@@ -160,16 +194,33 @@ function resolveMenuBarStyles(
   const resolvedBarClass =
     callerTokens.length > 0 ? callerTokens.join(" ") : undefined;
 
-  let hasLightWidth = false;
-  let hasLightPadding = false;
-  let hasLightBg = false;
-  let hasLightColor = false;
-  let hasLightBorderWidth = false;
-  let hasLightBorderColor = false;
+  const rawLight = style as Record<string, unknown> | undefined;
+  const rawDark = darkStyle as Record<string, unknown> | undefined;
 
-  let hasDarkBg = false;
-  let hasDarkColor = false;
-  let hasDarkBorderColor = false;
+  let hasLightWidth = hasAnyDefinedKey(rawLight, ["width"]);
+  let hasLightPadding = hasAnyDefinedKey(rawLight, [
+    "padding",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "paddingLeft",
+    "paddingX",
+    "paddingY",
+  ]);
+  let hasLightBg = hasAnyDefinedKey(rawLight, ["backgroundColor", "backgroundImage"]);
+  let hasLightColor = hasAnyDefinedKey(rawLight, ["color"]);
+  let hasLightBorderWidth = hasAnyDefinedKey(rawLight, [
+    "borderWidth",
+    "borderTopWidth",
+    "borderRightWidth",
+    "borderBottomWidth",
+    "borderLeftWidth",
+  ]);
+  let hasLightBorderColor = hasAnyDefinedKey(rawLight, ["borderColor"]);
+
+  let hasDarkBg = hasAnyDefinedKey(rawDark, ["backgroundColor", "backgroundImage"]);
+  let hasDarkColor = hasAnyDefinedKey(rawDark, ["color"]);
+  let hasDarkBorderColor = hasAnyDefinedKey(rawDark, ["borderColor"]);
 
   const stylePlugin = getActiveStylePlugin();
   if (callerTokens.length > 0 && stylePlugin !== null) {
@@ -189,11 +240,7 @@ function resolveMenuBarStyles(
             hasDarkBg = true;
           } else if (prop === "color") {
             hasDarkColor = true;
-          } else if (
-            prop === "border-color" ||
-            prop === "border-bottom-color" ||
-            prop === "border"
-          ) {
+          } else if (isBorderColorCssProp(prop)) {
             hasDarkBorderColor = true;
           }
         }
@@ -212,20 +259,13 @@ function resolveMenuBarStyles(
             hasLightBg = true;
           } else if (prop === "color") {
             hasLightColor = true;
-          } else if (
-            prop === "border-width" ||
-            prop === "border-bottom-width" ||
-            prop === "border-style"
-          ) {
-            hasLightBorderWidth = true;
-          } else if (
-            prop === "border-color" ||
-            prop === "border-bottom-color"
-          ) {
-            hasLightBorderColor = true;
-          } else if (prop === "border") {
-            hasLightBorderWidth = true;
-            hasLightBorderColor = true;
+          } else {
+            if (isBorderWidthCssProp(prop)) {
+              hasLightBorderWidth = true;
+            }
+            if (isBorderColorCssProp(prop)) {
+              hasLightBorderColor = true;
+            }
           }
         }
       }
@@ -233,9 +273,7 @@ function resolveMenuBarStyles(
   }
 
   let resolvedBarStyle: ContainerProps["style"];
-  if (style !== undefined) {
-    resolvedBarStyle = style;
-  } else if (callerTokens.length === 0) {
+  if (callerTokens.length === 0 && style === undefined) {
     resolvedBarStyle = DEFAULT_BAR_STYLE;
   } else {
     const fallbackLight: NonNullable<ContainerProps["style"]> = {};
@@ -249,8 +287,12 @@ function resolveMenuBarStyles(
     if (!hasLightBorderColor) {
       fallbackLight.borderColor = DEFAULT_BAR_STYLE.borderColor;
     }
+    const mergedLight: NonNullable<ContainerProps["style"]> = {
+      ...fallbackLight,
+      ...(style ?? {}),
+    };
     resolvedBarStyle =
-      Object.keys(fallbackLight).length > 0 ? fallbackLight : undefined;
+      Object.keys(mergedLight).length > 0 ? mergedLight : undefined;
   }
 
   const fallbackDark: NonNullable<ContainerProps["darkStyle"]> = {};
@@ -269,6 +311,100 @@ function resolveMenuBarStyles(
     resolvedBarClass,
     resolvedBarStyle,
     resolvedBarDarkStyle,
+  };
+}
+
+function resolveMenuBarItemStyles(
+  itemClass: string | undefined,
+  itemStyle: ButtonProps["style"],
+  itemDarkStyle: ButtonProps["darkStyle"],
+): {
+  resolvedItemClass: string | undefined;
+  resolvedItemStyle: ButtonProps["style"];
+  resolvedItemDarkStyle: ButtonProps["darkStyle"];
+} {
+  const itemTokens = tokenizeClassStrings(itemClass);
+  const resolvedItemClass =
+    itemTokens.length > 0 ? itemTokens.join(" ") : undefined;
+
+  if (itemTokens.length === 0 && itemStyle === undefined) {
+    return {
+      resolvedItemClass: undefined,
+      resolvedItemStyle: DEFAULT_ITEM_STYLE,
+      resolvedItemDarkStyle: itemDarkStyle,
+    };
+  }
+
+  const rawItemStyle = itemStyle as Record<string, unknown> | undefined;
+  let hasLightPadding = hasAnyDefinedKey(rawItemStyle, [
+    "padding",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "paddingLeft",
+    "paddingX",
+    "paddingY",
+  ]);
+  let hasLightRadius = hasAnyDefinedKey(rawItemStyle, [
+    "borderRadius",
+    "radius",
+    "borderTopLeftRadius",
+    "borderTopRightRadius",
+    "borderBottomRightRadius",
+    "borderBottomLeftRadius",
+  ]);
+  let hasLightBg = hasAnyDefinedKey(rawItemStyle, [
+    "backgroundColor",
+    "background",
+    "backgroundImage",
+  ]);
+
+  const stylePlugin = getActiveStylePlugin();
+  if (itemTokens.length > 0 && stylePlugin !== null) {
+    const compiled = stylePlugin.resolveTokens(itemTokens);
+    for (const rule of compiled.rules) {
+      if (
+        rule.selector.dark ||
+        rule.selector.state ||
+        rule.selector.dataAttr !== undefined
+      ) {
+        continue;
+      }
+      for (const decl of rule.declarations) {
+        const prop = decl.property;
+        if (prop === "padding" || prop.startsWith("padding-")) {
+          hasLightPadding = true;
+        } else if (
+          prop === "border-radius" ||
+          (prop.startsWith("border-") && prop.endsWith("-radius"))
+        ) {
+          hasLightRadius = true;
+        } else if (
+          prop === "background-color" ||
+          prop === "background" ||
+          prop === "background-image"
+        ) {
+          hasLightBg = true;
+        }
+      }
+    }
+  }
+
+  const fallbackItemLight: NonNullable<ButtonProps["style"]> = {};
+  if (!hasLightPadding) fallbackItemLight.padding = DEFAULT_ITEM_STYLE.padding;
+  if (!hasLightRadius) fallbackItemLight.borderRadius = DEFAULT_ITEM_STYLE.borderRadius;
+  if (!hasLightBg) fallbackItemLight.backgroundColor = DEFAULT_ITEM_STYLE.backgroundColor;
+
+  const mergedItemLight: NonNullable<ButtonProps["style"]> = {
+    ...fallbackItemLight,
+    ...(itemStyle ?? {}),
+  };
+
+  return {
+    resolvedItemClass,
+    resolvedItemStyle:
+      Object.keys(mergedItemLight).length > 0 ? mergedItemLight : undefined,
+    resolvedItemDarkStyle: itemDarkStyle,
   };
 }
 
@@ -309,10 +445,12 @@ function renderTopLevelItem(
   const styleProps = {
     ...(ctx.itemClass ? { class: ctx.itemClass } : {}),
     ...(ctx.resolvedItemStyle ? { style: ctx.resolvedItemStyle } : {}),
+    ...(ctx.resolvedItemDarkStyle ? { darkStyle: ctx.resolvedItemDarkStyle } : {}),
     ...(handler ? { onClick: handler } : {}),
   };
 
   if (item.kind === "action" && item.accelerator) {
+    const shortcutLabel = formatAccelerator(item.accelerator, ctx.platform);
     return (
       <Button
         {...styleProps}
@@ -322,7 +460,7 @@ function renderTopLevelItem(
       >
         <Row style={{ gap: 8, alignItems: "center" }}>
           <Text style={{ fontSize: 13 }}>{item.label}</Text>
-          <Text style={{ fontSize: 11, color: "#71717a" }}>{item.accelerator}</Text>
+          <Text style={{ fontSize: 11, color: "#71717a" }}>{shortcutLabel}</Text>
         </Row>
       </Button>
     );
@@ -330,6 +468,9 @@ function renderTopLevelItem(
 
   if (item.kind === "check") {
     const labelText = item.checked ? `✓ ${item.label}` : item.label;
+    const shortcutLabel = item.accelerator
+      ? formatAccelerator(item.accelerator, ctx.platform)
+      : undefined;
     return (
       <Button
         {...styleProps}
@@ -338,10 +479,10 @@ function renderTopLevelItem(
         data-menu-checked={item.checked}
         disabled={disabled}
       >
-        {item.accelerator ? (
+        {shortcutLabel ? (
           <Row style={{ gap: 8, alignItems: "center" }}>
             <Text style={{ fontSize: 13 }}>{labelText}</Text>
-            <Text style={{ fontSize: 11, color: "#71717a" }}>{item.accelerator}</Text>
+            <Text style={{ fontSize: 11, color: "#71717a" }}>{shortcutLabel}</Text>
           </Row>
         ) : (
           <Text style={{ fontSize: 13 }}>{labelText}</Text>
@@ -371,6 +512,7 @@ function renderTopLevelItem(
  */
 export function MenuBar({
   config,
+  platform,
   onItemClick,
   class: classAttr,
   className,
@@ -378,6 +520,7 @@ export function MenuBar({
   darkStyle,
   itemClass,
   itemStyle,
+  itemDarkStyle,
   ...rest
 }: MenuBarProps): DrakiElement {
   validateMenuBarConfig(config);
@@ -392,11 +535,14 @@ export function MenuBar({
 
   const { resolvedBarClass, resolvedBarStyle, resolvedBarDarkStyle } =
     resolveMenuBarStyles(classAttr, className, style, darkStyle);
+  const { resolvedItemClass, resolvedItemStyle, resolvedItemDarkStyle } =
+    resolveMenuBarItemStyles(itemClass, itemStyle, itemDarkStyle);
   const itemCtx: ItemRenderContext = {
+    platform,
     onItemClick,
-    itemClass,
-    resolvedItemStyle:
-      itemStyle ?? (itemClass === undefined ? DEFAULT_ITEM_STYLE : undefined),
+    itemClass: resolvedItemClass,
+    resolvedItemStyle,
+    resolvedItemDarkStyle,
   };
 
   return (

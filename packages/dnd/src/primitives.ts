@@ -11,16 +11,19 @@ import {
   type StrInput,
 } from "@draki/core";
 import { withDndBoxProps, type DndBoxStyleIrProp } from "./box_props.ts";
-import type {
-  AutoScrollOptions,
-  DndCollisionName,
-  DndCollisionSpec,
-  DndModifierSpec,
-  DndSensorSpec,
-  DndSortingStrategy,
-  DndSortingStrategyName,
-  DragDataInput,
-  ResolvedAutoScrollSpec,
+import {
+  createFileDropFilter,
+  type AutoScrollOptions,
+  type DndCollisionName,
+  type DndCollisionSpec,
+  type DndModifierSpec,
+  type DndSensorSpec,
+  type DndSortingStrategy,
+  type DndSortingStrategyName,
+  type DragDataInput,
+  type FileDropFilterInput,
+  type ResolvedAutoScrollSpec,
+  type ResolvedFileDropFilter,
 } from "./config.ts";
 
 export const DND_PLUGIN_NAME = "@draki/dnd";
@@ -249,7 +252,8 @@ function validateDragData(tag: string, raw: unknown): DragDataInput {
     }
     const cleanAttrs: Record<string, string> = {};
     for (const [k, v] of Object.entries(obj.attrs as Record<string, unknown>)) {
-      if (k.trim().length === 0) {
+      const cleanKey = k.trim();
+      if (cleanKey.length === 0) {
         throw new StaticEvalError(`<${tag} data.attrs> keys must not be empty.`, {
           tag,
           prop: "data",
@@ -261,9 +265,11 @@ function validateDragData(tag: string, raw: unknown): DragDataInput {
           prop: "data",
         });
       }
-      cleanAttrs[k] = v;
+      cleanAttrs[cleanKey] = v;
     }
-    out.attrs = cleanAttrs;
+    if (Object.keys(cleanAttrs).length > 0) {
+      out.attrs = cleanAttrs;
+    }
   }
   return out;
 }
@@ -300,13 +306,7 @@ function lowerDraggableSharedProps(
     props.disabled = ctx.lowerBool("disabled", rawProps.disabled);
   }
   if (rawProps.handleOnly !== undefined) {
-    if (typeof rawProps.handleOnly !== "boolean") {
-      throw new StaticEvalError(`<${ctx.tag} handleOnly={...}> must be a boolean.`, {
-        tag: ctx.tag,
-        prop: "handleOnly",
-      });
-    }
-    props.handle_only = { kind: "boolean", value: rawProps.handleOnly };
+    props.handle_only = ctx.lowerBool("handleOnly", rawProps.handleOnly);
   }
   if (rawProps.draggingOpacity !== undefined) {
     const op = rawProps.draggingOpacity;
@@ -449,7 +449,7 @@ export interface DraggableProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   id: StrInput;
   disabled?: BoolInput;
   /** When true, only nested `<DragHandle>` regions initiate dragging. */
-  handleOnly?: boolean;
+  handleOnly?: BoolInput;
   /** Placeholder opacity in `[0, 1]` while a `<DragOverlay>` is active (default: `0.35`). */
   draggingOpacity?: number;
   /** Optional static metadata (`group`, `container`, `index`, `attrs`). */
@@ -490,11 +490,32 @@ export interface DroppableProps extends BaseStyleSugarProps<DndBoxStyleIrProp> {
   disabled?: BoolInput;
   /** Optional whitelist of draggable `data.group` values accepted by this target. */
   accepts?: ListInput<string>;
+  /** Optional declarative file-drop filter (`true` or `{ extensions, mimeTypes, maxFiles, maxSizeBytes }`). */
+  fileDrop?: boolean | FileDropFilterInput | ResolvedFileDropFilter;
   /** Optional static metadata attached to this drop zone. */
   data?: DragDataInput;
   /** Optional convenience handler invoked only when an item drops onto this specific target. */
   onDrop?: EventHandler;
   children?: DrakiChild;
+}
+
+function encodeFileDropAttrs(filter: ResolvedFileDropFilter): Record<string, string> {
+  const attrs: Record<string, string> = {
+    "dnd.file_drop": "true",
+  };
+  if (filter.extensions.length > 0) {
+    attrs["dnd.file_extensions"] = filter.extensions.join(",");
+  }
+  if (filter.mimeTypes.length > 0) {
+    attrs["dnd.file_mimes"] = filter.mimeTypes.join(",");
+  }
+  if (filter.maxFiles !== undefined) {
+    attrs["dnd.max_files"] = String(filter.maxFiles);
+  }
+  if (filter.maxSizeBytes !== undefined) {
+    attrs["dnd.max_size_bytes"] = String(filter.maxSizeBytes);
+  }
+  return attrs;
 }
 
 /** Headless droppable primitive turning any child subtree into a collision & drop target. */
@@ -503,29 +524,78 @@ export const Droppable = definePrimitive<DroppableProps>({
   semanticProps: new Set(["bg", "padding", "radius"]),
   allowedProps: withDndBoxProps(["id", "disabled", "accepts", "dnd_data", "on_drop"]),
   lowerProps(rawProps, props, ctx) {
-    const consumed = new Set<string>(["id", "disabled", "accepts", "data", "onDrop"]);
+    const consumed = new Set<string>(["id", "disabled", "accepts", "fileDrop", "data", "onDrop"]);
     lowerRequiredId(rawProps, props, ctx);
     if (rawProps.disabled !== undefined) {
       props.disabled = ctx.lowerBool("disabled", rawProps.disabled);
     }
+
+    let resolvedFileFilter: ResolvedFileDropFilter | undefined;
+    if (rawProps.fileDrop !== undefined) {
+      if (typeof rawProps.fileDrop === "boolean") {
+        if (rawProps.fileDrop) {
+          resolvedFileFilter = createFileDropFilter({});
+        }
+      } else {
+        resolvedFileFilter = createFileDropFilter(rawProps.fileDrop as FileDropFilterInput);
+      }
+    }
+
     if (rawProps.accepts !== undefined) {
       const lowered = ctx.lowerValue("accepts", rawProps.accepts);
-      if (lowered.kind !== "string_list" && lowered.kind !== "state" && lowered.kind !== "expr") {
+      if (
+        lowered.kind !== "string_list" &&
+        lowered.kind !== "state" &&
+        lowered.kind !== "loop_item" &&
+        lowered.kind !== "expr"
+      ) {
         throw new StaticEvalError(
           `<Droppable accepts={...}> expects a string[] literal or symbolic string list.`,
           { tag: "Droppable", prop: "accepts" },
         );
       }
-      props.accepts = lowered;
+      if (lowered.kind === "string_list") {
+        const cleaned: string[] = [];
+        const seen = new Set<string>();
+        for (const entry of lowered.values) {
+          const trimmed = entry.trim();
+          if (trimmed.length === 0) {
+            throw new StaticEvalError(
+              `<Droppable accepts={...}> entries must be non-empty group strings.`,
+              { tag: "Droppable", prop: "accepts" },
+            );
+          }
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleaned.push(trimmed);
+          }
+        }
+        props.accepts = { kind: "string_list", values: cleaned };
+      } else {
+        props.accepts = lowered;
+      }
+    } else if (resolvedFileFilter) {
+      props.accepts = { kind: "string_list", values: ["file"] };
     }
-    if (rawProps.data !== undefined) {
+
+    const baseData = rawProps.data !== undefined ? validateDragData("Droppable", rawProps.data) : undefined;
+    if (baseData || resolvedFileFilter) {
+      const mergedAttrs: Record<string, string> = {
+        ...(resolvedFileFilter ? encodeFileDropAttrs(resolvedFileFilter) : {}),
+        ...(baseData?.attrs ?? {}),
+      };
+      const mergedData: DragDataInput = {
+        ...(baseData ?? {}),
+        ...(Object.keys(mergedAttrs).length > 0 ? { attrs: mergedAttrs } : {}),
+      };
       props.dnd_data = {
         kind: "plugin_data",
         plugin: DND_PLUGIN_NAME,
         type: "drag_data",
-        data: validateDragData("Droppable", rawProps.data),
+        data: mergedData,
       };
     }
+
     if (rawProps.onDrop !== undefined) {
       props.on_drop = ctx.lowerEventHandler("onDrop", rawProps.onDrop);
     }
@@ -569,6 +639,7 @@ export const SortableContext = definePrimitive<SortableContextProps>({
     if (
       loweredItems.kind !== "string_list" &&
       loweredItems.kind !== "state" &&
+      loweredItems.kind !== "loop_item" &&
       loweredItems.kind !== "expr"
     ) {
       throw new StaticEvalError(
@@ -576,11 +647,29 @@ export const SortableContext = definePrimitive<SortableContextProps>({
         { tag: "SortableContext", prop: "items" },
       );
     }
-    if (loweredItems.kind === "string_list" && loweredItems.values.length === 0) {
-      throw new StaticEvalError(
-        `<SortableContext items={[]}> cannot be an empty static array.`,
-        { tag: "SortableContext", prop: "items" },
-      );
+    if (loweredItems.kind === "string_list") {
+      if (loweredItems.values.length === 0) {
+        throw new StaticEvalError(
+          `<SortableContext items={[]}> cannot be an empty static array.`,
+          { tag: "SortableContext", prop: "items" },
+        );
+      }
+      const seen = new Set<string>();
+      for (const itemId of loweredItems.values) {
+        if (itemId.trim().length === 0) {
+          throw new StaticEvalError(
+            `<SortableContext items={...}> cannot contain empty item ids.`,
+            { tag: "SortableContext", prop: "items" },
+          );
+        }
+        if (seen.has(itemId)) {
+          throw new StaticEvalError(
+            `<SortableContext items={...}> contains duplicate static item id "${itemId}".`,
+            { tag: "SortableContext", prop: "items" },
+          );
+        }
+        seen.add(itemId);
+      }
     }
     props.items = loweredItems;
 

@@ -34,6 +34,8 @@ export const PREDEFINED_MENU_ITEMS: ReadonlySet<PredefinedMenuItemKind> = new Se
   "show_all",
 ]);
 
+export const MAX_SUBMENU_DEPTH = 16;
+
 export interface MenuActionItem {
   readonly kind: "action";
   readonly id: string;
@@ -131,6 +133,18 @@ function assertNonEmptyString(value: unknown, description: string): string {
   return value;
 }
 
+function assertBooleanFlag(
+  value: unknown,
+  defaultValue: boolean,
+  description: string,
+): boolean {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "boolean") {
+    throw new StaticEvalError(`${description} must be a boolean.`);
+  }
+  return value;
+}
+
 function validateLeafItem(
   item: MenuActionItem | MenuCheckItem,
   kindLabel: string,
@@ -142,6 +156,10 @@ function validateLeafItem(
   }
   seenIds.add(item.id);
   assertNonEmptyString(item.label, `${kindLabel} "${item.id}" label`);
+  assertBooleanFlag(item.enabled, true, `${kindLabel} "${item.id}" enabled`);
+  if (item.kind === "check") {
+    assertBooleanFlag(item.checked, false, `${kindLabel} "${item.id}" checked`);
+  }
   if (item.accelerator !== undefined) {
     validateAccelerator(item.accelerator);
   }
@@ -150,9 +168,16 @@ function validateLeafItem(
 function validateItemsRecursive(
   items: readonly MenuItemSpec[],
   seenIds: Set<string>,
+  depth = 0,
+  ancestors: Set<object> = new Set(),
 ): void {
   if (!Array.isArray(items)) {
     throw new StaticEvalError("Menu items must be an array.");
+  }
+  if (depth > MAX_SUBMENU_DEPTH) {
+    throw new StaticEvalError(
+      `Submenu nesting exceeds maximum supported depth (${MAX_SUBMENU_DEPTH}).`,
+    );
   }
 
   for (const item of items) {
@@ -178,13 +203,24 @@ function validateItemsRecursive(
       case "separator":
         break;
       case "submenu": {
+        if (ancestors.has(item)) {
+          throw new StaticEvalError(
+            `Cyclic submenu reference detected at "${String(item.id)}".`,
+          );
+        }
         assertValidId(item.id, "Submenu id");
         if (seenIds.has(item.id)) {
           throw new StaticEvalError(`Duplicate menu item id "${item.id}".`);
         }
         seenIds.add(item.id);
         assertNonEmptyString(item.label, `Submenu "${item.id}" label`);
-        validateItemsRecursive(item.items, seenIds);
+        assertBooleanFlag(item.enabled, true, `Submenu "${item.id}" enabled`);
+        ancestors.add(item);
+        try {
+          validateItemsRecursive(item.items, seenIds, depth + 1, ancestors);
+        } finally {
+          ancestors.delete(item);
+        }
         break;
       }
       default:
@@ -206,6 +242,7 @@ export function validateMenuBarConfig(config: MenuBarConfig): void {
 export function menuItem(input: MenuItemInput): MenuActionItem {
   const id = assertValidId(input.id, "Menu item id");
   const label = assertNonEmptyString(input.label, `Menu item "${id}" label`);
+  const enabled = assertBooleanFlag(input.enabled, true, `Menu item "${id}" enabled`);
   const accelerator =
     input.accelerator !== undefined
       ? validateAccelerator(input.accelerator)
@@ -215,7 +252,7 @@ export function menuItem(input: MenuItemInput): MenuActionItem {
     id,
     label,
     ...(accelerator !== undefined ? { accelerator } : {}),
-    enabled: input.enabled ?? true,
+    enabled,
   });
 }
 
@@ -223,6 +260,8 @@ export function menuItem(input: MenuItemInput): MenuActionItem {
 export function checkItem(input: CheckItemInput): MenuCheckItem {
   const id = assertValidId(input.id, "Check menu item id");
   const label = assertNonEmptyString(input.label, `Check menu item "${id}" label`);
+  const enabled = assertBooleanFlag(input.enabled, true, `Check menu item "${id}" enabled`);
+  const checked = assertBooleanFlag(input.checked, false, `Check menu item "${id}" checked`);
   const accelerator =
     input.accelerator !== undefined
       ? validateAccelerator(input.accelerator)
@@ -232,8 +271,8 @@ export function checkItem(input: CheckItemInput): MenuCheckItem {
     id,
     label,
     ...(accelerator !== undefined ? { accelerator } : {}),
-    enabled: input.enabled ?? true,
-    checked: input.checked ?? false,
+    enabled,
+    checked,
   });
 }
 
@@ -261,13 +300,14 @@ export function separator(): MenuSeparatorItem {
 export function submenu(input: SubmenuInput): MenuSubmenuItem {
   const id = assertValidId(input.id, "Submenu id");
   const label = assertNonEmptyString(input.label, `Submenu "${id}" label`);
+  const enabled = assertBooleanFlag(input.enabled, true, `Submenu "${id}" enabled`);
   const seenIds = new Set<string>([id]);
-  validateItemsRecursive(input.items, seenIds);
+  validateItemsRecursive(input.items, seenIds, 1);
   return Object.freeze({
     kind: "submenu",
     id,
     label,
-    enabled: input.enabled ?? true,
+    enabled,
     items: Object.freeze([...input.items]),
   });
 }

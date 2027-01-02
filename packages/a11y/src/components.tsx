@@ -20,7 +20,7 @@ import {
   type StrInput,
 } from "@draki/core";
 import { a11y, normalizeTargetA11yId, type AnnouncementPoliteness } from "./effects.ts";
-import { registerOptionalShortcut } from "./keyboard.ts";
+import { combineActiveGuard, registerOptionalShortcut } from "./keyboard.ts";
 import { a11yProps } from "./props.ts";
 
 export type LandmarkRole =
@@ -30,6 +30,15 @@ export type LandmarkRole =
   | "complementary"
   | "contentinfo"
   | "region";
+
+export type LiveRegionRole = "status" | "alert" | "log" | "timer" | "marquee";
+
+export type LiveRegionRelevant =
+  | "additions"
+  | "removals"
+  | "text"
+  | "all"
+  | "additions text";
 
 const VALID_LANDMARK_ROLES = new Set<string>([
   "main",
@@ -42,10 +51,39 @@ const VALID_LANDMARK_ROLES = new Set<string>([
 
 const VALID_FOCUS_TRAP_ROLES = new Set<string>(["dialog", "alertdialog", "group"]);
 
+const VALID_LIVE_REGION_ROLES = new Set<string>([
+  "status",
+  "alert",
+  "log",
+  "timer",
+  "marquee",
+]);
+
+const VALID_LIVE_RELEVANT_VALUES = new Set<string>([
+  "additions",
+  "removals",
+  "text",
+  "all",
+  "additions text",
+]);
+
 type ExtraA11yHtmlAttrs = {
   [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
   [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 };
+
+function assertComponentBoolean(
+  value: unknown,
+  tag: string,
+  prop: string,
+): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new StaticEvalError(
+      `<${tag} ${prop}={...}> must be a boolean.`,
+      { tag, prop },
+    );
+  }
+}
 
 function extractSafeA11yAttrs(
   rest: Record<string, unknown>,
@@ -152,12 +190,16 @@ export interface FocusTrapProps extends ExtraA11yHtmlAttrs {
   /** Optional static trap ID; auto-generated via `useId("focus_trap")` when omitted. */
   id?: string;
   active?: BoolInput;
+  /** Static or reactive disabled flag suspending trap shortcuts while keeping the container mounted. */
+  disabled?: BoolInput;
   label?: StrInput;
   description?: StrInput;
   modal?: boolean;
   role?: FocusTrapRole;
   /** Optional Escape key action declaratively registered via `useShortcut("Escape", ...)` while active. */
   onEscape?: ShortcutAction;
+  /** Whether `Escape` fires while an `<Input>` or `<TextEditor>` inside the trap is focused (default: `true`). */
+  escapeAllowInInput?: boolean;
   /** When true, binds `Tab` and `Shift+Tab` to `a11y.cycleFocusNext()` / `a11y.cycleFocusPrevious()` while active. */
   trapTab?: boolean;
   class?: string;
@@ -171,11 +213,13 @@ export interface FocusTrapProps extends ExtraA11yHtmlAttrs {
 export function FocusTrap({
   id,
   active,
+  disabled,
   label,
   description,
   modal,
   role,
   onEscape,
+  escapeAllowInInput = true,
   trapTab,
   class: classAttr,
   className,
@@ -190,6 +234,10 @@ export function FocusTrap({
       ? resolveOptionalTrapId()
       : normalizeTargetA11yId(id, '<FocusTrap id="...">', "FocusTrap", "id", false);
 
+  assertComponentBoolean(modal, "FocusTrap", "modal");
+  assertComponentBoolean(trapTab, "FocusTrap", "trapTab");
+  assertComponentBoolean(escapeAllowInInput, "FocusTrap", "escapeAllowInInput");
+
   if (role !== undefined && !VALID_FOCUS_TRAP_ROLES.has(role)) {
     throw new StaticEvalError(
       `<FocusTrap role="${String(role)}"> must be "dialog", "alertdialog", or "group".`,
@@ -199,12 +247,12 @@ export function FocusTrap({
 
   const extraAttrs = extractSafeA11yAttrs(rest, "FocusTrap");
   const resolvedRole: FocusTrapRole = role ?? (modal ? "dialog" : "group");
-  const shortcutGuard: BoolInput = active ?? true;
+  const shortcutGuard: BoolInput = combineActiveGuard(active ?? true, disabled);
 
   if (onEscape !== undefined) {
     registerOptionalShortcut("Escape", onEscape, {
       when: shortcutGuard,
-      allowInInput: true,
+      allowInInput: escapeAllowInInput,
       description: `Dismiss focus trap "${cleanId}"`,
     });
   }
@@ -226,6 +274,7 @@ export function FocusTrap({
   const attrs = a11yProps({
     role: resolvedRole,
     ...(modal !== undefined ? { modal } : {}),
+    ...(disabled !== undefined ? { disabled } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(description !== undefined ? { description } : {}),
   });
@@ -257,8 +306,10 @@ export function FocusTrap({
 export interface LiveRegionProps extends ExtraA11yHtmlAttrs {
   id?: string;
   politeness?: AnnouncementPoliteness;
-  role?: "status" | "alert";
+  role?: LiveRegionRole;
   atomic?: boolean;
+  busy?: BoolInput;
+  relevant?: LiveRegionRelevant;
   label?: StrInput;
   description?: StrInput;
   class?: string;
@@ -274,6 +325,8 @@ export function LiveRegion({
   politeness = "polite",
   role,
   atomic = true,
+  busy,
+  relevant,
   label,
   description,
   class: classAttr,
@@ -290,25 +343,43 @@ export function LiveRegion({
       { tag: "LiveRegion", prop: "politeness" },
     );
   }
-  if (role !== undefined && role !== "status" && role !== "alert") {
+  if (role !== undefined && !VALID_LIVE_REGION_ROLES.has(role)) {
     throw new StaticEvalError(
-      `<LiveRegion role="${String(role)}"> must be "status" or "alert".`,
+      `<LiveRegion role="${String(role)}"> must be "status", "alert", "log", "timer", or "marquee".`,
       { tag: "LiveRegion", prop: "role" },
     );
   }
+  assertComponentBoolean(atomic, "LiveRegion", "atomic");
+  if (
+    relevant !== undefined &&
+    (typeof relevant !== "string" || !VALID_LIVE_RELEVANT_VALUES.has(relevant))
+  ) {
+    throw new StaticEvalError(
+      `<LiveRegion relevant="${String(relevant)}"> must be "additions", "removals", "text", "all", or "additions text".`,
+      { tag: "LiveRegion", prop: "relevant" },
+    );
+  }
+
   const cleanId =
     id !== undefined
       ? normalizeTargetA11yId(id, '<LiveRegion id="...">', "LiveRegion", "id", false)
       : undefined;
   const extraAttrs = extractSafeA11yAttrs(rest, "LiveRegion");
   const resolvedRole = role ?? (politeness === "assertive" ? "alert" : "status");
-  const attrs = a11yProps({ role: resolvedRole, live: politeness, label, description });
+  const attrs = a11yProps({
+    role: resolvedRole,
+    live: politeness,
+    ...(busy !== undefined ? { busy } : {}),
+    label,
+    description,
+  });
   return (
     <Container
       {...extraAttrs}
       {...attrs}
       {...(cleanId !== undefined ? { "data-a11y-id": cleanId } : {})}
       data-a11y-atomic={String(atomic)}
+      {...(relevant !== undefined ? { "data-a11y-relevant": relevant } : {})}
       {...(classAttr !== undefined ? { class: classAttr } : {})}
       {...(className !== undefined ? { className } : {})}
       {...(style !== undefined ? { style } : {})}
@@ -409,6 +480,7 @@ export function SkipLink({
     "targetId",
     true,
   );
+  assertComponentBoolean(focusWidget, "SkipLink", "focusWidget");
   if (typeof label !== "string" || label.trim().length === 0) {
     throw new StaticEvalError(`<SkipLink label="..."> requires a non-empty label.`, {
       tag: "SkipLink",

@@ -29,9 +29,15 @@ const INTERACTIVE_ARIA_ROLES = new Set([
   "radio",
   "textinput",
   "textbox",
+  "searchbox",
+  "combobox",
+  "option",
+  "spinbutton",
   "slider",
   "tab",
   "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
   "treeitem",
 ]);
 
@@ -541,12 +547,17 @@ function hasA11yLabel(node: IrNode): boolean {
     node.attrs?.["data-a11y-label"] ??
     node.props["data-a11y-label"] ??
     node.attrs?.["aria-label"] ??
-    node.props["aria-label"];
+    node.props["aria-label"] ??
+    node.attrs?.["data-a11y-labelledby"] ??
+    node.props["data-a11y-labelledby"] ??
+    node.attrs?.["aria-labelledby"] ??
+    node.props["aria-labelledby"];
   if (prop) {
     if (prop.kind === "string") return prop.value.trim().length > 0;
     return true;
   }
-  return getDataAttrSet(node).has("a11y-label");
+  const attrs = getDataAttrSet(node);
+  return attrs.has("a11y-label") || attrs.has("a11y-labelledby");
 }
 
 function isNonEmptyLabelProp(val: IrValue | undefined): boolean {

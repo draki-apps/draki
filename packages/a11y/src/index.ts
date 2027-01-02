@@ -11,11 +11,18 @@ export {
   type AnnouncementPoliteness,
 } from "./effects.ts";
 export {
+  combineActiveGuard,
+  resolveRovingFocusIndex,
+  rovingItemProps,
   useFocusTrapShortcuts,
   useRovingKeyboardNav,
   type FocusTrapShortcutsOptions,
   type KeyboardNavOrientation,
+  type ResolveRovingIndexOptions,
+  type RovingItemDescriptor,
+  type RovingItemPropsSpec,
   type RovingKeyboardNavOptions,
+  type RovingStepDirection,
 } from "./keyboard.ts";
 export {
   FocusTrap,
@@ -28,6 +35,8 @@ export {
   type LandmarkProps,
   type LandmarkRole,
   type LiveRegionProps,
+  type LiveRegionRelevant,
+  type LiveRegionRole,
   type SkipLinkProps,
   type VisuallyHiddenProps,
 } from "./components.tsx";

@@ -2,17 +2,23 @@ export {
   AnimatePresence,
   Collapsible,
   Motion,
+  MotionConfig,
   MotionGroup,
   type AnimatePresenceProps,
   type CollapsibleProps,
+  type MotionConfigProps,
   type MotionGroupProps,
   type MotionProps,
+  type ReducedMotionInput,
 } from "./components.ts";
 export {
+  createSpring,
+  cubicBezier,
   defineVariants,
   easings,
   springFromBounce,
   springs,
+  type SpringPresetOptions,
 } from "./presets.ts";
 export {
   MOTION_CURVE_SAMPLES,

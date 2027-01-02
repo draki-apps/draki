@@ -1,8 +1,13 @@
 export {
+  formatAccelerator,
+  parseAccelerator,
   validateAccelerator,
+  type AcceleratorModifier,
   type AcceleratorPlatform,
+  type ParsedAccelerator,
 } from "./accelerator.ts";
 export {
+  MAX_SUBMENU_DEPTH,
   PREDEFINED_MENU_ITEMS,
   checkItem,
   defineContextMenu,
@@ -38,3 +43,18 @@ export {
   menu,
   type PopupPosition,
 } from "./effects.ts";
+export {
+  findMenuItemById,
+  getMenuItemId,
+  getNavigableMenuItems,
+  isMenuItemEffectivelyEnabled,
+  isNavigableMenuItem,
+  navigateMenuItems,
+  stepMenuTreeKey,
+  type MenuKeyStepResult,
+  type MenuNavDirection,
+  type MenuRootOrientation,
+  type MenuTreeKeyOptions,
+  type NavigableMenuItem,
+  type NavigateMenuOptions,
+} from "./navigation.ts";

@@ -136,9 +136,88 @@ export function emitDragDataRust(data: DragDataInput): string {
     expr += `.with_index(${formatRustUsize(data.index)})`;
   }
   if (data.attrs) {
-    for (const [k, v] of Object.entries(data.attrs)) {
-      expr += `.with_attr(${escapeRustString(k)}, ${escapeRustString(v)})`;
+    for (const k of Object.keys(data.attrs).sort()) {
+      expr += `.with_attr(${escapeRustString(k)}, ${escapeRustString(data.attrs[k]!)})`;
     }
+  }
+  return expr;
+}
+
+function isForwardedDomAttrKey(key: string): boolean {
+  return key === "role" || key.startsWith("data-") || key.startsWith("aria-");
+}
+
+function emitDragAttrValueExpr(val: IrValue, helpers: EngineEmitHelpers): string {
+  switch (val.kind) {
+    case "string":
+      return escapeRustString(val.value);
+    case "number":
+    case "boolean":
+      return escapeRustString(String(val.value));
+    case "loop_index":
+    case "param":
+    case "route_pathname":
+    case "route_hash":
+    case "route_query":
+    case "route_error_message":
+    case "theme_name":
+      return helpers.emitOwnedStringExpr(val);
+    case "theme_is_dark":
+    case "theme_is_light":
+    case "theme_is_system":
+    case "route_is":
+    case "route_starts_with":
+    case "route_query_has":
+    case "route_can_go_back":
+    case "route_can_go_forward":
+    case "route_is_loading":
+    case "route_has_error":
+      return `if ${helpers.emitBoolExpr(val)} { "true" } else { "false" }`;
+    case "state":
+      return `format!("{}", ${helpers.emitExpr({
+        kind: "state",
+        path: val.path,
+        ...(val.source ? { source: val.source } : {}),
+        ...(val.index_var ? { index_var: val.index_var } : {}),
+        ...(val.key_expr ? { key_expr: val.key_expr } : {}),
+      })})`;
+    case "loop_item":
+      return `format!("{}", ${helpers.emitExpr({
+        kind: "loop_item",
+        var_name: val.var_name,
+        path: val.path,
+      })})`;
+    case "expr":
+      return `format!("{}", ${helpers.emitExpr(val.expr)})`;
+    default:
+      throw new StaticEvalError(
+        `Unsupported forwarded attribute value kind "${val.kind}" on <DnD> node.`,
+      );
+  }
+}
+
+/**
+ * Emits a `draki_plugin_dnd::DragData` Rust expression merging explicit `data={{ ... }}`
+ * metadata with forwarded `data-*`, `aria-*`, and `role` attributes across GPUI and Iced.
+ */
+export function emitNodeDragDataRust(
+  node: IrNode,
+  data: DragDataInput | undefined,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  const forwardedEntries = node.attrs
+    ? Object.entries(node.attrs)
+        .filter(([k]) => isForwardedDomAttrKey(k) && !(data?.attrs && k in data.attrs))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    : [];
+
+  if (!data && forwardedEntries.length === 0) {
+    return undefined;
+  }
+
+  let expr = data ? emitDragDataRust(data) : "draki_plugin_dnd::DragData::new()";
+  for (const [key, val] of forwardedEntries) {
+    expr += `.with_attr(${escapeRustString(key)}, ${emitDragAttrValueExpr(val, helpers)})`;
   }
   return expr;
 }
@@ -186,6 +265,19 @@ export function resolveDndEventPayloadExpr(
         return "__dnd_ev.over_id.clone().unwrap_or_default()";
       case "end":
         return "__dnd_ev.summary()";
+    }
+  }
+  if (val.valueKind === "string_list") {
+    switch (kind) {
+      case "start":
+      case "cancel":
+        return "vec![__dnd_ev.active_id.clone()]";
+      case "move":
+      case "over":
+        return "__dnd_ev.over_id.clone().into_iter().collect::<Vec<String>>()";
+      case "end":
+      case "drop":
+        return "if let Some(__over) = &__dnd_ev.over_id { vec![__dnd_ev.active_id.clone(), __over.clone()] } else { vec![__dnd_ev.active_id.clone()] }";
     }
   }
   if (val.valueKind === "bool") {

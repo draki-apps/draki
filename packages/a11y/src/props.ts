@@ -21,15 +21,25 @@ export type A11yRole =
   | "checkbox"
   | "switch"
   | "radio"
+  | "radiogroup"
   | "textinput"
   | "textbox"
+  | "searchbox"
+  | "combobox"
+  | "listbox"
+  | "option"
+  | "spinbutton"
   | "slider"
   | "progressbar"
   | "tablist"
   | "tab"
   | "tabpanel"
+  | "toolbar"
   | "menu"
+  | "menubar"
   | "menuitem"
+  | "menuitemcheckbox"
+  | "menuitemradio"
   | "list"
   | "listitem"
   | "tree"
@@ -37,7 +47,14 @@ export type A11yRole =
   | "table"
   | "heading"
   | "status"
+  | "log"
+  | "timer"
+  | "marquee"
+  | "feed"
   | "tooltip"
+  | "separator"
+  | "presentation"
+  | "none"
   | "group"
   | "generic";
 
@@ -49,7 +66,11 @@ export interface A11yPropsSpec {
   role?: A11yRole | (string & {});
   label?: StrInput;
   description?: StrInput;
+  labelledBy?: string;
+  describedBy?: string;
+  controls?: string;
   live?: A11yLivePoliteness;
+  busy?: BoolInput;
   expanded?: BoolInput;
   checked?: A11yCheckedInput;
   selected?: BoolInput;
@@ -68,7 +89,11 @@ export type A11yDataAttributes = Partial<
   "data-a11y-role"?: string;
   "data-a11y-label"?: StrInput;
   "data-a11y-description"?: StrInput;
+  "data-a11y-labelledby"?: string;
+  "data-a11y-describedby"?: string;
+  "data-a11y-controls"?: string;
   "data-a11y-live"?: A11yLivePoliteness;
+  "data-a11y-busy"?: BoolInput | string;
   "data-a11y-expanded"?: BoolInput | string;
   "data-a11y-checked"?: BoolInput | string;
   "data-a11y-selected"?: BoolInput | string;
@@ -82,6 +107,10 @@ export type A11yDataAttributes = Partial<
 };
 
 const VALID_LIVE_VALUES = new Set<string>(["off", "polite", "assertive"]);
+const VALID_ROLE_TOKEN_PATTERN = /^[a-z][a-z0-9_-]*$/;
+const INVALID_ID_REF_PATTERN = /#|[\u0000-\u001f\u007f]/;
+const MIN_I32_TAB_INDEX = -2147483648;
+const MAX_I32_TAB_INDEX = 2147483647;
 
 function normalizeBoolAttr(value: BoolInput): BoolInput | string {
   return typeof value === "boolean" ? String(value) : value;
@@ -100,10 +129,31 @@ function attachAuditableBool(
   }
 }
 
+function normalizeIdRefList(
+  raw: unknown,
+  fieldLabel: string,
+  propName: string,
+): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new StaticEvalError(
+      `a11yProps({ ${fieldLabel} }) requires a non-empty target ID string.`,
+      { prop: propName },
+    );
+  }
+  const normalized = raw.trim().split(/\s+/).join(" ");
+  if (INVALID_ID_REF_PATTERN.test(normalized)) {
+    throw new StaticEvalError(
+      `a11yProps({ ${fieldLabel} }) must not contain "#" or control characters.`,
+      { prop: propName },
+    );
+  }
+  return normalized;
+}
+
 /**
  * Emits standardized `data-a11y-*` attributes compatible with every `@draki/core` primitive.
- * Fails fast at compile time with `StaticEvalError` on empty roles, blank static labels,
- * invalid heading levels, non-integer tabIndex values, or invalid live politeness tokens.
+ * Fails fast at compile time with `StaticEvalError` on empty/malformed roles, blank static labels,
+ * invalid heading levels, non-32-bit-integer tabIndex values, or invalid live politeness tokens.
  */
 export function a11yProps(spec: A11yPropsSpec): A11yDataAttributes {
   const out: A11yDataAttributes = {};
@@ -116,6 +166,12 @@ export function a11yProps(spec: A11yPropsSpec): A11yDataAttributes {
       );
     }
     const normalizedRole = spec.role.trim().toLowerCase();
+    if (!VALID_ROLE_TOKEN_PATTERN.test(normalizedRole)) {
+      throw new StaticEvalError(
+        `a11yProps({ role }) expected a single valid WAI-ARIA role token, got "${spec.role}".`,
+        { prop: "data-a11y-role" },
+      );
+    }
     out["data-a11y-role"] = normalizedRole;
     if (/^[a-z0-9-]+$/.test(normalizedRole)) {
       out[`data-a11y-role-${normalizedRole}`] = true;
@@ -152,6 +208,30 @@ export function a11yProps(spec: A11yPropsSpec): A11yDataAttributes {
     }
   }
 
+  if (spec.labelledBy !== undefined) {
+    out["data-a11y-labelledby"] = normalizeIdRefList(
+      spec.labelledBy,
+      "labelledBy",
+      "data-a11y-labelledby",
+    );
+  }
+
+  if (spec.describedBy !== undefined) {
+    out["data-a11y-describedby"] = normalizeIdRefList(
+      spec.describedBy,
+      "describedBy",
+      "data-a11y-describedby",
+    );
+  }
+
+  if (spec.controls !== undefined) {
+    out["data-a11y-controls"] = normalizeIdRefList(
+      spec.controls,
+      "controls",
+      "data-a11y-controls",
+    );
+  }
+
   if (spec.live !== undefined) {
     if (typeof spec.live !== "string" || !VALID_LIVE_VALUES.has(spec.live)) {
       throw new StaticEvalError(
@@ -160,6 +240,10 @@ export function a11yProps(spec: A11yPropsSpec): A11yDataAttributes {
       );
     }
     out["data-a11y-live"] = spec.live;
+  }
+
+  if (spec.busy !== undefined) {
+    out["data-a11y-busy"] = normalizeBoolAttr(spec.busy);
   }
 
   if (spec.expanded !== undefined) {
@@ -216,9 +300,13 @@ export function a11yProps(spec: A11yPropsSpec): A11yDataAttributes {
   }
 
   if (spec.tabIndex !== undefined) {
-    if (!Number.isInteger(spec.tabIndex)) {
+    if (
+      !Number.isInteger(spec.tabIndex) ||
+      spec.tabIndex < MIN_I32_TAB_INDEX ||
+      spec.tabIndex > MAX_I32_TAB_INDEX
+    ) {
       throw new StaticEvalError(
-        `a11yProps({ tabIndex }) must be a finite integer, got ${String(spec.tabIndex)}.`,
+        `a11yProps({ tabIndex }) must be a 32-bit signed finite integer, got ${String(spec.tabIndex)}.`,
         { prop: "data-a11y-tabindex" },
       );
     }
