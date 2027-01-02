@@ -4,6 +4,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 OUT_ROOT="${DRAKI_WASM_OUT_DIR:-$ROOT_DIR/website/public/wasm-examples}"
 PROFILE="${DRAKI_WASM_PROFILE:-wasm-release}"
+WASM_OPT_MODE="${DRAKI_WASM_OPT:-auto}"
 STAGE_ROOT=""
 
 cleanup_stage_root() {
@@ -30,6 +31,132 @@ resolve_profile_dir() {
     bench) printf 'release\n' ;;
     *) printf '%s\n' "$1" ;;
   esac
+}
+
+wasm_opt_disabled() {
+  local mode="${1:-${DRAKI_WASM_OPT:-auto}}"
+  case "$mode" in
+    0|false|FALSE|False|off|OFF|no|NO) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+strip_wasm_debug_custom_sections() {
+  local input_wasm="$1"
+  local output_wasm="$2"
+  local stage_dir="$3"
+
+  if ! command -v node >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local strip_stage="$stage_dir/app_bg.strip.wasm"
+  rm -f "$strip_stage"
+
+  if node - "$input_wasm" "$strip_stage" <<'NODE' 2>/dev/null
+const fs = require("node:fs");
+const args = process.argv.slice(process.argv[1] === "-" ? 2 : 1);
+const [inPath, outPath] = args;
+const buf = fs.readFileSync(inPath);
+if (buf.length < 8 || buf.readUInt32BE(0) !== 0x0061736d || buf.readUInt32LE(4) !== 1) {
+  process.exit(2);
+}
+const readU32Leb = (p) => {
+  let val = 0, shift = 0, count = 0;
+  while (p < buf.length && count < 5) {
+    const b = buf[p++];
+    val |= (b & 0x7f) << shift;
+    count++;
+    if ((b & 0x80) === 0) return [val >>> 0, p];
+    shift += 7;
+  }
+  throw new Error("invalid leb128");
+};
+const chunks = [buf.subarray(0, 8)];
+let pos = 8;
+let stripped = false;
+while (pos < buf.length) {
+  const secStart = pos;
+  const id = buf[pos++];
+  const [secLen, payloadPos] = readU32Leb(pos);
+  const secEnd = payloadPos + secLen;
+  if (secEnd > buf.length) throw new Error("truncated wasm section");
+  let drop = false;
+  if (id === 0) {
+    const [nameLen, namePos] = readU32Leb(payloadPos);
+    const nameEnd = namePos + nameLen;
+    if (nameEnd > secEnd) throw new Error("invalid custom section name");
+    const name = buf.subarray(namePos, nameEnd).toString("utf8");
+    if (name === "name" || name === "producers" || name.startsWith(".debug_")) {
+      drop = true;
+      stripped = true;
+    }
+  }
+  if (!drop) chunks.push(buf.subarray(secStart, secEnd));
+  pos = secEnd;
+}
+if (!stripped) process.exit(3);
+const out = Buffer.concat(chunks);
+if (!WebAssembly.validate(out)) process.exit(4);
+fs.writeFileSync(outPath, out);
+NODE
+  then
+    if [ -s "$strip_stage" ]; then
+      cp "$strip_stage" "$output_wasm"
+      rm -f "$strip_stage"
+      return 0
+    fi
+  fi
+
+  rm -f "$strip_stage"
+  return 1
+}
+
+optimize_wasm_binary() {
+  local input_wasm="$1"
+  local output_wasm="$2"
+  local stage_dir="$3"
+
+  if wasm_opt_disabled "${DRAKI_WASM_OPT:-$WASM_OPT_MODE}"; then
+    cp "$input_wasm" "$output_wasm"
+    return 0
+  fi
+
+  if command -v wasm-opt >/dev/null 2>&1; then
+    local opt_stage="$stage_dir/app_bg.opt.wasm"
+    rm -f "$opt_stage"
+
+    local common_flags=(
+      -Oz
+      --strip-debug
+      --strip-producers
+      --enable-bulk-memory
+      --enable-sign-ext
+      --enable-nontrapping-float-to-int
+      --enable-reference-types
+      --enable-multivalue
+      --enable-mutable-globals
+    )
+
+    if wasm-opt "${common_flags[@]}" --strip-dwarf --enable-bulk-memory-opt -o "$opt_stage" "$input_wasm" 2>/dev/null \
+      || wasm-opt "${common_flags[@]}" -o "$opt_stage" "$input_wasm" 2>/dev/null \
+      || wasm-opt -Oz --all-features --strip-debug --strip-producers -o "$opt_stage" "$input_wasm" 2>/dev/null; then
+      if [ -s "$opt_stage" ]; then
+        cp "$opt_stage" "$output_wasm"
+        rm -f "$opt_stage"
+        return 0
+      fi
+    fi
+
+    rm -f "$opt_stage"
+    echo "warning: wasm-opt failed for $input_wasm; falling back to custom-section strip" >&2
+  fi
+
+  if strip_wasm_debug_custom_sections "$input_wasm" "$output_wasm" "$stage_dir"; then
+    return 0
+  fi
+
+  cp "$input_wasm" "$output_wasm"
 }
 
 render_host_html() {
@@ -194,6 +321,14 @@ main() {
     exit 1
   fi
 
+  if wasm_opt_disabled "$WASM_OPT_MODE"; then
+    echo "==> wasm-opt disabled via DRAKI_WASM_OPT=$WASM_OPT_MODE"
+  elif command -v wasm-opt >/dev/null 2>&1; then
+    echo "==> wasm-opt detected ($(command -v wasm-opt)); optional -Oz post-pass enabled"
+  else
+    echo "==> wasm-opt not found on PATH; skipping optional -Oz post-pass"
+  fi
+
   echo "==> Building draki CLI"
   cargo build -p draki-cli --bin draki
   draki_bin="$target_dir/debug/draki"
@@ -224,7 +359,7 @@ main() {
     fi
 
     sed "s/${mod}_bg\\.wasm/app_bg.wasm/g" "$bundled_js" >"$dest/app.js"
-    cp "$bundled_wasm" "$dest/app_bg.wasm"
+    optimize_wasm_binary "$bundled_wasm" "$dest/app_bg.wasm" "$stage_dir"
     for extra_asset in icon-192.png icon-512.png manifest.json; do
       if [ -f "$stage_dir/wasm/$extra_asset" ]; then
         cp "$stage_dir/wasm/$extra_asset" "$dest/$extra_asset"

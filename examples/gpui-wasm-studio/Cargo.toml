@@ -13,12 +13,12 @@ name = "gpui-wasm-studio"
 path = "src/main.rs"
 
 [dependencies]
-gpui = "=0.3.0"
-gpui-component = "1.1"
-draki-contract = { path = "../../crates/draki-contract" }
-draki-ops = { path = "../../crates/draki-ops" }
-draki-runtime = { path = "../../crates/draki-runtime" }
-draki-gpui-core = { path = "../../crates/draki-gpui-core", features = ["motion"] }
+gpui = { version = "=0.3.0", default-features = false }
+gpui-component = { version = "1.1", default-features = false, features = ["gpui-pre"] }
+draki-contract = { path = "../../crates/draki-contract", default-features = false }
+draki-ops = { path = "../../crates/draki-ops", default-features = false }
+draki-runtime = { path = "../../crates/draki-runtime", default-features = false }
+draki-gpui-core = { path = "../../crates/draki-gpui-core", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
