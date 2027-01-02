@@ -509,17 +509,16 @@ impl PluginTaskWorker {
         });
 
         let mut slot = crate::sync::lock_or_recover(&self.slot);
-        if slot.tx.is_none() {
-            let (tx, done_rx) = self.spawn_channel()?;
-            slot.tx = Some(tx);
-            slot.done_rx = Some(done_rx);
-        }
-
-        let send_res = slot
-            .tx
-            .as_ref()
-            .expect("worker sender initialized")
-            .try_send(wrapped);
+        let send_res = match slot.tx.as_ref() {
+            Some(tx) => tx.try_send(wrapped),
+            None => {
+                let (tx, done_rx) = self.spawn_channel()?;
+                let res = tx.try_send(wrapped);
+                slot.tx = Some(tx);
+                slot.done_rx = Some(done_rx);
+                res
+            }
+        };
         match send_res {
             Ok(()) => Ok(()),
             Err(flume::TrySendError::Full(_)) => Err(PluginTaskSubmitError::QueueFull),
@@ -1151,6 +1150,98 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("worker must survive prior task panic");
         assert_eq!(observed.as_deref(), Some("scoped-on-worker"));
+        worker.stop();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plugin_task_worker_recovers_from_poisoned_slot_mutex() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct ReleaseOnDrop(flume::Sender<()>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        let worker = Arc::new(
+            PluginTaskWorker::with_capacity("draki-worker-poison", 1)
+                .with_shutdown_timeout(Duration::from_secs(2)),
+        );
+        let poisoner = Arc::clone(&worker);
+        let poisoned = std::thread::spawn(move || {
+            let mut guard = poisoner.slot.lock().expect("unpoisoned before panic");
+            // Simulate panic mid-mutation leaving a stale disconnected sender in `slot.tx`.
+            let (dead_tx, dead_rx) = flume::bounded::<BoxedPluginTask>(1);
+            drop(dead_rx);
+            guard.tx = Some(dead_tx);
+            panic!("simulate panic while mutating PluginTaskWorker slot mutex");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(worker.slot.is_poisoned());
+
+        // 1. `submit` recovers poisoned mutex AND heals the disconnected `slot.tx` by respawning.
+        let (entered_tx, entered_rx) = flume::bounded(1);
+        let (release_tx, release_rx) = flume::bounded(1);
+        let _release_guard = ReleaseOnDrop(release_tx.clone());
+        worker
+            .submit(move || {
+                entered_tx.send(()).expect("signal task 1 running");
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            })
+            .expect("submit must recover poisoned slot and replace disconnected channel");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("task 1 running on respawned worker");
+
+        // 2. While task 1 is in flight, filling the capacity=1 queue enforces `QueueFull` under poison.
+        let (queued_tx, queued_rx) = flume::bounded(1);
+        worker
+            .submit(move || {
+                queued_tx
+                    .send("recovered-and-drained")
+                    .expect("deliver queued result");
+            })
+            .expect("enqueue single bounded task while task 1 runs");
+        assert_eq!(
+            worker.submit(|| {}),
+            Err(PluginTaskSubmitError::QueueFull),
+            "bounded capacity must still reject overflow when slot mutex is poisoned"
+        );
+
+        // 3. `stop()` recovers poisoned mutex, drains queued work to completion, and clears `slot`.
+        let _ = release_tx.try_send(());
+        worker.stop();
+        assert_eq!(
+            queued_rx.try_recv(),
+            Ok("recovered-and-drained"),
+            "stop() must wait for queued tasks to finish draining before returning"
+        );
+        {
+            let slot = crate::sync::lock_or_recover(&worker.slot);
+            assert!(
+                slot.tx.is_none() && slot.done_rx.is_none(),
+                "stop() must clear WorkerSlot handles even when slot mutex is poisoned"
+            );
+        }
+
+        // 4. Subsequent `submit` after `stop()` cleanly respawns on the still-poisoned mutex.
+        assert!(worker.slot.is_poisoned());
+        let (respawn_tx, respawn_rx) = flume::bounded(1);
+        worker
+            .submit(move || {
+                respawn_tx.send("respawned-after-stop").expect("deliver");
+            })
+            .expect("submit after stop() must respawn worker on poisoned mutex");
+        assert_eq!(
+            respawn_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("task executed on respawned worker"),
+            "respawned-after-stop"
+        );
         worker.stop();
     }
 }

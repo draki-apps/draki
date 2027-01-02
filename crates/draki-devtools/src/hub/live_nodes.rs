@@ -316,21 +316,18 @@ impl LiveNodesStore {
             .count()
     }
 
-    fn get_or_insert_window(&mut self, window_label: &str) -> &mut WindowFrameNodes {
-        if !self.windows.contains_key(window_label) {
-            self.windows
-                .insert(window_label.to_string(), WindowFrameNodes::default());
+    fn with_window_mut(&mut self, window_label: &str, f: impl FnOnce(&mut WindowFrameNodes)) {
+        if let Some(entry) = self.windows.get_mut(window_label) {
+            f(entry);
+        } else {
+            f(self.windows.entry(window_label.to_string()).or_default());
         }
-        self.windows
-            .get_mut(window_label)
-            .expect("window entry just inserted")
     }
 
     fn commit_from_staging_slot(&mut self, slot: &mut FrameStagingBuffer) {
         let seq = self.next_commit_seq;
         self.next_commit_seq = self.next_commit_seq.saturating_add(1);
-        {
-            let entry = self.get_or_insert_window(&slot.window_label);
+        self.with_window_mut(&slot.window_label, |entry| {
             entry.viewport = slot.viewport;
             std::mem::swap(&mut entry.committed_nodes, &mut slot.nodes);
             slot.nodes.clear();
@@ -343,20 +340,19 @@ impl LiveNodesStore {
             entry.participating = true;
             entry.commit_seq = seq;
             entry.frame_seq = entry.frame_seq.saturating_add(1);
-        }
+        });
         self.mark_dirty();
     }
 
     fn commit_empty_window_frame(&mut self, window_label: &str) {
         let seq = self.next_commit_seq;
         self.next_commit_seq = self.next_commit_seq.saturating_add(1);
-        {
-            let entry = self.get_or_insert_window(window_label);
+        self.with_window_mut(window_label, |entry| {
             entry.committed_nodes.clear();
             entry.participating = true;
             entry.commit_seq = seq;
             entry.frame_seq = entry.frame_seq.saturating_add(1);
-        }
+        });
         self.mark_dirty();
     }
 

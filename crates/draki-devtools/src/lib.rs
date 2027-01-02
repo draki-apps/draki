@@ -100,6 +100,9 @@ struct AutoExportSubmission {
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub struct DevToolsSession {
     server: Option<DevToolsServer>,
+    hub: Arc<DevToolsHub>,
+    endpoint: String,
+    mode: CapabilityMode,
     auto_export_path: Option<PathBuf>,
 }
 
@@ -330,10 +333,7 @@ impl DevToolsSession {
             server.endpoint(),
             server.mode().as_str()
         );
-        Some(Self {
-            server: Some(server),
-            auto_export_path: env_record.output_path,
-        })
+        Some(Self::from_server(server, env_record.output_path))
     }
 
     /// Explicitly starts a DevTools JSON-RPC server on `endpoint` with `mode` and compact `build_id`.
@@ -352,10 +352,7 @@ impl DevToolsSession {
         Self::apply_default_redaction(&hub, mode);
         let _ = hub.load_codemap_from_env();
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
-        Ok(Self {
-            server: Some(server),
-            auto_export_path: None,
-        })
+        Ok(Self::from_server(server, None))
     }
 
     /// Explicitly starts a DevTools JSON-RPC server on `endpoint` with `mode`.
@@ -370,10 +367,20 @@ impl DevToolsSession {
         let hub = DevToolsHub::new(engine, app_title, manifest_json);
         Self::apply_default_redaction(&hub, mode);
         let server = DevToolsServer::start_with_mode(endpoint, hub, mode)?;
-        Ok(Self {
+        Ok(Self::from_server(server, None))
+    }
+
+    fn from_server(server: DevToolsServer, auto_export_path: Option<PathBuf>) -> Self {
+        let hub = Arc::clone(server.hub());
+        let endpoint = server.endpoint().to_string();
+        let mode = server.mode();
+        Self {
             server: Some(server),
-            auto_export_path: None,
-        })
+            hub,
+            endpoint,
+            mode,
+            auto_export_path,
+        }
     }
 
     fn validate_explicit_endpoint(endpoint: &str) -> io::Result<()> {
@@ -393,22 +400,16 @@ impl DevToolsSession {
         ));
     }
 
-    fn server_ref(&self) -> &DevToolsServer {
-        self.server
-            .as_ref()
-            .expect("DevToolsSession server is alive until close/drop")
-    }
-
     pub fn hub(&self) -> &Arc<DevToolsHub> {
-        self.server_ref().hub()
+        &self.hub
     }
 
     pub fn endpoint(&self) -> &str {
-        self.server_ref().endpoint()
+        &self.endpoint
     }
 
     pub fn mode(&self) -> CapabilityMode {
-        self.server_ref().mode()
+        self.mode
     }
 
     /// Deterministically finalizes any configured `DRAKI_DEVTOOLS_RECORD_OUT` auto-export to
@@ -500,16 +501,14 @@ impl DevToolsSession {
         cancel: Option<ExportCancelToken>,
     ) -> Option<AutoExportSubmission> {
         let raw_path = self.auto_export_path.take()?;
-        let server = self.server.as_ref()?;
-        let status = server.hub().recorder_status();
+        let status = self.hub.recorder_status();
         if status.frame_count == 0 && status.event_count == 0 {
             return None;
         }
         let (format, target) = recorder::resolve_auto_export_target(&raw_path);
-        let ticket =
-            server
-                .hub()
-                .submit_local_export(format.to_string(), target.clone(), true, cancel);
+        let ticket = self
+            .hub
+            .submit_local_export(format.to_string(), target.clone(), true, cancel);
         Some(AutoExportSubmission { target, ticket })
     }
 }
@@ -1190,5 +1189,249 @@ mod tests {
             DrakiTraceBundle::load_from_path(&async_out).expect("load close_async trace");
         assert_eq!(async_bundle.app_title, "AsyncClose");
         assert_eq!(async_bundle.events.len(), 1);
+    }
+
+    #[test]
+    fn session_caches_metadata_without_server_unwrap_and_closes_ipc_synchronously() {
+        use std::future::Future;
+        use std::path::Path;
+        use std::task::{Context, Poll, Waker};
+
+        struct IpcEndpointGuard {
+            uri: String,
+            #[cfg(unix)]
+            sock_path: PathBuf,
+        }
+
+        impl IpcEndpointGuard {
+            fn new(tag: &str) -> Self {
+                let uri = security::default_ipc_endpoint(tag);
+                #[cfg(unix)]
+                let sock_path =
+                    PathBuf::from(uri.strip_prefix("ipc://").expect("unix ipc endpoint"));
+                Self {
+                    uri,
+                    #[cfg(unix)]
+                    sock_path,
+                }
+            }
+
+            fn as_str(&self) -> &str {
+                &self.uri
+            }
+        }
+
+        impl Drop for IpcEndpointGuard {
+            fn drop(&mut self) {
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
+        }
+
+        fn is_closed_ipc_err(err: &io::Error) -> bool {
+            #[cfg(windows)]
+            if matches!(err.raw_os_error(), Some(5 | 231)) {
+                return true;
+            }
+            matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            )
+        }
+
+        let ep1 = IpcEndpointGuard::new("gpui-cached");
+        let build_id = 0x55AA_1234_9900_CAFE_u64;
+        let mut session = DevToolsSession::start_on_endpoint_with_build_id(
+            ep1.as_str(),
+            CapabilityMode::ReadOnly,
+            "gpui",
+            "CachedSession",
+            build_id,
+        )
+        .expect("start explicit session with build_id");
+        let bound1 = session.endpoint().to_string();
+        let lease1 = session
+            .server
+            .as_ref()
+            .expect("active server")
+            .instance_registry_path()
+            .expect("ipc discovery lease")
+            .to_path_buf();
+        assert!(lease1.exists());
+        assert_eq!(session.mode(), CapabilityMode::ReadOnly);
+        assert_eq!(session.hub().build_id(), build_id);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let client = rpc::StateApiClient::builder()
+                .with_endpoint(&bound1)
+                .build()
+                .await
+                .expect("connect state client");
+            let health = rpc::StateApi::health(&client).await.expect("health");
+            assert_eq!(health.build_id, build_id);
+            assert_eq!(health.mode, "read_only");
+            assert_eq!(health.app_title, "CachedSession");
+            client.close().await.expect("close client");
+        });
+
+        // 1. Mid-teardown state (`session.server == None`): verify `shutdown_inner(false)` BEFORE
+        //    dropping `taken_server` so `DevToolsServer::drop` (`shutdown_inner(true)`) cannot mask it.
+        let mut taken_server = session.server.take().expect("active server");
+        taken_server.shutdown_inner(false);
+        assert!(
+            !lease1.exists() && taken_server.instance_registry_path().is_none(),
+            "shutdown_inner(false) must remove the discovery lease file before Drop"
+        );
+        #[cfg(unix)]
+        assert!(
+            !Path::new(bound1.strip_prefix("ipc://").expect("ipc uri")).exists(),
+            "shutdown_inner(false) must unlink the Unix socket file, not merely close the fd"
+        );
+
+        let err_after_shutdown = rt
+            .block_on(xidl_jsonrpc::connect(&bound1))
+            .err()
+            .expect("IPC endpoint must reject connections after shutdown_inner(false)");
+        assert!(
+            matches!(
+                err_after_shutdown.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            "unexpected connect error after shutdown_inner(false): {err_after_shutdown:?}"
+        );
+
+        assert_eq!(session.endpoint(), bound1);
+        assert_eq!(session.mode(), CapabilityMode::ReadOnly);
+        assert_eq!(session.hub().build_id(), build_id);
+        let hub1 = Arc::clone(session.hub());
+        assert_eq!(session.close(), Ok(None));
+        drop(taken_server);
+
+        // Verify `close_async()` is equally unwrap-free when `server` is already `None`.
+        let orphan_async = DevToolsSession {
+            server: None,
+            hub: hub1,
+            endpoint: bound1.clone(),
+            mode: CapabilityMode::ReadOnly,
+            auto_export_path: None,
+        };
+        assert_eq!(orphan_async.endpoint(), bound1);
+        assert_eq!(rt.block_on(orphan_async.close_async()), Ok(None));
+
+        // 2. `close_async()` unbinds IPC and removes lease synchronously on its FIRST poll while
+        //    an active client connection is still open and draining on the worker thread.
+        let ep2 = IpcEndpointGuard::new("iced-async-sync");
+        let session2 = DevToolsSession::start_on_endpoint(
+            ep2.as_str(),
+            CapabilityMode::ReadOnly,
+            "iced",
+            "AsyncSyncClose",
+            "{}",
+        )
+        .expect("start session for close_async first-poll check");
+        let bound2 = session2.endpoint().to_string();
+        let lease2 = session2
+            .server
+            .as_ref()
+            .expect("active server")
+            .instance_registry_path()
+            .expect("ipc discovery lease")
+            .to_path_buf();
+        let hub2 = Arc::clone(session2.hub());
+        rt.block_on(async {
+            let active_client = rpc::StateApiClient::builder()
+                .with_endpoint(&bound2)
+                .build()
+                .await
+                .expect("open active client session");
+            let _ = rpc::StateApi::health(&active_client)
+                .await
+                .expect("health before close_async");
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut close_fut = Box::pin(session2.close_async());
+            let first_poll = close_fut.as_mut().poll(&mut cx);
+
+            assert!(
+                !lease2.exists(),
+                "close_async() must unpublish discovery lease synchronously on first poll"
+            );
+            #[cfg(unix)]
+            assert!(
+                !Path::new(bound2.strip_prefix("ipc://").expect("ipc uri")).exists(),
+                "close_async() must unlink Unix socket synchronously on first poll while client drains"
+            );
+            let err = xidl_jsonrpc::connect(&bound2)
+                .await
+                .err()
+                .expect("IPC endpoint must reject new connections immediately on first poll");
+            assert!(
+                is_closed_ipc_err(&err),
+                "unexpected connect error during close_async() drain: {err:?}"
+            );
+
+            let _ = active_client.close().await;
+            drop(active_client);
+            let close_res = match first_poll {
+                Poll::Ready(res) => res,
+                Poll::Pending => close_fut.await,
+            };
+            assert_eq!(close_res, Ok(None));
+
+            let post_close_err = xidl_jsonrpc::connect(&bound2)
+                .await
+                .err()
+                .expect("IPC endpoint remains closed after client closes");
+            assert!(matches!(
+                post_close_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ));
+        });
+        assert!(!hub2.is_active());
+
+        // 3. Explicit `drop(session)` on `start_on_endpoint` unlinks socket + lease and deactivates hub.
+        let ep3 = IpcEndpointGuard::new("iced-drop-sync");
+        let session3 = DevToolsSession::start_on_endpoint(
+            ep3.as_str(),
+            CapabilityMode::ReadOnly,
+            "iced",
+            "DropSyncClose",
+            "{}",
+        )
+        .expect("start explicit session");
+        let bound3 = session3.endpoint().to_string();
+        let lease3 = session3
+            .server
+            .as_ref()
+            .expect("active server")
+            .instance_registry_path()
+            .expect("ipc discovery lease")
+            .to_path_buf();
+        let hub3 = Arc::clone(session3.hub());
+        assert!(hub3.is_active());
+        drop(session3);
+        assert!(!hub3.is_active());
+        assert!(!lease3.exists());
+        #[cfg(unix)]
+        assert!(
+            !Path::new(bound3.strip_prefix("ipc://").expect("ipc uri")).exists(),
+            "DevToolsSession::drop must unlink Unix socket file"
+        );
+
+        let err_after_drop = rt
+            .block_on(xidl_jsonrpc::connect(&bound3))
+            .err()
+            .expect("IPC endpoint must reject connections after DevToolsSession::drop");
+        assert!(
+            matches!(
+                err_after_drop.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            "unexpected connect error after DevToolsSession::drop: {err_after_drop:?}"
+        );
     }
 }

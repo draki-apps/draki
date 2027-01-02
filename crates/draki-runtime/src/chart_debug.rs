@@ -296,13 +296,13 @@ fn live_charts_store() -> &'static RwLock<LiveChartsRegistry> {
 }
 
 pub fn set_chart_override(chart_id: String, patch: ChartOverride) {
-    let mut reg = overrides_store().write().unwrap_or_else(|e| e.into_inner());
+    let mut reg = crate::sync::write_or_recover(overrides_store());
     reg.upsert(chart_id, patch, MAX_CHART_OVERRIDES);
     HAS_CHART_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
 }
 
 pub fn clear_chart_override(chart_id: Option<&str>) {
-    let mut reg = overrides_store().write().unwrap_or_else(|e| e.into_inner());
+    let mut reg = crate::sync::write_or_recover(overrides_store());
     match chart_id {
         Some(id) => {
             reg.entries.remove(id);
@@ -319,12 +319,12 @@ pub fn get_chart_override(chart_id: &str) -> Option<ChartOverride> {
     if !HAS_CHART_OVERRIDES.load(Ordering::Acquire) {
         return None;
     }
-    let reg = overrides_store().read().unwrap_or_else(|e| e.into_inner());
+    let reg = crate::sync::read_or_recover(overrides_store());
     reg.entries.get(chart_id).map(|entry| entry.patch.clone())
 }
 
 pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
-    let reg = overrides_store().read().unwrap_or_else(|e| e.into_inner());
+    let reg = crate::sync::read_or_recover(overrides_store());
     reg.entries
         .iter()
         .map(|(id, entry)| (id.clone(), entry.patch.clone()))
@@ -332,9 +332,7 @@ pub fn all_chart_overrides() -> BTreeMap<String, ChartOverride> {
 }
 
 pub fn report_live_chart(snapshot: LiveChartSnapshot) {
-    let mut reg = live_charts_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut reg = crate::sync::write_or_recover(live_charts_store());
     reg.upsert(snapshot, MAX_LIVE_CHARTS);
     HAS_LIVE_CHARTS.store(!reg.entries.is_empty(), Ordering::Release);
 }
@@ -343,9 +341,7 @@ pub fn live_charts() -> Vec<LiveChartSnapshot> {
     if !HAS_LIVE_CHARTS.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let reg = live_charts_store()
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let reg = crate::sync::read_or_recover(live_charts_store());
     reg.entries.values().map(|e| e.snapshot.clone()).collect()
 }
 
@@ -355,9 +351,7 @@ pub fn remove_live_chart(chart_id: &str) -> bool {
     if !HAS_LIVE_CHARTS.load(Ordering::Acquire) {
         return false;
     }
-    let mut reg = live_charts_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut reg = crate::sync::write_or_recover(live_charts_store());
     let removed = reg.entries.remove(chart_id).is_some();
     if removed {
         HAS_LIVE_CHARTS.store(!reg.entries.is_empty(), Ordering::Release);
@@ -366,9 +360,7 @@ pub fn remove_live_chart(chart_id: &str) -> bool {
 }
 
 pub fn clear_live_charts() {
-    let mut reg = live_charts_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut reg = crate::sync::write_or_recover(live_charts_store());
     reg.entries.clear();
     reg.next_seq = 0;
     HAS_LIVE_CHARTS.store(false, Ordering::Release);

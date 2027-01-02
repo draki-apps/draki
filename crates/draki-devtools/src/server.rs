@@ -2,16 +2,19 @@
 //! with RAII lifecycle management and release capability gating.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::ChartOverride;
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 use xidl_jsonrpc::{
     Error as RpcError, ErrorCode, Listener, PeerInfo, Server as RpcServer, Stream, TransportOptions,
 };
@@ -99,6 +102,7 @@ pub struct DevToolsServer {
     _active_guard: ActiveServerGuard,
     instance_lease: Option<InstanceLease>,
     export_cancel: ExportCancelToken,
+    closable_listener: ClosableListener,
     shutdown_tx: Option<oneshot::Sender<()>>,
     stopped_rx: flume::Receiver<()>,
     worker_thread: Option<JoinHandle<()>>,
@@ -117,7 +121,7 @@ impl DevToolsServer {
         mode: CapabilityMode,
     ) -> io::Result<Self> {
         let requested_endpoint = endpoint.into();
-        let (ready_tx, ready_rx) = flume::bounded::<io::Result<String>>(1);
+        let (ready_tx, ready_rx) = flume::bounded::<io::Result<(String, ClosableListener)>>(1);
         let (stopped_tx, stopped_rx) = flume::bounded::<()>(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let export_cancel = hub.export_coordinator().child_cancel_token();
@@ -139,7 +143,7 @@ impl DevToolsServer {
             })?;
 
         match ready_rx.recv() {
-            Ok(Ok(bound_endpoint)) => {
+            Ok(Ok((bound_endpoint, closable_listener))) => {
                 let active_guard = hub.register_active_server();
                 let instance_lease = Self::publish_instance(&hub, &bound_endpoint, mode);
                 Ok(Self {
@@ -149,6 +153,7 @@ impl DevToolsServer {
                     _active_guard: active_guard,
                     instance_lease,
                     export_cancel,
+                    closable_listener,
                     shutdown_tx: Some(shutdown_tx),
                     stopped_rx,
                     worker_thread: Some(worker_thread),
@@ -205,6 +210,7 @@ impl DevToolsServer {
     }
 
     pub(crate) fn shutdown_inner(&mut self, cancel_exports: bool) {
+        self.closable_listener.close();
         self.unpublish_lease();
         if cancel_exports {
             self.export_cancel.cancel();
@@ -231,6 +237,7 @@ impl DevToolsServer {
     }
 
     pub(crate) async fn shutdown_inner_async(&mut self, cancel_exports: bool) {
+        self.closable_listener.close();
         self.unpublish_lease();
         if cancel_exports {
             self.export_cancel.cancel();
@@ -313,7 +320,7 @@ fn run_rpc_runtime(
     hub: Arc<DevToolsHub>,
     mode: CapabilityMode,
     export_cancel: ExportCancelToken,
-    ready_tx: flume::Sender<io::Result<String>>,
+    ready_tx: flume::Sender<io::Result<(String, ClosableListener)>>,
     shutdown_rx: oneshot::Receiver<()>,
     stopped_tx: flume::Sender<()>,
 ) {
@@ -385,7 +392,10 @@ fn run_rpc_runtime(
         };
 
         let endpoint_for_log = bound_endpoint.clone();
-        if ready_tx.send(Ok(bound_endpoint)).is_err() {
+        if ready_tx
+            .send(Ok((bound_endpoint, closable_listener.clone())))
+            .is_err()
+        {
             drop(server);
             closable_listener.close();
             drain_cancelled_transport_io().await;
@@ -395,9 +405,6 @@ fn run_rpc_runtime(
         if let Err(err) = server
             .serve_with_shutdown(async move {
                 let _ = shutdown_rx.await;
-                // Drop the underlying OS listener (`UnixListener` / `NamedPipeServer` /
-                // `TcpListener`) immediately before session draining so kernel-level accepts stop
-                // at T=0ms of shutdown.
                 shutdown_listener.close();
             })
             .await
@@ -415,54 +422,150 @@ fn run_rpc_runtime(
     let _ = stopped_tx.try_send(());
 }
 
-/// Listener wrapper that releases the underlying OS transport handle immediately on shutdown so
-/// kernel-level accepts stop before active JSON-RPC sessions finish draining.
+type AcceptOutput = io::Result<(Box<dyn Stream + Unpin + Send + 'static>, PeerInfo)>;
+type BoxAcceptFuture = Pin<Box<dyn Future<Output = AcceptOutput> + Send>>;
+
+struct ClosableListenerState {
+    listener: Option<Arc<dyn Listener>>,
+    in_flight: Option<(u64, BoxAcceptFuture)>,
+    accept_waker: Option<Waker>,
+    next_generation: u64,
+}
+
+/// Listener wrapper that releases BOTH the underlying OS transport handle and any in-flight
+/// `Listener::accept` future synchronously on `close()`, so kernel-level accepts (`UnixListener`,
+/// `NamedPipeServer`, `TcpListener`) stop immediately on the caller thread before session drain.
 #[derive(Clone)]
 struct ClosableListener {
-    inner: Arc<std::sync::Mutex<Option<Arc<dyn Listener>>>>,
-    closed: Arc<Notify>,
+    state: Arc<Mutex<ClosableListenerState>>,
     endpoint: String,
 }
 
 impl ClosableListener {
     fn new(listener: Box<dyn Listener>, endpoint: String) -> Self {
-        let inner: Arc<dyn Listener> = Arc::from(listener);
+        let listener: Arc<dyn Listener> = Arc::from(listener);
         Self {
-            inner: Arc::new(std::sync::Mutex::new(Some(inner))),
-            closed: Arc::new(Notify::new()),
+            state: Arc::new(Mutex::new(ClosableListenerState {
+                listener: Some(listener),
+                in_flight: None,
+                accept_waker: None,
+                next_generation: 1,
+            })),
             endpoint,
         }
     }
 
     fn close(&self) {
-        let taken = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(taken);
-        self.closed.notify_waiters();
+        let (in_flight, listener, waker) = {
+            let mut state = crate::sync::lock_or_recover(&self.state);
+            (
+                state.in_flight.take(),
+                state.listener.take(),
+                state.accept_waker.take(),
+            )
+        };
+        drop(in_flight);
+        drop(listener);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct ClosableAcceptFuture<'a> {
+    closable: &'a ClosableListener,
+    generation: Option<u64>,
+}
+
+impl Future for ClosableAcceptFuture<'_> {
+    type Output = AcceptOutput;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut stale_in_flight = None;
+        let (poll_res, completed_in_flight) = {
+            let mut state = crate::sync::lock_or_recover(&self.closable.state);
+            let Some(listener_ref) = state.listener.as_ref() else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "devtools listener closed",
+                )));
+            };
+
+            let need_new = match (self.generation, state.in_flight.as_ref()) {
+                (Some(generation), Some((active_gen, _))) => generation != *active_gen,
+                _ => true,
+            };
+            if need_new {
+                let listener = Arc::clone(listener_ref);
+                let generation = state.next_generation;
+                state.next_generation = state.next_generation.wrapping_add(1);
+                self.generation = Some(generation);
+                stale_in_flight = state
+                    .in_flight
+                    .replace((generation, Box::pin(async move { listener.accept().await })));
+            }
+
+            let poll_out = match state.in_flight.as_mut() {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "devtools listener closed",
+                ))),
+            };
+
+            match poll_out {
+                Poll::Ready(res) => {
+                    let completed = state.in_flight.take();
+                    state.accept_waker = None;
+                    self.generation = None;
+                    (Poll::Ready(res), completed)
+                }
+                Poll::Pending => {
+                    match state.accept_waker.as_mut() {
+                        Some(existing) if existing.will_wake(cx.waker()) => {}
+                        Some(existing) => existing.clone_from(cx.waker()),
+                        None => state.accept_waker = Some(cx.waker().clone()),
+                    }
+                    (Poll::Pending, None)
+                }
+            }
+        };
+        drop(stale_in_flight);
+        drop(completed_in_flight);
+        poll_res
+    }
+}
+
+impl Drop for ClosableAcceptFuture<'_> {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation.take() else {
+            return;
+        };
+        let cancelled = {
+            let mut state = crate::sync::lock_or_recover(&self.closable.state);
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|(active_gen, _)| *active_gen == generation)
+            {
+                state.accept_waker = None;
+                state.in_flight.take()
+            } else {
+                None
+            }
+        };
+        drop(cancelled);
     }
 }
 
 #[async_trait::async_trait]
 impl Listener for ClosableListener {
-    async fn accept(&self) -> io::Result<(Box<dyn Stream + Unpin + Send + 'static>, PeerInfo)> {
-        let notified = self.closed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        let listener = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(guard.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "devtools listener closed")
-            })?)
-        };
-
-        tokio::select! {
-            biased;
-            _ = &mut notified => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "devtools listener closed",
-            )),
-            res = listener.accept() => res,
+    async fn accept(&self) -> AcceptOutput {
+        ClosableAcceptFuture {
+            closable: self,
+            generation: None,
         }
+        .await
     }
 
     fn endpoint(&self) -> Option<String> {
@@ -3429,5 +3532,253 @@ mod tests {
             resolve_max_frame_len(|_| Some("999".into())),
             64 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn closable_listener_releases_ipc_synchronously_while_accept_suspended_and_recovers_poison() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct InFlightAcceptGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightAcceptGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        struct PendingSpyListener {
+            dropped: Arc<AtomicBool>,
+            in_flight_accepts: Arc<AtomicUsize>,
+        }
+
+        impl Drop for PendingSpyListener {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Listener for PendingSpyListener {
+            async fn accept(&self) -> AcceptOutput {
+                self.in_flight_accepts.fetch_add(1, Ordering::AcqRel);
+                let _guard = InFlightAcceptGuard(Arc::clone(&self.in_flight_accepts));
+                std::future::pending().await
+            }
+        }
+
+        fn is_closed_ipc_err(err: &io::Error) -> bool {
+            #[cfg(windows)]
+            if matches!(err.raw_os_error(), Some(5 | 231)) {
+                return true;
+            }
+            matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            )
+        }
+
+        // 1. Verify poisoned-lock recovery across:
+        //    (a) in-flight `ClosableAcceptFuture::drop` cancellation + generation handoff, and
+        //    (b) synchronous caller-thread `close()` + waker notification while suspended.
+        let spy_dropped = Arc::new(AtomicBool::new(false));
+        let in_flight_accepts = Arc::new(AtomicUsize::new(0));
+        let spy_closable = ClosableListener::new(
+            Box::new(PendingSpyListener {
+                dropped: Arc::clone(&spy_dropped),
+                in_flight_accepts: Arc::clone(&in_flight_accepts),
+            }),
+            "ipc:///spy-endpoint".into(),
+        );
+        assert_eq!(
+            spy_closable.endpoint().as_deref(),
+            Some("ipc:///spy-endpoint")
+        );
+
+        let wake_counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let mut cancelled_accept = Box::pin(spy_closable.accept());
+        assert!(matches!(
+            cancelled_accept.as_mut().poll(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(in_flight_accepts.load(Ordering::Acquire), 1);
+
+        let poison_handle = spy_closable.clone();
+        let poison_res = thread::spawn(move || {
+            let _guard = poison_handle.state.lock().expect("unpoisoned before panic");
+            panic!("simulate panic while holding ClosableListener state lock");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(spy_closable.state.is_poisoned());
+
+        // Dropping an active `ClosableAcceptFuture` before `close()` must recover the poisoned
+        // lock, drop `state.in_flight`, clear `accept_waker`, and keep the listener open.
+        drop(cancelled_accept);
+        assert_eq!(
+            in_flight_accepts.load(Ordering::Acquire),
+            0,
+            "dropping ClosableAcceptFuture must drop the inner in-flight accept future"
+        );
+        assert!(!spy_dropped.load(Ordering::Acquire));
+
+        let mut spy_accept = Box::pin(spy_closable.accept());
+        assert!(matches!(spy_accept.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(in_flight_accepts.load(Ordering::Acquire), 1);
+        assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
+
+        let closer = spy_closable.clone();
+        thread::spawn(move || {
+            closer.close();
+        })
+        .join()
+        .expect("caller-thread close() must recover poisoned lock without panicking");
+
+        assert_eq!(in_flight_accepts.load(Ordering::Acquire), 0);
+        assert!(
+            spy_dropped.load(Ordering::Acquire),
+            "underlying Listener must be dropped synchronously on caller thread before accept() is re-polled"
+        );
+        assert_eq!(
+            wake_counter.0.load(Ordering::SeqCst),
+            1,
+            "close() must wake the parked accept task"
+        );
+
+        match spy_accept.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+                assert!(err.to_string().contains("devtools listener closed"));
+            }
+            Poll::Ready(Ok(_)) => panic!("closed listener must not yield a stream"),
+            Poll::Pending => panic!("closed listener must resolve immediately to BrokenPipe"),
+        }
+        drop(spy_accept);
+        spy_closable.close();
+
+        // 2. Verify real OS IPC socket/named-pipe closes synchronously on `ClosableListener::close()`
+        //    while the in-flight `accept()` future is still parked and unpolled.
+        let ep = TestEndpointGuard::new("sync-close-unpolled");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let (raw_listener, bound) = TransportOptions::new()
+                .bind(ep.as_str())
+                .await
+                .expect("bind ipc endpoint")
+                .into_parts();
+            let ipc_closable = ClosableListener::new(raw_listener, bound.clone());
+
+            let ipc_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let ipc_waker = Waker::from(Arc::clone(&ipc_wake));
+            let mut ipc_cx = Context::from_waker(&ipc_waker);
+            let mut ipc_accept = Box::pin(ipc_closable.accept());
+            assert!(matches!(
+                ipc_accept.as_mut().poll(&mut ipc_cx),
+                Poll::Pending
+            ));
+
+            // Close synchronously BEFORE polling or dropping `ipc_accept`.
+            ipc_closable.close();
+            assert_eq!(ipc_wake.0.load(Ordering::SeqCst), 1);
+
+            #[cfg(unix)]
+            assert!(
+                !Path::new(bound.strip_prefix("ipc://").expect("ipc uri")).exists(),
+                "Unix socket file must be unlinked synchronously inside close() before accept() is re-polled"
+            );
+
+            let connect_err = xidl_jsonrpc::connect(&bound)
+                .await
+                .err()
+                .expect("IPC endpoint must reject connections immediately after synchronous close()");
+            assert!(
+                matches!(
+                    connect_err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ),
+                "unexpected IPC connect error after synchronous close(): {connect_err:?}"
+            );
+
+            match ipc_accept.as_mut().poll(&mut ipc_cx) {
+                Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+                Poll::Ready(Ok(_)) => panic!("closed IPC listener must not accept a connection"),
+                Poll::Pending => panic!("closed IPC accept future must resolve to BrokenPipe"),
+            }
+        });
+
+        // 3. Verify `DevToolsServer` itself closes IPC + lease on the caller thread even when
+        //    `shutdown_tx` is held unsent and an active session prevents `serve_with_shutdown`
+        //    from exiting on the worker thread.
+        let hub = DevToolsHub::with_build_id("gpui", "CallerThreadClose", 0xCAFE);
+        let ep_srv = TestEndpointGuard::new("server-caller-close");
+        let mut server =
+            DevToolsServer::start_with_mode(ep_srv.as_str(), hub, CapabilityMode::ReadOnly)
+                .expect("start ipc server");
+        let srv_bound = server.endpoint().to_string();
+        let lease_path = server
+            .instance_registry_path()
+            .expect("ipc server lease")
+            .to_path_buf();
+        assert!(lease_path.exists());
+        let held_shutdown_tx = server.shutdown_tx.take().expect("active shutdown_tx");
+
+        rt.block_on(async {
+            let active_client = StateApiClient::builder()
+                .with_endpoint(&srv_bound)
+                .build()
+                .await
+                .expect("open active client session");
+            let _ = active_client.health().await.expect("session established");
+
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let mut shutdown_fut = Box::pin(server.shutdown_inner_async(false));
+            let first_poll = shutdown_fut.as_mut().poll(&mut noop_cx);
+
+            assert!(
+                !lease_path.exists(),
+                "DevToolsServer must unpublish lease on caller thread before worker shutdown_rx fires"
+            );
+            #[cfg(unix)]
+            assert!(
+                !Path::new(srv_bound.strip_prefix("ipc://").expect("ipc uri")).exists(),
+                "DevToolsServer must unlink Unix socket on caller thread before worker shutdown_rx fires"
+            );
+            let err = xidl_jsonrpc::connect(&srv_bound)
+                .await
+                .err()
+                .expect("DevToolsServer must close IPC on caller thread without worker shutdown_rx");
+            assert!(
+                is_closed_ipc_err(&err),
+                "unexpected IPC connect error while active session is open: {err:?}"
+            );
+
+            let _ = active_client.close().await;
+            drop(active_client);
+            let _ = held_shutdown_tx.send(());
+            if matches!(first_poll, Poll::Pending) {
+                shutdown_fut.await;
+            }
+
+            let post_drain_err = xidl_jsonrpc::connect(&srv_bound)
+                .await
+                .err()
+                .expect("IPC endpoint remains closed after session drain");
+            assert!(matches!(
+                post_drain_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ));
+        });
     }
 }

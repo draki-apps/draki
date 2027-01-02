@@ -144,12 +144,12 @@ fn normalize_pathname_trimmed(trimmed: &str) -> String {
                 i += 1;
             }
             _ => {
-                let ch = trimmed[i..]
-                    .chars()
-                    .next()
-                    .expect("trimmed slice starts on valid UTF-8 boundary");
-                out.push(ch);
-                i += ch.len_utf8();
+                if let Some(ch) = trimmed[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -245,9 +245,9 @@ fn percent_decode_with_filter<'a>(
                     }
                     Err(err) => {
                         let valid_len = err.valid_up_to();
-                        if valid_len > 0 {
-                            let valid = std::str::from_utf8(&slice[..valid_len])
-                                .expect("valid_up_to guarantees valid UTF-8 prefix");
+                        if valid_len > 0
+                            && let Ok(valid) = std::str::from_utf8(&slice[..valid_len])
+                        {
                             out.push_str(valid);
                         }
                         let bad_len = err.error_len().unwrap_or(slice.len() - valid_len);
