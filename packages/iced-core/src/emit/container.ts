@@ -236,7 +236,7 @@ function emitHoverInteractiveContainer(
   const hoverStmts = [...(hoverData?.stmts ?? []), ...dynHoverBox.baseStmts];
   const hoveredArmBody =
     hoverStmts.length > 0
-      ? `{ let mut s = ${staticHoverExpr}; ${hoverStmts.join(" ")} s }`
+      ? `{ let mut s = ${staticHoverExpr}; ${hoverStmts.join("\n")} s }`
       : staticHoverExpr;
 
   const needsIsDark =
@@ -259,7 +259,7 @@ function emitHoverInteractiveContainer(
     ...(dynDarkBox.baseStmts.length > 0 ? [emitGuardedStmts("is_dark", dynDarkBox.baseStmts)] : []),
   ];
   if (baseMutStmts.length > 0) {
-    lines.push(`let mut base = ${baseInit}; ${baseMutStmts.join(" ")}`);
+    lines.push(`let mut base = ${baseInit}; ${baseMutStmts.join("\n")}`);
   } else {
     lines.push(`let base = ${baseInit};`);
   }
@@ -288,7 +288,7 @@ function emitHoverInteractiveContainer(
   const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme";
   const capturesEnv =
     pulse || usedDataIndices.size > 0 || dynBox.hasAny || dynDarkBox.hasAny || dynHoverBox.hasAny;
-  const bodyStr = lines.join(" ");
+  const bodyStr = lines.join("\n");
   const inlineClosure = `${capturesEnv ? "move " : ""}|${themeParam}, status| { ${bodyStr} }`;
   const styleArg =
     !capturesEnv && ctx.stylePool
@@ -531,7 +531,7 @@ export function emitContainer(
       if (opCascadeStmt) lines.push(opCascadeStmt);
       if (pulse) lines.push(pulseApply);
       lines.push("style");
-      expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+      expr += `.style(move |${themeParam}| { ${lines.join("\n")} })`;
     } else if (pulse) {
       expr += `.style(move |${themeParam}| { let mut style = ${styleStruct}; ${pulseApply} style })`;
     } else {
@@ -575,7 +575,7 @@ export function emitContainer(
     if (opCascadeStmt) lines.push(opCascadeStmt);
     if (pulse) lines.push(pulseApply);
     lines.push("style");
-    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}| { ${lines.join("\n")} })`;
     }
   } else if (pulse) {
     const styleInit = darkStyle

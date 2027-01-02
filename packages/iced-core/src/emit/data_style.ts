@@ -454,7 +454,7 @@ export function resolveDataTypography(
         arms.push(`if ${conds.vars[i]!} { __draki_sz = ${formatFloat(sz)}; }`);
       }
     }
-    sizeExpr = `{ ${arms.join(" ")} __draki_sz }`;
+    sizeExpr = `{ ${arms.join("\n")} __draki_sz }`;
   }
 
   let fontExpr: string | null = null;
@@ -476,7 +476,7 @@ export function resolveDataTypography(
         }
       }
     }
-    fontExpr = `{ ${arms.join(" ")} __draki_font }`;
+    fontExpr = `{ ${arms.join("\n")} __draki_font }`;
   }
 
   const lets = conds.lets.filter((_, idx) => used.has(idx));

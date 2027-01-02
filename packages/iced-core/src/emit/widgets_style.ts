@@ -250,7 +250,7 @@ function buildAdaptiveStyleClosure(
     }
   }
   bodyParts.push("style");
-  const bodyStr = bodyParts.join(" ");
+  const bodyStr = bodyParts.join("\n");
   const movePrefix = lets.length > 0 || capturesDisabledVar ? "move " : "";
   const inlineClosure = `${movePrefix}|${params}| { ${bodyStr} }`;
   const styleArg =

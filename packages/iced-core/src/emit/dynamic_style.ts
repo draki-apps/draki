@@ -30,7 +30,7 @@ export function emitGuardedStmts(cond: string, stmts: readonly string[]): string
   if (stmts.length === 1 && stmts[0]!.startsWith("if ")) {
     return `if ${cond} && ${stmts[0]!.slice(3)}`;
   }
-  return `if ${cond} { ${stmts.join(" ")} }`;
+  return `if ${cond} { ${stmts.join("\n")} }`;
 }
 
 export interface BoxDynamicStyleInfo {

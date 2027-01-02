@@ -284,7 +284,7 @@ function emitButtonLike(
         if (stateData.needsIsDark) stateArmsNeedIsDark = true;
       }
       const armStmts = [...(stateData?.stmts ?? []), ...dynStateStmts];
-      armBody = `{ let mut s = ${staticArmBody}; ${armStmts.join(" ")} s }`;
+      armBody = `{ let mut s = ${staticArmBody}; ${armStmts.join("\n")} s }`;
     }
     compiledArms.push(`${statusMap[stateKey]} => ${armBody}`);
   }
@@ -478,7 +478,7 @@ function emitButtonLike(
               ? [emitGuardedStmts("is_dark", dynDarkBox.baseStmts)]
               : []),
           ];
-          lines.push(`let mut base = ${baseExprStmt}; ${mutStmts.join(" ")}`);
+          lines.push(`let mut base = ${baseExprStmt}; ${mutStmts.join("\n")}`);
         } else {
           lines.push(`let base = ${baseExprStmt};`);
         }
@@ -495,14 +495,14 @@ function emitButtonLike(
             );
           }
           postStmts.push("style");
-          lines.push(postStmts.join(" "));
+          lines.push(postStmts.join("\n"));
         } else {
           lines.push(finalExpr);
         }
       }
 
       if (!styleHandled) {
-        const bodyStr = lines.join(" ");
+        const bodyStr = lines.join("\n");
         const inlineClosure = `${closurePrefix}|${themeParam}, ${statusParam}| { ${bodyStr} }`;
         const styleArg =
           closurePrefix === "" && ctx.stylePool

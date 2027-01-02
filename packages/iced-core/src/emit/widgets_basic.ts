@@ -1276,7 +1276,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
       );
     }
     lines.push("style");
-    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}| { ${lines.join("\n")} })`;
     }
   } else if (colorTransition && color && darkColor) {
     const cExpr = pulse

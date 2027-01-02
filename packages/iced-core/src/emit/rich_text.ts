@@ -318,7 +318,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     }
     if (textOpCascade) lines.push(textOpCascade);
     lines.push("style");
-    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}| { ${lines.join("\n")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
     const body = `iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } }`;
@@ -426,7 +426,7 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
     }
     if (textOpCascade) lines.push(textOpCascade);
     lines.push("style");
-    expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}| { ${lines.join("\n")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
     const body = `iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } }`;

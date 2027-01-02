@@ -138,7 +138,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
       );
     }
     lines.push("style");
-    expr += `.style(move |${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
+    expr += `.style(move |${themeParam}, ${statusParam}| { ${lines.join("\n")} })`;
   } else if (colorTransition && color && darkColor) {
     expr += `.style(move |_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) })`;
   } else if (darkColor) {
@@ -192,7 +192,7 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
       ...activeDataLets,
       ...dynLets,
       `let mut __draki_op: f32 = ${formatFloat(baseOpacity ?? 1)};`,
-      ...opacityStmts,
+      opacityStmts.join("\n"),
     ];
     return wrapWithPreludeLets(expr, prelude);
   }

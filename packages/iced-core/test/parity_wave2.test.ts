@@ -11,10 +11,13 @@ import {
   Link,
   Motion,
   Radio,
+  RichText,
   Row,
   Select,
   Show,
   Slider,
+  Span,
+  Svg,
   Switch,
   Text,
   runWithEvalContext,
@@ -551,5 +554,161 @@ describe("@draki/iced-core Wave 2 parity (P0-02, P0-05, P0-07, P0-08, PERF-P1-1)
       outlinedHelpers.length >= 4,
       `expected >= 4 outlined Show arm helpers, got ${outlinedHelpers.length}`,
     );
+  });
+
+  test("separates consecutive `if` statements across lines in raw unformatted style closures to satisfy clippy::possible_missing_else", () => {
+    const doc = runWithEvalContext({}, (ctx) => {
+      const [txt, setTxt] = useUiState("hello", "txt");
+      const [locked] = useUiState(false, "locked");
+      const [flagA] = useUiState(true, "flagA");
+      const [flagB] = useUiState(false, "flagB");
+      const [dynHex] = useUiState("#2563eb", "dynHex");
+      const [dynTextHex] = useUiState("#f8fafc", "dynTextHex");
+
+      const root = validateAndLowerNode(
+        jsxs(Column, {
+          class: "gap-2",
+          children: [
+            jsx(Input, {
+              id: "clippy-safe-input",
+              value: txt,
+              disabled: locked,
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 data-[a=true]:bg-zinc-50 data-[b=true]:border-emerald-500",
+              style: { backgroundColor: dynHex, color: dynTextHex },
+              hoverStyle: { borderColor: dynHex },
+              darkStyle: { backgroundColor: dynHex, color: dynTextHex },
+              onChange: setTxt,
+            }),
+            jsx(Container, {
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "p-3 bg-white dark:bg-zinc-900 transition-colors data-[a=true]:bg-zinc-100 data-[b=true]:border-blue-500",
+              style: { backgroundColor: dynHex, borderColor: dynTextHex },
+              darkStyle: { backgroundColor: dynHex, borderColor: dynTextHex },
+              children: jsx(Text, {
+                "data-a": flagA,
+                "data-b": flagB,
+                class:
+                  "text-zinc-900 dark:text-zinc-100 data-[a=true]:text-lg data-[b=true]:text-xl data-[a=true]:font-semibold data-[b=true]:font-bold data-[a=true]:text-blue-600 data-[b=true]:text-emerald-600",
+                style: { color: dynTextHex },
+                darkStyle: { color: dynHex },
+                children: "Styled text",
+              }),
+            }),
+            jsx(Container, {
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "p-2 bg-white dark:bg-zinc-900 data-[a=true]:bg-zinc-100 data-[b=true]:border-blue-500",
+              style: { backgroundColor: dynHex },
+              darkStyle: { backgroundColor: dynTextHex },
+              children: jsx(Container, {
+                "data-a": flagA,
+                "data-b": flagB,
+                class:
+                  "p-2 bg-zinc-50 dark:bg-zinc-800 data-[a=true]:bg-zinc-100 data-[b=true]:border-blue-500",
+                style: { backgroundColor: dynHex },
+                darkStyle: { backgroundColor: dynTextHex },
+                hoverStyle: { backgroundColor: dynHex, borderColor: dynTextHex },
+                children: jsx(Text, { children: "Hover box" }),
+              }),
+            }),
+            jsx(Slider, {
+              value: 50,
+              disabled: locked,
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "bg-zinc-200 dark:bg-zinc-800 data-[a=true]:bg-zinc-300 data-[b=true]:border-emerald-500",
+              style: { backgroundColor: dynHex, color: dynTextHex },
+              hoverStyle: { borderColor: dynHex },
+              darkStyle: { backgroundColor: dynHex, color: dynTextHex },
+            }),
+            jsx(Button, {
+              disabled: locked,
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "px-3 py-1 bg-blue-600 dark:bg-blue-500 hover:bg-blue-700 data-[a=true]:bg-indigo-600 data-[b=true]:bg-violet-600",
+              style: { backgroundColor: dynHex, color: dynTextHex },
+              darkStyle: { backgroundColor: dynHex, color: dynTextHex },
+              hoverStyle: { backgroundColor: dynHex, color: dynTextHex },
+              children: jsx(Text, { children: "Action" }),
+            }),
+            jsx(Svg, {
+              content: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+              "data-a": flagA,
+              "data-b": flagB,
+              class:
+                "w-4 h-4 text-zinc-700 dark:text-zinc-200 data-[a=true]:text-blue-500 data-[b=true]:text-emerald-500 data-[a=true]:opacity-50 data-[b=true]:opacity-75",
+              style: { color: dynTextHex },
+              darkStyle: { color: dynHex },
+              hoverStyle: { color: dynHex },
+            }),
+            jsxs(RichText, {
+              "data-a": flagA,
+              "data-b": flagB,
+              class: "text-zinc-900 dark:text-zinc-100 data-[a=true]:text-blue-600 data-[b=true]:text-emerald-600",
+              style: { color: dynTextHex },
+              darkStyle: { color: dynHex },
+              children: [jsx(Span, { children: "Rich" }), " text"],
+            }),
+          ],
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        root,
+        local_states: ctx.localStates.decls,
+      } satisfies IrDocument;
+    });
+
+    const tree: AppIrTree = {
+      appDir: "/tmp/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: doc.source,
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_page_home",
+          params: [],
+          layoutIndices: [],
+          ir: doc,
+        },
+      ],
+    };
+
+    const rawUnformatted = generateAppRouterRs(tree, "/tmp/out", "dark", { devtools: true });
+    assert.doesNotMatch(
+      rawUnformatted,
+      /;\s*\}+[ \t]*if\b/,
+      "raw unformatted Rust must never place consecutive `if` blocks on the same line (`...; } if ...`)",
+    );
+    assertValidRustSyntax(rawUnformatted);
+    const multiLineIfPairs = rawUnformatted.match(/;\s*\}+\n[ \t]*if\b/g) ?? [];
+    assert.ok(
+      multiLineIfPairs.length >= 8,
+      `expected >= 8 newline-separated consecutive if pairs in raw output, got ${multiLineIfPairs.length}`,
+    );
+    for (const marker of [
+      "iced::widget::text_input(",
+      "iced::widget::container(",
+      "iced::widget::button(",
+      "iced::widget::slider(",
+      "iced::widget::svg(",
+      "iced::widget::rich_text",
+    ]) {
+      assert.ok(rawUnformatted.includes(marker), `expected raw output to contain ${marker}`);
+    }
   });
 });

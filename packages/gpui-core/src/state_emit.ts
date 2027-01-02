@@ -2243,6 +2243,7 @@ export function emitGpuiEffectRuntime(): string[] {
     "static __DRAKI_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
     "",
     "#[inline]",
+    "#[allow(dead_code)]",
     "fn __draki_mark_dirty() {",
     "    __DRAKI_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);",
     "}",
@@ -2554,7 +2555,9 @@ export function emitAutoStateModule(
     }
   });
 
-  const dirtyTrackingLines = hasMsg
+  const usesDirtyTracking =
+    hasMsg && implMethods.some((line) => line.includes("__mark_dirty("));
+  const dirtyTrackingLines = usesDirtyTracking
     ? ["    use super::__draki_mark_dirty as __mark_dirty;", ""]
     : [];
 

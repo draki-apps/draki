@@ -3584,6 +3584,46 @@ mod tests {
             )
         }
 
+        async fn expect_closed_ipc_connect(
+            endpoint: &str,
+            accept_err: impl Fn(&io::Error) -> bool,
+            context: &str,
+        ) {
+            // On Windows, dropping `NamedPipeServer` with an in-flight overlapped `ConnectNamedPipe`
+            // issues `CancelIoEx` synchronously and defers `CloseHandle` until the owning IOCP
+            // reactor ticks, whereas `xidl_jsonrpc::connect` invokes `ClientOptions::open`
+            // synchronously before yielding.
+            drain_cancelled_transport_io().await;
+            #[cfg(not(windows))]
+            {
+                let err = xidl_jsonrpc::connect(endpoint).await.err().expect(context);
+                assert!(
+                    accept_err(&err),
+                    "{context}: unexpected IPC connect error: {err:?}"
+                );
+            }
+            #[cfg(windows)]
+            {
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                loop {
+                    match xidl_jsonrpc::connect(endpoint).await {
+                        Err(err) if accept_err(&err) => break,
+                        Err(err) if std::time::Instant::now() >= deadline => {
+                            panic!(
+                                "{context}: unexpected IPC connect error after IOCP drain: {err:?}"
+                            );
+                        }
+                        Ok(_) if std::time::Instant::now() >= deadline => {
+                            panic!(
+                                "{context}: IPC endpoint still accepted connection after IOCP drain"
+                            );
+                        }
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            }
+        }
+
         // 1. Verify poisoned-lock recovery across:
         //    (a) in-flight `ClosableAcceptFuture::drop` cancellation + generation handoff, and
         //    (b) synchronous caller-thread `close()` + waker notification while suspended.
@@ -3631,9 +3671,26 @@ mod tests {
         );
         assert!(!spy_dropped.load(Ordering::Acquire));
 
+        let mut superseded_accept = Box::pin(spy_closable.accept());
+        assert!(matches!(
+            superseded_accept.as_mut().poll(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(in_flight_accepts.load(Ordering::Acquire), 1);
+
         let mut spy_accept = Box::pin(spy_closable.accept());
         assert!(matches!(spy_accept.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(in_flight_accepts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            in_flight_accepts.load(Ordering::Acquire),
+            1,
+            "polling a new generation must synchronously drop the replaced stale in-flight future"
+        );
+        drop(superseded_accept);
+        assert_eq!(
+            in_flight_accepts.load(Ordering::Acquire),
+            1,
+            "dropping a superseded ClosableAcceptFuture must not cancel the newer active generation"
+        );
         assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
 
         let closer = spy_closable.clone();
@@ -3664,6 +3721,12 @@ mod tests {
         }
         drop(spy_accept);
         spy_closable.close();
+        let mut post_close_accept = Box::pin(spy_closable.accept());
+        assert!(matches!(
+            post_close_accept.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        drop(post_close_accept);
 
         // 2. Verify real OS IPC socket/named-pipe closes synchronously on `ClosableListener::close()`
         //    while the in-flight `accept()` future is still parked and unpolled.
@@ -3699,17 +3762,17 @@ mod tests {
                 "Unix socket file must be unlinked synchronously inside close() before accept() is re-polled"
             );
 
-            let connect_err = xidl_jsonrpc::connect(&bound)
-                .await
-                .err()
-                .expect("IPC endpoint must reject connections immediately after synchronous close()");
-            assert!(
-                matches!(
-                    connect_err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ),
-                "unexpected IPC connect error after synchronous close(): {connect_err:?}"
-            );
+            expect_closed_ipc_connect(
+                &bound,
+                |err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                },
+                "IPC endpoint must reject connections immediately after synchronous close()",
+            )
+            .await;
 
             match ipc_accept.as_mut().poll(&mut ipc_cx) {
                 Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
@@ -3755,14 +3818,12 @@ mod tests {
                 !Path::new(srv_bound.strip_prefix("ipc://").expect("ipc uri")).exists(),
                 "DevToolsServer must unlink Unix socket on caller thread before worker shutdown_rx fires"
             );
-            let err = xidl_jsonrpc::connect(&srv_bound)
-                .await
-                .err()
-                .expect("DevToolsServer must close IPC on caller thread without worker shutdown_rx");
-            assert!(
-                is_closed_ipc_err(&err),
-                "unexpected IPC connect error while active session is open: {err:?}"
-            );
+            expect_closed_ipc_connect(
+                &srv_bound,
+                is_closed_ipc_err,
+                "DevToolsServer must close IPC on caller thread without worker shutdown_rx",
+            )
+            .await;
 
             let _ = active_client.close().await;
             drop(active_client);
@@ -3771,14 +3832,17 @@ mod tests {
                 shutdown_fut.await;
             }
 
-            let post_drain_err = xidl_jsonrpc::connect(&srv_bound)
-                .await
-                .err()
-                .expect("IPC endpoint remains closed after session drain");
-            assert!(matches!(
-                post_drain_err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ));
+            expect_closed_ipc_connect(
+                &srv_bound,
+                |err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                },
+                "IPC endpoint remains closed after session drain",
+            )
+            .await;
         });
     }
 }

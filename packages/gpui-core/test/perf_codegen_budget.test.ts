@@ -620,4 +620,44 @@ describe("PERF-P0-2 GPUI 120Hz allocation budget & <Input secure> DevTools redac
       ),
     );
   });
+
+  test("omits __mark_dirty import in effect-only auto-state modules to avoid -D unused-imports", () => {
+    const ir = runWithEvalContext({}, (ctx) => {
+      const root = validateAndLowerNode(
+        jsx(Button, {
+          onClick: blur(),
+          children: "Close Focus",
+        }),
+      );
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/settings/page.tsx",
+        local_states: ctx.localStates.decls,
+        root,
+      };
+    });
+    const tree: AppIrTree = {
+      appDir: "/tmp/draki-gpui-effect-only/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/tmp/draki-gpui-effect-only/app/settings/page.tsx",
+          variantName: "Settings",
+          moduleName: "page_settings",
+          appMsgVariant: "PageSettings",
+          viewFnName: "view_page_settings",
+          params: [],
+          layoutIndices: [],
+          ir,
+        },
+      ],
+    };
+    const code = generateGpuiAppRs(tree, "/tmp/draki-gpui-effect-only/src/generated");
+    assertValidRustSyntax(code);
+    assert.match(code, /pub mod page_settings \{/);
+    assert.doesNotMatch(code, /use super::__draki_mark_dirty as __mark_dirty;/);
+  });
 });
