@@ -535,6 +535,22 @@ impl DrakiConfig {
         self.devtools_options.strip_abs_paths(default_strip)
     }
 
+    /// Returns the serializable `devtools` configuration preserving structured options
+    /// (`codemap`, `stripAbsPaths`) when configured, or boolean form otherwise.
+    pub fn devtools_config_input(&self) -> DevToolsConfigInput {
+        if self.devtools_options.codemap.is_some()
+            || self.devtools_options.strip_abs_paths.is_some()
+        {
+            DevToolsConfigInput::Object(DevToolsOptions {
+                enabled: Some(self.devtools),
+                codemap: self.devtools_options.codemap,
+                strip_abs_paths: self.devtools_options.strip_abs_paths,
+            })
+        } else {
+            DevToolsConfigInput::Bool(self.devtools)
+        }
+    }
+
     /// Returns all engines configured in this `draki.json`, starting with the default `engine`
     /// followed by any additional engines declared under `targets` in canonical order.
     pub fn configured_engines(&self) -> Vec<Engine> {
@@ -671,6 +687,7 @@ impl DrakiConfig {
         let mut merged = PluginBundleMetadata::default();
         let bundle_cfg = self.bundle.clone().unwrap_or_default();
         let product_name = bundle_cfg.resolved_product_name(fallback_bin);
+        let identifier = bundle_cfg.resolved_identifier(fallback_bin);
 
         // Merge explicit bundle URL schemes across macOS, Linux, and Windows.
         for scheme in &bundle_cfg.url_schemes {
@@ -732,7 +749,9 @@ impl DrakiConfig {
                 }
                 "secret-store" => {
                     merged.merge_from(PluginBundleMetadata {
-                        entitlements: vec!["keychain-access-groups".to_string()],
+                        entitlements: vec![format!(
+                            "keychain-access-groups:$(AppIdentifierPrefix){identifier}"
+                        )],
                         ..PluginBundleMetadata::default()
                     });
                 }
@@ -1107,19 +1126,11 @@ mod tests {
 
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Macos),
-                &[
-                    BundleFormat::App,
-                    BundleFormat::AppTarGz,
-                    BundleFormat::Dmg,
-                ]
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
             );
             assert_eq!(
                 engine.default_bundles(TargetPlatform::Macos),
-                &[
-                    BundleFormat::App,
-                    BundleFormat::AppTarGz,
-                    BundleFormat::Dmg,
-                ]
+                &[BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
             );
             assert_eq!(
                 engine.supported_bundles(TargetPlatform::Linux),
@@ -1496,6 +1507,38 @@ mod tests {
     }
 
     #[test]
+    fn secret_store_plugin_emits_array_valued_keychain_access_groups_entitlement() {
+        let custom_cfg = DrakiConfig::parse_str(
+            r#"{
+                "engine": "gpui",
+                "plugins": ["@draki/plugin-secret-store", "secret-store"],
+                "bundle": {
+                    "identifier": "dev.acme.vault"
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .expect("secret-store config should parse");
+        let custom_meta = custom_cfg.resolve_plugin_bundle_metadata("vault-bin");
+        assert_eq!(
+            custom_meta.entitlements,
+            vec!["keychain-access-groups:$(AppIdentifierPrefix)dev.acme.vault".to_string()],
+            "secret-store must emit $(AppIdentifierPrefix)<identifier> and never bare boolean keychain-access-groups"
+        );
+
+        let default_id_cfg = DrakiConfig::parse_str(
+            r#"{"engine": "iced", "plugins": ["draki-plugin-secret-store"]}"#,
+            Path::new("draki.json"),
+        )
+        .expect("default identifier secret-store config should parse");
+        let default_meta = default_id_cfg.resolve_plugin_bundle_metadata("my-vault");
+        assert_eq!(
+            default_meta.entitlements,
+            vec!["keychain-access-groups:$(AppIdentifierPrefix)com.draki.my-vault".to_string()]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_engine() {
         for invalid in ["gtk", "tui"] {
             let raw = format!(r#"{{"engine": "{invalid}"}}"#);
@@ -1582,10 +1625,7 @@ mod tests {
             .expect("multi-engine draki.json should parse");
         assert_eq!(cfg.engine, Engine::Iced);
         assert!(cfg.is_multi_engine());
-        assert_eq!(
-            cfg.configured_engines(),
-            vec![Engine::Iced, Engine::Gpui]
-        );
+        assert_eq!(cfg.configured_engines(), vec![Engine::Iced, Engine::Gpui]);
 
         // Default resolution (`None`) picks top-level `engine` (`iced`) and merges `targets.iced`.
         let iced = cfg.resolve_for_engine(None).expect("resolve default iced");

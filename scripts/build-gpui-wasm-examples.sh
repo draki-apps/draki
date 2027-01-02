@@ -172,9 +172,8 @@ EXAMPLES=(
 
 main() {
   cd "$ROOT_DIR"
-  local target_dir profile_dir draki_bin wasm_target_dir
+  local target_dir draki_bin stage_root
   target_dir="$(resolve_target_dir "$ROOT_DIR")"
-  profile_dir="$(resolve_profile_dir "$PROFILE")"
 
   if ! command -v wasm-bindgen >/dev/null 2>&1; then
     echo "error: wasm-bindgen CLI not found on PATH. Install matching version via: cargo install --locked wasm-bindgen-cli --version 0.2.131" >&2
@@ -185,54 +184,39 @@ main() {
   cargo build -p draki-cli --bin draki
   draki_bin="$target_dir/debug/draki"
 
-  echo "==> Running TSX -> Rust GPUI codegen for WASM examples"
-  for entry in "${EXAMPLES[@]}"; do
-    IFS=":" read -r slug pkg _mod _title <<<"$entry"
-    echo "  -> codegen examples/$pkg"
-    "$draki_bin" build --codegen-only --config "examples/$pkg/draki.json"
-  done
+  stage_root="$(mktemp -d "${TMPDIR:-/tmp}/draki-wasm-examples.XXXXXX")"
+  trap 'rm -rf "$stage_root"' EXIT
 
-  echo "==> Compiling GPUI WASM targets (wasm32-unknown-unknown, profile=$PROFILE)"
-  cargo build \
-    --target wasm32-unknown-unknown \
-    --profile "$PROFILE" \
-    --lib \
-    -p gpui-wasm-counter \
-    -p gpui-wasm-charts \
-    -p gpui-wasm-studio
-
-  wasm_target_dir="$target_dir/wasm32-unknown-unknown/$profile_dir"
   mkdir -p "$OUT_ROOT"
 
   for entry in "${EXAMPLES[@]}"; do
     IFS=":" read -r slug pkg mod title <<<"$entry"
+    local stage_dir="$stage_root/$slug"
     local dest="$OUT_ROOT/$slug"
     rm -rf "$dest"
     mkdir -p "$dest"
 
-    local wasm_src="$wasm_target_dir/${mod}.wasm"
-    if [ ! -f "$wasm_src" ]; then
-      echo "error: expected compiled wasm binary at $wasm_src" >&2
+    echo "==> Bundling GPUI WASM example examples/$pkg (profile=$PROFILE) -> $dest"
+    "$draki_bin" bundle \
+      --config "examples/$pkg/draki.json" \
+      --target wasm \
+      --profile "$PROFILE" \
+      --out-dir "$stage_dir"
+
+    local bundled_js="$stage_dir/wasm/${mod}.js"
+    local bundled_wasm="$stage_dir/wasm/${mod}_bg.wasm"
+    if [ ! -f "$bundled_js" ] || [ ! -f "$bundled_wasm" ]; then
+      echo "error: expected draki bundle wasm outputs at $bundled_js and $bundled_wasm" >&2
       exit 1
     fi
 
-    echo "==> Running wasm-bindgen for $pkg -> $dest"
-    wasm-bindgen \
-      --target web \
-      --no-typescript \
-      --out-dir "$dest" \
-      --out-name app \
-      "$wasm_src"
-
-    if [ "${DRAKI_WASM_OPT:-0}" = "1" ] && command -v wasm-opt >/dev/null 2>&1; then
-      echo "  -> optimizing app_bg.wasm with wasm-opt -Oz"
-      wasm-opt -Oz \
-        --enable-bulk-memory \
-        --enable-sign-ext \
-        --enable-nontrapping-float-to-int \
-        --enable-reference-types \
-        -o "$dest/app_bg.wasm" "$dest/app_bg.wasm"
-    fi
+    sed "s/${mod}_bg\\.wasm/app_bg.wasm/g" "$bundled_js" >"$dest/app.js"
+    cp "$bundled_wasm" "$dest/app_bg.wasm"
+    for extra_asset in icon-192.png icon-512.png manifest.json; do
+      if [ -f "$stage_dir/wasm/$extra_asset" ]; then
+        cp "$stage_dir/wasm/$extra_asset" "$dest/$extra_asset"
+      fi
+    done
 
     render_host_html "$slug" "$title" >"$dest/index.html"
   done

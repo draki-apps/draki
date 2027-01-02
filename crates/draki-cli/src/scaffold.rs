@@ -108,7 +108,9 @@ fn render_cargo_toml(pkg_name: &str, engine: Engine) -> String {
             "iced = {{ version = \"0.14\", features = [\"svg\", \"image\", \"advanced\"] }}\ndraki-iced-core = \"{crate_ver}\""
         ),
         Engine::Gpui => {
-            format!("gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"{crate_ver}\"")
+            format!(
+                "gpui = \"=0.3.0\"\ngpui-component = \"1.1\"\ndraki-gpui-core = \"{crate_ver}\""
+            )
         }
     };
 
@@ -381,8 +383,6 @@ mod tests {
         let main_rs = fs::read_to_string(dir.0.join("src/main.rs")).unwrap();
         assert!(main_rs.contains("App::run()"));
     }
-
-
 
     #[test]
     fn init_refuses_to_overwrite_existing_draki_project_without_mutating_files() {

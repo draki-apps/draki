@@ -669,10 +669,7 @@ iced = { workspace = true, features = ["svg"] }
         }
         r#"configured_engines lists "iced" and "gpui""# => {
             let cfg = world.parsed_config.as_ref().expect("parsed_config");
-            assert_eq!(
-                cfg.configured_engines(),
-                vec![Engine::Iced, Engine::Gpui]
-            );
+            assert_eq!(cfg.configured_engines(), vec![Engine::Iced, Engine::Gpui]);
         }
         "each resolved target isolates its outDir, plugins, devtools, and bundle settings" => {
             assert_eq!(world.resolved_configs.len(), 2);

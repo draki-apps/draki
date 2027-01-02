@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
 use aws_lc_rs::signature::Ed25519KeyPair;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use draki_runtime::{BundleFormat, TargetPlatform};
+use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use updater_plus::{BlockMap, ChunkerConfig};
 
@@ -189,11 +192,10 @@ fn format_manifest_rel_path(path: &Path, out_dir: &Path, flat_urls: bool) -> Str
 }
 
 fn resolve_flat_urls(options: &BundleOptions) -> bool {
-    options.config.updater.flat_asset_urls.unwrap_or_else(|| {
-        std::env::var("DRAKI_UPDATER_FLAT_URLS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-    })
+    options
+        .flat_asset_urls
+        .or(options.config.updater.flat_asset_urls)
+        .unwrap_or(false)
 }
 
 fn build_update_manifest(
@@ -523,8 +525,19 @@ fn artifact_path_for(
 }
 
 fn sign_artifact(key: &Ed25519KeyPair, path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|err| BundlerError::io(path, err))?;
-    Ok(encode_base64(key.sign(&bytes).as_ref()))
+    let file = File::open(path).map_err(|err| BundlerError::io(path, err))?;
+    let len = file
+        .metadata()
+        .map_err(|err| BundlerError::io(path, err))?
+        .len();
+    if len == 0 {
+        return Ok(encode_base64(key.sign(&[]).as_ref()));
+    }
+    // SAFETY: `file` is an immutable regular artifact file opened read-only immediately after
+    // packaging finishes; memory-mapping avoids reading 500+ MiB installer binaries into heap RAM.
+    let mmap =
+        unsafe { MmapOptions::new().map(&file) }.map_err(|err| BundlerError::io(path, err))?;
+    Ok(encode_base64(key.sign(&mmap).as_ref()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,16 +551,17 @@ pub fn canonical_manifest_payload(
     blockmap_sha256: &str,
     pub_date: &str,
 ) -> String {
+    let sha256 = sha256.trim().to_ascii_lowercase();
+    let blockmap_sha256 = blockmap_sha256.trim().to_ascii_lowercase();
     format!(
         "draki-update-manifest-v1\nversion={version}\nplatform={platform_key}\nurl={url}\nsha256={sha256}\nsize={size}\nblockmap_url={blockmap_url}\nblockmap_sha256={blockmap_sha256}\npub_date={pub_date}\n"
     )
 }
 
 fn load_signing_key(options: &BundleOptions) -> Result<Option<Ed25519KeyPair>> {
-    let from_env = std::env::var("DRAKI_SIGNING_PRIVATE_KEY").ok();
+    let explicit = options.signing_private_key.as_deref();
     let configured = options.config.updater.signing.private_key.as_deref();
-    let raw = from_env
-        .as_deref()
+    let raw = explicit
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .or_else(|| configured.map(str::trim).filter(|value| !value.is_empty()));
@@ -586,80 +600,34 @@ fn parse_ed25519_private_key(raw: &str) -> Result<Ed25519KeyPair> {
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let chunk = ((bytes[index] as u32) << 16)
-            | ((bytes[index + 1] as u32) << 8)
-            | bytes[index + 2] as u32;
-        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 0x3F) as usize] as char);
-        out.push(TABLE[(chunk & 0x3F) as usize] as char);
-        index += 3;
-    }
-    let rest = bytes.len() - index;
-    if rest == 1 {
-        let chunk = (bytes[index] as u32) << 16;
-        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rest == 2 {
-        let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
-        out.push(TABLE[((chunk >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 0x3F) as usize] as char);
-        out.push('=');
-    }
-    out
+    STANDARD.encode(bytes)
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let compact: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let url_safe = compact.contains('-') || compact.contains('_');
-    let normalized: String = if url_safe {
-        compact.replace('-', "+").replace('_', "/")
-    } else {
-        compact
+    if compact.is_empty() {
+        return Err(BundlerError::InvalidConfig {
+            message: "invalid base64 private key: empty input".to_string(),
+        });
+    }
+    let uses_standard = compact.contains('+') || compact.contains('/');
+    let uses_url_safe = compact.contains('-') || compact.contains('_');
+    if uses_standard && uses_url_safe {
+        return Err(BundlerError::InvalidConfig {
+            message: "invalid base64 private key: mixed standard and URL-safe alphabets"
+                .to_string(),
+        });
+    }
+    let has_padding = compact.ends_with('=');
+    let decoded = match (uses_url_safe, has_padding) {
+        (true, true) => URL_SAFE.decode(&compact),
+        (true, false) => URL_SAFE_NO_PAD.decode(&compact),
+        (false, true) => STANDARD.decode(&compact),
+        (false, false) => STANDARD_NO_PAD.decode(&compact),
     };
-    let mut padded = normalized;
-    while !padded.len().is_multiple_of(4) {
-        padded.push('=');
-    }
-    fn val(ch: u8) -> Result<u8> {
-        match ch {
-            b'A'..=b'Z' => Ok(ch - b'A'),
-            b'a'..=b'z' => Ok(ch - b'a' + 26),
-            b'0'..=b'9' => Ok(ch - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(BundlerError::InvalidConfig {
-                message: "invalid base64 private key".to_string(),
-            }),
-        }
-    }
-    let bytes = padded.as_bytes();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        if chunk.len() < 4 {
-            break;
-        }
-        let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
-        let av = val(a)?;
-        let bv = val(b)?;
-        out.push((av << 2) | (bv >> 4));
-        if c != b'=' {
-            let cv = val(c)?;
-            out.push((bv << 4) | (cv >> 2));
-            if d != b'=' {
-                let dv = val(d)?;
-                out.push((cv << 6) | dv);
-            }
-        }
-    }
-    Ok(out)
+    decoded.map_err(|err| BundlerError::InvalidConfig {
+        message: format!("invalid base64 private key: {err}"),
+    })
 }
 
 fn utc_now_rfc3339() -> String {
@@ -956,6 +924,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -1103,6 +1073,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
         let manifest = generate_update_manifest(
@@ -1123,6 +1095,22 @@ mod tests {
         verifier
             .verify(bytes, &artifact_sig)
             .expect("artifact signature verifies");
+        let expected_payload = format!(
+            concat!(
+                "draki-update-manifest-v1\n",
+                "version=1.0.0\n",
+                "platform=aarch64-apple-darwin\n",
+                "url=dmg/App_1.0.0_aarch64.dmg\n",
+                "sha256={}\n",
+                "size={}\n",
+                "blockmap_url=dmg/App_1.0.0_aarch64.dmg.blockmap\n",
+                "blockmap_sha256={}\n",
+                "pub_date=2026-12-31T00:00:00Z\n",
+            ),
+            sha256_bytes(bytes),
+            bytes.len(),
+            entry.blockmap_sha256.as_deref().expect("blockmap sha256"),
+        );
         let payload = canonical_manifest_payload(
             "1.0.0",
             "aarch64-apple-darwin",
@@ -1133,8 +1121,7 @@ mod tests {
             entry.blockmap_sha256.as_deref().unwrap_or(""),
             "2026-12-31T00:00:00Z",
         );
-        assert!(payload.starts_with("draki-update-manifest-v1\n"));
-        assert!(payload.contains("\npub_date=2026-12-31T00:00:00Z\n"));
+        assert_eq!(payload, expected_payload);
         let manifest_sig = decode_base64(
             entry
                 .manifest_signature
@@ -1143,8 +1130,108 @@ mod tests {
         )
         .unwrap();
         verifier
-            .verify(payload.as_bytes(), &manifest_sig)
-            .expect("manifest signature verifies");
+            .verify(expected_payload.as_bytes(), &manifest_sig)
+            .expect("manifest signature verifies against independent canonical spec");
+    }
+
+    #[test]
+    fn parses_pem_keys_rejects_malformed_private_keys_formats_rfc3339_and_respects_false_flat_override()
+     {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{ED25519, KeyPair, UnparsedPublicKey};
+
+        // 1. Hand-rolled `format_rfc3339` boundary dates (epoch, leap day, year end).
+        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(format_rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
+
+        // 2. PEM-armored PKCS#8 private key + automatic RFC3339 `pub_date` fallback when blank/None,
+        //    plus `BundleOptions.flat_asset_urls = Some(false)` overriding `config = Some(true)`.
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate pkcs8");
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let b64 = encode_base64(pkcs8.as_ref());
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n{}\n-----END PRIVATE KEY-----\n",
+            &b64[..32],
+            &b64[32..]
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let dmg_dir = tmp.path().join("dmg");
+        fs::create_dir_all(&dmg_dir).unwrap();
+        let dmg_path = dmg_dir.join("PemApp-1.0.0.dmg");
+        fs::write(&dmg_path, b"pem-signed-payload").unwrap();
+
+        let base_opts = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("pem-app"),
+            binary_name: "pem-app".to_string(),
+            out_dir: tmp.path().to_path_buf(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: BundleConfig {
+                version: Some("1.0.0".to_string()),
+                updater: UpdaterBundleConfig {
+                    enabled: Some(true),
+                    pub_date: Some("   ".to_string()),
+                    flat_asset_urls: Some(true),
+                    signing: UpdaterSigningConfig {
+                        private_key: Some(pem),
+                    },
+                    ..UpdaterBundleConfig::default()
+                },
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: Some(false),
+            tool_search_paths: Some(Vec::new()),
+        };
+        let artifacts = [BundleArtifact {
+            format: BundleFormat::Dmg,
+            path: dmg_path,
+            notes: Vec::new(),
+        }];
+        let manifest = generate_update_manifest(&base_opts, &artifacts).expect("PEM manifest");
+        let auto_date = manifest.pub_date.as_deref().expect("auto pub_date");
+        assert!(
+            auto_date.len() == 20 && auto_date.ends_with('Z') && auto_date.as_bytes()[10] == b'T',
+            "expected RFC3339 UTC timestamp, got `{auto_date}`"
+        );
+        let entry = &manifest.platforms["aarch64-apple-darwin"];
+        assert_eq!(entry.url, "dmg/PemApp-1.0.0.dmg");
+        let verifier = UnparsedPublicKey::new(&ED25519, kp.public_key().as_ref());
+        verifier
+            .verify(
+                b"pem-signed-payload",
+                &decode_base64(entry.signature.as_deref().unwrap()).unwrap(),
+            )
+            .expect("PEM signature verifies");
+
+        // 3. Invalid private key inputs fail closed with `BundlerError::InvalidConfig`.
+        for bad_key in [
+            "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----",
+            "+-_/",
+            "%%%not-base64%%%",
+            &encode_base64(&[0x11u8; 16]),
+        ] {
+            let err = generate_update_manifest(
+                &BundleOptions {
+                    signing_private_key: Some(bad_key.to_string()),
+                    ..base_opts.clone()
+                },
+                &artifacts,
+            )
+            .expect_err("malformed signing key must fail");
+            assert!(
+                matches!(err, BundlerError::InvalidConfig { .. }),
+                "expected InvalidConfig for `{bad_key}`, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1188,6 +1275,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -1233,5 +1322,65 @@ mod tests {
         verifier
             .verify(payload.as_bytes(), &manifest_sig)
             .expect("flat-url manifest signature must verify cleanly");
+
+        // Canonical payload normalizes uppercase/whitespace sha256 & blockmap_sha256 identically
+        // to `draki-plugin-updater`, `sign_artifact` handles empty files via mmap guard, and
+        // explicit `BundleOptions` fields override `BundleConfig` without ambient env reads.
+        let normalized_payload = canonical_manifest_payload(
+            "1.0.0",
+            "aarch64-apple-darwin",
+            "dmg/app.dmg",
+            "  BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  ",
+            512,
+            "dmg/app.dmg.blockmap",
+            " E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 ",
+            "2026-12-31T00:00:00Z",
+        );
+        assert!(normalized_payload.contains(
+            "\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+        ));
+        assert!(normalized_payload.contains(
+            "\nblockmap_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+        ));
+
+        let empty_file = tmp.path().join("empty.bin");
+        fs::write(&empty_file, b"").unwrap();
+        let empty_sig = sign_artifact(&key, &empty_file).expect("sign 0-byte artifact");
+        verifier
+            .verify(b"", &decode_base64(&empty_sig).unwrap())
+            .expect("0-byte artifact signature verifies");
+
+        let override_seed = [0x77u8; 32];
+        let override_key = Ed25519KeyPair::from_seed_unchecked(&override_seed).unwrap();
+        let override_verifier =
+            UnparsedPublicKey::new(&ED25519, override_key.public_key().as_ref());
+        let override_dmg = dmg_dir.join("Override-1.0.0.dmg");
+        fs::write(&override_dmg, b"override-payload").unwrap();
+
+        let mut non_flat_cfg = options.config.clone();
+        non_flat_cfg.updater.flat_asset_urls = Some(false);
+        let overridden_manifest = generate_update_manifest(
+            &BundleOptions {
+                config: non_flat_cfg,
+                signing_private_key: Some(URL_SAFE_NO_PAD.encode(override_seed)),
+                flat_asset_urls: Some(true),
+                ..options
+            },
+            &[BundleArtifact {
+                format: BundleFormat::Dmg,
+                path: override_dmg,
+                notes: Vec::new(),
+            }],
+        )
+        .expect("override BundleOptions manifest");
+        let ov_entry = &overridden_manifest.platforms["aarch64-apple-darwin"];
+        assert!(ov_entry.url.ends_with("/Override-1.0.0.dmg"));
+        assert!(!ov_entry.url.contains("/dmg/Override-1.0.0.dmg"));
+        override_verifier
+            .verify(
+                b"override-payload",
+                &decode_base64(ov_entry.signature.as_deref().unwrap()).unwrap(),
+            )
+            .expect("BundleOptions.signing_private_key must take precedence over config");
     }
 }

@@ -28,7 +28,7 @@ const DEBOUNCE_MAX: Duration = Duration::from_millis(1500);
 const TERM_GRACE_PERIOD: Duration = Duration::from_millis(2000);
 const TERM_GRACE_RECORDING: Duration = Duration::from_millis(5000);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const WATCH_CHANNEL_CAPACITY: usize = 64;
+const WATCH_CHANNEL_CAPACITY: usize = 256;
 
 /// Optional DevTools session recording settings forwarded via environment variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,24 +76,55 @@ pub struct DevOptions {
     pub record: RecordEnvConfig,
 }
 
-/// Returns `true` for source files that should trigger a live codegen/rebuild pass,
-/// ignoring generated outputs, build artifacts, dependency trees, and VCS metadata.
-pub fn is_watched_source_path(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    if !matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "tsx" | "ts" | "mdx" | "rs" | "css" | "json"
-    ) {
-        return false;
-    }
-    if path
-        .file_name()
+fn is_watched_asset_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "ico"
+            | "icns"
+            | "bmp"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+    )
+}
+
+fn is_cargo_manifest_file(path: &Path) -> bool {
+    path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".draki-codemap.json"))
-    {
-        return false;
+        .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
+}
+
+/// Returns `true` for source files, `Cargo.toml`, and assets that should trigger a live
+/// codegen/rebuild pass, ignoring generated outputs, build artifacts, dependency trees, and VCS metadata.
+pub fn is_watched_source_path(path: &Path) -> bool {
+    let is_cargo_toml = is_cargo_manifest_file(path);
+    if !is_cargo_toml {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        let is_code_or_cfg = matches!(
+            ext_lower.as_str(),
+            "tsx" | "ts" | "mdx" | "rs" | "css" | "json"
+        );
+        if !is_code_or_cfg && !is_watched_asset_extension(&ext_lower) {
+            return false;
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".draki-codemap.json"))
+        {
+            return false;
+        }
     }
 
     let mut prev_is_src = false;
@@ -237,7 +268,10 @@ pub fn format_debug_banner(
         if endpoint.trim().is_empty() {
             out.push_str("  • Draki DevTools:  JSON-RPC 2.0 IPC (auto per-user socket)\n");
         } else {
-            out.push_str(&format!("  • Draki DevTools:  {} (JSON-RPC 2.0)\n", endpoint.trim()));
+            out.push_str(&format!(
+                "  • Draki DevTools:  {} (JSON-RPC 2.0)\n",
+                endpoint.trim()
+            ));
         }
     }
 
@@ -371,33 +405,13 @@ fn sanitize_codemap_slug(raw: &str) -> String {
 
 fn read_cargo_package_name(cargo_toml: &Path) -> Option<String> {
     let text = std::fs::read_to_string(cargo_toml).ok()?;
-    let mut in_package = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name") {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let val = rest.trim_start();
-                if let Some(quoted) = val.strip_prefix('"')
-                    && let Some(end) = quoted.find('"')
-                    && !quoted[..end].is_empty()
-                {
-                    return Some(quoted[..end].to_string());
-                }
-            }
-        }
-    }
-    None
+    let doc: toml::Value = toml::from_str(&text).ok()?;
+    doc.get("package")?
+        .get("name")?
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn read_package_json_name(pkg_json: &Path) -> Option<String> {
@@ -435,8 +449,7 @@ pub fn resolve_codemap_path(project_dir: &Path, engine: Engine) -> PathBuf {
 
 /// Returns `true` if `DRAKI_CODEMAP` is already configured to a non-empty value in the ambient env.
 pub fn ambient_codemap_env_is_set() -> bool {
-    std::env::var_os("DRAKI_CODEMAP")
-        .is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+    std::env::var_os("DRAKI_CODEMAP").is_some_and(|val| !val.to_string_lossy().trim().is_empty())
 }
 
 /// Resolves the effective `DRAKI_CODEMAP` path to pass to a launched Draki binary.
@@ -588,25 +601,49 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
 
     println!("[draki dev] Watching for changes... (Press Ctrl+C to stop)");
 
-    while let Some(changed_path) =
+    while let Some(changed_paths) =
         wait_for_debounced_change_or_shutdown(&rx, DEBOUNCE_WINDOW, || {
             child.reap();
             shutdown_signal::requested()
         })
     {
-        let display_path = changed_path
-            .strip_prefix(&display_root)
-            .or_else(|_| changed_path.strip_prefix(&project_dir))
-            .unwrap_or(&changed_path);
-        println!("[draki dev] Change detected: {}", display_path.display());
+        let mut relevant_paths = {
+            let ignored = ignored_out_dirs
+                .lock()
+                .expect("ignored out dirs mutex poisoned");
+            filter_relevant_changed_paths(&changed_paths, &ignored)
+        };
+        if relevant_paths.is_empty() {
+            drain_watcher(&rx);
+            continue;
+        }
 
-        let config_changed = changed_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("draki.json"));
+        let formatted_paths: Vec<String> = relevant_paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&display_root)
+                    .or_else(|_| p.strip_prefix(&project_dir))
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        println!(
+            "[draki dev] Change detected ({}): {}",
+            formatted_paths.len(),
+            formatted_paths.join(", ")
+        );
+
+        let config_changed = relevant_paths.iter().any(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("draki.json"))
+        });
+        let mut config_reloaded = false;
         if config_changed {
             match reload_resolved_config_if_json(&abs_config, opts.engine) {
                 Ok(Some((updated_raw, updated_resolved))) => {
+                    config_reloaded = resolved_config.as_ref() != Some(&updated_resolved);
                     let updated_app =
                         canonicalize_or_keep(project_dir.join(&updated_resolved.app_dir));
                     if let Err(err) = refresh_dev_watches(
@@ -639,6 +676,15 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
                     }
                     raw_config = Some(updated_raw);
                     resolved_config = Some(updated_resolved);
+                    // Re-filter against refreshed ignored_out_dirs after draki.json reload.
+                    let ignored = ignored_out_dirs
+                        .lock()
+                        .expect("ignored out dirs mutex poisoned");
+                    relevant_paths = filter_relevant_changed_paths(&relevant_paths, &ignored);
+                    if relevant_paths.is_empty() && !config_reloaded {
+                        drain_watcher(&rx);
+                        continue;
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -650,18 +696,30 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
             }
         }
 
-        if let Err(err) = warm_runner.run_codegen_for_config(
-            &abs_config,
-            raw_config.as_ref(),
-            resolved_config.as_ref(),
-            true,
-        ) {
-            if shutdown_signal::requested() {
-                break;
+        let active_out_dir = project_dir.join(
+            resolved_config
+                .as_ref()
+                .map(|c| c.out_dir.as_str())
+                .unwrap_or("./src/generated"),
+        );
+        let mut codegen_outputs_changed = false;
+        if config_reloaded || needs_codegen_for_paths(&relevant_paths) {
+            let before_fp = fingerprint_codegen_outputs(&active_out_dir);
+            if let Err(err) = warm_runner.run_codegen_for_config(
+                &abs_config,
+                raw_config.as_ref(),
+                resolved_config.as_ref(),
+                true,
+            ) {
+                if shutdown_signal::requested() {
+                    break;
+                }
+                eprintln!("[draki dev] Codegen failed (waiting for next save): {err:#}");
+                drain_watcher(&rx);
+                continue;
             }
-            eprintln!("[draki dev] Codegen failed (waiting for next save): {err:#}");
-            drain_watcher(&rx);
-            continue;
+            let after_fp = fingerprint_codegen_outputs(&active_out_dir);
+            codegen_outputs_changed = before_fp != after_fp;
         }
 
         if shutdown_signal::requested() {
@@ -677,9 +735,19 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         set_or_clear_codemap_env(&mut env_vars, effective_codemap.as_deref());
 
         if !opts.codegen_only {
-            println!("[draki dev] Restarting application...");
-            if let Err(err) = child.spawn(&project_dir, &cargo_args, &env_vars) {
-                eprintln!("[draki dev] Failed to restart application: {err:#}");
+            let child_running = child.is_running();
+            if should_restart_cargo_app(
+                &relevant_paths,
+                config_reloaded,
+                codegen_outputs_changed,
+                child_running,
+            ) {
+                println!("[draki dev] Restarting application...");
+                if let Err(err) = child.spawn(&project_dir, &cargo_args, &env_vars) {
+                    eprintln!("[draki dev] Failed to restart application: {err:#}");
+                }
+            } else {
+                println!("[draki dev] No Cargo/runtime changes; skipping redundant restart.");
             }
         }
         drain_watcher(&rx);
@@ -850,6 +918,11 @@ impl ManagedChild {
         }
     }
 
+    fn is_running(&mut self) -> bool {
+        self.reap();
+        self.child.is_some()
+    }
+
     fn spawn_command(&mut self, cmd: &mut Command, description: &str) -> Result<()> {
         self.stop();
         let child = spawn_in_process_group(cmd)
@@ -1013,9 +1086,9 @@ fn create_source_watcher(
                 let ignored = ignored_out_dirs
                     .lock()
                     .expect("ignored out dirs mutex poisoned");
-                extract_relevant_changed_path(&event, &ignored)
+                extract_relevant_changed_paths(&event, &ignored)
             };
-            if let Some(path) = relevant {
+            for path in relevant {
                 let _ = tx.try_send(path);
             }
         }
@@ -1042,7 +1115,7 @@ fn create_source_watcher(
     }
 
     // Watch the project root non-recursively so atomic-rename saves to `draki.json`
-    // remain observable across backends (such as Linux inotify).
+    // and `Cargo.toml` remain observable across backends (such as Linux inotify).
     let canon_project = canonicalize_or_keep(project_dir.to_path_buf());
     let project_already_watched = (canon_app_dir.is_dir()
         && canon_project.starts_with(&canon_app_dir))
@@ -1074,21 +1147,103 @@ fn create_source_watcher(
     Ok(watcher)
 }
 
+fn push_unique_watch_path(out: &mut Vec<PathBuf>, project_dir: &Path, candidate: &Path) {
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        project_dir.join(candidate)
+    };
+    if !out.contains(&resolved) {
+        out.push(resolved);
+    }
+}
+
+fn push_bundle_watch_paths(
+    out: &mut Vec<PathBuf>,
+    project_dir: &Path,
+    bundle: &draki_bundler::BundleConfig,
+    ignored_out_dirs: &[PathBuf],
+) {
+    if let Some(icon) = &bundle.icon {
+        let abs = if icon.is_absolute() {
+            icon.clone()
+        } else {
+            project_dir.join(icon)
+        };
+        if !is_under_ignored_dir(&abs, ignored_out_dirs) {
+            push_unique_watch_path(out, project_dir, icon);
+        }
+    }
+    for res in &bundle.resources {
+        let abs = if res.is_absolute() {
+            res.clone()
+        } else {
+            project_dir.join(res)
+        };
+        if !is_under_ignored_dir(&abs, ignored_out_dirs) {
+            push_unique_watch_path(out, project_dir, res);
+        }
+    }
+    if let Some(pub_dir) = &bundle.wasm.public_dir {
+        let abs = if pub_dir.is_absolute() {
+            pub_dir.clone()
+        } else {
+            project_dir.join(pub_dir)
+        };
+        if !is_under_ignored_dir(&abs, ignored_out_dirs) {
+            push_unique_watch_path(out, project_dir, pub_dir);
+        }
+    }
+}
+
 fn watch_extra_paths(
     project_dir: &Path,
     raw: Option<&DrakiConfig>,
     resolved: Option<&DrakiConfig>,
 ) -> Vec<PathBuf> {
-    let mut paths = vec![project_dir.join("components")];
-    if let Some(cfg) = resolved
-        && let Some(css) = &cfg.css
-    {
-        paths.push(project_dir.join(css));
+    let mut ignored = Vec::new();
+    if let Some(cfg) = resolved {
+        ignored.extend(resolve_ignored_out_dirs(&project_dir.join(&cfg.out_dir)));
     }
     if let Some(cfg) = raw {
+        for dir in resolve_ignored_out_dirs(&project_dir.join(&cfg.out_dir)) {
+            if !ignored.contains(&dir) {
+                ignored.push(dir);
+            }
+        }
+        for target in cfg.targets.values() {
+            if let Some(target_out) = &target.out_dir {
+                for dir in resolve_ignored_out_dirs(&project_dir.join(target_out)) {
+                    if !ignored.contains(&dir) {
+                        ignored.push(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    for default_dir in ["components", "assets", "public", "icons"] {
+        push_unique_watch_path(&mut paths, project_dir, Path::new(default_dir));
+    }
+    if let Some(cfg) = resolved {
+        if let Some(css) = &cfg.css {
+            push_unique_watch_path(&mut paths, project_dir, Path::new(css));
+        }
+        if let Some(bundle) = &cfg.bundle {
+            push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
+        }
+    }
+    if let Some(cfg) = raw {
+        if let Some(bundle) = &cfg.bundle {
+            push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
+        }
         for target in cfg.targets.values() {
             if let Some(css) = &target.css {
-                paths.push(project_dir.join(css));
+                push_unique_watch_path(&mut paths, project_dir, Path::new(css));
+            }
+            if let Some(bundle) = &target.bundle {
+                push_bundle_watch_paths(&mut paths, project_dir, bundle, &ignored);
             }
         }
     }
@@ -1191,22 +1346,103 @@ fn is_under_ignored_dir(path: &Path, ignored_out_dirs: &[PathBuf]) -> bool {
             .any(|dir| path_has_prefix(&canonical, dir))
 }
 
-fn extract_relevant_changed_path_with(
+fn extract_relevant_changed_paths_with(
     event: &Event,
     mut is_ignored: impl FnMut(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     if !is_mutating_event_kind(event.kind) {
-        return None;
+        return Vec::new();
     }
-    event
-        .paths
-        .iter()
-        .find(|path| is_watched_source_path(path) && !is_ignored(path))
-        .cloned()
+    let mut out = Vec::new();
+    for path in &event.paths {
+        if is_watched_source_path(path) && !is_ignored(path) && !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
+    out
 }
 
+fn extract_relevant_changed_paths(event: &Event, ignored_out_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    extract_relevant_changed_paths_with(event, |path| is_under_ignored_dir(path, ignored_out_dirs))
+}
+
+#[cfg(test)]
+fn extract_relevant_changed_path_with(
+    event: &Event,
+    is_ignored: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    extract_relevant_changed_paths_with(event, is_ignored)
+        .into_iter()
+        .next()
+}
+
+#[cfg(test)]
 fn extract_relevant_changed_path(event: &Event, ignored_out_dirs: &[PathBuf]) -> Option<PathBuf> {
-    extract_relevant_changed_path_with(event, |path| is_under_ignored_dir(path, ignored_out_dirs))
+    extract_relevant_changed_paths(event, ignored_out_dirs)
+        .into_iter()
+        .next()
+}
+
+fn filter_relevant_changed_paths(paths: &[PathBuf], ignored_out_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        if is_watched_source_path(path)
+            && !is_under_ignored_dir(path, ignored_out_dirs)
+            && !out.contains(path)
+        {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+fn is_direct_cargo_or_asset_path(path: &Path) -> bool {
+    if is_cargo_manifest_file(path) {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    ext_lower == "rs" || is_watched_asset_extension(&ext_lower)
+}
+
+fn needs_codegen_for_paths(relevant_paths: &[PathBuf]) -> bool {
+    relevant_paths
+        .iter()
+        .any(|path| !is_cargo_manifest_file(path))
+}
+
+fn should_restart_cargo_app(
+    relevant_paths: &[PathBuf],
+    config_reloaded: bool,
+    codegen_outputs_changed: bool,
+    child_running: bool,
+) -> bool {
+    if relevant_paths.is_empty() {
+        return false;
+    }
+    if !child_running || config_reloaded || codegen_outputs_changed {
+        return true;
+    }
+    relevant_paths
+        .iter()
+        .any(|path| is_direct_cargo_or_asset_path(path))
+}
+
+fn fingerprint_codegen_outputs(out_dir: &Path) -> Option<String> {
+    if !out_dir.exists() {
+        return None;
+    }
+    if out_dir.is_dir() {
+        draki_bundler::updater::sha256_directory(out_dir)
+            .ok()
+            .map(|(sha, size)| format!("dir:{sha}:{size}"))
+    } else {
+        draki_bundler::sha256_file(out_dir)
+            .ok()
+            .map(|(sha, size)| format!("file:{sha}:{size}"))
+    }
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -1260,8 +1496,8 @@ fn wait_for_debounced_change_or_shutdown(
     rx: &Receiver<PathBuf>,
     window: Duration,
     mut is_shutdown: impl FnMut() -> bool,
-) -> Option<PathBuf> {
-    let mut latest = loop {
+) -> Option<Vec<PathBuf>> {
+    let first = loop {
         if is_shutdown() {
             return None;
         }
@@ -1272,6 +1508,7 @@ fn wait_for_debounced_change_or_shutdown(
         }
     };
 
+    let mut collected = vec![first];
     let started = Instant::now();
     let mut deadline = started + window;
     loop {
@@ -1280,17 +1517,19 @@ fn wait_for_debounced_change_or_shutdown(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Some(latest);
+            return Some(collected);
         }
         match rx.recv_timeout(remaining.min(SHUTDOWN_POLL_INTERVAL)) {
             Ok(next) => {
-                latest = next;
+                if !collected.contains(&next) {
+                    collected.push(next);
+                }
                 let cap = started + DEBOUNCE_MAX;
                 deadline = (Instant::now() + window).min(cap);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return if is_shutdown() { None } else { Some(latest) };
+                return if is_shutdown() { None } else { Some(collected) };
             }
         }
     }
@@ -1504,12 +1743,7 @@ mod tests {
                 iced_debug: true,
                 ..base_iced
             }),
-            vec![
-                "run",
-                "--release",
-                "--features",
-                "draki-gpui-core/devtools"
-            ]
+            vec!["run", "--release", "--features", "draki-gpui-core/devtools"]
         );
         assert_eq!(
             build_cargo_debug_args(&CargoDebugArgs {
@@ -1526,7 +1760,6 @@ mod tests {
                 "draki-gpui-core/devtools"
             ]
         );
-
     }
 
     #[test]
@@ -1794,8 +2027,6 @@ mod tests {
         assert!(iced_tt_banner.contains("F12"));
         assert!(iced_tt_banner.contains("iced/time-travel"));
         assert!(!iced_tt_banner.contains("iced/debug"));
-
-
     }
 
     #[test]
@@ -2431,16 +2662,26 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_debounced_change_coalesces_burst_and_returns_latest_path() {
+    fn wait_for_debounced_change_coalesces_burst_into_deduplicated_vec_without_losing_draki_json() {
         let (tx, rx) = mpsc::sync_channel(8);
+        tx.send(PathBuf::from("draki.json")).unwrap();
         tx.send(PathBuf::from("app/a.tsx")).unwrap();
-        tx.send(PathBuf::from("app/b.tsx")).unwrap();
+        tx.send(PathBuf::from("draki.json")).unwrap();
+        tx.send(PathBuf::from("Cargo.toml")).unwrap();
         tx.send(PathBuf::from("app/c.tsx")).unwrap();
         drop(tx);
 
         let coalesced =
             wait_for_debounced_change_or_shutdown(&rx, Duration::from_secs(5), || false);
-        assert_eq!(coalesced, Some(PathBuf::from("app/c.tsx")));
+        assert_eq!(
+            coalesced,
+            Some(vec![
+                PathBuf::from("draki.json"),
+                PathBuf::from("app/a.tsx"),
+                PathBuf::from("Cargo.toml"),
+                PathBuf::from("app/c.tsx"),
+            ])
+        );
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
@@ -2461,7 +2702,7 @@ mod tests {
 
         assert_eq!(
             wait_for_debounced_change_or_shutdown(&rx, Duration::from_millis(5), || false),
-            Some(PathBuf::from("app/a.tsx"))
+            Some(vec![PathBuf::from("app/a.tsx")])
         );
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
@@ -2469,7 +2710,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             wait_for_debounced_change_or_shutdown(&rx, Duration::from_secs(5), || false),
-            Some(PathBuf::from("app/b.tsx"))
+            Some(vec![PathBuf::from("app/b.tsx")])
         );
     }
 
@@ -2481,7 +2722,7 @@ mod tests {
 
         assert_eq!(
             wait_for_debounced_change_or_shutdown(&rx, Duration::ZERO, || false),
-            Some(PathBuf::from("app/a.tsx"))
+            Some(vec![PathBuf::from("app/a.tsx")])
         );
         assert_eq!(rx.try_recv(), Ok(PathBuf::from("app/b.tsx")));
     }
@@ -2779,10 +3020,7 @@ mod tests {
         let mut env = vec![("DRAKI_DEVTOOLS".to_string(), "1".to_string())];
         set_or_clear_codemap_env(&mut env, Some(&expected_codemap));
         set_or_clear_codemap_env(&mut env, Some(&explicit));
-        assert_eq!(
-            env.iter().filter(|(k, _)| k == "DRAKI_CODEMAP").count(),
-            1
-        );
+        assert_eq!(env.iter().filter(|(k, _)| k == "DRAKI_CODEMAP").count(), 1);
         assert_eq!(
             env.iter()
                 .find(|(k, _)| k == "DRAKI_CODEMAP")
@@ -2795,13 +3033,14 @@ mod tests {
 
     #[test]
     fn extract_relevant_changed_path_short_circuits_non_watched_extensions_before_ignored_dir_check()
-    {
+     {
         let mut ignored_checks = 0usize;
         let non_watched_event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
             .add_path(PathBuf::from("/workspace/project/app/page.tsx.swp"))
             .add_path(PathBuf::from("/workspace/project/app/.DS_Store"))
             .add_path(PathBuf::from("/workspace/project/target/debug/app.d"))
-            .add_path(PathBuf::from("/workspace/project/assets/logo.png"));
+            .add_path(PathBuf::from("/workspace/project/Cargo.lock"))
+            .add_path(PathBuf::from("/workspace/project/docs/notes.bak"));
 
         let res = extract_relevant_changed_path_with(&non_watched_event, |_| {
             ignored_checks += 1;
@@ -2823,21 +3062,158 @@ mod tests {
         assert_eq!(res_access, None);
         assert_eq!(ignored_checks, 0);
 
-        // Watched extension still invokes the ignored-dir check and returns the path when not ignored.
+        // Multi-path watched event preserves Cargo.toml, assets, and TSX files while skipping ignored dirs.
         let watched_event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
             .add_path(PathBuf::from("/workspace/project/app/scratch.tmp"))
-            .add_path(PathBuf::from("/workspace/project/app/page.tsx"));
-        let res_watched = extract_relevant_changed_path_with(&watched_event, |_| {
+            .add_path(PathBuf::from("/workspace/project/draki.json"))
+            .add_path(PathBuf::from("/workspace/project/Cargo.toml"))
+            .add_path(PathBuf::from("/workspace/project/assets/logo.png"))
+            .add_path(PathBuf::from("/workspace/project/app/page.tsx"))
+            .add_path(PathBuf::from(
+                "/workspace/project/src/generated/draki-assets/hero.png",
+            ));
+        let all_watched = extract_relevant_changed_paths_with(&watched_event, |_| {
             ignored_checks += 1;
             false
         });
         assert_eq!(
-            res_watched,
-            Some(PathBuf::from("/workspace/project/app/page.tsx"))
+            all_watched,
+            vec![
+                PathBuf::from("/workspace/project/draki.json"),
+                PathBuf::from("/workspace/project/Cargo.toml"),
+                PathBuf::from("/workspace/project/assets/logo.png"),
+                PathBuf::from("/workspace/project/app/page.tsx"),
+            ]
         );
         assert_eq!(
-            ignored_checks, 1,
-            "only watched source paths should reach the ignored-dir predicate"
+            ignored_checks, 4,
+            "only watched source/manifest/asset paths outside src/generated should reach the ignored-dir predicate"
         );
+    }
+
+    #[test]
+    fn cargo_toml_parser_asset_watches_and_restart_skip_guards_handle_all_cases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. `read_cargo_package_name` uses `toml::from_str`: supports single quotes, dotted keys,
+        //    inline comments, and rejects malformed TOML cleanly.
+        let single_quoted = tmp.path().join("single.toml");
+        fs::write(
+            &single_quoted,
+            "# header comment\n[package]\nname = 'spark-single' # inline comment\nversion = '0.3.0'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_cargo_package_name(&single_quoted).as_deref(),
+            Some("spark-single")
+        );
+
+        let dotted = tmp.path().join("dotted.toml");
+        fs::write(&dotted, "package.name = \"spark-dotted\"\n").unwrap();
+        assert_eq!(
+            read_cargo_package_name(&dotted).as_deref(),
+            Some("spark-dotted")
+        );
+
+        let malformed = tmp.path().join("malformed.toml");
+        fs::write(&malformed, "[package\nname = \"broken\"\n").unwrap();
+        assert_eq!(read_cargo_package_name(&malformed), None);
+
+        // 2. `is_watched_source_path` accepts Cargo.toml + assets and rejects Cargo.lock + generated assets.
+        for watched in [
+            "Cargo.toml",
+            "/workspace/app/Cargo.toml",
+            "assets/logo.png",
+            "public/hero.svg",
+            "icons/app.icns",
+            "icons/app.ico",
+            "assets/fonts/Inter.woff2",
+        ] {
+            assert!(
+                is_watched_source_path(Path::new(watched)),
+                "expected `{watched}` to be watched"
+            );
+        }
+        for ignored in [
+            "Cargo.lock",
+            "target/debug/Cargo.toml",
+            "node_modules/pkg/Cargo.toml",
+            "src/generated/draki-assets/hero.png",
+        ] {
+            assert!(
+                !is_watched_source_path(Path::new(ignored)),
+                "expected `{ignored}` to be ignored"
+            );
+        }
+
+        // 3. `watch_extra_paths` includes default asset folders + configured bundle icon/resources/publicDir,
+        //    while omitting generated `outDir/draki-assets`.
+        let cfg = DrakiConfig::parse_str(
+            r#"{
+                "engine": "gpui",
+                "outDir": "./src/custom_gen",
+                "css": "./styles/app.css",
+                "bundle": {
+                    "icon": "branding/app.png",
+                    "resources": ["extra_res", "src/custom_gen/draki-assets"],
+                    "wasm": { "publicDir": "web_static" }
+                }
+            }"#,
+            Path::new("draki.json"),
+        )
+        .unwrap();
+        let resolved = cfg.resolve_for_engine(None).unwrap();
+        let extras = watch_extra_paths(tmp.path(), Some(&cfg), Some(&resolved));
+        assert!(extras.contains(&tmp.path().join("assets")));
+        assert!(extras.contains(&tmp.path().join("public")));
+        assert!(extras.contains(&tmp.path().join("styles/app.css")));
+        assert!(extras.contains(&tmp.path().join("branding/app.png")));
+        assert!(extras.contains(&tmp.path().join("extra_res")));
+        assert!(extras.contains(&tmp.path().join("web_static")));
+        assert!(
+            !extras.contains(&tmp.path().join("src/custom_gen/draki-assets")),
+            "generated draki-assets under outDir must not be watched: {extras:?}"
+        );
+
+        // 4. `filter_relevant_changed_paths` & `should_restart_cargo_app` skip redundant `cargo run` restarts
+        //    when 0 relevant files changed or when pure TSX codegen produces 0 output diffs on a live child.
+        let ignored_dirs = resolve_ignored_out_dirs(&tmp.path().join("src/custom_gen"));
+        let irrelevant_batch = vec![
+            tmp.path().join("Cargo.lock"),
+            tmp.path().join("src/custom_gen/mod.rs"),
+            tmp.path().join("README.md"),
+        ];
+        let filtered = filter_relevant_changed_paths(&irrelevant_batch, &ignored_dirs);
+        assert!(filtered.is_empty());
+        assert!(!should_restart_cargo_app(&filtered, false, false, false));
+        assert!(!should_restart_cargo_app(&filtered, false, false, true));
+
+        let tsx_only = vec![tmp.path().join("app/page.tsx")];
+        assert!(needs_codegen_for_paths(&tsx_only));
+        assert!(
+            !should_restart_cargo_app(&tsx_only, false, false, true),
+            "no-op TSX save with zero generated Rust diff on a running child must skip cargo restart"
+        );
+        assert!(
+            should_restart_cargo_app(&tsx_only, false, true, true),
+            "TSX save changing generated Rust must restart cargo"
+        );
+        assert!(
+            should_restart_cargo_app(&tsx_only, false, false, false),
+            "TSX save when child exited must launch cargo"
+        );
+
+        let cargo_only = vec![tmp.path().join("Cargo.toml")];
+        assert!(
+            !needs_codegen_for_paths(&cargo_only),
+            "Cargo.toml-only save skips TSX codegen"
+        );
+        assert!(
+            should_restart_cargo_app(&cargo_only, false, false, true),
+            "Cargo.toml save must restart cargo run"
+        );
+
+        let asset_only = vec![tmp.path().join("assets/logo.png")];
+        assert!(should_restart_cargo_app(&asset_only, false, false, true));
     }
 }

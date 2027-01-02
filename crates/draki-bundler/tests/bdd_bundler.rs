@@ -258,6 +258,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 explicit_binary: None,
                 project_dir: None,
                 release: true,
+                profile: None,
                 emit_updater_manifest: false,
             })
             .expect("Gpui plan_bundle targeting wasm succeeds");
@@ -283,6 +284,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 explicit_binary: None,
                 project_dir: None,
                 release: true,
+                profile: None,
                 emit_updater_manifest: false,
             })
             .expect("Iced Linux plan_bundle succeeds");
@@ -310,6 +312,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 explicit_binary: None,
                 project_dir: None,
                 release: true,
+                profile: None,
                 emit_updater_manifest: false,
             })
             .expect_err("unknown triple must fail");
@@ -330,6 +333,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 explicit_binary: None,
                 project_dir: None,
                 release: true,
+                profile: None,
                 emit_updater_manifest: false,
             })
             .expect_err("dmg on linux must fail");
@@ -384,6 +388,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 target_platform: TargetPlatform::Windows,
                 requested_runner: BuildRunner::Auto,
                 release: true,
+                profile: None,
                 build_lib: false,
             });
             assert_eq!(xwin.program, "cargo");
@@ -409,6 +414,7 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 target_platform: TargetPlatform::Wasm,
                 requested_runner: BuildRunner::Auto,
                 release: true,
+                profile: None,
                 build_lib: false,
             });
             assert!(wasm.expected_binary_path.ends_with("my_app.wasm"));
@@ -534,6 +540,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: sample_bundle_config(),
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: true,
                 tool_search_paths: Some(Vec::new()),
             };
@@ -610,6 +618,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: sample_bundle_config(),
                 plugin_metadata: sample_plugin_metadata(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: false,
                 tool_search_paths: Some(Vec::new()),
             };
@@ -718,6 +728,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: cfg,
                 plugin_metadata: sample_plugin_metadata(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: false,
                 tool_search_paths: Some(Vec::new()),
             };
@@ -865,6 +877,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: cfg_a,
                 plugin_metadata: sample_plugin_metadata(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: false,
                 tool_search_paths: Some(Vec::new()),
             };
@@ -976,6 +990,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: cfg,
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: false,
                 tool_search_paths: Some(vec![mock_tools]),
             };
@@ -1035,6 +1051,8 @@ fn exec_bundler_step(world: &mut BundlerWorld, step: &Step) {
                 config: cfg,
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 emit_updater_manifest: false,
                 tool_search_paths: Some(vec![mock_tools]),
             };

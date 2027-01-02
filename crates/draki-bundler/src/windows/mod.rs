@@ -482,6 +482,23 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
     let bin_path_str = nsis_host_path(&options.binary_path);
     let out_path_str = nsis_host_path(installer_out);
+    let (mui_icon_defines, display_icon_reg) = match resolve_or_stage_windows_icon_for_manifest(
+        options, "nsis",
+    ) {
+        Some(ico_path) => {
+            let esc_ico = nsis_host_path(&ico_path);
+            (
+                format!(
+                    "!define MUI_ICON \"{esc_ico}\"\n\
+                         !define MUI_UNICON \"{esc_ico}\"\n"
+                ),
+                format!(
+                    "  WriteRegStr {reg_root} \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{identifier}\" \"DisplayIcon\" \"$INSTDIR\\{exe_name},0\"\n"
+                ),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
 
     format!(
         "!include \"MUI2.nsh\"\n\
@@ -493,6 +510,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
          Unicode True\n\
          SetCompressor zlib\n\
          \n\
+         {mui_icon_defines}\
          !insertmacro MUI_PAGE_WELCOME\n\
          !insertmacro MUI_PAGE_DIRECTORY\n\
          !insertmacro MUI_PAGE_INSTFILES\n\
@@ -513,6 +531,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
            WriteRegStr {reg_root} \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{identifier}\" \"DisplayVersion\" \"{version}\"\n\
            WriteRegStr {reg_root} \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{identifier}\" \"Publisher\" \"{publisher}\"\n\
            WriteRegStr {reg_root} \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{identifier}\" \"UninstallString\" '\"$INSTDIR\\Uninstall.exe\"'\n\
+         {display_icon_reg}\
          {url_reg_install}\
          {assoc_reg_install}\
          SectionEnd\n\
@@ -539,6 +558,13 @@ pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
 
     let nsis_dir = options.out_dir.join("nsis");
     fs::create_dir_all(&nsis_dir).map_err(|err| BundlerError::io(&nsis_dir, err))?;
+
+    if options.config.icon.is_some() {
+        let ico_bytes =
+            crate::assets::build_ico_bytes(&options.project_dir, options.config.icon.as_deref())?;
+        let ico_path = nsis_dir.join("icon.ico");
+        fs::write(&ico_path, ico_bytes).map_err(|err| BundlerError::io(&ico_path, err))?;
+    }
 
     let installer_path = nsis_dir.join(format!("{product_name}_{version}_{arch}-setup.exe"));
     let script_path = nsis_dir.join(format!("{product_name}.nsi"));
@@ -572,9 +598,37 @@ pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
     Ok(installer_path)
 }
 
+fn resolve_or_stage_windows_icon_for_manifest(
+    options: &BundleOptions,
+    subdir: &str,
+) -> Option<PathBuf> {
+    let icon_rel = options.config.icon.as_deref()?;
+    let src = crate::assets::resolve_project_path(&options.project_dir, icon_rel);
+    if src
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+    {
+        return Some(src);
+    }
+    let staged_dir = options.out_dir.join(subdir);
+    let staged_ico = staged_dir.join("icon.ico");
+    if src.is_file()
+        && let Ok(bytes) = crate::assets::build_ico_bytes(&options.project_dir, Some(icon_rel))
+        && fs::create_dir_all(&staged_dir).is_ok()
+    {
+        let _ = fs::write(&staged_ico, bytes);
+    }
+    Some(staged_ico)
+}
+
 /// Generates a WiX v4 `.wxs` installer manifest for MSI packaging, including custom URL schemes,
-/// configured file associations, and bundled resource files.
+/// configured file associations, `bundle.icon` (`ProductIcon` / `ARPPRODUCTICON`), and bundled resource files.
 pub fn generate_wix_manifest(options: &BundleOptions) -> String {
+    let icon_path = resolve_or_stage_windows_icon_for_manifest(options, "msi");
+    generate_wix_manifest_with_icon(options, icon_path.as_deref())
+}
+
+fn generate_wix_manifest_with_icon(options: &BundleOptions, staged_icon: Option<&Path>) -> String {
     let raw_product_name = options.config.resolved_product_name(&options.binary_name);
     let product_name = xml_escape(&raw_product_name);
     let version = xml_escape(&normalize_msi_version(&options.config.resolved_version()));
@@ -592,6 +646,17 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
     let raw_exe_name = ensure_exe_suffix(&options.binary_name);
     let exe_name = xml_escape(&raw_exe_name);
     let bin_src = xml_escape(&options.binary_path.to_string_lossy());
+
+    let icon_xml = match staged_icon {
+        Some(ico_path) => {
+            let esc_ico = xml_escape(&ico_path.to_string_lossy());
+            format!(
+                "    <Icon Id=\"ProductIcon\" SourceFile=\"{esc_ico}\" />\n\
+                 \x20   <Property Id=\"ARPPRODUCTICON\" Value=\"ProductIcon\" />\n"
+            )
+        }
+        None => String::new(),
+    };
 
     let per_machine = options
         .config
@@ -641,7 +706,8 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
     let file_assoc_xml =
         render_wix_file_associations(options, &identifier, &raw_product_name, per_machine);
 
-    let resource_tree = collect_wix_resource_tree(options, &raw_exe_name);
+    let resource_tree =
+        collect_wix_resource_tree(options, &raw_exe_name, false).unwrap_or_default();
     let mut render_state = WixResourceRenderState {
         per_machine,
         raw_identifier: identifier,
@@ -664,6 +730,7 @@ pub fn generate_wix_manifest(options: &BundleOptions) -> String {
            <Package Name=\"{product_name}\" Manufacturer=\"{publisher}\" Version=\"{version}\" UpgradeCode=\"{upgrade_code}\"{scope_attr}>\n\
              <MajorUpgrade DowngradeErrorMessage=\"A newer version of [ProductName] is already installed.\" />\n\
              <MediaTemplate EmbedCab=\"yes\" />\n\
+         {icon_xml}\
              <StandardDirectory Id=\"{standard_dir}\">\n\
                <Directory Id=\"INSTALLFOLDER\" Name=\"{product_name}\">\n\
                  <Component Id=\"MainExecutableComponent\" Guid=\"{main_component_guid}\">\n\
@@ -822,9 +889,12 @@ fn join_rel_lower(parent: &str, child: &str) -> String {
     }
 }
 
-fn collect_wix_resource_tree(options: &BundleOptions, raw_exe_name: &str) -> WixDirNode {
+fn collect_wix_resource_tree(
+    options: &BundleOptions,
+    raw_exe_name: &str,
+    strict: bool,
+) -> Result<WixDirNode> {
     let mut root = WixDirNode::default();
-    let mut visited = BTreeSet::new();
 
     for res in &options.config.resources {
         let candidate = if res.is_absolute() {
@@ -843,80 +913,136 @@ fn collect_wix_resource_tree(options: &BundleOptions, raw_exe_name: &str) -> Wix
         let Some(name_os) = src.file_name() else {
             continue;
         };
+        if crate::paths::is_macos_metadata_junk(name_os) {
+            continue;
+        }
         let name = name_os.to_string_lossy().into_owned();
         if name.is_empty() {
             continue;
         }
-        let key = name.to_ascii_lowercase();
-        match fs::symlink_metadata(&src) {
-            Ok(meta) if meta.file_type().is_symlink() => continue,
-            Ok(meta) if meta.is_dir() => {
-                let (_, child) = root
-                    .subdirs
-                    .entry(key)
-                    .or_insert_with(|| (name, WixDirNode::default()));
-                collect_wix_dir_recursive(&src, child, &mut visited);
+        if fs::symlink_metadata(&src).is_err() {
+            if strict {
+                let err = fs::symlink_metadata(&src).unwrap_err();
+                return Err(BundlerError::io(&src, err));
             }
-            Ok(meta) if meta.is_file() => {
-                root.files.entry(key).or_insert((name, src));
-            }
-            Ok(_) => continue,
-            Err(_) => {
-                root.files.entry(key).or_insert((name, src));
-            }
+            let key = name.to_ascii_lowercase();
+            root.files.entry(key).or_insert((name, src));
+            continue;
+        }
+        let walk_root_dir = walk_root(&src);
+        let mut stack = Vec::new();
+        if let Err(err) =
+            collect_wix_entry_within(&walk_root_dir, &src, name, &mut root, &mut stack, strict)
+            && strict
+        {
+            return Err(err);
         }
     }
 
     root.finalize(Some(&raw_exe_name.to_ascii_lowercase()));
-    root
+    Ok(root)
 }
 
-fn collect_wix_dir_recursive(dir: &Path, node: &mut WixDirNode, visited: &mut BTreeSet<PathBuf>) {
-    let Ok(canonical) = fs::canonicalize(dir) else {
-        return;
-    };
-    if !visited.insert(canonical) {
-        return;
+fn collect_wix_entry_within(
+    walk_root_dir: &Path,
+    path: &Path,
+    name: String,
+    parent_node: &mut WixDirNode,
+    stack: &mut Vec<PathBuf>,
+    strict: bool,
+) -> Result<()> {
+    use crate::paths::{ClassifiedPath, classify_within};
+
+    if name.is_empty() || crate::paths::is_macos_metadata_junk(std::ffi::OsStr::new(&name)) {
+        return Ok(());
     }
 
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
+    let classified = match classify_within(walk_root_dir, path, stack) {
+        Ok(classified) => classified,
+        Err(err) => return if strict { Err(err) } else { Ok(()) },
     };
-    let mut entries: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
-    entries.sort_by(|a, b| {
-        a.file_name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .cmp(&b.file_name().to_string_lossy().to_ascii_lowercase())
-            .then_with(|| a.file_name().cmp(&b.file_name()))
-    });
 
-    for entry in entries {
-        if crate::codemap::is_forbidden_bundle_resource(Path::new(&entry.file_name())) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.is_empty() {
-            continue;
-        }
-        let key = name.to_ascii_lowercase();
-        if meta.is_dir() {
-            let (_, child) = node
+    match classified {
+        ClassifiedPath::Dir => {
+            let key = name.to_ascii_lowercase();
+            let (_, child_node) = parent_node
                 .subdirs
                 .entry(key)
                 .or_insert_with(|| (name, WixDirNode::default()));
-            collect_wix_dir_recursive(&path, child, visited);
-        } else if meta.is_file() {
-            node.files.entry(key).or_insert((name, path));
+            let entries_res = fs::read_dir(path)
+                .map_err(|err| BundlerError::io(path, err))
+                .and_then(|rd| {
+                    rd.collect::<std::io::Result<Vec<_>>>()
+                        .map_err(|err| BundlerError::io(path, err))
+                });
+            let mut entries = match entries_res {
+                Ok(entries) => entries,
+                Err(err) => {
+                    stack.pop();
+                    return if strict { Err(err) } else { Ok(()) };
+                }
+            };
+            entries.sort_by(|a, b| {
+                a.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.file_name().to_string_lossy().to_ascii_lowercase())
+                    .then_with(|| a.file_name().cmp(&b.file_name()))
+            });
+
+            for entry in entries {
+                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                    continue;
+                }
+                if crate::codemap::is_forbidden_bundle_resource(Path::new(&entry.file_name())) {
+                    continue;
+                }
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(walk_root_dir, &child_src) {
+                    continue;
+                }
+                let child_name = entry.file_name().to_string_lossy().into_owned();
+                if let Err(err) = collect_wix_entry_within(
+                    walk_root_dir,
+                    &child_src,
+                    child_name,
+                    child_node,
+                    stack,
+                    strict,
+                ) && strict
+                {
+                    stack.pop();
+                    return Err(err);
+                }
+            }
+            stack.pop();
+        }
+        ClassifiedPath::File => {
+            stack.pop();
+            let key = name.to_ascii_lowercase();
+            parent_node
+                .files
+                .entry(key)
+                .or_insert((name, path.to_path_buf()));
+        }
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if !crate::codemap::is_forbidden_symlink_within(walk_root_dir, &link_target, &resolved)
+            {
+                collect_wix_entry_within(
+                    walk_root_dir,
+                    &resolved,
+                    name,
+                    parent_node,
+                    stack,
+                    strict,
+                )?;
+            }
         }
     }
+    Ok(())
 }
 
 fn sanitize_wix_prog_id(raw: &str) -> String {
@@ -1038,9 +1164,13 @@ fn render_wix_file_associations(
     out
 }
 
-/// Writes `<Product>.wxs` and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
+/// Writes `<Product>.wxs`, stages `icon.ico`, validates resource containment via `classify_within`,
+/// and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
 pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    let raw_exe_name = ensure_exe_suffix(&options.binary_name);
+    collect_wix_resource_tree(options, &raw_exe_name, true)?;
+
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);
@@ -1048,10 +1178,18 @@ pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
     let msi_dir = options.out_dir.join("msi");
     fs::create_dir_all(&msi_dir).map_err(|err| BundlerError::io(&msi_dir, err))?;
 
+    let ico_bytes =
+        crate::assets::build_ico_bytes(&options.project_dir, options.config.icon.as_deref())?;
+    let ico_path = msi_dir.join("icon.ico");
+    fs::write(&ico_path, ico_bytes).map_err(|err| BundlerError::io(&ico_path, err))?;
+
     let wxs_path = msi_dir.join(format!("{product_name}.wxs"));
     let msi_path = msi_dir.join(format!("{product_name}_{version}_{arch}.msi"));
-    fs::write(&wxs_path, generate_wix_manifest(options))
-        .map_err(|err| BundlerError::io(&wxs_path, err))?;
+    fs::write(
+        &wxs_path,
+        generate_wix_manifest_with_icon(options, Some(&ico_path)),
+    )
+    .map_err(|err| BundlerError::io(&wxs_path, err))?;
 
     let Some(wix) = find_tool("wix", options.tool_search_paths.as_deref()) else {
         return Err(BundlerError::MissingExternalTool {
@@ -1246,6 +1384,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         }
     }
@@ -1580,6 +1720,46 @@ mod tests {
         assert!(wxs.contains("Name=\"inside.txt\""));
         assert!(!wxs.contains("loop_back"));
         assert!(!wxs.contains("link.txt"));
+
+        // Valid relative in-tree symlinks resolve via `classify_within`, `.DS_Store` is stripped,
+        // `bundle.icon` wires `<Icon Id="ProductIcon">` + `ARPPRODUCTICON`, and `build_msi_installer`
+        // fails closed on escaping symlinks.
+        let clean_dir = opts.project_dir.join("clean_res");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(clean_dir.join("real.txt"), b"real").unwrap();
+        fs::write(clean_dir.join(".DS_Store"), b"junk").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real.txt", clean_dir.join("in_tree_alias.txt")).unwrap();
+
+        let png_bytes =
+            crate::assets::encode_png_resized(&crate::assets::generate_default_icon_rgba(64), 64)
+                .unwrap();
+        fs::write(opts.project_dir.join("brand.png"), png_bytes).unwrap();
+        opts.config.icon = Some(PathBuf::from("brand.png"));
+        opts.config.resources = vec![PathBuf::from("clean_res")];
+
+        let icon_wxs = generate_wix_manifest(&opts);
+        assert!(icon_wxs.contains("<Icon Id=\"ProductIcon\" SourceFile=\""));
+        assert!(icon_wxs.contains("<Property Id=\"ARPPRODUCTICON\" Value=\"ProductIcon\" />"));
+        assert!(opts.out_dir.join("msi/icon.ico").is_file());
+        assert!(!icon_wxs.contains(".DS_Store"));
+        #[cfg(unix)]
+        assert!(
+            icon_wxs.contains("Name=\"in_tree_alias.txt\""),
+            "valid relative in-tree symlink must resolve via classify_within:\n{icon_wxs}"
+        );
+
+        #[cfg(unix)]
+        {
+            // Escaping relative symlink fails closed in `build_msi_installer`.
+            std::os::unix::fs::symlink("../brand.png", clean_dir.join("escape.png")).unwrap();
+            let err = build_msi_installer(&opts)
+                .expect_err("escaping symlink in WiX resources must fail closed");
+            assert!(matches!(
+                err,
+                BundlerError::InvalidConfig { ref message } if message.contains("escapes")
+            ));
+        }
     }
 
     #[test]

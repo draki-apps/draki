@@ -192,6 +192,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Windows,
         requested_runner: BuildRunner::Auto,
         release: true,
+        profile: None,
         build_lib: false,
     });
     assert_eq!(xwin_spec.program, "cargo");
@@ -220,6 +221,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Wasm,
         requested_runner: BuildRunner::Auto,
         release: true,
+        profile: None,
         build_lib: false,
     });
     assert_eq!(wasm_spec.program, "cargo");
@@ -240,6 +242,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Wasm,
         requested_runner: BuildRunner::Auto,
         release: true,
+        profile: None,
         build_lib: true,
     });
     assert_eq!(
@@ -275,6 +278,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         explicit_binary: None,
         project_dir: Some(wasm_lib_project.path().to_path_buf()),
         release: true,
+        profile: None,
         emit_updater_manifest: false,
     })
     .expect("gpui wasm lib bundle plan should succeed");
@@ -306,6 +310,7 @@ fn runner_resolution_covers_native_wasm_cross_and_xwin() {
         target_platform: TargetPlatform::Wasm,
         requested_runner: BuildRunner::Auto,
         release: true,
+        profile: None,
         build_lib: false,
     });
     assert_eq!(
@@ -347,6 +352,8 @@ fn macos_app_and_pure_rust_dmg_produce_valid_plist_icns_ds_store_hfs_and_udif() 
         config,
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(Vec::new()),
     };
@@ -687,6 +694,8 @@ fn macos_app_preserves_framework_symlinks_and_notes_unapplied_dmg_background() {
         config: cfg,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     };
@@ -976,6 +985,8 @@ fn linux_deb_rpm_and_appimage_packages_have_valid_binary_structures() {
         config: cfg,
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     };
@@ -1165,6 +1176,8 @@ fn linux_deb_sanitizes_punctuation_only_binary_name() {
         config: BundleConfig::default(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     };
@@ -1228,6 +1241,8 @@ fn windows_zip_nsis_script_and_wix_manifest_are_valid() {
         config: cfg,
         plugin_metadata: sample_plugin_metadata(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     };
@@ -1518,6 +1533,8 @@ fn wasm_bundle_fails_fast_when_wasm_bindgen_is_missing() {
         config: sample_bundle_config(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     };
@@ -1564,6 +1581,8 @@ fn wasm_bundle_emits_html_pwa_manifest_icons_wasm_and_static_assets() {
         config: cfg,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(vec![mock_tools]),
     };
@@ -1656,6 +1675,8 @@ fn wasm_bundle_escapes_html_and_sanitizes_unsafe_canvas_id() {
         config: cfg,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools]),
     };
@@ -1705,6 +1726,8 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         },
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools.clone()]),
     };
@@ -1732,6 +1755,8 @@ fn wasm_bundle_mount_id_renders_dom_root_and_rejects_unsafe_mount_id() {
         },
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools]),
     };
@@ -1777,6 +1802,8 @@ fn wasm_bundle_sanitizes_unsafe_binary_stem_in_index_html_script_tag() {
         },
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools]),
     };
@@ -1844,6 +1871,8 @@ fn wasm_bundle_invokes_mock_wasm_bindgen_hermetically() {
         config: sample_bundle_config(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(vec![mock_tools]),
     };
@@ -1890,6 +1919,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         explicit_binary: None,
         project_dir: None,
         release: true,
+        profile: None,
         emit_updater_manifest: false,
     })
     .expect_err("dmg on linux must fail in plan_bundle");
@@ -1915,6 +1945,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         explicit_binary: None,
         project_dir: None,
         release: true,
+        profile: None,
         emit_updater_manifest: false,
     })
     .expect("GPUI desktop bundle plan should succeed");
@@ -1922,11 +1953,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
     assert_eq!(gpui_desktop_plan.target_platform, TargetPlatform::Macos);
     assert_eq!(
         gpui_desktop_plan.formats,
-        vec![
-            BundleFormat::App,
-            BundleFormat::AppTarGz,
-            BundleFormat::Dmg,
-        ]
+        vec![BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
     );
 
     let gpui_wasm_plan = plan_bundle(&BundlePlanRequest {
@@ -1942,6 +1969,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         explicit_binary: None,
         project_dir: None,
         release: true,
+        profile: None,
         emit_updater_manifest: false,
     })
     .expect("GPUI WASM bundle plan should succeed");
@@ -1963,6 +1991,7 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         explicit_binary: None,
         project_dir: None,
         release: true,
+        profile: None,
         emit_updater_manifest: false,
     })
     .expect("Iced WASM bundle plan should succeed");
@@ -1983,6 +2012,8 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         config: BundleConfig::default(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2002,6 +2033,8 @@ fn rejects_missing_binary_mismatched_formats_and_unsupported_targets() {
         config: BundleConfig::default(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2073,6 +2106,8 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         config: cfg_a.clone(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2088,6 +2123,8 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         config: cfg_b.clone(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2233,6 +2270,8 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         config: cfg_a,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2248,6 +2287,8 @@ fn deterministic_zip_deb_and_appdir_builds_are_byte_identical_with_zeroed_timest
         config: cfg_b,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: false,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2327,6 +2368,8 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         config: cfg.clone(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2344,6 +2387,8 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         config: cfg.clone(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2374,6 +2419,8 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         config: cfg.clone(),
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2391,6 +2438,8 @@ fn deb_and_zip_single_resource_change_preserves_high_blockmap_download_plan_reus
         config: cfg,
         plugin_metadata: PluginBundleMetadata::default(),
         no_sign: true,
+        signing_private_key: None,
+        flat_asset_urls: None,
         emit_updater_manifest: true,
         tool_search_paths: Some(Vec::new()),
     })
@@ -2761,6 +2810,8 @@ mod macos_native_verification {
             config: fixture.config.clone(),
             plugin_metadata: fixture.plugin_metadata.clone(),
             no_sign: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             emit_updater_manifest: true,
             tool_search_paths: None,
         };
@@ -2885,11 +2936,24 @@ mod macos_native_verification {
         );
         let mounted_app = mounted.path().join("Draki Spark.app");
         assert!(mounted_app.is_dir());
+        assert!(
+            mounted.path().join(".VolumeIcon.icns").is_file(),
+            "mounted native DMG must stage volume root .VolumeIcon.icns"
+        );
+        let root_ds_path = mounted.path().join(".DS_Store");
+        let root_ds_bytes =
+            fs::read(&root_ds_path).expect("mounted native DMG must stage volume root .DS_Store");
+        assert_eq!(
+            &root_ds_bytes[..8],
+            b"\x00\x00\x00\x01Bud1",
+            "volume root .DS_Store must be a valid Bud1 Finder window layout"
+        );
         let mut mounted_junk = Vec::new();
         collect_junk_files(mounted.path(), &mut mounted_junk);
-        assert!(
-            mounted_junk.is_empty(),
-            "mounted native DMG must contain zero .DS_Store / ._* junk: {mounted_junk:?}"
+        assert_eq!(
+            mounted_junk,
+            vec![root_ds_path],
+            "mounted native DMG must contain only the intentional root .DS_Store and zero ._* or nested .app junk: {mounted_junk:?}"
         );
         assert_codesign_verify_strict(&mounted_app);
         let mounted_rg = mounted_app.join("Contents/Resources/bin/rg");
@@ -2974,6 +3038,8 @@ mod macos_native_verification {
             config: fixture.config,
             plugin_metadata: fixture.plugin_metadata,
             no_sign: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             emit_updater_manifest: false,
             tool_search_paths: None,
         };
@@ -3039,6 +3105,8 @@ mod macos_native_verification {
             config: fixture.config,
             plugin_metadata: fixture.plugin_metadata,
             no_sign: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             emit_updater_manifest: false,
             tool_search_paths: None,
         })
@@ -3161,7 +3229,10 @@ mod macos_native_verification {
                  [ -f \"$srcfolder/Draki Spark.app/Contents/MacOS/draki-spark\" ]\n\
                  [ -L \"$srcfolder/Applications\" ]\n\
                  [ \"$(readlink \"$srcfolder/Applications\")\" = '/Applications' ]\n\
-                 [ -z \"$(find \"$srcfolder\" \\( -name '.DS_Store' -o -name '._*' \\) -print -quit)\" ]\n\
+                 [ -f \"$srcfolder/.DS_Store\" ]\n\
+                 [ -f \"$srcfolder/.VolumeIcon.icns\" ]\n\
+                 [ -z \"$(find \"$srcfolder\" -name '._*' -print -quit)\" ]\n\
+                 [ -z \"$(find \"$srcfolder/Draki Spark.app\" \\( -name '.DS_Store' -o -name '._*' \\) -print -quit)\" ]\n\
                  printf 'UDZO-MOCK-DMG' > \"$last\"\n\
                  exit 0\n",
                 hdiutil_attempts.display()
@@ -3186,6 +3257,8 @@ mod macos_native_verification {
             config: dev_cfg.clone(),
             plugin_metadata: fixture.plugin_metadata.clone(),
             no_sign: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             emit_updater_manifest: false,
             tool_search_paths: Some(vec![mock_tools.clone()]),
         })
@@ -3298,6 +3371,8 @@ mod macos_native_verification {
             config: dev_cfg,
             plugin_metadata: fixture.plugin_metadata,
             no_sign: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             emit_updater_manifest: false,
             tool_search_paths: Some(vec![mock_tools]),
         })

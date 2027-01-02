@@ -9,6 +9,7 @@
 //! - WebAssembly: static web distribution (`bundle/wasm/`)
 //! - Optional updater manifest (`update-manifest.json`) hashed with `aws-lc-rs::digest::SHA256`
 
+pub mod assets;
 pub mod codemap;
 pub mod config;
 pub mod error;
@@ -60,6 +61,8 @@ pub struct BundlePlanRequest {
     /// Project root containing `Cargo.toml`. Used to decide WASM `--lib` and the cdylib filename.
     pub project_dir: Option<PathBuf>,
     pub release: bool,
+    /// Optional explicit Cargo profile override (e.g. `"wasm-release"`).
+    pub profile: Option<String>,
     pub emit_updater_manifest: bool,
 }
 
@@ -90,10 +93,39 @@ pub struct BundleOptions {
     pub plugin_metadata: PluginBundleMetadata,
     pub no_sign: bool,
     pub emit_updater_manifest: bool,
+    /// Optional explicit Ed25519 signing private key override (populated by CLI from
+    /// `DRAKI_SIGNING_PRIVATE_KEY` rather than reading ambient env vars inside library code).
+    pub signing_private_key: Option<String>,
+    /// Optional explicit flat-asset-URL override (populated by CLI from
+    /// `DRAKI_UPDATER_FLAT_URLS` rather than reading ambient env vars inside library code).
+    pub flat_asset_urls: Option<bool>,
     /// Optional explicit directories to search for external packaging tools.
     /// When `None`, tools are looked up on ambient `PATH`; when `Some(dirs)`,
     /// only those directories are searched.
     pub tool_search_paths: Option<Vec<PathBuf>>,
+}
+
+impl Default for BundleOptions {
+    fn default() -> Self {
+        let triple = host_target_triple().to_string();
+        let platform = TargetPlatform::from_triple(&triple).unwrap_or_else(TargetPlatform::current);
+        Self {
+            project_dir: PathBuf::new(),
+            binary_path: PathBuf::new(),
+            binary_name: String::new(),
+            out_dir: PathBuf::new(),
+            target_triple: triple,
+            target_platform: platform,
+            formats: Vec::new(),
+            config: BundleConfig::default(),
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: false,
+            emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
+            tool_search_paths: None,
+        }
+    }
 }
 
 /// A single distributable artifact produced by [`bundle_project`].
@@ -170,6 +202,7 @@ pub fn plan_bundle(req: &BundlePlanRequest) -> Result<BundlePlan> {
             target_platform,
             requested_runner: req.runner,
             release: req.release,
+            profile: req.profile.as_deref(),
             build_lib,
         });
         let expected_bin = cmd.expected_binary_path.clone();
@@ -388,6 +421,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         })
         .expect("macOS bundle with AppTarGz");
@@ -482,6 +517,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         })
         .expect("Linux deb + rpm");
@@ -617,6 +654,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
         let win_res = bundle_project(&win_opts).expect("Windows portable zip");
@@ -699,6 +738,8 @@ mod tests {
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
                 emit_updater_manifest: true,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 tool_search_paths: Some(Vec::new()),
             })
             .expect("bundle macOS AppTarGz");
@@ -778,6 +819,8 @@ mod tests {
                 plugin_metadata: PluginBundleMetadata::default(),
                 no_sign: true,
                 emit_updater_manifest: false,
+                signing_private_key: None,
+                flat_asset_urls: None,
                 tool_search_paths: Some(Vec::new()),
             })
             .expect("bundle Windows rsyncable zip");

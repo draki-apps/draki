@@ -6,9 +6,8 @@ use std::process::Command;
 
 use draki_runtime::BundleFormat;
 
+use crate::assets::{copy_path_recursive, encode_png_resized, load_or_generate_icon_rgba};
 use crate::error::{BundlerError, Result};
-use crate::macos::app::copy_path_recursive;
-use crate::macos::icon::{encode_png_resized, load_or_generate_icon_rgba};
 use crate::runner::find_tool;
 use crate::{BundleArtifact, BundleOptions};
 
@@ -407,6 +406,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths,
         }
     }

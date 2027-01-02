@@ -329,9 +329,8 @@ fn target_resolution_auto_attaches_single_errors_on_zero_and_disambiguates_multi
     );
 
     // >1 live instances -> disambiguation table + instructions for --pid or --endpoint.
-    let err_many =
-        resolve_target_endpoint_from(None, None, &[inst_a.clone(), inst_b.clone()])
-            .expect_err(">1 instances must request disambiguation");
+    let err_many = resolve_target_endpoint_from(None, None, &[inst_a.clone(), inst_b.clone()])
+        .expect_err(">1 instances must request disambiguation");
     let many_msg = err_many.to_string();
     assert!(many_msg.contains("1001") && many_msg.contains("Alpha Studio"));
     assert!(many_msg.contains("2002") && many_msg.contains("Beta Notes"));
@@ -368,7 +367,11 @@ fn live_ipc_inspect_subcommands_and_offline_symbolization_end_to_end() {
         draki_runtime::Router::new(draki_runtime::Location::parse("/dashboard?token=secret123"));
     router.push(draki_runtime::Location::parse("/editor?doc=42#private"));
     hub.update_router(&router, Some("/editor".into()), vec!["Root".into()], vec![]);
-    hub.update_state("EditorState { api_key: \"topsecret\" }".into(), String::new(), String::new());
+    hub.update_state(
+        "EditorState { api_key: \"topsecret\" }".into(),
+        String::new(),
+        String::new(),
+    );
     hub.upsert_window_info(LiveWindowInfo {
         label: "main".into(),
         title: "Release Studio".into(),
@@ -440,8 +443,9 @@ fn live_ipc_inspect_subcommands_and_offline_symbolization_end_to_end() {
 
     // Start in-process server in Release `CapabilityMode::ReadOnly` WITHOUT server-side CodeMap!
     let ep_uri = default_ipc_endpoint("cli-m42");
-    let server = DevToolsServer::start_with_mode(&ep_uri, Arc::clone(&hub), CapabilityMode::ReadOnly)
-        .expect("start ReadOnly DevToolsServer");
+    let server =
+        DevToolsServer::start_with_mode(&ep_uri, Arc::clone(&hub), CapabilityMode::ReadOnly)
+            .expect("start ReadOnly DevToolsServer");
     let endpoint = server.endpoint().to_string();
 
     // Record frame timings while server keeps hub active.
@@ -639,8 +643,13 @@ fn live_ipc_inspect_subcommands_and_offline_symbolization_end_to_end() {
     // 6. `windows` & `nodes` (text + `--json`)
     let win_text = run_inspect_str(&["draki", "inspect", "--endpoint", &endpoint, "windows"])
         .expect("inspect windows text");
-    assert!(win_text.contains("LABEL") && win_text.contains("main") && win_text.contains("320×200"));
-    assert!(!win_text.contains("private"), "ReadOnly window route must be redacted");
+    assert!(
+        win_text.contains("LABEL") && win_text.contains("main") && win_text.contains("320×200")
+    );
+    assert!(
+        !win_text.contains("private"),
+        "ReadOnly window route must be redacted"
+    );
 
     let nodes_json: Value = serde_json::from_str(
         &run_inspect_str(&[
@@ -961,11 +970,7 @@ edition = "2024"
     fs::write(&fake_bin, b"#!/bin/sh\necho demo\n").unwrap();
 
     let custom_cm = tmp.path().join("custom.draki-codemap.json");
-    fs::write(
-        &custom_cm,
-        sample_codemap_payload("a1b2c3d4e5f60708", true),
-    )
-    .unwrap();
+    fs::write(&custom_cm, sample_codemap_payload("a1b2c3d4e5f60708", true)).unwrap();
 
     let args = BundleCliArgs {
         config: project.join("draki.json"),
@@ -977,6 +982,7 @@ edition = "2024"
         binary: Some(fake_bin),
         skip_codegen: true,
         debug: false,
+        profile: None,
         devtools: false,
         codemap: Some(custom_cm.clone()),
         no_sign: true,

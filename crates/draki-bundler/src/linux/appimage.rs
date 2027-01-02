@@ -10,9 +10,9 @@ use std::process::Command;
 use draki_runtime::BundleFormat;
 use flate2::Compression;
 
+use crate::assets::copy_path_recursive;
 use crate::error::{BundlerError, Result};
 use crate::linux::LinuxPackageAssets;
-use crate::macos::app::copy_path_recursive;
 use crate::rsyncable::RsyncableGzipWriter;
 use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};

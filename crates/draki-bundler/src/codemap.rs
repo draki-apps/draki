@@ -604,6 +604,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: None,
         }
     }

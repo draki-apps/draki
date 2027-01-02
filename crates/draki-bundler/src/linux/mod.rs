@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use draki_runtime::BundleFormat;
 
+use crate::assets::{encode_png_resized, load_or_generate_icon_rgba};
 use crate::error::Result;
-use crate::macos::icon::{encode_png_resized, load_or_generate_icon_rgba};
 use crate::{BundleArtifact, BundleOptions};
 
 /// Produces all requested Linux bundle formats (`.deb`, `.rpm`, `.AppImage`).

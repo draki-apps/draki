@@ -29,9 +29,10 @@ const HDIUTIL_INITIAL_BACKOFF_MS: u64 = 200;
 /// Packages an existing `.app` bundle into a compressed, mountable UDIF `.dmg` image.
 ///
 /// On macOS hosts when `hdiutil` is available on the configured tool search path, prefers native
-/// `hdiutil create -format UDZO` over an xattr-free staging folder containing `<Product>.app` and
-/// `/Applications`. Otherwise (Linux/Windows cross-builds or hermetic builds without external
-/// tools), builds a pure-Rust HFS+ + UDIF `.dmg` with `kUDIFPartitionImageType` trailer metadata.
+/// `hdiutil create -format UDZO` over an xattr-free staging folder containing `<Product>.app`,
+/// `/Applications`, `.DS_Store`, and `.VolumeIcon.icns`. Otherwise (Linux/Windows cross-builds or
+/// hermetic builds without external tools), builds a pure-Rust HFS+ + UDIF `.dmg` with
+/// `kUDIFPartitionImageType` trailer metadata.
 pub fn build_dmg_bundle(
     options: &BundleOptions,
     app_dir: &Path,
@@ -43,7 +44,7 @@ pub fn build_dmg_bundle(
     #[cfg(target_os = "macos")]
     if let Some(hdiutil) = crate::runner::find_tool("hdiutil", options.tool_search_paths.as_deref())
     {
-        build_dmg_with_hdiutil(&hdiutil, options, app_dir, &spec)?;
+        build_dmg_with_hdiutil(&hdiutil, options, app_dir, volume_icon_icns, &spec)?;
         return Ok(spec.dmg_path);
     }
 
@@ -109,19 +110,23 @@ impl DmgBuildSpec {
     }
 }
 
+fn build_dmg_window_ds_store(options: &BundleOptions, app_entry_name: &str) -> Result<Vec<u8>> {
+    let layout = DmgWindowLayout::standard(
+        app_entry_name,
+        options.config.macos.dmg_window_width.unwrap_or(600),
+        options.config.macos.dmg_window_height.unwrap_or(400),
+        options.config.macos.dmg_icon_size.unwrap_or(128),
+    );
+    generate_ds_store(&layout)
+}
+
 fn build_dmg_pure_rust_with_spec(
     options: &BundleOptions,
     app_dir: &Path,
     volume_icon_icns: Option<&[u8]>,
     spec: &DmgBuildSpec,
 ) -> Result<()> {
-    let layout = DmgWindowLayout::standard(
-        &spec.app_entry_name,
-        options.config.macos.dmg_window_width.unwrap_or(600),
-        options.config.macos.dmg_window_height.unwrap_or(400),
-        options.config.macos.dmg_icon_size.unwrap_or(128),
-    );
-    let ds_store_bytes = generate_ds_store(&layout)?;
+    let ds_store_bytes = build_dmg_window_ds_store(options, &spec.app_entry_name)?;
 
     let hfs_dir = TempDir::new().map_err(|err| BundlerError::io("hfs-temp", err))?;
     let hfs_path = hfs_dir.path().join("volume.hfs");
@@ -201,19 +206,13 @@ fn build_dmg_with_hdiutil(
     hdiutil: &Path,
     options: &BundleOptions,
     app_dir: &Path,
+    volume_icon_icns: Option<&[u8]>,
     spec: &DmgBuildSpec,
 ) -> Result<()> {
     use std::time::Duration;
 
     let stage_dir = TempDir::new().map_err(|err| BundlerError::io(&spec.dmg_dir, err))?;
-    let staged_app = stage_dir.path().join(&spec.app_entry_name);
-
-    stage_app_for_dmg(options, app_dir, &staged_app)?;
-    crate::macos::app::scrub_macos_metadata_junk(stage_dir.path())?;
-
-    let apps_link = stage_dir.path().join("Applications");
-    std::os::unix::fs::symlink("/Applications", &apps_link)
-        .map_err(|err| BundlerError::io(&apps_link, err))?;
+    prepare_hdiutil_stage_dir(options, app_dir, volume_icon_icns, spec, stage_dir.path())?;
 
     run_hdiutil_create_with_retries(
         hdiutil,
@@ -221,6 +220,99 @@ fn build_dmg_with_hdiutil(
         spec,
         Duration::from_millis(HDIUTIL_INITIAL_BACKOFF_MS),
     )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn scrub_stray_volume_icons(root: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(BundlerError::io(root, err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        if root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == ".VolumeIcon.icns")
+        {
+            fs::remove_file(root).map_err(|err| BundlerError::io(root, err))?;
+        }
+        return Ok(());
+    }
+    for entry in fs::read_dir(root).map_err(|err| BundlerError::io(root, err))? {
+        let entry = entry.map_err(|err| BundlerError::io(root, err))?;
+        let child = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name == ".VolumeIcon.icns")
+        {
+            let child_meta =
+                fs::symlink_metadata(&child).map_err(|err| BundlerError::io(&child, err))?;
+            if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+                fs::remove_dir_all(&child).map_err(|err| BundlerError::io(&child, err))?;
+            } else {
+                fs::remove_file(&child).map_err(|err| BundlerError::io(&child, err))?;
+            }
+        } else {
+            scrub_stray_volume_icons(&child)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prepare_hdiutil_stage_dir(
+    options: &BundleOptions,
+    app_dir: &Path,
+    volume_icon_icns: Option<&[u8]>,
+    spec: &DmgBuildSpec,
+    stage_dir: &Path,
+) -> Result<()> {
+    let staged_app = stage_dir.join(&spec.app_entry_name);
+
+    stage_app_for_dmg(options, app_dir, &staged_app)?;
+    crate::macos::app::scrub_macos_metadata_junk(stage_dir)?;
+    scrub_stray_volume_icons(&staged_app)?;
+
+    #[cfg(unix)]
+    {
+        let apps_link = stage_dir.join("Applications");
+        std::os::unix::fs::symlink("/Applications", &apps_link)
+            .map_err(|err| BundlerError::io(&apps_link, err))?;
+    }
+
+    let ds_store_bytes = build_dmg_window_ds_store(options, &spec.app_entry_name)?;
+    let ds_store_path = stage_dir.join(".DS_Store");
+    fs::write(&ds_store_path, &ds_store_bytes)
+        .map_err(|err| BundlerError::io(&ds_store_path, err))?;
+
+    if let Some(icns) = volume_icon_icns
+        && !icns.is_empty()
+    {
+        let vol_icon_path = stage_dir.join(".VolumeIcon.icns");
+        fs::write(&vol_icon_path, icns).map_err(|err| BundlerError::io(&vol_icon_path, err))?;
+
+        #[cfg(target_os = "macos")]
+        if let Some(setfile) =
+            crate::runner::find_tool("SetFile", options.tool_search_paths.as_deref())
+        {
+            use std::process::Command;
+            let _ = Command::new(&setfile)
+                .args(["-a", "V"])
+                .arg(&vol_icon_path)
+                .status();
+            let _ = Command::new(&setfile)
+                .args(["-a", "C"])
+                .arg(stage_dir)
+                .status();
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -293,11 +385,11 @@ fn run_hdiutil_create_with_retries(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn stage_app_for_dmg(options: &BundleOptions, app_dir: &Path, staged_app: &Path) -> Result<()> {
-    use std::process::Command;
-
+    #[cfg(target_os = "macos")]
     if let Some(ditto) = crate::runner::find_tool("ditto", options.tool_search_paths.as_deref()) {
+        use std::process::Command;
         let output = Command::new(&ditto)
             .env("COPYFILE_DISABLE", "1")
             .env("COPY_EXTENDED_ATTRIBUTES_DISABLE", "1")
@@ -320,7 +412,8 @@ fn stage_app_for_dmg(options: &BundleOptions, app_dir: &Path, staged_app: &Path)
         return Ok(());
     }
 
-    crate::macos::app::copy_path_recursive(app_dir, staged_app)
+    let _ = options;
+    crate::assets::copy_path_recursive(app_dir, staged_app)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -342,6 +435,8 @@ pub(crate) fn is_transient_hdiutil_busy(stderr: &str, stdout: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BundleConfig;
+    use draki_runtime::{BundleFormat, PluginBundleMetadata, TargetPlatform};
 
     #[test]
     fn classifies_transient_hdiutil_resource_busy_errors_across_stderr_and_stdout() {
@@ -398,6 +493,75 @@ mod tests {
         assert_eq!(&patched[128..128 + 488], expected_before.as_slice());
         assert_eq!(&patched[128 + 488..128 + 492], &2u32.to_be_bytes());
         assert_eq!(&patched[128 + 492..], expected_after.as_slice());
+    }
+
+    #[test]
+    fn hdiutil_staging_scrubs_app_detritus_and_stages_root_ds_store_and_volume_icon() {
+        let tmp = TempDir::new().expect("temp dir");
+        let app_src = tmp.path().join("Spark.app");
+        fs::create_dir_all(app_src.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app_src.join("Contents/Resources")).unwrap();
+        fs::write(app_src.join("Contents/MacOS/spark"), b"bin").unwrap();
+        fs::write(app_src.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::write(
+            app_src.join("Contents/Resources/AppIcon.icns"),
+            b"icns\0\0\0\x08",
+        )
+        .unwrap();
+
+        // Inject stray Finder / volume metadata inside `.app` that must be scrubbed.
+        fs::write(app_src.join(".DS_Store"), b"stray-ds").unwrap();
+        fs::write(app_src.join("Contents/._Info.plist"), b"appledouble").unwrap();
+        fs::write(app_src.join(".VolumeIcon.icns"), b"stray-vol-icon").unwrap();
+
+        let options = BundleOptions {
+            project_dir: tmp.path().to_path_buf(),
+            binary_path: tmp.path().join("spark"),
+            binary_name: "spark".to_string(),
+            out_dir: tmp.path().join("out"),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            target_platform: TargetPlatform::Macos,
+            formats: vec![BundleFormat::Dmg],
+            config: BundleConfig {
+                product_name: Some("Spark".to_string()),
+                version: Some("1.0.0".to_string()),
+                ..BundleConfig::default()
+            },
+            plugin_metadata: PluginBundleMetadata::default(),
+            no_sign: true,
+            emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
+            tool_search_paths: Some(Vec::new()),
+        };
+        let spec = DmgBuildSpec::resolve(&options, &app_src).unwrap();
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let icns_payload = b"icns\x00\x00\x00\x0cDATA";
+        prepare_hdiutil_stage_dir(&options, &app_src, Some(icns_payload), &spec, &stage_dir)
+            .expect("prepare hdiutil stage dir");
+
+        assert!(!stage_dir.join("Spark.app/.DS_Store").exists());
+        assert!(!stage_dir.join("Spark.app/Contents/._Info.plist").exists());
+        assert!(!stage_dir.join("Spark.app/.VolumeIcon.icns").exists());
+        assert!(
+            stage_dir
+                .join("Spark.app/Contents/Resources/AppIcon.icns")
+                .is_file()
+        );
+
+        let root_ds = fs::read(stage_dir.join(".DS_Store")).expect("root .DS_Store staged");
+        assert_eq!(&root_ds[..8], b"\x00\x00\x00\x01Bud1");
+        assert_eq!(
+            fs::read(stage_dir.join(".VolumeIcon.icns")).expect("root .VolumeIcon.icns staged"),
+            icns_payload
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(stage_dir.join("Applications")).unwrap(),
+            Path::new("/Applications")
+        );
     }
 
     #[cfg(target_os = "macos")]

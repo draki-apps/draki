@@ -1,3 +1,4 @@
+#![cfg(not(target_arch = "wasm32"))]
 //! Executable BDD runner for `tests/bdd/specs/plugin_updater.feature`.
 
 use std::collections::BTreeMap;
@@ -355,6 +356,29 @@ fn verify_updater_event_payload(
     }
 }
 
+fn recv_updater_json_events_count(
+    rx: &CommandReceiver,
+    expected_count: usize,
+) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::with_capacity(expected_count);
+    let timeout = std::time::Duration::from_secs(5);
+    for _ in 0..expected_count {
+        let cmd = rx
+            .recv_timeout(timeout)
+            .expect("timed out waiting for async updater lifecycle event");
+        match cmd {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, PLUGIN_NAME);
+                let body: serde_json::Value = serde_json::from_str(&pe.payload)
+                    .expect("updater plugin event payload must be valid JSON");
+                out.push((pe.kind, body));
+            }
+            other => panic!("expected AppCommand::Plugin, got {other:?}"),
+        }
+    }
+    out
+}
+
 fn drain_updater_json_events(rx: &CommandReceiver) -> Vec<(String, serde_json::Value)> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
@@ -368,7 +392,6 @@ fn drain_updater_json_events(rx: &CommandReceiver) -> Vec<(String, serde_json::V
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
     }
-    assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
     out
 }
 
@@ -620,7 +643,16 @@ impl UpdaterWorld {
                 return;
             }
             "the updater lifecycle shuts down" => {
+                // `on_shutdown` joins the background worker thread before detaching `AppHandle`,
+                // so checking `Empty` here deterministically proves no trailing worker events fired.
                 self.host.as_mut().expect("host").shutdown();
+                if let Some(rx) = self.cmd_rx.as_ref() {
+                    assert_eq!(
+                        rx.try_recv(),
+                        Err(CommandTryRecvError::Empty),
+                        "background updater worker emitted unexpected trailing events before shutdown"
+                    );
+                }
                 return;
             }
             "I invoke check_for_update directly on the engine after shutdown" => {
@@ -680,7 +712,6 @@ impl UpdaterWorld {
                         target: TargetPlatform::Wasm,
                     })
                 ));
-
 
                 return;
             }
@@ -980,7 +1011,7 @@ impl UpdaterWorld {
         {
             let rx = self.cmd_rx.as_ref().expect("cmd_rx");
             let expected: Vec<&str> = expected_raw.split(',').collect();
-            let events = drain_updater_json_events(rx);
+            let events = recv_updater_json_events_count(rx, expected.len());
             let actual: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
             assert_eq!(actual, expected);
             for (kind, body) in &events {

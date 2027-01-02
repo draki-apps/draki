@@ -16,7 +16,7 @@ use crate::config::{DrakiConfig, Engine};
 use crate::dev::{resolve_codemap_file_name, resolve_codemap_path};
 use crate::manifest::discover_project_draki_packages;
 use crate::runner::{
-    AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config_with_mode,
+    AmbientRustflags, build_engine_cfg_env, resolve_abs_path, run_codegen_for_config_with_target,
     strip_windows_verbatim_prefix,
 };
 
@@ -54,6 +54,7 @@ pub struct BundleCliArgs {
     pub binary: Option<PathBuf>,
     pub skip_codegen: bool,
     pub debug: bool,
+    pub profile: Option<String>,
     pub devtools: bool,
     pub codemap: Option<PathBuf>,
     pub no_sign: bool,
@@ -185,6 +186,10 @@ pub fn resolve_bundle_execution(args: &BundleCliArgs) -> Result<ResolvedBundleEx
     resolve_bundle_execution_with_target_dir(args, None)
 }
 
+fn is_debug_bundle_profile(args: &BundleCliArgs) -> bool {
+    args.debug || matches!(args.profile.as_deref().map(str::trim), Some("dev" | "test"))
+}
+
 fn resolve_bundle_execution_with_target_dir(
     args: &BundleCliArgs,
     target_dir_override: Option<PathBuf>,
@@ -193,7 +198,8 @@ fn resolve_bundle_execution_with_target_dir(
     let raw_config = DrakiConfig::load(&abs_config)?;
     let config = raw_config.resolve_for_engine(args.engine)?;
     let effective_devtools = args.devtools || config.devtools;
-    let strip_abs_paths = config.devtools_strip_abs_paths(!args.debug);
+    let is_debug = is_debug_bundle_profile(args);
+    let strip_abs_paths = config.devtools_strip_abs_paths(!is_debug);
     let project_dir = abs_config
         .parent()
         .map(Path::to_path_buf)
@@ -273,7 +279,8 @@ fn resolve_bundle_execution_with_target_dir(
         out_dir,
         explicit_binary,
         project_dir: Some(project_dir.clone()),
-        release: !args.debug,
+        release: !is_debug,
+        profile: args.profile.clone(),
         emit_updater_manifest: args.updater || bundle_config.updater.is_enabled(),
     })?;
 
@@ -570,15 +577,17 @@ fn cmd_bundle_with_tool_paths(
     }
 
     let mut binary_path = resolved.plan.binary_path.clone();
+    let is_debug = is_debug_bundle_profile(args);
     if let Some(build_spec) = &resolved.plan.build_command {
         if !args.skip_codegen {
-            run_codegen_for_config_with_mode(
+            run_codegen_for_config_with_target(
                 &resolved.project_dir,
                 &resolved.abs_config,
                 Some(&resolved.raw_config),
                 Some(&resolved.config),
+                Some(resolved.plan.target_platform),
                 resolved.effective_devtools,
-                !args.debug,
+                !is_debug,
             )?;
             auto_include_externalized_assets(
                 &resolved.project_dir,
@@ -593,6 +602,13 @@ fn cmd_bundle_with_tool_paths(
     }
 
     let codemap_path = resolve_bundle_codemap_path(&resolved)?;
+    let signing_private_key = std::env::var("DRAKI_SIGNING_PRIVATE_KEY")
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty());
+    let flat_asset_urls = std::env::var("DRAKI_UPDATER_FLAT_URLS")
+        .ok()
+        .map(|val| matches!(val.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
 
     let options = BundleOptions {
         project_dir: resolved.project_dir,
@@ -606,6 +622,8 @@ fn cmd_bundle_with_tool_paths(
         plugin_metadata: resolved.plugin_metadata,
         no_sign: args.no_sign,
         emit_updater_manifest: resolved.plan.emit_updater_manifest,
+        signing_private_key,
+        flat_asset_urls,
         tool_search_paths,
     };
 
@@ -1046,6 +1064,7 @@ description = "Cross-platform notes"
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1070,6 +1089,7 @@ description = "Cross-platform notes"
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1096,6 +1116,7 @@ description = "Cross-platform notes"
             binary: Some(fake_bin),
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1177,6 +1198,7 @@ description = "Cross-platform notes"
             binary: Some(project.join("my-notes-bin")),
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1275,6 +1297,7 @@ edition = "2024"
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1330,6 +1353,7 @@ edition = "2024"
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1395,6 +1419,7 @@ fn main() {
                 binary: None,
                 skip_codegen: true,
                 debug: true,
+                profile: None,
                 devtools: false,
                 codemap: None,
                 no_sign: true,
@@ -1473,6 +1498,7 @@ fn main() {
                 binary: None,
                 skip_codegen: false,
                 debug: false,
+                profile: None,
                 devtools: false,
                 codemap: None,
                 no_sign: true,
@@ -1562,6 +1588,7 @@ fn main() {
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1616,6 +1643,7 @@ fn main() {
             binary: None,
             skip_codegen: true,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1662,6 +1690,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1703,6 +1732,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1746,6 +1776,7 @@ fn main() {
                     binary: None,
                     skip_codegen: false,
                     debug,
+                    profile: None,
                     devtools: false,
                     codemap: None,
                     no_sign: true,
@@ -1785,6 +1816,7 @@ fn main() {
             binary: Some(explicit_bin),
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1818,6 +1850,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -1851,6 +1884,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -2060,6 +2094,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -2100,6 +2135,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -2130,6 +2166,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: true,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,
@@ -2211,6 +2248,7 @@ fn main() {
             binary: None,
             skip_codegen: false,
             debug: false,
+            profile: None,
             devtools: false,
             codemap: None,
             no_sign: true,

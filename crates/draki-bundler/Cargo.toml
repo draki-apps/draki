@@ -13,11 +13,13 @@ categories = ["development-tools", "gui"]
 [dependencies]
 ar = "0.9"
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+base64 = "0.22"
 derive_more = { version = "2", features = ["display"] }
 draki-runtime.workspace = true
 flate2 = "1"
 fstool = { version = "0.6", default-features = false, features = ["hfs-plus"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
+memmap2 = "0.9"
 plist = "1"
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
 serde = { version = "1", features = ["derive"] }

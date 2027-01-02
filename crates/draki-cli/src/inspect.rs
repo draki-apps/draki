@@ -313,9 +313,9 @@ pub fn resolve_target_endpoint_from(
     }
 
     match instances {
-        [] => bail!(
-            "no running Draki DevTools instances found; launch an app with DRAKI_DEVTOOLS=1"
-        ),
+        [] => {
+            bail!("no running Draki DevTools instances found; launch an app with DRAKI_DEVTOOLS=1")
+        }
         [single] => Ok(single.endpoint.clone()),
         many => {
             let table = format_disambiguation_table(many);
@@ -374,13 +374,8 @@ async fn run_inspect_async(cli: &InspectCli, out: &mut dyn Write) -> Result<()> 
         } => {
             let endpoint = resolve_target_endpoint(cli.endpoint.as_deref(), cli.pid)?;
             let client = connect_client(&endpoint).await?;
-            let snap_res = fetch_inspect_snapshot(
-                &client,
-                window.clone(),
-                codemap.as_deref(),
-                *strict,
-            )
-            .await;
+            let snap_res =
+                fetch_inspect_snapshot(&client, window.clone(), codemap.as_deref(), *strict).await;
             let _ = client.close().await;
             let snapshot = snap_res?;
             render_inspect_tree(&snapshot, *anomalies_only, *depth, cli.json, out)
@@ -393,13 +388,8 @@ async fn run_inspect_async(cli: &InspectCli, out: &mut dyn Write) -> Result<()> 
         } => {
             let endpoint = resolve_target_endpoint(cli.endpoint.as_deref(), cli.pid)?;
             let client = connect_client(&endpoint).await?;
-            let snap_res = fetch_inspect_snapshot(
-                &client,
-                window.clone(),
-                codemap.as_deref(),
-                *strict,
-            )
-            .await;
+            let snap_res =
+                fetch_inspect_snapshot(&client, window.clone(), codemap.as_deref(), *strict).await;
             let _ = client.close().await;
             let snapshot = snap_res?;
             let anomalous_count = render_anomalies(&snapshot, cli.json, out)?;
@@ -447,7 +437,10 @@ async fn run_inspect_async(cli: &InspectCli, out: &mut dyn Write) -> Result<()> 
             let snap = res.map_err(|e| anyhow!("StateApi.snapshot failed: {e}"))?;
             render_snapshot(&snap, cli.json, out)
         }
-        InspectCommand::Screenshot { window, out: out_path } => {
+        InspectCommand::Screenshot {
+            window,
+            out: out_path,
+        } => {
             let endpoint = resolve_target_endpoint(cli.endpoint.as_deref(), cli.pid)?;
             let client = connect_client(&endpoint).await?;
             let res = client.screenshot(window.clone(), None, Some(true)).await;
@@ -698,8 +691,13 @@ async fn fetch_inspect_snapshot(
             }
         }
         let live_nodes = live_nodes_from_dto(&nodes_dto);
-        let codemap = CodeMap::load_from_path(codemap_path, Some(health.build_id))
-            .with_context(|| format!("failed to load sidecar CodeMap `{}`", codemap_path.display()))?;
+        let codemap =
+            CodeMap::load_from_path(codemap_path, Some(health.build_id)).with_context(|| {
+                format!(
+                    "failed to load sidecar CodeMap `{}`",
+                    codemap_path.display()
+                )
+            })?;
         let symbolized = codemap
             .symbolize_live_nodes(&health.engine, &live_nodes, window_label.as_deref())
             .with_context(|| {
@@ -815,11 +813,7 @@ fn render_anomalies(
     writeln!(
         out,
         "Layout Anomalies: engine={} build_id={} symbolized={} frame={} anomalies={}",
-        snapshot.engine,
-        snapshot.build_id_hex,
-        snapshot.symbolized,
-        snapshot.frame_seq,
-        count
+        snapshot.engine, snapshot.build_id_hex, snapshot.symbolized, snapshot.frame_seq, count
     )?;
     if filtered.nodes.is_empty() {
         writeln!(out, "  (no layout anomalies detected)")?;
@@ -1035,7 +1029,9 @@ fn render_nodes(nodes: &LiveNodesSnapshotDto, as_json: bool, out: &mut dyn Write
         })
         .collect();
     let table = render_aligned_table(
-        &["UID", "NODE_ID", "TAG", "TEST_ID", "WINDOW", "BOUNDS", "CLIP"],
+        &[
+            "UID", "NODE_ID", "TAG", "TEST_ID", "WINDOW", "BOUNDS", "CLIP",
+        ],
         &rows,
     );
     writeln!(out, "{table}")?;
@@ -1276,8 +1272,8 @@ fn render_openrpc(as_json: bool, out: &mut dyn Write) -> Result<()> {
         return Ok(());
     }
 
-    let parsed: Value =
-        serde_json::from_str(OPENRPC_SPEC_JSON).context("failed to parse embedded OPENRPC_SPEC_JSON")?;
+    let parsed: Value = serde_json::from_str(OPENRPC_SPEC_JSON)
+        .context("failed to parse embedded OPENRPC_SPEC_JSON")?;
     let openrpc_ver = parsed
         .get("openrpc")
         .and_then(Value::as_str)
@@ -1326,7 +1322,8 @@ fn render_openrpc(as_json: bool, out: &mut dyn Write) -> Result<()> {
                         arr.iter()
                             .filter_map(|p| {
                                 let pname = p.get("name")?.as_str()?;
-                                let req = p.get("required").and_then(Value::as_bool).unwrap_or(false);
+                                let req =
+                                    p.get("required").and_then(Value::as_bool).unwrap_or(false);
                                 Some(if req {
                                     pname.to_string()
                                 } else {
@@ -1370,8 +1367,8 @@ async fn run_codemap_async(cli: &CodemapCli, out: &mut dyn Write) -> Result<()> 
                 let client = connect_client(&resolved_ep).await?;
                 let health_res = client.health().await;
                 let _ = client.close().await;
-                let health =
-                    health_res.map_err(|e| anyhow!("StateApi.health failed on `{resolved_ep}`: {e}"))?;
+                let health = health_res
+                    .map_err(|e| anyhow!("StateApi.health failed on `{resolved_ep}`: {e}"))?;
                 (Some(health.build_id), Some(resolved_ep))
             } else {
                 (None, None)
@@ -1391,10 +1388,7 @@ async fn run_codemap_async(cli: &CodemapCli, out: &mut dyn Write) -> Result<()> 
             let codemap = CodeMap::load_from_path(path, expected_build_id)
                 .with_context(|| format!("CodeMap verification failed for `{}`", path.display()))?;
             if codemap.build_id == 0 {
-                bail!(
-                    "CodeMap `{}` has invalid zero `buildId`",
-                    path.display()
-                );
+                bail!("CodeMap `{}` has invalid zero `buildId`", path.display());
             }
 
             let raw_text = read_safe_codemap_file(path)

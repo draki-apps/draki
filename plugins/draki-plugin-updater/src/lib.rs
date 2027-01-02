@@ -5,7 +5,9 @@ mod manifest;
 mod mock;
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,14 +20,19 @@ use semver::Version;
 use thiserror::Error;
 use url::Url;
 
+pub use differential::{InstallSummary, plan_download_ranges};
+#[cfg(not(target_arch = "wasm32"))]
 pub use differential::{
-    InstallSummary, load_baseline_package, plan_download_ranges, reconstruct_artifact,
-    reconstruct_artifact_limited, store_baseline_package,
+    load_baseline_package, reconstruct_artifact, reconstruct_artifact_limited,
+    store_baseline_package,
 };
 pub use manifest::{
     AvailableUpdate, PlatformRelease, UpdateCheckResult, UpdateManifest, UpdatePlatformEntry,
-    UpdateProgress, canonical_manifest_signing_payload, compute_sha256_hex,
-    verify_ed25519_signature, verify_manifest_signature, verify_sha256_hex,
+    UpdateProgress, canonical_manifest_payload, canonical_manifest_signing_payload,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use manifest::{
+    compute_sha256_hex, verify_ed25519_signature, verify_manifest_signature, verify_sha256_hex,
 };
 pub use mock::{
     MockIoUpdateInstaller, MockIoUpdateTransport, MockUpdateTransport, RecordingUpdateInstaller,
@@ -331,12 +338,14 @@ impl UpdaterConfig {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PreparedInstall {
     download_url: Url,
     blockmap_url: Option<Url>,
     expected_sig: Option<[u8; 64]>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct VerifiedArtifact {
     file: File,
     verified_sha: String,
@@ -344,6 +353,7 @@ struct VerifiedArtifact {
 }
 
 /// Core verified update engine orchestrating version checks, SHA-256 verification, and install.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct UpdaterEngine {
     config: UpdaterConfig,
     transport: Arc<dyn UpdateTransport>,
@@ -387,7 +397,50 @@ impl UpdaterEngine {
             .expect("updater app_handle mutex poisoned");
         *guard = None;
     }
+}
 
+#[cfg(target_arch = "wasm32")]
+impl UpdaterEngine {
+    fn unsupported_wasm(&self) -> UpdaterError {
+        self.report_error(UpdaterError::InvalidConfig(
+            "draki-plugin-updater is only supported on desktop targets".to_string(),
+        ))
+    }
+
+    pub fn check_for_update(&self) -> Result<UpdateCheckResult, UpdaterError> {
+        self.config
+            .validate()
+            .map_err(|err| self.report_error(err))?;
+        Err(self.unsupported_wasm())
+    }
+
+    pub fn download_and_install(&self, _update: &AvailableUpdate) -> Result<(), UpdaterError> {
+        Err(self.unsupported_wasm())
+    }
+
+    pub fn download_and_install_differential(
+        &self,
+        _update: &AvailableUpdate,
+        _local_baseline: Option<&[u8]>,
+    ) -> Result<InstallSummary, UpdaterError> {
+        Err(self.unsupported_wasm())
+    }
+
+    pub fn download_and_install_differential_file(
+        &self,
+        _update: &AvailableUpdate,
+        _local_baseline: Option<&mut File>,
+    ) -> Result<InstallSummary, UpdaterError> {
+        Err(self.unsupported_wasm())
+    }
+
+    pub fn check_and_install(&self) -> Result<UpdateCheckResult, UpdaterError> {
+        self.check_for_update()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UpdaterEngine {
     /// Checks the remote manifest against the current semver version and target platform.
     pub fn check_for_update(&self) -> Result<UpdateCheckResult, UpdaterError> {
         if let Err(err) = self.config.validate() {
@@ -876,18 +929,19 @@ impl UpdaterEngine {
         if let (Some(verifying_key), Some(sig_bytes)) =
             (self.config.verifying_key.as_ref(), expected_sig)
         {
-            artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
-                UpdaterError::DifferentialFailed(format!(
-                    "failed rewinding artifact file for signature check: {err}"
-                ))
-            })?;
-            let mut bytes = Vec::with_capacity(actual_size as usize);
-            artifact_file.read_to_end(&mut bytes).map_err(|err| {
-                UpdaterError::DifferentialFailed(format!(
-                    "failed reading artifact file for signature check: {err}"
-                ))
-            })?;
-            manifest::verify_ed25519_signature_bytes(&bytes, sig_bytes, verifying_key)?;
+            if actual_size == 0 {
+                manifest::verify_ed25519_signature_bytes(&[], sig_bytes, verifying_key)?;
+            } else {
+                // SAFETY: `artifact_file` is an exclusively owned temporary file not mutated
+                // while mapped read-only for Ed25519 signature verification.
+                let mapped =
+                    unsafe { memmap2::MmapOptions::new().map(&*artifact_file) }.map_err(|err| {
+                        UpdaterError::DifferentialFailed(format!(
+                            "failed memory-mapping artifact file for signature check: {err}"
+                        ))
+                    })?;
+                manifest::verify_ed25519_signature_bytes(&mapped, sig_bytes, verifying_key)?;
+            }
         }
 
         artifact_file.seek(SeekFrom::Start(0)).map_err(|err| {
@@ -915,7 +969,9 @@ impl UpdaterEngine {
         }
         Ok(result)
     }
+}
 
+impl UpdaterEngine {
     fn report_error(&self, err: UpdaterError) -> UpdaterError {
         self.listener.on_error(&err);
         self.emit("error", serde_json::json!({ "error": err.to_string() }));
@@ -936,14 +992,66 @@ impl UpdaterEngine {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const UPDATER_WORKER_QUEUE_CAPACITY: usize = 32;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum UpdaterWorkerJob {
+    Check,
+    CheckAndInstall,
+    DownloadAndInstall(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_updater_worker(engine: Arc<UpdaterEngine>, rx: std::sync::mpsc::Receiver<UpdaterWorkerJob>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            UpdaterWorkerJob::Check => {
+                let _ = engine.check_for_update();
+            }
+            UpdaterWorkerJob::CheckAndInstall => {
+                let _ = engine.check_and_install();
+            }
+            UpdaterWorkerJob::DownloadAndInstall(payload) => {
+                if payload.trim().is_empty() {
+                    let _ = engine.check_and_install();
+                } else {
+                    match serde_json::from_str::<AvailableUpdate>(&payload) {
+                        Ok(update) => {
+                            let _ = engine.download_and_install(&update);
+                        }
+                        Err(err) => {
+                            let _ = engine.report_error(UpdaterError::InvalidManifest(format!(
+                                "invalid download_and_install payload: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Draki plugin integrating [`UpdaterEngine`] with [`draki_runtime::AppLifecycle`].
 pub struct UpdaterPlugin {
     engine: Arc<UpdaterEngine>,
+    booted: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_tx: Option<std::sync::mpsc::SyncSender<UpdaterWorkerJob>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UpdaterPlugin {
     pub fn new(engine: Arc<UpdaterEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            booted: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker_tx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker_handle: None,
+        }
     }
 
     /// Creates an [`UpdaterPlugin`] wired to [`MockIoUpdateTransport`] and [`MockIoUpdateInstaller`]
@@ -963,6 +1071,69 @@ impl UpdaterPlugin {
     pub fn engine(&self) -> Arc<UpdaterEngine> {
         Arc::clone(&self.engine)
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_worker_if_needed(&mut self) {
+        if self.worker_tx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(UPDATER_WORKER_QUEUE_CAPACITY);
+        let engine = Arc::clone(&self.engine);
+        match std::thread::Builder::new()
+            .name("draki-updater-worker".to_string())
+            .spawn(move || run_updater_worker(engine, rx))
+        {
+            Ok(handle) => {
+                self.worker_tx = Some(tx);
+                self.worker_handle = Some(handle);
+            }
+            Err(err) => {
+                let _ = self.engine.report_error(UpdaterError::Transport(format!(
+                    "failed spawning updater background worker: {err}"
+                )));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_worker(&mut self) {
+        drop(self.worker_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enqueue_job(&mut self, job: UpdaterWorkerJob) {
+        use std::sync::mpsc::TrySendError;
+
+        self.spawn_worker_if_needed();
+        let Some(tx) = self.worker_tx.as_ref() else {
+            return;
+        };
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                let _ = self.engine.report_error(UpdaterError::Transport(
+                    "updater background worker queue is full".to_string(),
+                ));
+            }
+            Err(TrySendError::Disconnected(job)) => {
+                self.stop_worker();
+                self.spawn_worker_if_needed();
+                if let Some(retry_tx) = self.worker_tx.as_ref() {
+                    let _ = retry_tx.try_send(job);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UpdaterPlugin {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stop_worker();
+    }
 }
 
 impl DrakiPlugin for UpdaterPlugin {
@@ -980,54 +1151,46 @@ impl DrakiPlugin for UpdaterPlugin {
 
     fn on_boot(&mut self, ctx: &BootContext) -> Result<(), PluginError> {
         self.engine.attach_handle(ctx.handle().clone());
+        self.booted = true;
         Ok(())
     }
 
     fn on_event(&mut self, _ctx: &BootContext, event: &SystemEvent) {
+        if !self.booted {
+            return;
+        }
         let SystemEvent::Plugin(plugin_event) = event else {
             return;
         };
         if plugin_event.plugin != PLUGIN_NAME {
             return;
         }
-        match plugin_event.kind.as_str() {
-            "check" => {
-                let _ = self.engine.check_for_update();
-            }
-            "check_and_install" => {
-                let _ = self.engine.check_and_install();
-            }
-            "download_and_install" => {
-                if plugin_event.payload.trim().is_empty() {
-                    let _ = self.engine.check_and_install();
-                } else {
-                    match serde_json::from_str::<AvailableUpdate>(&plugin_event.payload) {
-                        Ok(update) => {
-                            let _ = self.engine.download_and_install(&update);
-                        }
-                        Err(err) => {
-                            let _ =
-                                self.engine
-                                    .report_error(UpdaterError::InvalidManifest(format!(
-                                        "invalid download_and_install payload: {err}"
-                                    )));
-                        }
-                    }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let job = match plugin_event.kind.as_str() {
+                "check" => UpdaterWorkerJob::Check,
+                "check_and_install" => UpdaterWorkerJob::CheckAndInstall,
+                "download_and_install" => {
+                    UpdaterWorkerJob::DownloadAndInstall(plugin_event.payload.clone())
                 }
-            }
-            _ => {}
+                _ => return,
+            };
+            self.enqueue_job(job);
         }
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.booted = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stop_worker();
         self.engine.detach_handle();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod differential_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use draki_runtime::{AppCommand, AppLifecycle, EngineKind, PluginEvent};
@@ -1241,6 +1404,32 @@ mod tests {
             platforms,
         };
         serde_json::to_string(&manifest).unwrap()
+    }
+
+    fn recv_plugin_events_until(
+        rx: &draki_runtime::CommandReceiver,
+        terminal_kind: &str,
+    ) -> Vec<(String, serde_json::Value)> {
+        let mut out = Vec::new();
+        let timeout = std::time::Duration::from_secs(5);
+        loop {
+            let cmd = rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|err| panic!("timed out waiting for `{terminal_kind}`: {err:?}"));
+            match cmd {
+                AppCommand::Plugin(pe) => {
+                    assert_eq!(pe.plugin, PLUGIN_NAME);
+                    let parsed: serde_json::Value = serde_json::from_str(&pe.payload).unwrap();
+                    let done = pe.kind == terminal_kind;
+                    out.push((pe.kind, parsed));
+                    if done {
+                        break;
+                    }
+                }
+                other => panic!("expected AppCommand::Plugin, got {other:?}"),
+            }
+        }
+        out
     }
 
     fn drain_plugin_events(
@@ -1741,21 +1930,22 @@ mod tests {
     #[test]
     fn plugin_lifecycle_handles_check_events_ignores_others_detaches_on_shutdown_and_rejects_wasm()
     {
+        let transport = Arc::new(MockTransport::ok(
+            build_manifest_json_with_sha(
+                "1.1.0",
+                "aarch64-apple-darwin",
+                "https://releases.draki.dev/app.tar.gz",
+                NIST_SHA256_ABC,
+                3,
+            ),
+            b"abc".to_vec(),
+            Vec::new(),
+        ));
         let engine = Arc::new(UpdaterEngine::new(
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key("aarch64-apple-darwin"),
-            Arc::new(MockTransport::ok(
-                build_manifest_json_with_sha(
-                    "1.1.0",
-                    "aarch64-apple-darwin",
-                    "https://releases.draki.dev/app.tar.gz",
-                    NIST_SHA256_ABC,
-                    3,
-                ),
-                b"abc".to_vec(),
-                Vec::new(),
-            )),
+            Arc::clone(&transport) as Arc<dyn UpdateTransport>,
             Arc::new(RecordingInstaller::new()),
             Arc::new(DummyUpdateListener),
         ));
@@ -1785,9 +1975,20 @@ mod tests {
         let cmd_rx = host.command_receiver();
         host.register_plugin(UpdaterPlugin::new(Arc::clone(&engine)))
             .unwrap();
+
+        // Pre-boot events must be ignored without spawning the worker.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "check",
+            "{}",
+        )));
+
         host.boot().unwrap();
 
-        // Unrelated plugin and non-"check" updater events must be ignored.
+        // Unrelated plugin, non-Plugin system events, and unknown updater kinds must not enqueue jobs.
+        host.dispatch_event(&SystemEvent::RouteChanged {
+            pathname: "/updates".to_string(),
+        });
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             "other", "check", "{}",
         )));
@@ -1796,17 +1997,15 @@ mod tests {
             "available",
             "{}",
         )));
-        assert_eq!(
-            cmd_rx.try_recv(),
-            Err(draki_runtime::CommandTryRecvError::Empty)
-        );
 
+        // Dispatch a real `check` behind the ignored events on the single FIFO worker, then shut down
+        // (joining the worker thread) to prove deterministically that only 1 fetch ran in total.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             "check",
             "{}",
         )));
-        let events = drain_plugin_events(cmd_rx.try_iter());
+        let events = recv_plugin_events_until(&cmd_rx, "available");
         assert_eq!(
             events,
             vec![
@@ -1825,8 +2024,14 @@ mod tests {
             ]
         );
 
-        // After shutdown, engine detaches AppHandle so subsequent checks emit nothing to cmd_rx.
         host.shutdown();
+        assert_eq!(transport.fetch_count(), 1);
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+
+        // After shutdown, engine detaches AppHandle so direct checks emit nothing to cmd_rx.
         engine.check_for_update().unwrap();
         assert_eq!(
             cmd_rx.try_recv(),
@@ -2469,6 +2674,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -2667,6 +2874,8 @@ mod tests {
             plugin_metadata: draki_runtime::PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: true,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
         let manifest_path = write_update_manifest(
@@ -2752,8 +2961,14 @@ mod tests {
         let mut downgrade = value.clone();
         downgrade["version"] = serde_json::json!("0.9.0");
         assert!(
-            run_check(&downgrade.to_string(), PLATFORM, false).is_err(),
-            "downgraded version must be rejected"
+            matches!(
+                run_check(&downgrade.to_string(), PLATFORM, false),
+                Err(UpdaterError::DowngradeRejected {
+                    ref current,
+                    ref target
+                }) if current == &Version::new(1, 0, 0) && target == &Version::new(0, 9, 0)
+            ),
+            "downgraded version must be rejected with DowngradeRejected"
         );
         assert!(
             matches!(
@@ -2816,12 +3031,24 @@ mod tests {
         let mut date_tamper = value.clone();
         date_tamper["pub_date"] = serde_json::json!("1999-01-01T00:00:00Z");
 
+        let mut blockmap_url_tamper = value.clone();
+        blockmap_url_tamper["platforms"][PLATFORM]["blockmap_url"] = serde_json::json!(
+            "https://updates.draki.dev/aarch64-apple-darwin/dmg/tampered.dmg.blockmap"
+        );
+        let mut stripped_manifest_sig = value.clone();
+        stripped_manifest_sig["platforms"][PLATFORM]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_signature");
+
         for (label, tampered) in [
             ("url", url_tamper),
             ("size", size_tamper),
             ("sha256", sha_tamper),
+            ("blockmap_url", blockmap_url_tamper),
             ("blockmap_sha256", blockmap_tamper),
             ("pub_date", date_tamper),
+            ("stripped manifest_signature", stripped_manifest_sig),
         ] {
             assert!(
                 matches!(
@@ -2881,11 +3108,34 @@ mod tests {
             "check_and_install",
             "",
         )));
-        let events = drain_plugin_events(cmd_rx.try_iter());
-        assert!(events.iter().any(|(k, _)| k == "checking"));
-        assert!(events.iter().any(|(k, _)| k == "available"));
-        assert!(events.iter().any(|(k, _)| k == "verified"));
-        assert!(events.iter().any(|(k, _)| k == "installed"));
+        let events = recv_plugin_events_until(&cmd_rx, "installed");
+        let expected_full_sequence = vec![
+            (
+                "checking".to_string(),
+                serde_json::json!({ "endpoint": "https://releases.draki.dev/latest.json" }),
+            ),
+            (
+                "available".to_string(),
+                serde_json::json!({
+                    "current_version": "1.5.0",
+                    "target_version": "2.0.0",
+                    "platform": "aarch64-apple-darwin",
+                }),
+            ),
+            (
+                "progress".to_string(),
+                serde_json::json!({ "downloaded_bytes": 3, "total_bytes": 3 }),
+            ),
+            (
+                "verified".to_string(),
+                serde_json::json!({ "version": "2.0.0", "sha256": NIST_SHA256_ABC }),
+            ),
+            (
+                "installed".to_string(),
+                serde_json::json!({ "version": "2.0.0" }),
+            ),
+        ];
+        assert_eq!(events, expected_full_sequence);
 
         let update = AvailableUpdate {
             current_version: Version::new(1, 5, 0),
@@ -2908,40 +3158,82 @@ mod tests {
             "download_and_install",
             serde_json::to_string(&update).unwrap(),
         )));
-        let dl_events = drain_plugin_events(cmd_rx.try_iter());
-        assert!(dl_events.iter().any(|(k, _)| k == "installed"));
+        let dl_events = recv_plugin_events_until(&cmd_rx, "installed");
+        assert_eq!(
+            dl_events,
+            vec![
+                (
+                    "progress".to_string(),
+                    serde_json::json!({ "downloaded_bytes": 3, "total_bytes": 3 }),
+                ),
+                (
+                    "verified".to_string(),
+                    serde_json::json!({ "version": "2.0.0", "sha256": NIST_SHA256_ABC }),
+                ),
+                (
+                    "installed".to_string(),
+                    serde_json::json!({ "version": "2.0.0" }),
+                ),
+            ],
+            "explicit AvailableUpdate payload must skip manifest fetch (`checking`/`available`)"
+        );
 
-        // Invalid download_and_install payload emits an error event instead of panicking.
+        // Whitespace-only download_and_install payload falls back to full check_and_install.
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "download_and_install",
+            "   ",
+        )));
+        let empty_payload_events = recv_plugin_events_until(&cmd_rx, "installed");
+        assert_eq!(empty_payload_events, expected_full_sequence);
+
+        // Invalid download_and_install payload emits a specific error event instead of panicking.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             PLUGIN_NAME,
             "download_and_install",
             "{not-valid-json",
         )));
-        let err_events = drain_plugin_events(cmd_rx.try_iter());
+        let err_events = recv_plugin_events_until(&cmd_rx, "error");
         assert_eq!(err_events.len(), 1);
-        assert_eq!(err_events[0].0, "error");
+        let err_msg = err_events[0].1["error"]
+            .as_str()
+            .expect("error payload must carry string `error` field");
+        assert!(
+            err_msg.contains("invalid download_and_install payload"),
+            "expected malformed payload error, got: {err_msg}"
+        );
 
+        host.shutdown();
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
         assert_eq!(
             hub.updater_snapshot().installed_versions,
-            vec!["2.0.0", "2.0.0"]
+            vec!["2.0.0", "2.0.0", "2.0.0"]
         );
         let journal = hub.journal();
-        assert!(
+        assert_eq!(
             journal
                 .iter()
-                .any(|e| e.plugin == "updater" && e.op == "fetch_manifest")
+                .filter(|e| e.plugin == "updater" && e.op == "fetch_manifest")
+                .count(),
+            2,
+            "only check_and_install and empty-payload download_and_install should fetch manifest"
         );
-        assert!(
+        assert_eq!(
             journal
                 .iter()
-                .any(|e| e.plugin == "updater" && e.op == "fetch_artifact")
+                .filter(|e| e.plugin == "updater" && e.op == "fetch_artifact")
+                .count(),
+            3
         );
         assert_eq!(
             journal
                 .iter()
                 .filter(|e| e.plugin == "updater" && e.op == "install")
                 .count(),
-            2
+            3
         );
         for pair in journal.windows(2) {
             assert!(pair[0].seq < pair[1].seq);
@@ -2967,6 +3259,157 @@ mod tests {
         assert_eq!(
             installer.payloads(),
             vec![(Version::new(2, 0, 0), artifact)]
+        );
+    }
+    #[test]
+    fn on_event_offloads_blocking_download_to_background_worker_without_freezing_caller() {
+        struct LatchTransport {
+            manifest_json: String,
+            artifact_bytes: Vec<u8>,
+            entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl UpdateTransport for LatchTransport {
+            fn fetch_manifest(&self, _endpoint: &Url) -> Result<String, UpdaterError> {
+                Ok(self.manifest_json.clone())
+            }
+
+            fn download_artifact(
+                &self,
+                _url: &Url,
+                on_progress: &dyn Fn(UpdateProgress),
+            ) -> Result<Vec<u8>, UpdaterError> {
+                let entered = {
+                    self.entered_tx
+                        .lock()
+                        .expect("entered_tx mutex poisoned")
+                        .take()
+                };
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                let release = {
+                    self.release_rx
+                        .lock()
+                        .expect("release_rx mutex poisoned")
+                        .take()
+                };
+                if let Some(rx) = release {
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("caller thread must not be blocked while download_artifact waits");
+                }
+                let total = self.artifact_bytes.len() as u64;
+                on_progress(UpdateProgress {
+                    downloaded_bytes: total,
+                    total_bytes: total,
+                });
+                Ok(self.artifact_bytes.clone())
+            }
+        }
+
+        let payload = b"abc".to_vec();
+        let endpoint = UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+            .expect("valid https config")
+            .with_platform_key("aarch64-apple-darwin");
+        let manifest_json = build_manifest_json_with_sha(
+            "2.0.0",
+            "aarch64-apple-darwin",
+            "app-v2.tar.gz",
+            NIST_SHA256_ABC,
+            payload.len() as u64,
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let transport = Arc::new(LatchTransport {
+            manifest_json,
+            artifact_bytes: payload.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let installer = Arc::new(RecordingInstaller::new());
+        let engine = Arc::new(UpdaterEngine::new(
+            endpoint,
+            transport,
+            Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        ));
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "AsyncUpdater",
+            "dev.draki.asyncupdater",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            128,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(UpdaterPlugin::new(engine)).unwrap();
+        host.boot().unwrap();
+
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "check_and_install",
+            "",
+        )));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background worker must enter download_artifact");
+
+        // Saturate the bounded worker queue while the worker is parked on the latch; the
+        // (UPDATER_WORKER_QUEUE_CAPACITY + 1)-th job must fail fast with a queue-full error event.
+        for _ in 0..UPDATER_WORKER_QUEUE_CAPACITY {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "download_and_install",
+                "{bad",
+            )));
+        }
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "check",
+            "",
+        )));
+        let pre_release_err = recv_plugin_events_until(&cmd_rx, "error");
+        let pre_kinds: Vec<&str> = pre_release_err.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(pre_kinds, vec!["checking", "available", "error"]);
+        assert!(
+            pre_release_err[2].1["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("updater background worker queue is full")),
+            "expected queue-full transport error, got: {}",
+            pre_release_err[2].1
+        );
+
+        release_tx.send(()).unwrap();
+
+        let post_release = recv_plugin_events_until(&cmd_rx, "installed");
+        let post_kinds: Vec<&str> = post_release.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(post_kinds, vec!["progress", "verified", "installed"]);
+        for _ in 0..UPDATER_WORKER_QUEUE_CAPACITY {
+            let queued_err = recv_plugin_events_until(&cmd_rx, "error");
+            assert_eq!(queued_err.len(), 1);
+        }
+        assert_eq!(installer.call_count(), 1);
+
+        // Drop `host` after post-shutdown dispatch so `UpdaterPlugin::drop` joins any erroneously
+        // spawned worker thread before `installer.call_count()` is asserted.
+        host.shutdown();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "check_and_install",
+            "",
+        )));
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
+        drop(host);
+        assert_eq!(installer.call_count(), 1);
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Disconnected),
+            "dropping host must drop the last AppHandle with zero leaked background senders"
         );
     }
 }

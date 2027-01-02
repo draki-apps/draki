@@ -375,6 +375,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: None,
         };
         let control = render_control_file(&options, "demo\napp", "1.2.3\r\n0", "amd64", 12);

@@ -1,9 +1,15 @@
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::constant_time::verify_slices_are_equal;
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{Context as DigestContext, SHA256, digest};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -89,12 +95,14 @@ pub struct UpdateProgress {
 }
 
 /// Computes the lowercase hex SHA-256 digest of `bytes` using `aws-lc-rs`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let actual = digest(&SHA256, bytes);
     encode_hex_lower(actual.as_ref())
 }
 
 /// Verifies `bytes` against an expected 64-character hex SHA-256 digest using constant-time comparison.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, UpdaterError> {
     let expected_bytes = decode_sha256_hex(expected_hex)?;
     let expected_normalized = encode_hex_lower(&expected_bytes);
@@ -112,6 +120,7 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, Upd
 }
 
 /// Streams `reader` in 64 KiB chunks and verifies its SHA-256 digest in constant time.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_sha256_reader(
     reader: &mut impl Read,
     expected_hex: &str,
@@ -143,12 +152,32 @@ pub(crate) fn verify_sha256_reader(
     Ok((actual_hex, total_bytes))
 }
 
-/// Domain-separated UTF-8 payload signed by `draki bundle` for one platform entry.
+/// Domain-separated UTF-8 payload string signed by `draki bundle` for one platform entry.
 ///
-/// `sha256` and `blockmap_sha256` are normalized to lowercase. Missing blockmap or
-/// `pub_date` values are empty strings. Each field is one line ending in `\n`, with no
-/// indentation: `draki-update-manifest-v1`, `version`, `platform`, `url`, `sha256`,
-/// `size`, `blockmap_url`, `blockmap_sha256`, `pub_date`.
+/// `sha256` and `blockmap_sha256` are trimmed and normalized to ASCII lowercase identically to
+/// `draki-bundler::updater::canonical_manifest_payload`. Missing blockmap or `pub_date` values
+/// are empty strings.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_manifest_payload(
+    version: &str,
+    platform_key: &str,
+    url: &str,
+    sha256: &str,
+    size: u64,
+    blockmap_url: &str,
+    blockmap_sha256: &str,
+    pub_date: &str,
+) -> String {
+    let sha256 = sha256.trim().to_ascii_lowercase();
+    let blockmap_sha256 = blockmap_sha256.trim().to_ascii_lowercase();
+    format!(
+        "draki-update-manifest-v1\nversion={version}\nplatform={platform_key}\nurl={url}\nsha256={sha256}\nsize={size}\nblockmap_url={blockmap_url}\nblockmap_sha256={blockmap_sha256}\npub_date={pub_date}\n"
+    )
+}
+
+/// Domain-separated UTF-8 payload bytes signed by `draki bundle` for one platform entry.
+///
+/// Delegates directly to [`canonical_manifest_payload`], mapping `None` optional fields to `""`.
 #[allow(clippy::too_many_arguments)]
 pub fn canonical_manifest_signing_payload(
     version: &str,
@@ -160,25 +189,22 @@ pub fn canonical_manifest_signing_payload(
     blockmap_sha256: Option<&str>,
     pub_date: Option<&str>,
 ) -> Vec<u8> {
-    let sha256 = sha256.trim().to_ascii_lowercase();
-    let blockmap_url = blockmap_url.unwrap_or("");
-    let blockmap_sha256 = blockmap_sha256.unwrap_or("").trim().to_ascii_lowercase();
-    let pub_date = pub_date.unwrap_or("");
-    let mut payload = String::new();
-    payload.push_str("draki-update-manifest-v1\n");
-    payload.push_str(&format!("version={version}\n"));
-    payload.push_str(&format!("platform={platform_key}\n"));
-    payload.push_str(&format!("url={url}\n"));
-    payload.push_str(&format!("sha256={sha256}\n"));
-    payload.push_str(&format!("size={size}\n"));
-    payload.push_str(&format!("blockmap_url={blockmap_url}\n"));
-    payload.push_str(&format!("blockmap_sha256={blockmap_sha256}\n"));
-    payload.push_str(&format!("pub_date={pub_date}\n"));
-    payload.into_bytes()
+    canonical_manifest_payload(
+        version,
+        platform_key,
+        url,
+        sha256,
+        size,
+        blockmap_url.unwrap_or(""),
+        blockmap_sha256.unwrap_or(""),
+        pub_date.unwrap_or(""),
+    )
+    .into_bytes()
 }
 
 /// Verifies `manifest_signature` over [`canonical_manifest_signing_payload`].
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_manifest_signature(
     version: &str,
     platform_key: &str,
@@ -206,6 +232,7 @@ pub fn verify_manifest_signature(
 
 /// Verifies an Ed25519 signature (64 bytes encoded as standard/URL-safe base64 or hex) over
 /// `bytes` using `aws-lc-rs`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_ed25519_signature(
     bytes: &[u8],
     signature_encoded: &str,
@@ -215,6 +242,7 @@ pub fn verify_ed25519_signature(
     verify_ed25519_signature_bytes(bytes, &sig_bytes, verifying_key)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_ed25519_signature_bytes(
     bytes: &[u8],
     sig_bytes: &[u8; 64],
@@ -226,6 +254,7 @@ pub(crate) fn verify_ed25519_signature_bytes(
     })
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn decode_ed25519_signature(raw: &str) -> Result<[u8; 64], UpdaterError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -268,6 +297,7 @@ pub(crate) fn parse_url(raw: &str, allow_insecure_http: bool) -> Result<Url, Upd
     Ok(parsed)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn resolve_url(
     base: &Url,
     raw: &str,
@@ -304,10 +334,12 @@ pub(crate) fn validate_url(url: &Url, allow_insecure_http: bool) -> Result<(), U
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn validate_sha256_hex_format(raw: &str) -> Result<(), UpdaterError> {
     decode_sha256_hex(raw).map(|_| ())
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, UpdaterError> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
@@ -324,7 +356,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, UpdaterError> {
         (bytes, 0usize)
     };
 
-    if pad_count > 0 && !bytes.len().is_multiple_of(4) {
+    if pad_count > 0 && (!bytes.len().is_multiple_of(4) || stripped.is_empty()) {
         return Err(UpdaterError::InvalidSignature(
             "invalid base64 padding length".to_string(),
         ));
@@ -342,56 +374,27 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, UpdaterError> {
         ));
     }
 
-    let mut values = Vec::with_capacity(stripped.len());
-    for &b in stripped {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => {
-                return Err(UpdaterError::InvalidSignature(
-                    "invalid character in base64 Ed25519 signature".to_string(),
-                ));
-            }
-        };
-        values.push(val);
-    }
-
-    let mut out = Vec::with_capacity((values.len() * 3) / 4);
-    let (chunks, rem) = values.as_chunks::<4>();
-    for chunk in chunks {
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        out.push((chunk[2] << 6) | chunk[3]);
-    }
-
-    match rem {
-        [] => {}
-        [a, b] => {
-            if (b & 0x0f) != 0 {
-                return Err(UpdaterError::InvalidSignature(
-                    "non-canonical trailing bits in base64 Ed25519 signature".to_string(),
-                ));
-            }
-            out.push((a << 2) | (b >> 4));
+    let engine = match (uses_url_safe, pad_count > 0) {
+        (true, true) => &URL_SAFE,
+        (true, false) => &URL_SAFE_NO_PAD,
+        (false, true) => &STANDARD,
+        (false, false) => &STANDARD_NO_PAD,
+    };
+    engine.decode(bytes).map_err(|err| match err {
+        base64::DecodeError::InvalidLastSymbol(_, _) => UpdaterError::InvalidSignature(
+            "non-canonical trailing bits in base64 Ed25519 signature".to_string(),
+        ),
+        base64::DecodeError::InvalidPadding => {
+            UpdaterError::InvalidSignature("invalid base64 padding length".to_string())
         }
-        [a, b, c] => {
-            if (c & 0x03) != 0 {
-                return Err(UpdaterError::InvalidSignature(
-                    "non-canonical trailing bits in base64 Ed25519 signature".to_string(),
-                ));
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        }
-        _ => unreachable!("remainder length 1 rejected above"),
-    }
-
-    Ok(out)
+        base64::DecodeError::InvalidByte(_, _) => UpdaterError::InvalidSignature(
+            "invalid character in base64 Ed25519 signature".to_string(),
+        ),
+        _ => UpdaterError::InvalidSignature("invalid base64 length".to_string()),
+    })
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], UpdaterError> {
     let trimmed = raw.trim();
     if trimmed.len() != 64 {
@@ -414,6 +417,7 @@ fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], UpdaterError> {
     Ok(out)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn decode_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -423,6 +427,7 @@ fn decode_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -433,7 +438,7 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -487,6 +492,31 @@ mod tests {
             "pub_date=\n",
         );
         assert_eq!(std::str::from_utf8(&empty).unwrap(), expected_empty);
+
+        let padded_sha = format!("  {sha}\n");
+        let padded_bm_sha = format!("\t{blockmap_sha}  ");
+        let updater_payload = canonical_manifest_payload(
+            "1.4.2",
+            "aarch64-apple-darwin",
+            "https://updates.draki.dev/app.dmg",
+            &padded_sha,
+            4096,
+            "https://updates.draki.dev/app.dmg.blockmap",
+            &padded_bm_sha,
+            "2026-12-31T00:00:00Z",
+        );
+        let bundler_payload = draki_bundler::updater::canonical_manifest_payload(
+            "1.4.2",
+            "aarch64-apple-darwin",
+            "https://updates.draki.dev/app.dmg",
+            &padded_sha,
+            4096,
+            "https://updates.draki.dev/app.dmg.blockmap",
+            &padded_bm_sha,
+            "2026-12-31T00:00:00Z",
+        );
+        assert_eq!(updater_payload, expected);
+        assert_eq!(updater_payload, bundler_payload);
     }
 
     #[test]

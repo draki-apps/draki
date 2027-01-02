@@ -162,6 +162,15 @@ pub fn arch_from_triple(triple: &str) -> &str {
     triple.split('-').next().unwrap_or("unknown")
 }
 
+/// Maps a Cargo profile name (`dev`, `release`, `wasm-release`, etc.) to Cargo's output directory name.
+pub fn cargo_profile_output_dir(profile: &str) -> &str {
+    match profile {
+        "dev" | "test" => "debug",
+        "release" | "bench" => "release",
+        custom => custom,
+    }
+}
+
 /// Inputs required to plan a compilation command via [`plan_build_command`].
 #[derive(Debug, Clone, Copy)]
 pub struct BuildPlanInput<'a> {
@@ -172,6 +181,7 @@ pub struct BuildPlanInput<'a> {
     pub target_platform: TargetPlatform,
     pub requested_runner: BuildRunner,
     pub release: bool,
+    pub profile: Option<&'a str>,
     pub build_lib: bool,
 }
 
@@ -195,9 +205,27 @@ pub fn plan_build_command(input: &BuildPlanInput<'_>) -> BuildCommandSpec {
         ),
     };
 
-    if input.release {
-        args.push("--release".to_string());
-    }
+    let explicit_profile = input.profile.map(str::trim).filter(|s| !s.is_empty());
+    let profile_dir = match explicit_profile {
+        Some("dev") => "debug",
+        Some("release") => {
+            args.push("--release".to_string());
+            "release"
+        }
+        Some(custom) => {
+            args.push("--profile".to_string());
+            args.push(custom.to_string());
+            cargo_profile_output_dir(custom)
+        }
+        None => {
+            if input.release {
+                args.push("--release".to_string());
+                "release"
+            } else {
+                "debug"
+            }
+        }
+    };
 
     if is_cross_or_wasm {
         args.push("--target".to_string());
@@ -211,11 +239,10 @@ pub fn plan_build_command(input: &BuildPlanInput<'_>) -> BuildCommandSpec {
         args.push(input.binary_name.to_string());
     }
 
-    let profile = if input.release { "release" } else { "debug" };
     let artifact_dir = if is_cross_or_wasm {
-        input.target_dir.join(input.target_triple).join(profile)
+        input.target_dir.join(input.target_triple).join(profile_dir)
     } else {
-        input.target_dir.join(profile)
+        input.target_dir.join(profile_dir)
     };
 
     let artifact_file = match input.target_platform {
@@ -627,6 +654,7 @@ path = "src/bin/ssr_snapshot.rs"
                 explicit_binary: None,
                 project_dir: Some(tmp.path().to_path_buf()),
                 release: true,
+                profile: None,
                 emit_updater_manifest: false,
             })
             .expect("wasm plan");
@@ -642,5 +670,33 @@ path = "src/bin/ssr_snapshot.rs"
             );
             assert!(!cmd.expected_binary_path.ends_with("ssr_snapshot.wasm"));
         }
+
+        // Custom `--profile wasm-release` emits `--profile wasm-release` (never `--release`)
+        // and resolves `target/wasm32-unknown-unknown/wasm-release/<lib>.wasm`.
+        let wasm_release_spec = plan_build_command(&BuildPlanInput {
+            target_dir: &tmp.path().join("target"),
+            binary_name: "gpui_wasm_studio",
+            host_triple: "aarch64-apple-darwin",
+            target_triple: "wasm32-unknown-unknown",
+            target_platform: TargetPlatform::Wasm,
+            requested_runner: BuildRunner::Cargo,
+            release: true,
+            profile: Some("wasm-release"),
+            build_lib: true,
+        });
+        assert!(!wasm_release_spec.args.iter().any(|a| a == "--release"));
+        assert!(
+            wasm_release_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--profile", "wasm-release"]),
+            "expected `--profile wasm-release` in {:?}",
+            wasm_release_spec.args
+        );
+        assert_eq!(
+            wasm_release_spec.expected_binary_path,
+            tmp.path()
+                .join("target/wasm32-unknown-unknown/wasm-release/gpui_wasm_studio.wasm")
+        );
     }
 }

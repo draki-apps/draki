@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DrakiConfig, Engine, MdxConfig, ThemeMode, WindowConfig};
+use draki_runtime::{BundleFormat, TargetPlatform};
+
+use crate::config::{DevToolsConfigInput, DrakiConfig, Engine, MdxConfig, ThemeMode, WindowConfig};
 use crate::manifest::CargoAddAction;
 use crate::pm::{PackageManager, detect_package_manager};
 
@@ -321,21 +323,23 @@ struct CodegenRunnerBundleJson {
     inline_asset_max_bytes: u64,
 }
 
-/// Minimal single-engine JSON payload matching `@draki/core/src/runner.ts`'s `parseDrakiJson`.
-/// Omits `targets` and packaging-only bundler fields while forwarding `bundle.inlineAssetMaxBytes`
-/// when configured for non-WASM-only targets.
+/// Single-engine JSON payload matching `@draki/core/src/runner.ts`'s `parseDrakiJson`.
+/// Preserves structured `devtools` options (`codemap`, `stripAbsPaths`), `bundle.inlineAssetMaxBytes`,
+/// and explicit `targetPlatform`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CodegenRunnerJson<'a> {
     engine: Engine,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine_package: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_platform: Option<TargetPlatform>,
     app_dir: &'a str,
     out_dir: &'a str,
     default_theme: ThemeMode,
     file_name: &'a str,
     format: bool,
-    devtools: bool,
+    devtools: DevToolsConfigInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<&'a WindowConfig>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -359,6 +363,24 @@ pub fn prepare_resolved_codegen_config(
     raw_config: Option<&DrakiConfig>,
     resolved_config: Option<&DrakiConfig>,
 ) -> Result<ResolvedCodegenConfig> {
+    prepare_resolved_codegen_config_for_target(
+        project_dir,
+        abs_config,
+        raw_config,
+        resolved_config,
+        None,
+    )
+}
+
+/// Prepares the config path to pass to `@draki/core`'s `runner.ts` with an optional explicit
+/// [`TargetPlatform`] (such as `draki bundle --target wasm` vs desktop targets).
+pub fn prepare_resolved_codegen_config_for_target(
+    project_dir: &Path,
+    abs_config: &Path,
+    raw_config: Option<&DrakiConfig>,
+    resolved_config: Option<&DrakiConfig>,
+    target_platform: Option<TargetPlatform>,
+) -> Result<ResolvedCodegenConfig> {
     let Some(resolved) = resolved_config else {
         return Ok(ResolvedCodegenConfig {
             path: abs_config.to_path_buf(),
@@ -366,7 +388,8 @@ pub fn prepare_resolved_codegen_config(
         });
     };
 
-    let reuse_original = raw_config.is_some_and(|raw| raw.targets.is_empty() && raw == resolved);
+    let reuse_original = target_platform.is_none()
+        && raw_config.is_some_and(|raw| raw.targets.is_empty() && raw == resolved);
     if reuse_original {
         return Ok(ResolvedCodegenConfig {
             path: abs_config.to_path_buf(),
@@ -374,12 +397,15 @@ pub fn prepare_resolved_codegen_config(
         });
     }
 
+    let is_wasm_target = match target_platform {
+        Some(tp) => tp == TargetPlatform::Wasm,
+        None => resolved.bundle.as_ref().is_some_and(|b| {
+            !b.targets.is_empty() && b.targets.iter().all(|fmt| *fmt == BundleFormat::Wasm)
+        }),
+    };
+
     let codegen_bundle = resolved.bundle.as_ref().and_then(|b| {
-        let wasm_only = !b.targets.is_empty()
-            && b.targets
-                .iter()
-                .all(|fmt| *fmt == draki_runtime::BundleFormat::Wasm);
-        if wasm_only {
+        if is_wasm_target {
             None
         } else {
             b.inline_asset_max_bytes
@@ -392,12 +418,13 @@ pub fn prepare_resolved_codegen_config(
     let payload = CodegenRunnerJson {
         engine: resolved.engine,
         engine_package: resolved.engine_package.as_deref(),
+        target_platform,
         app_dir: &resolved.app_dir,
         out_dir: &resolved.out_dir,
         default_theme: resolved.default_theme,
         file_name: &resolved.file_name,
         format: resolved.format,
-        devtools: resolved.devtools,
+        devtools: resolved.devtools_config_input(),
         window: resolved.window.as_ref(),
         plugins: &resolved.plugins,
         mdx: resolved.mdx.as_ref(),
@@ -499,8 +526,34 @@ pub fn run_codegen_for_config_with_mode(
     devtools: bool,
     release: bool,
 ) -> Result<()> {
-    let prepared =
-        prepare_resolved_codegen_config(project_dir, abs_config, raw_config, resolved_config)?;
+    run_codegen_for_config_with_target(
+        project_dir,
+        abs_config,
+        raw_config,
+        resolved_config,
+        None,
+        devtools,
+        release,
+    )
+}
+
+/// Runs TSX-to-Rust codegen for a resolved engine configuration and explicit [`TargetPlatform`].
+pub fn run_codegen_for_config_with_target(
+    project_dir: &Path,
+    abs_config: &Path,
+    raw_config: Option<&DrakiConfig>,
+    resolved_config: Option<&DrakiConfig>,
+    target_platform: Option<TargetPlatform>,
+    devtools: bool,
+    release: bool,
+) -> Result<()> {
+    let prepared = prepare_resolved_codegen_config_for_target(
+        project_dir,
+        abs_config,
+        raw_config,
+        resolved_config,
+        target_platform,
+    )?;
     run_codegen_with_mode(project_dir, prepared.path(), devtools, release)
 }
 
@@ -1859,6 +1912,126 @@ writeFileSync("clean_eof.txt", `eof:${inMemoryBuildCount}`);
                 val.get("bundle").is_none(),
                 "WASM-only target must omit inlineAssetMaxBytes in materialized codegen JSON"
             );
+        }
+
+        // 2b. Structured & partial `devtools` options (`codemap`, `stripAbsPaths`),
+        //     `bundle.inlineAssetMaxBytes` precedence over `bundle.targets = ["wasm"]`,
+        //     explicit `targetPlatform`, and RAII cleanup on drop.
+        let devtools_and_bundle = DrakiConfig::parse_str(
+            r#"{
+                "engine": "gpui",
+                "devtools": {
+                    "enabled": true,
+                    "codemap": false,
+                    "stripAbsPaths": false
+                },
+                "bundle": {
+                    "targets": ["wasm"],
+                    "inlineAssetMaxBytes": 8192
+                }
+            }"#,
+            &cfg_file,
+        )
+        .unwrap();
+        let single_gpui = devtools_and_bundle.resolve_for_engine(None).unwrap();
+        let desktop_path = {
+            let desktop_guard = prepare_resolved_codegen_config_for_target(
+                cfg_dir.path(),
+                &cfg_file,
+                Some(&devtools_and_bundle),
+                Some(&single_gpui),
+                Some(TargetPlatform::Macos),
+            )
+            .unwrap();
+            assert!(desktop_guard.is_materialized());
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(desktop_guard.path()).unwrap()).unwrap();
+            assert_eq!(val["targetPlatform"], "macos");
+            assert_eq!(
+                val["devtools"],
+                serde_json::json!({
+                    "enabled": true,
+                    "codemap": false,
+                    "stripAbsPaths": false
+                }),
+                "structured devtools options must not be flattened to boolean"
+            );
+            assert_eq!(
+                val["bundle"]["inlineAssetMaxBytes"], 8192,
+                "explicit desktop targetPlatform must preserve inlineAssetMaxBytes even when bundle.targets lists wasm"
+            );
+            desktop_guard.path().to_path_buf()
+        };
+        assert!(
+            !desktop_path.exists(),
+            "Drop must delete materialized desktop config"
+        );
+
+        let wasm_path = {
+            let wasm_guard = prepare_resolved_codegen_config_for_target(
+                cfg_dir.path(),
+                &cfg_file,
+                Some(&devtools_and_bundle),
+                Some(&single_gpui),
+                Some(TargetPlatform::Wasm),
+            )
+            .unwrap();
+            assert!(wasm_guard.is_materialized());
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(wasm_guard.path()).unwrap()).unwrap();
+            assert_eq!(val["targetPlatform"], "wasm");
+            assert!(
+                val.get("bundle").is_none(),
+                "explicit WASM targetPlatform must suppress desktop inlineAssetMaxBytes"
+            );
+            wasm_guard.path().to_path_buf()
+        };
+        assert!(
+            !wasm_path.exists(),
+            "Drop must delete materialized wasm config"
+        );
+
+        // Partial object omits unset optional keys (no `null` values), and boolean stays boolean.
+        let partial_devtools = DrakiConfig::parse_str(
+            r#"{"engine": "gpui", "devtools": {"codemap": false}}"#,
+            &cfg_file,
+        )
+        .unwrap()
+        .resolve_for_engine(None)
+        .unwrap();
+        {
+            let guard = prepare_resolved_codegen_config_for_target(
+                cfg_dir.path(),
+                &cfg_file,
+                None,
+                Some(&partial_devtools),
+                Some(TargetPlatform::Linux),
+            )
+            .unwrap();
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+            assert_eq!(
+                val["devtools"],
+                serde_json::json!({ "enabled": true, "codemap": false })
+            );
+        }
+        let bool_devtools =
+            DrakiConfig::parse_str(r#"{"engine": "gpui", "devtools": false}"#, &cfg_file)
+                .unwrap()
+                .resolve_for_engine(None)
+                .unwrap();
+        {
+            let guard = prepare_resolved_codegen_config_for_target(
+                cfg_dir.path(),
+                &cfg_file,
+                None,
+                Some(&bool_devtools),
+                Some(TargetPlatform::Linux),
+            )
+            .unwrap();
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+            assert_eq!(val["devtools"], serde_json::json!(false));
         }
 
         // 3. Response ID mismatch triggers transport shutdown + single respawn recovery.

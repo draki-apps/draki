@@ -399,6 +399,63 @@ fn collect_macos_url_schemes(
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn normalize_keychain_access_groups_value(
+    val: Value,
+    default_group: &str,
+    source_context: &str,
+) -> Result<Value> {
+    match val {
+        Value::Boolean(true) => Ok(Value::Array(vec![Value::String(default_group.to_string())])),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(BundlerError::InvalidConfig {
+                    message: format!(
+                        "macOS `keychain-access-groups` entitlement in {source_context} must not be empty"
+                    ),
+                });
+            }
+            Ok(Value::Array(vec![Value::String(trimmed.to_string())]))
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(BundlerError::InvalidConfig {
+                    message: format!(
+                        "macOS `keychain-access-groups` entitlement in {source_context} must be a non-empty array of strings"
+                    ),
+                });
+            }
+            let mut normalized = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(group) = item.as_string().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(BundlerError::InvalidConfig {
+                        message: format!(
+                            "macOS `keychain-access-groups` entitlement in {source_context} must contain only non-empty strings"
+                        ),
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == group) {
+                    normalized.push(group.to_string());
+                }
+            }
+            Ok(Value::Array(
+                normalized.into_iter().map(Value::String).collect(),
+            ))
+        }
+        Value::Boolean(false) => Err(BundlerError::InvalidConfig {
+            message: format!(
+                "macOS `keychain-access-groups` entitlement in {source_context} cannot be boolean `false`; omit the key or provide an `<array><string>...</string></array>`"
+            ),
+        }),
+        _ => Err(BundlerError::InvalidConfig {
+            message: format!(
+                "macOS `keychain-access-groups` entitlement in {source_context} must be `<array><string>...</string></array>`"
+            ),
+        }),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>> {
     let has_plugin_ents = !options.plugin_metadata.entitlements.is_empty();
     let user_path = options
@@ -412,6 +469,10 @@ fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>
         return Ok(None);
     }
 
+    let default_keychain_group = format!(
+        "$(AppIdentifierPrefix){}",
+        options.config.resolved_identifier(&options.binary_name)
+    );
     let mut dict = Dictionary::new();
     let mut keychain_groups: Vec<String> = Vec::new();
     for raw_entry in &options.plugin_metadata.entitlements {
@@ -419,7 +480,11 @@ fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>
         if entry.is_empty() {
             continue;
         }
-        if let Some(raw_group) = entry.strip_prefix("keychain-access-groups:") {
+        if entry == "keychain-access-groups" {
+            if !keychain_groups.iter().any(|g| g == &default_keychain_group) {
+                keychain_groups.push(default_keychain_group.clone());
+            }
+        } else if let Some(raw_group) = entry.strip_prefix("keychain-access-groups:") {
             let group = raw_group.trim();
             if !group.is_empty() && !keychain_groups.iter().any(|g| g == group) {
                 keychain_groups.push(group.to_string());
@@ -445,9 +510,15 @@ fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>
                     path.display()
                 ),
             })?;
+        let ctx = path.display().to_string();
         // User keys overwrite plugin defaults when both specify the same entitlement.
         for (key, val) in user_dict {
-            dict.insert(key, val);
+            let normalized = if key == "keychain-access-groups" {
+                normalize_keychain_access_groups_value(val, &default_keychain_group, &ctx)?
+            } else {
+                val
+            };
+            dict.insert(key, normalized);
         }
     }
 
@@ -728,17 +799,7 @@ fn sign_app_bundle(app_dir: &Path, main_executable: &Path, options: &BundleOptio
     let identity = resolve_signing_identity(options.config.macos.signing_identity.as_deref());
 
     let (_temp_entitlements_dir, entitlements_path) =
-        if options.plugin_metadata.entitlements.is_empty() {
-            (
-                None,
-                options
-                    .config
-                    .macos
-                    .entitlements
-                    .as_deref()
-                    .map(|path| resolve_project_path(&options.project_dir, path)),
-            )
-        } else if let Some(merged_dict) = merge_entitlements_dict(options)? {
+        if let Some(merged_dict) = merge_entitlements_dict(options)? {
             let dir = tempfile::TempDir::new()
                 .map_err(|err| BundlerError::io("entitlements-temp", err))?;
             let path = dir.path().join("entitlements.plist");
@@ -853,30 +914,7 @@ pub(crate) fn scrub_macos_metadata_junk(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies a regular file's data stream and Unix execute permission without copying macOS
-/// extended attributes (`com.apple.FinderInfo`, `com.apple.ResourceFork`, `com.apple.quarantine`)
-/// that would cause `codesign` to reject the bundle with `"detritus not allowed"`.
-fn copy_file_clean(src: &Path, dst: &Path) -> Result<()> {
-    let meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
-    }
-    let mut reader = File::open(src).map_err(|err| BundlerError::io(src, err))?;
-    let mut writer = File::create(dst).map_err(|err| BundlerError::io(dst, err))?;
-    io::copy(&mut reader, &mut writer).map_err(|err| BundlerError::io(dst, err))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = crate::paths::bundled_file_mode(&meta);
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
-            .map_err(|err| BundlerError::io(dst, err))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-    }
-    Ok(())
-}
+use crate::assets::{copy_file_clean, copy_path_recursive, resolve_project_path};
 
 #[cfg(unix)]
 fn set_executable_permissions(path: &Path) -> Result<()> {
@@ -891,92 +929,6 @@ fn set_executable_permissions(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable_permissions(_path: &Path) -> Result<()> {
     Ok(())
-}
-
-fn resolve_project_path(project_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project_dir.join(path)
-    }
-}
-
-pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let root = match fs::symlink_metadata(src) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => src.to_path_buf(),
-        _ => src.parent().unwrap_or(src).to_path_buf(),
-    };
-    copy_path_recursive_inner(src, dst, &root, &mut Vec::new())
-}
-
-fn copy_path_recursive_inner(
-    src: &Path,
-    dst: &Path,
-    root: &Path,
-    stack: &mut Vec<PathBuf>,
-) -> Result<()> {
-    use crate::paths::{ClassifiedPath, classify_within};
-    if src
-        .file_name()
-        .is_some_and(crate::paths::is_macos_metadata_junk)
-    {
-        return Ok(());
-    }
-    match classify_within(root, src, stack)? {
-        ClassifiedPath::Symlink {
-            link_target,
-            resolved,
-        } => {
-            if crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
-                return Ok(());
-            }
-            #[cfg(unix)]
-            {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
-                }
-                if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-                    if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
-                        fs::remove_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
-                    } else {
-                        fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
-                    }
-                }
-                std::os::unix::fs::symlink(&link_target, dst)
-                    .map_err(|err| BundlerError::io(dst, err))?;
-                Ok(())
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = link_target;
-                copy_file_clean(src, dst)
-            }
-        }
-        ClassifiedPath::Dir => {
-            fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
-            let mut entries: Vec<_> = fs::read_dir(src)
-                .map_err(|err| BundlerError::io(src, err))?
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(|err| BundlerError::io(src, err))?;
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
-                    continue;
-                }
-                let child_src = entry.path();
-                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
-                    continue;
-                }
-                copy_path_recursive_inner(&child_src, &dst.join(entry.file_name()), root, stack)?;
-            }
-            stack.pop();
-            Ok(())
-        }
-        ClassifiedPath::File => {
-            stack.pop();
-            copy_file_clean(src, dst)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1251,6 +1203,8 @@ mod tests {
             },
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -1308,6 +1262,8 @@ mod tests {
             plugin_metadata: plugin_metadata.clone(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -1390,6 +1346,8 @@ mod tests {
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
             emit_updater_manifest: false,
+            signing_private_key: None,
+            flat_asset_urls: None,
             tool_search_paths: Some(Vec::new()),
         };
 
@@ -1401,13 +1359,89 @@ mod tests {
         bad_cfg.macos.entitlements = Some(PathBuf::from("array.entitlements.plist"));
         let err = merge_entitlements_dict(&BundleOptions {
             config: bad_cfg,
-            ..base_opts
+            ..base_opts.clone()
         })
         .expect_err("non-dictionary entitlements plist must fail");
         assert!(matches!(
             err,
             BundlerError::InvalidConfig { ref message } if message.contains("root dictionary")
         ));
+
+        // Bare `"keychain-access-groups"` in plugin metadata converts to `<array><string>$(AppIdentifierPrefix)<id></string></array>`
+        // and never serializes as `<true/>`.
+        let id_cfg = BundleConfig {
+            identifier: Some("dev.draki.vault".to_string()),
+            ..BundleConfig::default()
+        };
+        let bare_plugin_merged = merge_entitlements_dict(&BundleOptions {
+            config: id_cfg.clone(),
+            plugin_metadata: PluginBundleMetadata {
+                entitlements: vec!["keychain-access-groups".to_string()],
+                ..PluginBundleMetadata::default()
+            },
+            ..base_opts.clone()
+        })
+        .expect("bare keychain-access-groups converts cleanly")
+        .expect("dictionary present");
+        let mut bare_xml = Vec::new();
+        plist::to_writer_xml(&mut bare_xml, &Value::Dictionary(bare_plugin_merged)).unwrap();
+        let bare_xml_str = String::from_utf8(bare_xml).unwrap();
+        assert!(
+            bare_xml_str.contains("<key>keychain-access-groups</key>")
+                && bare_xml_str.contains("<array>")
+                && bare_xml_str.contains("<string>$(AppIdentifierPrefix)dev.draki.vault</string>")
+                && !bare_xml_str.contains("<true/>"),
+            "expected array-valued keychain-access-groups XML plist, got:\n{bare_xml_str}"
+        );
+
+        // User plist with `<key>keychain-access-groups</key><true/>` converts to `<array><string>...</string></array>`.
+        let bool_true_plist = tmp.path().join("bool-true.entitlements.plist");
+        let mut bool_true_dict = Dictionary::new();
+        bool_true_dict.insert("keychain-access-groups".to_string(), Value::Boolean(true));
+        plist::to_file_xml(&bool_true_plist, &Value::Dictionary(bool_true_dict)).unwrap();
+        let mut bool_true_cfg = id_cfg.clone();
+        bool_true_cfg.macos.entitlements = Some(PathBuf::from("bool-true.entitlements.plist"));
+        let converted = merge_entitlements_dict(&BundleOptions {
+            config: bool_true_cfg,
+            ..base_opts.clone()
+        })
+        .expect("boolean true keychain-access-groups in user plist converts to array")
+        .expect("dictionary present");
+        let mut conv_xml = Vec::new();
+        plist::to_writer_xml(&mut conv_xml, &Value::Dictionary(converted)).unwrap();
+        let conv_xml_str = String::from_utf8(conv_xml).unwrap();
+        assert!(
+            conv_xml_str.contains("<array>")
+                && conv_xml_str.contains("<string>$(AppIdentifierPrefix)dev.draki.vault</string>")
+                && !conv_xml_str.contains("<true/>"),
+            "expected converted array XML plist, got:\n{conv_xml_str}"
+        );
+
+        // Invalid user `keychain-access-groups` values (`false`, empty array, non-string element) fail closed.
+        for (file_name, invalid_val) in [
+            ("bool-false.plist", Value::Boolean(false)),
+            ("empty-array.plist", Value::Array(Vec::new())),
+            (
+                "non-string-item.plist",
+                Value::Array(vec![Value::Boolean(true)]),
+            ),
+        ] {
+            let invalid_path = tmp.path().join(file_name);
+            let mut d = Dictionary::new();
+            d.insert("keychain-access-groups".to_string(), invalid_val);
+            plist::to_file_xml(&invalid_path, &Value::Dictionary(d)).unwrap();
+            let mut cfg = id_cfg.clone();
+            cfg.macos.entitlements = Some(PathBuf::from(file_name));
+            let err = merge_entitlements_dict(&BundleOptions {
+                config: cfg,
+                ..base_opts.clone()
+            })
+            .expect_err("invalid keychain-access-groups type must fail");
+            assert!(
+                matches!(err, BundlerError::InvalidConfig { ref message } if message.contains("keychain-access-groups")),
+                "unexpected error for {file_name}: {err:?}"
+            );
+        }
     }
 
     #[test]

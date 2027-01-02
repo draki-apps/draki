@@ -6,12 +6,12 @@ use draki_runtime::BundleFormat;
 
 use crate::bundle::{BundleCliArgs, CliBuildRunner, cmd_bundle, cmd_targets};
 use crate::config::{DrakiConfig, Engine};
-use crate::inspect::{CodemapCli, InspectCli, cmd_codemap, cmd_inspect};
 use crate::dev::{
     CargoDebugArgs, DevOptions, RecordEnvConfig, ambient_codemap_env_is_set,
     build_cargo_debug_args, build_devtools_env_with_recording, print_debug_banner_with_recording,
     resolve_effective_codemap_path, run_dev_loop, set_or_clear_codemap_env,
 };
+use crate::inspect::{CodemapCli, InspectCli, cmd_codemap, cmd_inspect};
 use crate::manifest::{
     extract_package_name, is_draki_package_name, plan_packages_sync_with, plan_project_sync_with,
 };
@@ -222,8 +222,11 @@ pub enum Commands {
         #[arg(long)]
         skip_codegen: bool,
         /// Build in debug mode instead of release mode.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         debug: bool,
+        /// Build with an explicit Cargo profile (e.g. `wasm-release`).
+        #[arg(long, conflicts_with = "debug")]
+        profile: Option<String>,
         /// Emit dormant DevTools instrumentation and package sidecar `.draki-codemap.json` symbols under `<out_dir>/symbols/`.
         #[arg(long)]
         devtools: bool,
@@ -433,6 +436,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             binary,
             skip_codegen,
             debug,
+            profile,
             devtools,
             codemap,
             no_sign,
@@ -448,6 +452,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             binary,
             skip_codegen,
             debug,
+            profile,
             devtools,
             codemap,
             no_sign,
@@ -1276,8 +1281,6 @@ mod tests {
             ]
         );
 
-
-
         let gpui_plain_cfg = DrakiConfig::for_engine(Engine::Gpui);
         let gpui_cfg_env = build_engine_cfg_env(Engine::Gpui, &empty);
         assert!(gpui_cfg_env.1.contains("engine=\"gpui\""));
@@ -1702,7 +1705,11 @@ mod tests {
             ..base_run_options()
         };
         assert_eq!(
-            plan_run_launch(&record_custom_endpoint_and_iced_debug, Some(&iced_cfg), &empty),
+            plan_run_launch(
+                &record_custom_endpoint_and_iced_debug,
+                Some(&iced_cfg),
+                &empty
+            ),
             RunLaunchPlan {
                 engine: Engine::Iced,
                 effective_devtools: true,
@@ -1846,8 +1853,9 @@ mod tests {
             }
         ));
 
-        let dev_engine = Cli::try_parse_from(["draki", "dev", "--engine", "iced", "--codegen-only"])
-            .expect("`draki dev --engine iced` should parse");
+        let dev_engine =
+            Cli::try_parse_from(["draki", "dev", "--engine", "iced", "--codegen-only"])
+                .expect("`draki dev --engine iced` should parse");
         assert!(matches!(
             dev_engine.command,
             Commands::Dev {
@@ -1865,9 +1873,37 @@ mod tests {
             Commands::Bundle {
                 engine: Some(Engine::Gpui),
                 dry_run: true,
+                profile: None,
                 ..
             }
         ));
+
+        let bundle_wasm_profile = Cli::try_parse_from([
+            "draki",
+            "bundle",
+            "--target",
+            "wasm",
+            "--profile",
+            "wasm-release",
+            "--dry-run",
+        ])
+        .expect("`draki bundle --target wasm --profile wasm-release` should parse");
+        assert!(matches!(
+            bundle_wasm_profile.command,
+            Commands::Bundle {
+                profile: Some(ref prof),
+                debug: false,
+                ..
+            } if prof == "wasm-release"
+        ));
+
+        let profile_debug_conflict =
+            Cli::try_parse_from(["draki", "bundle", "--debug", "--profile", "wasm-release"])
+                .expect_err("`--debug` and `--profile` must conflict");
+        assert_eq!(
+            profile_debug_conflict.kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
 
         let eval_engine = Cli::try_parse_from([
             "draki",
