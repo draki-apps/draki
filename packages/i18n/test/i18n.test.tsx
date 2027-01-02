@@ -792,12 +792,8 @@ describe("@draki/i18n compile-time catalog, BCP-47, ICU, and validation", () => 
     const singleConcatChild = textNodes[2]?.children[0];
     assert.equal(singleConcatChild?.kind, "expr");
     assert.deepEqual(singleConcatChild.expr, {
-      kind: "op_call",
-      op: "str_concat",
-      args: [
-        { kind: "literal_string", value: "Only English" },
-        { kind: "literal_string", value: "!" },
-      ],
+      kind: "literal_string",
+      value: "Only English!",
     });
 
     const offsetJson = JSON.stringify(textNodes[3]?.children[0]);

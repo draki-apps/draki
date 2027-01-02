@@ -6,6 +6,11 @@ import {
   extractBinding,
 } from "./proxy/state_proxy.ts";
 import {
+  RUST_ROUTE_KEYWORDS,
+  isValidRouteParamIdent,
+  validateStaticRouteHref,
+} from "./router/url.ts";
+import {
   StaticEvalError,
   DRAKI_BINDING_SYMBOL,
   type ParamBinding,
@@ -25,6 +30,8 @@ export {
   createStateProxy,
   extractBinding,
 };
+
+const RAW_PARAM_PROP_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 function toSnakeSegment(input: string): string {
   return input
@@ -82,14 +89,31 @@ export function createParamsProxy<
       }
       if (prop === "then" || typeof prop === "symbol") return undefined;
 
-      const canonical = toSnakeSegment(prop);
+      const rawProp = String(prop);
+      const canonical = toSnakeSegment(rawProp);
+      if (
+        rawProp.length === 0 ||
+        rawProp.startsWith("-") ||
+        rawProp.endsWith("-") ||
+        !RAW_PARAM_PROP_RE.test(rawProp) ||
+        !isValidRouteParamIdent(canonical)
+      ) {
+        const kwHint =
+          canonical === "_" || RUST_ROUTE_KEYWORDS.has(canonical)
+            ? `: "${canonical}" is "_" or a reserved Rust keyword`
+            : "";
+        throw new StaticEvalError(
+          `Invalid dynamic route parameter identifier "params.${rawProp}"${kwHint}.`,
+        );
+      }
+
       if (allowedSet && !allowedSet.has(canonical)) {
         const available =
           allowedParams && allowedParams.length > 0
             ? allowedParams.map((p) => `[${p}]`).join(", ")
             : "(none)";
         throw new StaticEvalError(
-          `Unknown dynamic route parameter "params.${prop}". Available dynamic segments on this route: ${available}.`,
+          `Unknown dynamic route parameter "params.${rawProp}". Available dynamic segments on this route: ${available}.`,
         );
       }
       return createParamValueProxy(canonical);
@@ -229,33 +253,41 @@ export function createRouteProxy(): SymbolicRoute {
       );
     },
     is(href: string): boolean {
-      if (typeof href !== "string" || !href.startsWith("/")) {
-        throw new StaticEvalError(`route.is(href) requires a static route string starting with "/".`);
-      }
+      validateStaticRouteHref(
+        href,
+        `route.is(href) requires a static route string starting with "/".`,
+        "route.is(href)",
+      );
       return createRouteValueProxy<boolean>({ kind: "route_is", href }, `route.is("${href}")`);
     },
     startsWith(prefix: string): boolean {
-      if (typeof prefix !== "string" || !prefix.startsWith("/")) {
-        throw new StaticEvalError(`route.startsWith(prefix) requires a static route prefix starting with "/".`);
-      }
+      validateStaticRouteHref(
+        prefix,
+        `route.startsWith(prefix) requires a static route prefix starting with "/".`,
+        "route.startsWith(prefix)",
+      );
       return createRouteValueProxy<boolean>(
         { kind: "route_starts_with", prefix },
         `route.startsWith("${prefix}")`,
       );
     },
     push(href: string): RouteActionBinding {
-      if (typeof href !== "string" || !href.startsWith("/")) {
-        throw new StaticEvalError(`route.push(href) requires a static route string starting with "/".`);
-      }
+      validateStaticRouteHref(
+        href,
+        `route.push(href) requires a static route string starting with "/".`,
+        "route.push(href)",
+      );
       return createRouteValueProxy<RouteActionBinding>(
         { kind: "route_action", action: "push", href },
         `route.push("${href}")`,
       );
     },
     replace(href: string): RouteActionBinding {
-      if (typeof href !== "string" || !href.startsWith("/")) {
-        throw new StaticEvalError(`route.replace(href) requires a static route string starting with "/".`);
-      }
+      validateStaticRouteHref(
+        href,
+        `route.replace(href) requires a static route string starting with "/".`,
+        "route.replace(href)",
+      );
       return createRouteValueProxy<RouteActionBinding>(
         { kind: "route_action", action: "replace", href },
         `route.replace("${href}")`,

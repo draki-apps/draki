@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -2907,10 +2908,13 @@ export default function StandalonePage() {
       assert.match(standaloneXml, /ContractAction\(Bump\)/);
 
       // 4. Hermetic react-icons barrel tree-shaking check (~7 MB pi barrel pruned down to single icon)
-      const repoReactIcons = resolve(
+      const exampleReactIcons = resolve(
         import.meta.dirname,
         "../../../examples/markdown-editor/node_modules/react-icons",
       );
+      const repoReactIcons = existsSync(exampleReactIcons)
+        ? exampleReactIcons
+        : resolve(import.meta.dirname, "../../../node_modules/react-icons");
       await symlink(repoReactIcons, join(tmp, "node_modules", "react-icons"), "dir");
       const iconPage = join(appDir, "icon-page.tsx");
       await writeFile(

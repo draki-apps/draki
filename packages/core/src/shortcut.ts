@@ -2,6 +2,7 @@ import { getActiveLocalStateCollector } from "./context.ts";
 import type { ContractActionFn } from "./contract.ts";
 import { DRAKI_EXPR_KIND_SYMBOL, type BoolInput } from "./ops.ts";
 import { extractBinding } from "./proxy.ts";
+import { validateStaticRouteHref } from "./router/url.ts";
 import {
   DRAKI_BINDING_SYMBOL,
   StaticEvalError,
@@ -134,6 +135,9 @@ const MODIFIER_TOKEN_MAP: Readonly<Record<string, ModifierKind>> = {
   MOD: "cmd_or_ctrl",
 };
 
+const SHORTCUT_PARSE_CACHE = new Map<string, ParsedShortcutSpec>();
+const SHORTCUT_CACHE_MAX = 512;
+
 /**
  * Parses and validates a declarative shortcut string (e.g. `"CmdOrCtrl+Shift+K"`, `"Escape"`, `"Alt+/"`)
  * into a platform-portable [`ParsedShortcutSpec`].
@@ -143,6 +147,10 @@ export function parseShortcutString(input: string): ParsedShortcutSpec {
     throw new StaticEvalError(`useShortcut() requires a non-empty shortcut string (e.g. "CmdOrCtrl+K").`);
   }
 
+  const trimmed = input.trim();
+  const cached = SHORTCUT_PARSE_CACHE.get(trimmed);
+  if (cached !== undefined) return cached;
+
   let ctrl = false;
   let shift = false;
   let alt = false;
@@ -150,7 +158,6 @@ export function parseShortcutString(input: string): ParsedShortcutSpec {
   let cmdOrCtrl = false;
   let key: ShortcutKeyCode | undefined;
 
-  const trimmed = input.trim();
   for (const rawToken of trimmed.split("+")) {
     const token = rawToken.trim();
     if (token.length === 0) {
@@ -205,7 +212,7 @@ export function parseShortcutString(input: string): ParsedShortcutSpec {
     );
   }
 
-  return {
+  const spec: ParsedShortcutSpec = Object.freeze({
     raw: trimmed,
     ctrl,
     shift,
@@ -213,7 +220,10 @@ export function parseShortcutString(input: string): ParsedShortcutSpec {
     meta,
     cmd_or_ctrl: cmdOrCtrl,
     key,
-  };
+  });
+  if (SHORTCUT_PARSE_CACHE.size >= SHORTCUT_CACHE_MAX) SHORTCUT_PARSE_CACHE.clear();
+  SHORTCUT_PARSE_CACHE.set(trimmed, spec);
+  return spec;
 }
 
 export function formatCanonicalShortcut(spec: ParsedShortcutSpec): string {
@@ -241,11 +251,11 @@ export function navigate(
   href: string,
   options?: { replace?: boolean },
 ): RouteActionBinding {
-  if (typeof href !== "string" || !href.startsWith("/")) {
-    throw new StaticEvalError(
-      `navigate(href) requires a static route string starting with "/".`,
-    );
-  }
+  validateStaticRouteHref(
+    href,
+    `navigate(href) requires a static route string starting with "/".`,
+    "navigate(href)",
+  );
   return makeRouteAction({
     kind: "route_action",
     action: options?.replace ? "replace" : "push",
@@ -548,6 +558,9 @@ export function lowerShortcutWhen(
         `useShortcut("${keysLabel}", ..., { when }) requires a boolean expression, received untyped expression.`,
       );
     }
+    if (binding.expr.kind === "literal_bool") {
+      return binding.expr.value ? { skip: false } : { skip: true };
+    }
     assertNoLoopScopedIrExpr(binding.expr, shortcutScope(keysLabel, "when"), EMPTY_BOUND_VARS);
     return { skip: false, value: { kind: "expr", expr: binding.expr } };
   }
@@ -568,6 +581,46 @@ export function lowerShortcutWhen(
   throw new StaticEvalError(
     `useShortcut("${keysLabel}", ..., { when }) expects a boolean literal or symbolic boolean expression.`,
   );
+}
+
+/**
+ * Rejects duplicate shortcut registrations within the same page/layout/slot unit when a later
+ * registration unconditionally shadows an earlier unconditional binding (or shares the exact
+ * same canonical key, `{ when }` condition, and `allowInInput` scope). Distinct `{ when }`
+ * guards remain valid for LIFO overlay/modal shortcut stacking.
+ */
+export function assertNoShortcutCollision(
+  existingDecls: readonly IrShortcutDecl[],
+  newDecl: IrShortcutDecl,
+  hookLabel = "useShortcut",
+): void {
+  const newCanonical = formatCanonicalShortcut(newDecl.keys);
+  const newAllowInInput = Boolean(newDecl.allow_in_input);
+
+  for (const prev of existingDecls) {
+    if (formatCanonicalShortcut(prev.keys) !== newCanonical) continue;
+    const prevAllowInInput = Boolean(prev.allow_in_input);
+
+    if (prev.when === undefined && newDecl.when === undefined) {
+      if (prevAllowInInput === newAllowInInput || newAllowInInput) {
+        throw new StaticEvalError(
+          `Duplicate unconditional shortcut "${newDecl.keys.raw}" in ${hookLabel}(): collides with earlier "${prev.keys.raw}" (canonical "${newCanonical}") and would unconditionally shadow it. Combine actions via batch(...) or add distinct { when } conditions.`,
+        );
+      }
+      continue;
+    }
+
+    if (
+      prev.when !== undefined &&
+      newDecl.when !== undefined &&
+      prevAllowInInput === newAllowInInput &&
+      JSON.stringify(prev.when) === JSON.stringify(newDecl.when)
+    ) {
+      throw new StaticEvalError(
+        `Duplicate conditional shortcut "${newDecl.keys.raw}" in ${hookLabel}(): collides with earlier "${prev.keys.raw}" (canonical "${newCanonical}") under the exact same { when } condition. Combine actions via batch(...) or use distinct { when } conditions.`,
+      );
+    }
+  }
 }
 
 export function buildShortcutDecls(
@@ -593,6 +646,21 @@ export function buildShortcutDecls(
   const loweredAction = lowerShortcutAction(action, label);
   const loweredWhen = lowerShortcutWhen(options?.when, label);
   const parsedSpecs = keyList.map((k) => parseShortcutString(k));
+
+  if (parsedSpecs.length > 1) {
+    const seenInCall = new Map<string, string>();
+    for (const spec of parsedSpecs) {
+      const canonical = formatCanonicalShortcut(spec);
+      const prevRaw = seenInCall.get(canonical);
+      if (prevRaw !== undefined) {
+        throw new StaticEvalError(
+          `Duplicate shortcut "${spec.raw}" in useShortcut(): collides with "${prevRaw}" (both canonicalize to "${canonical}").`,
+        );
+      }
+      seenInCall.set(canonical, spec.raw);
+    }
+  }
+
   if (loweredWhen.skip) {
     return [];
   }

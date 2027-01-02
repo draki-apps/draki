@@ -22,7 +22,7 @@ function normalizeTableLength(
 ): Extract<IrValue, { kind: "length" }> {
   if (value === "fill") return { kind: "length", mode: "fill" };
   if (value === "shrink" || value === "auto") return { kind: "length", mode: "shrink" };
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
     return { kind: "length", mode: "fixed", value };
   }
   if (
@@ -37,7 +37,7 @@ function normalizeTableLength(
     }
   }
   throw new StaticEvalError(
-    `Invalid length value for <Table ${prop}={...}>; expected "fill" | "shrink" | number | { portion }.`,
+    `Invalid length value for <Table ${prop}={...}>; expected "fill" | "shrink" | non-negative finite number | { portion }, got ${describeInvalidValue(value)}.`,
     { tag: "Table", prop },
   );
 }

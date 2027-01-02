@@ -164,6 +164,7 @@ export interface OptionExpr<T = string> {
 
 const SHOW_SPEC: PrimitiveSpec = { tag: "Show", allowedProps: new Set(["when", "fallback"]) };
 const FOR_SPEC: PrimitiveSpec = { tag: "For", allowedProps: new Set(["each", "key"]) };
+const PURE_ASCII_RE = /^[\x00-\x7f]*$/;
 const DIRECT_BINDINGS = new Set([
   "param",
   "route_pathname",
@@ -258,7 +259,12 @@ function opCall(op: string, args: readonly unknown[], isList?: boolean): IrExpr 
 
 export function toIrExpr(value: unknown): IrExpr {
   if (typeof value === "boolean") return { kind: "literal_bool", value };
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new StaticEvalError(
+        `Non-finite numeric value (${String(value)}) cannot be used in a symbolic expression.`,
+      );
+    }
     return { kind: "literal_number", value };
   }
   if (typeof value === "string") return { kind: "literal_string", value };
@@ -465,14 +471,74 @@ export function makeBoolExpr(source: ExprSource): BoolExpr {
   const self: BoolExpr = {
     [DRAKI_BINDING_SYMBOL]: binding,
     [DRAKI_EXPR_KIND_SYMBOL]: "bool",
-    not: () => makeBoolExpr(opCall("not", [self])),
-    and: (other) => makeBoolExpr(opCall("and", [self, other])),
-    or: (other) => makeBoolExpr(opCall("or", [self, other])),
-    select: (whenTrue, whenFalse) => makeStrExpr(opCall("select_str", [self, whenTrue, whenFalse])),
+    not() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_bool") {
+        return makeBoolExpr({ kind: "literal_bool", value: !selfIr.value });
+      }
+      if (selfIr.kind === "op_call" && selfIr.op === "not" && selfIr.args.length === 1) {
+        return makeBoolExpr(selfIr.args[0]!);
+      }
+      return makeBoolExpr({ kind: "op_call", op: "not", args: [selfIr] });
+    },
+    and(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_bool") {
+        return selfIr.value
+          ? makeBoolExpr(otherIr)
+          : makeBoolExpr({ kind: "literal_bool", value: false });
+      }
+      if (otherIr.kind === "literal_bool") {
+        return otherIr.value ? self : makeBoolExpr({ kind: "literal_bool", value: false });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "and", args: [selfIr, otherIr] });
+    },
+    or(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_bool") {
+        return selfIr.value
+          ? makeBoolExpr({ kind: "literal_bool", value: true })
+          : makeBoolExpr(otherIr);
+      }
+      if (otherIr.kind === "literal_bool") {
+        return otherIr.value ? makeBoolExpr({ kind: "literal_bool", value: true }) : self;
+      }
+      return makeBoolExpr({ kind: "op_call", op: "or", args: [selfIr, otherIr] });
+    },
+    select(whenTrue, whenFalse) {
+      const selfIr = toIrExpr(self);
+      const trueIr = toIrExpr(whenTrue);
+      const falseIr = toIrExpr(whenFalse);
+      if (selfIr.kind === "literal_bool") {
+        return makeStrExpr(selfIr.value ? trueIr : falseIr);
+      }
+      return makeStrExpr({ kind: "op_call", op: "select_str", args: [selfIr, trueIr, falseIr] });
+    },
     branch(whenTrue, whenFalse) {
       const trueEmpty = isEmptyBranch(whenTrue);
       const falseEmpty = isEmptyBranch(whenFalse);
       if (trueEmpty && falseEmpty) return null;
+      const validatedFallback = falseEmpty ? undefined : toSingleFallbackNode(whenFalse);
+
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_bool") {
+        if (selfIr.value) {
+          if (trueEmpty) return null;
+          if (isRawHNode(whenTrue)) return whenTrue;
+          return makeRawNode(
+            "Show",
+            SHOW_SPEC,
+            { when: true },
+            Array.isArray(whenTrue) ? whenTrue : [whenTrue],
+          );
+        }
+        if (falseEmpty) return null;
+        if (validatedFallback && isRawHNode(validatedFallback)) return validatedFallback;
+        return makeRawNode("Show", SHOW_SPEC, { when: true }, [validatedFallback]);
+      }
+
       if (falseEmpty) {
         return makeRawNode("Show", SHOW_SPEC, { when: self }, Array.isArray(whenTrue) ? whenTrue : [whenTrue]);
       }
@@ -482,7 +548,7 @@ export function makeBoolExpr(source: ExprSource): BoolExpr {
       return makeRawNode(
         "Show",
         SHOW_SPEC,
-        { when: self, fallback: toSingleFallbackNode(whenFalse) },
+        { when: self, fallback: validatedFallback },
         Array.isArray(whenTrue) ? whenTrue : [whenTrue],
       );
     },
@@ -495,16 +561,99 @@ export function makeStrExpr<T extends string = string>(source: ExprSource): StrE
   const self: StrExpr<T> = {
     [DRAKI_BINDING_SYMBOL]: binding,
     [DRAKI_EXPR_KIND_SYMBOL]: "str",
-    eq: (other) => makeBoolExpr(opCall("str_eq", [self, other])),
-    ne: (other) => makeBoolExpr(opCall("str_ne", [self, other])),
-    contains: (needle) => makeBoolExpr(opCall("str_contains", [self, needle])),
-    containsCi: (needle) => makeBoolExpr(opCall("str_contains_ci", [self, needle])),
-    toLower: () => makeStrExpr(opCall("str_to_lower", [self])),
-    toUpper: () => makeStrExpr(opCall("str_to_upper", [self])),
-    trim: () => makeStrExpr(opCall("str_trim", [self])),
-    isEmpty: () => makeBoolExpr(opCall("str_is_empty", [self])),
-    len: () => makeNumExpr(opCall("str_len", [self])),
-    concat: (other) => makeStrExpr(opCall("str_concat", [self, other])),
+    eq(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_string" && otherIr.kind === "literal_string") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value === otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "str_eq", args: [selfIr, otherIr] });
+    },
+    ne(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_string" && otherIr.kind === "literal_string") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value !== otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "str_ne", args: [selfIr, otherIr] });
+    },
+    contains(needle) {
+      const selfIr = toIrExpr(self);
+      const needleIr = toIrExpr(needle);
+      if (needleIr.kind === "literal_string" && needleIr.value.length === 0) {
+        return makeBoolExpr({ kind: "literal_bool", value: true });
+      }
+      if (selfIr.kind === "literal_string" && needleIr.kind === "literal_string") {
+        return makeBoolExpr({
+          kind: "literal_bool",
+          value: selfIr.value.includes(needleIr.value),
+        });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "str_contains", args: [selfIr, needleIr] });
+    },
+    containsCi(needle) {
+      const selfIr = toIrExpr(self);
+      const needleIr = toIrExpr(needle);
+      if (needleIr.kind === "literal_string" && needleIr.value.length === 0) {
+        return makeBoolExpr({ kind: "literal_bool", value: true });
+      }
+      if (selfIr.kind === "literal_string" && needleIr.kind === "literal_string") {
+        return makeBoolExpr({
+          kind: "literal_bool",
+          value: selfIr.value.toLowerCase().includes(needleIr.value.toLowerCase()),
+        });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "str_contains_ci", args: [selfIr, needleIr] });
+    },
+    toLower() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_string") {
+        return makeStrExpr({ kind: "literal_string", value: selfIr.value.toLowerCase() });
+      }
+      return makeStrExpr({ kind: "op_call", op: "str_to_lower", args: [selfIr] });
+    },
+    toUpper() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_string") {
+        return makeStrExpr({ kind: "literal_string", value: selfIr.value.toUpperCase() });
+      }
+      return makeStrExpr({ kind: "op_call", op: "str_to_upper", args: [selfIr] });
+    },
+    trim() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_string") {
+        return makeStrExpr({ kind: "literal_string", value: selfIr.value.trim() });
+      }
+      return makeStrExpr({ kind: "op_call", op: "str_trim", args: [selfIr] });
+    },
+    isEmpty() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_string") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value.length === 0 });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "str_is_empty", args: [selfIr] });
+    },
+    len() {
+      const selfIr = toIrExpr(self);
+      if (selfIr.kind === "literal_string" && PURE_ASCII_RE.test(selfIr.value)) {
+        return makeNumExpr({ kind: "literal_number", value: selfIr.value.length });
+      }
+      return makeNumExpr({ kind: "op_call", op: "str_len", args: [selfIr] });
+    },
+    concat(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_string" && otherIr.kind === "literal_string") {
+        return makeStrExpr({ kind: "literal_string", value: selfIr.value + otherIr.value });
+      }
+      if (otherIr.kind === "literal_string" && otherIr.value.length === 0) {
+        return self as unknown as StrExpr;
+      }
+      if (selfIr.kind === "literal_string" && selfIr.value.length === 0) {
+        return makeStrExpr(otherIr);
+      }
+      return makeStrExpr({ kind: "op_call", op: "str_concat", args: [selfIr, otherIr] });
+    },
   };
   return attachCoercionGuard(self, "StrExpr");
 }
@@ -514,17 +663,121 @@ export function makeNumExpr(source: ExprSource): NumExpr {
   const self: NumExpr = {
     [DRAKI_BINDING_SYMBOL]: binding,
     [DRAKI_EXPR_KIND_SYMBOL]: "num",
-    eq: (other) => makeBoolExpr(opCall("num_eq", [self, other])),
-    ne: (other) => makeBoolExpr(opCall("num_ne", [self, other])),
-    gt: (other) => makeBoolExpr(opCall("num_gt", [self, other])),
-    gte: (other) => makeBoolExpr(opCall("num_gte", [self, other])),
-    lt: (other) => makeBoolExpr(opCall("num_lt", [self, other])),
-    lte: (other) => makeBoolExpr(opCall("num_lte", [self, other])),
-    add: (other) => makeNumExpr(opCall("num_add", [self, other])),
-    sub: (other) => makeNumExpr(opCall("num_sub", [self, other])),
-    mul: (other) => makeNumExpr(opCall("num_mul", [self, other])),
-    div: (other) => makeNumExpr(opCall("num_div", [self, other])),
-    rem: (other) => makeNumExpr(opCall("num_rem", [self, other])),
+    eq(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value === otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_eq", args: [selfIr, otherIr] });
+    },
+    ne(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value !== otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_ne", args: [selfIr, otherIr] });
+    },
+    gt(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value > otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_gt", args: [selfIr, otherIr] });
+    },
+    gte(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value >= otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_gte", args: [selfIr, otherIr] });
+    },
+    lt(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value < otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_lt", args: [selfIr, otherIr] });
+    },
+    lte(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        return makeBoolExpr({ kind: "literal_bool", value: selfIr.value <= otherIr.value });
+      }
+      return makeBoolExpr({ kind: "op_call", op: "num_lte", args: [selfIr, otherIr] });
+    },
+    add(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        const sum = selfIr.value + otherIr.value;
+        if (Number.isFinite(sum)) return makeNumExpr({ kind: "literal_number", value: sum });
+      }
+      if (otherIr.kind === "literal_number" && otherIr.value === 0) return self;
+      if (selfIr.kind === "literal_number" && selfIr.value === 0) return makeNumExpr(otherIr);
+      return makeNumExpr({ kind: "op_call", op: "num_add", args: [selfIr, otherIr] });
+    },
+    sub(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        const diff = selfIr.value - otherIr.value;
+        if (Number.isFinite(diff)) return makeNumExpr({ kind: "literal_number", value: diff });
+      }
+      if (otherIr.kind === "literal_number" && otherIr.value === 0) return self;
+      return makeNumExpr({ kind: "op_call", op: "num_sub", args: [selfIr, otherIr] });
+    },
+    mul(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        const prod = selfIr.value * otherIr.value;
+        if (Number.isFinite(prod)) {
+          return makeNumExpr({ kind: "literal_number", value: Object.is(prod, -0) ? 0 : prod });
+        }
+      }
+      if (otherIr.kind === "literal_number" && otherIr.value === 1) return self;
+      if (selfIr.kind === "literal_number" && selfIr.value === 1) return makeNumExpr(otherIr);
+      return makeNumExpr({ kind: "op_call", op: "num_mul", args: [selfIr, otherIr] });
+    },
+    div(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (otherIr.kind === "literal_number" && otherIr.value === 0) {
+        throw new StaticEvalError(
+          `Division by zero in symbolic NumExpr.div(0) is not allowed.`,
+        );
+      }
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        const quot = selfIr.value / otherIr.value;
+        if (Number.isFinite(quot)) {
+          return makeNumExpr({ kind: "literal_number", value: Object.is(quot, -0) ? 0 : quot });
+        }
+      }
+      if (otherIr.kind === "literal_number" && otherIr.value === 1) return self;
+      return makeNumExpr({ kind: "op_call", op: "num_div", args: [selfIr, otherIr] });
+    },
+    rem(other) {
+      const selfIr = toIrExpr(self);
+      const otherIr = toIrExpr(other);
+      if (otherIr.kind === "literal_number" && otherIr.value === 0) {
+        throw new StaticEvalError(
+          `Modulo by zero in symbolic NumExpr.rem(0) is not allowed.`,
+        );
+      }
+      if (selfIr.kind === "literal_number" && otherIr.kind === "literal_number") {
+        const remVal = selfIr.value % otherIr.value;
+        if (Number.isFinite(remVal)) {
+          return makeNumExpr({ kind: "literal_number", value: Object.is(remVal, -0) ? 0 : remVal });
+        }
+      }
+      return makeNumExpr({ kind: "op_call", op: "num_rem", args: [selfIr, otherIr] });
+    },
     format: (suffix = "") => makeStrExpr(opCall("num_fmt", [self, suffix])),
     wrapText: (prefix, suffix) => makeStrExpr(opCall("str_fmt", [prefix, self, suffix])),
   };

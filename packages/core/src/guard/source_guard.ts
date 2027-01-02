@@ -42,6 +42,9 @@ export function isPromiseLike(value: unknown): boolean {
 }
 
 export function describeInvalidValue(value: unknown): string {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return `non-finite number (${String(value)})`;
+  }
   if (typeof value === "function") {
     const fnName = value.name ? ` (${value.name})` : "";
     return `JS function/closure${fnName}`;
@@ -118,6 +121,51 @@ const STRICT_DYNAMIC_PROP_TYPE_RE =
 
 const IDENT_STICKY_RE = /[A-Za-z_$][\w$]*/y;
 const NUM_STICKY_RE = /[+-]?(?:\d+\.?\d*|\.\d+)/y;
+
+const MODULE_IMPORT_RE = /(?<![.$\w])import\s+([^;"'`()]*?)(["'])\2/g;
+const MODULE_EXPORT_FROM_RE =
+  /(?<![.$\w])export\s+((?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^}]*\}))\s*from\s*(["'])\2/g;
+const HOOK_DECL_RE = /(?<![.$\w])(?:const|let|var)\s*/g;
+const ALIAS_DECL_RE = /(?<![.$\w])(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+const FOR_TAG_RE = /<For\b/g;
+const EACH_CALL_RE = /\.each\s*\(/g;
+const FUNCTION_KW_RE = /(?<![.$\w])function\b/g;
+const IFACE_DECL_RE = /(?<![.$\w])(?:interface|type)\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>\s*)?(?:=\s*)?\{/g;
+const IF_STMT_RE = /(?<![.$\w])if\s*\(/g;
+const SWITCH_STMT_RE = /(?<![.\w$])switch\s*\(/g;
+const BOOLEAN_CALL_RE = /(?<![.\w$])Boolean\s*\(/g;
+const PAREN_BANG_RE = /!\s*\(/g;
+
+const CANDIDATE_REGEX_CACHE = new Map<string, RegExp>();
+
+function buildCandidateIdentRegex(
+  explicitDynamicIdents: ReadonlySet<string>,
+  ambientRootIdents: ReadonlySet<string>,
+  allDynamicScopeIdents: ReadonlySet<string>,
+): RegExp | null {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const set of [explicitDynamicIdents, ambientRootIdents, allDynamicScopeIdents]) {
+    for (const id of set) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        names.push(id);
+      }
+    }
+  }
+  if (names.length === 0) return null;
+  names.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  const key = names.join("|");
+  let cached = CANDIDATE_REGEX_CACHE.get(key);
+  if (!cached) {
+    const pattern = `(?<![$\\w])(?:${names.map((n) => n.replace(/\$/g, "\\$")).join("|")})(?![$\\w])`;
+    cached = new RegExp(pattern, "g");
+    if (CANDIDATE_REGEX_CACHE.size >= 512) CANDIDATE_REGEX_CACHE.clear();
+    CANDIDATE_REGEX_CACHE.set(key, cached);
+  }
+  cached.lastIndex = 0;
+  return cached;
+}
 
 function matchSticky(re: RegExp, s: string, pos: number): RegExpExecArray | null {
   re.lastIndex = pos;
@@ -434,6 +482,9 @@ function parseModuleImports(lexed: LexedSource): ParsedModuleImports {
   const relativeSpecifiers: string[] = [];
   const genModelAliases: string[] = [];
   const genNamespaceAliases: string[] = [];
+  if (lexed.stringLiterals.size === 0) {
+    return { relativeSpecifiers, genModelAliases, genNamespaceAliases };
+  }
   const seenRel = new Set<string>();
 
   const recordRelative = (specifier: string): void => {
@@ -450,9 +501,9 @@ function parseModuleImports(lexed: LexedSource): ParsedModuleImports {
     }
   };
 
-  const importRe = /(?<![.$\w])import\s+([^;"'`()]*?)(["'])\2/g;
+  MODULE_IMPORT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = importRe.exec(lexed.cleaned)) !== null) {
+  while ((m = MODULE_IMPORT_RE.exec(lexed.cleaned)) !== null) {
     const clause = m[1]!;
     const trimmedClause = clause.trim();
     const isSideEffect = trimmedClause.length === 0;
@@ -486,9 +537,8 @@ function parseModuleImports(lexed: LexedSource): ParsedModuleImports {
     }
   }
 
-  const exportFromRe =
-    /(?<![.$\w])export\s+((?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^}]*\}))\s*from\s*(["'])\2/g;
-  while ((m = exportFromRe.exec(lexed.cleaned)) !== null) {
+  MODULE_EXPORT_FROM_RE.lastIndex = 0;
+  while ((m = MODULE_EXPORT_FROM_RE.exec(lexed.cleaned)) !== null) {
     const trimmedClause = m[1]!.trim();
     if (/^type\b/.test(trimmedClause) || isAllTypeNamedClause(trimmedClause)) continue;
     const quoteOffset = m.index + m[0].length - 2;
@@ -588,13 +638,16 @@ function isHookCallAt(s: string, idx: number, names: readonly string[]): boolean
   return false;
 }
 
+const HOOK_TRIGGER_RE = /\buse(?:UiState|Theme|Route|SearchParams|Params|Pathname)\b/;
+
 function collectDynamicHookIdentifiers(
   cleaned: string,
   explicitDynamicIdents: Set<string>,
 ): void {
-  const declRe = /(?<![.$\w])(?:const|let|var)\s*/g;
+  if (!HOOK_TRIGGER_RE.test(cleaned)) return;
+  HOOK_DECL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = declRe.exec(cleaned)) !== null) {
+  while ((m = HOOK_DECL_RE.exec(cleaned)) !== null) {
     let pos = skipWhitespace(cleaned, m.index + m[0].length);
     if (cleaned[pos] === "[") {
       const close = findMatchingBracket(cleaned, pos, "[", "]");
@@ -605,7 +658,7 @@ function collectDynamicHookIdentifiers(
         const rhs = skipWhitespace(cleaned, eq + 1);
         if (isHookCallAt(cleaned, rhs, ["useUiState"])) explicitDynamicIdents.add(first[1]!);
       }
-      declRe.lastIndex = close + 1;
+      HOOK_DECL_RE.lastIndex = close + 1;
       continue;
     }
     if (cleaned[pos] === "{") {
@@ -635,7 +688,7 @@ function collectDynamicHookIdentifiers(
           }
         }
       }
-      declRe.lastIndex = close + 1;
+      HOOK_DECL_RE.lastIndex = close + 1;
       continue;
     }
     const idMatch = matchSticky(IDENT_STICKY_RE, cleaned, pos);
@@ -654,7 +707,7 @@ function collectDynamicHookIdentifiers(
     ) {
       explicitDynamicIdents.add(idMatch[0]);
     }
-    declRe.lastIndex = eq + 1;
+    HOOK_DECL_RE.lastIndex = eq + 1;
   }
 }
 
@@ -955,9 +1008,9 @@ function collectTypedObjectProps(typeBody: string): Set<string> {
 
 function collectNamedInterfaceDynamicProps(cleaned: string): Map<string, Set<string>> {
   const map = new Map<string, Set<string>>();
-  const ifaceRe = /(?<![.$\w])(?:interface|type)\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>\s*)?(?:=\s*)?\{/g;
+  IFACE_DECL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = ifaceRe.exec(cleaned)) !== null) {
+  while ((m = IFACE_DECL_RE.exec(cleaned)) !== null) {
     const name = m[1]!;
     const braceStart = m.index + m[0].length - 1;
     const braceEnd = findMatchingBracket(cleaned, braceStart, "{", "}");
@@ -1036,35 +1089,40 @@ function collectDynamicScopes(cleaned: string): LocalDynamicScope[] {
   const scopes: LocalDynamicScope[] = [];
 
   // 1. `<For ...>{(item, index) => ...}</For>` callback scopes
-  const forRe = /<For\b/g;
-  let m: RegExpExecArray | null;
-  while ((m = forRe.exec(cleaned)) !== null) {
-    const closeTag = findMatchingAngle(cleaned, m.index);
-    if (closeTag === -1) continue;
-    if (cleaned[closeTag - 1] === "/") continue;
-    const afterTag = skipWhitespace(cleaned, closeTag + 1);
-    if (cleaned[afterTag] !== "{") continue;
-    const arrow = parseArrowAt(cleaned, afterTag + 1);
-    if (arrow && arrow.params.length > 0) {
-      scopes.push({
-        start: arrow.bodyStart,
-        end: arrow.bodyEnd,
-        idents: new Set(arrow.params),
-      });
+  if (cleaned.includes("<For")) {
+    FOR_TAG_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = FOR_TAG_RE.exec(cleaned)) !== null) {
+      const closeTag = findMatchingAngle(cleaned, m.index);
+      if (closeTag === -1) continue;
+      if (cleaned[closeTag - 1] === "/") continue;
+      const afterTag = skipWhitespace(cleaned, closeTag + 1);
+      if (cleaned[afterTag] !== "{") continue;
+      const arrow = parseArrowAt(cleaned, afterTag + 1);
+      if (arrow && arrow.params.length > 0) {
+        scopes.push({
+          start: arrow.bodyStart,
+          end: arrow.bodyEnd,
+          idents: new Set(arrow.params),
+        });
+      }
     }
   }
 
   // 2. `.each((item, index) => ...)` callback scopes
-  const eachRe = /\.each\s*\(/g;
-  while ((m = eachRe.exec(cleaned)) !== null) {
-    const openParen = m.index + m[0].length - 1;
-    const arrow = parseArrowAt(cleaned, openParen + 1);
-    if (arrow && arrow.params.length > 0) {
-      scopes.push({
-        start: arrow.bodyStart,
-        end: arrow.bodyEnd,
-        idents: new Set(arrow.params),
-      });
+  if (cleaned.includes(".each")) {
+    EACH_CALL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = EACH_CALL_RE.exec(cleaned)) !== null) {
+      const openParen = m.index + m[0].length - 1;
+      const arrow = parseArrowAt(cleaned, openParen + 1);
+      if (arrow && arrow.params.length > 0) {
+        scopes.push({
+          start: arrow.bodyStart,
+          end: arrow.bodyEnd,
+          idents: new Set(arrow.params),
+        });
+      }
     }
   }
 
@@ -1073,8 +1131,9 @@ function collectDynamicScopes(cleaned: string): LocalDynamicScope[] {
     return scopes;
   }
   const ifaceProps = collectNamedInterfaceDynamicProps(cleaned);
-  const fnRe = /(?<![.$\w])function\b/g;
-  while ((m = fnRe.exec(cleaned)) !== null) {
+  FUNCTION_KW_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FUNCTION_KW_RE.exec(cleaned)) !== null) {
     let pos = skipWhitespace(cleaned, m.index + m[0].length);
     if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
     const nameMatch = matchSticky(IDENT_STICKY_RE, cleaned, pos);
@@ -1096,8 +1155,10 @@ function collectDynamicScopes(cleaned: string): LocalDynamicScope[] {
     scopes.push({ start: bodyStart, end: bodyEnd, idents: dynParams });
   }
 
-  for (let i = 0; i < cleaned.length - 1; i++) {
-    if (cleaned[i] !== "=" || cleaned[i + 1] !== ">") continue;
+  let arrowPos = cleaned.indexOf("=>");
+  while (arrowPos !== -1) {
+    const i = arrowPos;
+    arrowPos = cleaned.indexOf("=>", i + 2);
     const prevIdx = prevNonWhitespaceIndex(cleaned, i);
     if (prevIdx < 0) continue;
 
@@ -1333,11 +1394,12 @@ function findArrowExprBodyEnd(s: string, start: number): number {
 
 function collectLocalShadowScopes(cleaned: string, shadowable: ReadonlySet<string>): LocalShadowScope[] {
   const scopes: LocalShadowScope[] = [];
+  if (shadowable.size === 0) return scopes;
 
   // 1. Non-default-export `function` declarations/expressions with direct `params` / `state` / `model` parameters.
-  const fnRe = /(?<![.$\w])function\b/g;
+  FUNCTION_KW_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = fnRe.exec(cleaned)) !== null) {
+  while ((m = FUNCTION_KW_RE.exec(cleaned)) !== null) {
     if (isPrecededByExportDefault(cleaned, m.index)) continue;
     let pos = skipWhitespace(cleaned, m.index + m[0].length);
     if (cleaned[pos] === "*") pos = skipWhitespace(cleaned, pos + 1);
@@ -1363,8 +1425,10 @@ function collectLocalShadowScopes(cleaned: string, shadowable: ReadonlySet<strin
   }
 
   // 2. Non-default-export arrow functions with direct `params` / `state` / `model` parameters.
-  for (let i = 0; i < cleaned.length - 1; i++) {
-    if (cleaned[i] !== "=" || cleaned[i + 1] !== ">") continue;
+  let arrowPos = cleaned.indexOf("=>");
+  while (arrowPos !== -1) {
+    const i = arrowPos;
+    arrowPos = cleaned.indexOf("=>", i + 2);
     const prevIdx = prevNonWhitespaceIndex(cleaned, i);
     if (prevIdx < 0) continue;
 
@@ -1470,10 +1534,12 @@ function containsDynamicTarget(
   allShadowedIdents: ReadonlySet<string>,
   dynamicScopes: readonly LocalDynamicScope[],
   allDynamicScopeIdents: ReadonlySet<string>,
+  candidateRe: RegExp | null,
 ): boolean {
-  const idRe = /[A-Za-z_$][\w$]*/g;
+  if (!candidateRe) return false;
+  candidateRe.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = idRe.exec(expr)) !== null) {
+  while ((m = candidateRe.exec(expr)) !== null) {
     const ident = m[0]!;
     const start = m.index;
     const prevIdx = prevNonWhitespaceIndex(expr, start);
@@ -1515,9 +1581,16 @@ function propagateDynamicAliases(
   let changed = true;
   for (let pass = 0; changed && pass < 8; pass++) {
     changed = false;
-    const declRe = /(?<![.$\w])(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+    const candidateRe = buildCandidateIdentRegex(
+      explicitDynamicIdents,
+      ambientRootIdents,
+      allDynamicScopeIdents,
+    );
+    if (!candidateRe) break;
+
+    ALIAS_DECL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = declRe.exec(cleaned)) !== null) {
+    while ((m = ALIAS_DECL_RE.exec(cleaned)) !== null) {
       const name = m[1]!;
       const eq = findInitializerEq(cleaned, m.index + m[0].length);
       if (eq === -1) continue;
@@ -1534,6 +1607,7 @@ function propagateDynamicAliases(
           allShadowedIdents,
           dynamicScopes,
           allDynamicScopeIdents,
+          candidateRe,
         )
       ) {
         continue;
@@ -1612,114 +1686,133 @@ export function assertNoDynamicStateBranching(
     allShadowedIdents = buildShadowedIdentIndex(shadowScopes);
   }
 
+  const candidateRe = buildCandidateIdentRegex(
+    explicitDynamicIdents,
+    ambientRootIdents,
+    allDynamicScopeIdents,
+  );
+  if (!candidateRe) return;
+
   // 1. Check `if (...)` conditions using balanced parentheses.
-  const ifRe = /(?<![.$\w])if\s*\(/g;
   let m: RegExpExecArray | null;
-  while ((m = ifRe.exec(cleaned)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
-    if (closeIdx === -1) continue;
-    const cond = cleaned.slice(openIdx + 1, closeIdx);
-    if (
-      containsDynamicTarget(
-        cond,
-        explicitDynamicIdents,
-        ambientRootIdents,
-        openIdx + 1,
-        shadowScopes,
-        allShadowedIdents,
-        dynamicScopes,
-        allDynamicScopeIdents,
-      )
-    ) {
-      throw new StaticEvalError(
-        `Static guard violation in ${filePath}: detected JS 'if' statement branching on symbolic state/model/params ("if (${cond.trim()})"). ` +
-          `Use .branch(whenTrue, whenFalse) or <Show when={...}> instead.`,
-      );
+  if (cleaned.includes("if")) {
+    IF_STMT_RE.lastIndex = 0;
+    while ((m = IF_STMT_RE.exec(cleaned)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+      if (closeIdx === -1) continue;
+      const cond = cleaned.slice(openIdx + 1, closeIdx);
+      if (
+        containsDynamicTarget(
+          cond,
+          explicitDynamicIdents,
+          ambientRootIdents,
+          openIdx + 1,
+          shadowScopes,
+          allShadowedIdents,
+          dynamicScopes,
+          allDynamicScopeIdents,
+          candidateRe,
+        )
+      ) {
+        throw new StaticEvalError(
+          `Static guard violation in ${filePath}: detected JS 'if' statement branching on symbolic state/model/params ("if (${cond.trim()})"). ` +
+            `Use .branch(whenTrue, whenFalse) or <Show when={...}> instead.`,
+        );
+      }
     }
   }
 
-  const switchRe = /(?<![.\w$])switch\s*\(/g;
-  while ((m = switchRe.exec(cleaned)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
-    if (closeIdx === -1) continue;
-    const cond = cleaned.slice(openIdx + 1, closeIdx);
-    if (
-      containsDynamicTarget(
-        cond,
-        explicitDynamicIdents,
-        ambientRootIdents,
-        openIdx + 1,
-        shadowScopes,
-        allShadowedIdents,
-        dynamicScopes,
-        allDynamicScopeIdents,
-      )
-    ) {
-      throw new StaticEvalError(
-        `Static guard violation in ${filePath}: detected JS 'switch' statement on symbolic state/model/params ("switch (${cond.trim()})"). ` +
-          `Use .eq()/.branch() or <Show when={...}> instead.`,
-      );
+  if (cleaned.includes("switch")) {
+    SWITCH_STMT_RE.lastIndex = 0;
+    while ((m = SWITCH_STMT_RE.exec(cleaned)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+      if (closeIdx === -1) continue;
+      const cond = cleaned.slice(openIdx + 1, closeIdx);
+      if (
+        containsDynamicTarget(
+          cond,
+          explicitDynamicIdents,
+          ambientRootIdents,
+          openIdx + 1,
+          shadowScopes,
+          allShadowedIdents,
+          dynamicScopes,
+          allDynamicScopeIdents,
+          candidateRe,
+        )
+      ) {
+        throw new StaticEvalError(
+          `Static guard violation in ${filePath}: detected JS 'switch' statement on symbolic state/model/params ("switch (${cond.trim()})"). ` +
+            `Use .eq()/.branch() or <Show when={...}> instead.`,
+        );
+      }
     }
   }
 
-  const booleanRe = /(?<![.\w$])Boolean\s*\(/g;
-  while ((m = booleanRe.exec(cleaned)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
-    if (closeIdx === -1) continue;
-    const inner = cleaned.slice(openIdx + 1, closeIdx);
-    if (
-      containsDynamicTarget(
-        inner,
-        explicitDynamicIdents,
-        ambientRootIdents,
-        openIdx + 1,
-        shadowScopes,
-        allShadowedIdents,
-        dynamicScopes,
-        allDynamicScopeIdents,
-      )
-    ) {
-      throw new StaticEvalError(
-        `Static guard violation in ${filePath}: detected JS Boolean() coercion on symbolic state/model/params ("Boolean(${inner.trim()})"). ` +
-          `Use .eq()/.not() or <Show when={...}> instead.`,
-      );
+  if (cleaned.includes("Boolean")) {
+    BOOLEAN_CALL_RE.lastIndex = 0;
+    while ((m = BOOLEAN_CALL_RE.exec(cleaned)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+      if (closeIdx === -1) continue;
+      const inner = cleaned.slice(openIdx + 1, closeIdx);
+      if (
+        containsDynamicTarget(
+          inner,
+          explicitDynamicIdents,
+          ambientRootIdents,
+          openIdx + 1,
+          shadowScopes,
+          allShadowedIdents,
+          dynamicScopes,
+          allDynamicScopeIdents,
+          candidateRe,
+        )
+      ) {
+        throw new StaticEvalError(
+          `Static guard violation in ${filePath}: detected JS Boolean() coercion on symbolic state/model/params ("Boolean(${inner.trim()})"). ` +
+            `Use .eq()/.not() or <Show when={...}> instead.`,
+        );
+      }
     }
   }
 
   // 2. Check parenthesized negation `!(...)`.
-  const parenBangRe = /!\s*\(/g;
-  while ((m = parenBangRe.exec(cleaned)) !== null) {
-    if (!isUnaryBangAt(cleaned, m.index)) continue;
-    const openIdx = m.index + m[0].length - 1;
-    const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
-    if (closeIdx === -1) continue;
-    const inner = cleaned.slice(openIdx + 1, closeIdx);
-    if (
-      containsDynamicTarget(
-        inner,
-        explicitDynamicIdents,
-        ambientRootIdents,
-        openIdx + 1,
-        shadowScopes,
-        allShadowedIdents,
-        dynamicScopes,
-        allDynamicScopeIdents,
-      )
-    ) {
-      throw new StaticEvalError(
-        `Static guard violation in ${filePath}: detected JS boolean negation on symbolic state/model/params ("!(${inner.trim()})"). ` +
-          `Use .not() or <Show> instead.`,
-      );
+  if (cleaned.includes("!")) {
+    PAREN_BANG_RE.lastIndex = 0;
+    while ((m = PAREN_BANG_RE.exec(cleaned)) !== null) {
+      if (!isUnaryBangAt(cleaned, m.index)) continue;
+      const openIdx = m.index + m[0].length - 1;
+      const closeIdx = findMatchingBracket(cleaned, openIdx, "(", ")");
+      if (closeIdx === -1) continue;
+      const inner = cleaned.slice(openIdx + 1, closeIdx);
+      if (
+        containsDynamicTarget(
+          inner,
+          explicitDynamicIdents,
+          ambientRootIdents,
+          openIdx + 1,
+          shadowScopes,
+          allShadowedIdents,
+          dynamicScopes,
+          allDynamicScopeIdents,
+          candidateRe,
+        )
+      ) {
+        throw new StaticEvalError(
+          `Static guard violation in ${filePath}: detected JS boolean negation on symbolic state/model/params ("!(${inner.trim()})"). ` +
+            `Use .not() or <Show> instead.`,
+        );
+      }
     }
   }
 
   // 3. Check direct negation (`!x`), ternary (`x ? ...`), and logical (`x &&`, `x ||`)
   //    on all guarded identifiers and their member/call chains (including inside `${...}`).
-  const idRe = /[A-Za-z_$][\w$]*/g;
-  while ((m = idRe.exec(cleaned)) !== null) {
+  candidateRe.lastIndex = 0;
+  while ((m = candidateRe.exec(cleaned)) !== null) {
     const ident = m[0]!;
     const start = m.index;
     const end = start + ident.length;

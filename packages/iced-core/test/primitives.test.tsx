@@ -728,9 +728,10 @@ describe("@draki/iced-core Iced-specific primitives", () => {
   test("dereferences borrowed &bool op_var and loop_item in list_bool ops and <For>/<Show> without double-deref", () => {
     const model = createContractModelProxy<{
       readonly flags: ListExpr<boolean>;
+      readonly gate: boolean;
       readonly todos: ReadonlyArray<{ done: boolean; title: string }>;
     }>({
-      fields: { flags: "list_bool" },
+      fields: { flags: "list_bool", gate: "bool" },
     });
 
     const ctx = {
@@ -740,10 +741,10 @@ describe("@draki/iced-core Iced-specific primitives", () => {
 
     const tree = validateAndLowerNode(
       <Column>
-        <Show when={model.flags.any((f) => f.and(true))}>
+        <Show when={model.flags.any((f) => f.and(model.gate))}>
           <Text>AnyTrue</Text>
         </Show>
-        <Show when={model.flags.all((f) => f.or(false))}>
+        <Show when={model.flags.all((f) => f.or(model.gate))}>
           <Text>AllTrue</Text>
         </Show>
         <Text>{model.flags.count((f) => f)}</Text>
@@ -789,8 +790,8 @@ describe("@draki/iced-core Iced-specific primitives", () => {
     );
 
     const rust = emitNode(tree, ctx);
-    assert.match(rust, /draki_ops::any\(&state\.data\.flags, \|(__u\d+)\| draki_ops::and\(\*\1, true\)\)/);
-    assert.match(rust, /draki_ops::all\(&state\.data\.flags, \|(__u\d+)\| draki_ops::or\(\*\1, false\)\)/);
+    assert.match(rust, /draki_ops::any\(&state\.data\.flags, \|(__u\d+)\| draki_ops::and\(\*\1, state\.data\.gate\)\)/);
+    assert.match(rust, /draki_ops::all\(&state\.data\.flags, \|(__u\d+)\| draki_ops::or\(\*\1, state\.data\.gate\)\)/);
     assert.match(rust, /draki_ops::count\(&state\.data\.flags, \|(__u\d+)\| \*\1\)/);
     // Read-only `.filter(...).len()` / `<For each={filter}>` borrow via `filter_ref`.
     assert.match(rust, /draki_ops::len\(draki_ops::filter_ref\(&state\.data\.flags, \|(__u\d+)\| draki_ops::not\(\*\1\)\)\)/);

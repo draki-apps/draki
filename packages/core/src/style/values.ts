@@ -2,6 +2,8 @@ import { StaticEvalError, type Alignment, type FontWeight, type IrGradientStop, 
 import { parseCssColor, splitTopLevelCommas } from "./color.ts";
 
 const ROOT_FONT_SIZE_PX = 16;
+const VALUE_CACHE_MAX = 2048;
+const EMPTY_CSS_VARS: ReadonlyMap<string, string> = new Map();
 
 const CSS_VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
 const CALC_NUM_STICKY_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy;
@@ -63,15 +65,25 @@ function findMatchingParen(s: string, openIdx: number): number {
   return -1;
 }
 
-/**
- * Recursively resolves `var(--name)` and `var(--name, fallback)` against local and theme vars.
- * Treats the CSS guaranteed-invalid value `"initial"` as unset so fallbacks trigger correctly.
- */
-export function resolveCssVars(
+interface CachedThemeVarResolution {
+  readonly resolved: string;
+  readonly deps: ReadonlySet<string>;
+}
+
+interface ThemeVarCacheBucket {
+  themeSize: number;
+  entries: Map<string, CachedThemeVarResolution>;
+}
+
+const THEME_VAR_CACHE = new WeakMap<ReadonlyMap<string, string>, ThemeVarCacheBucket>();
+const EMPTY_THEME_VAR_ENTRIES = new Map<string, CachedThemeVarResolution>();
+
+function resolveCssVarsInner(
   raw: string,
   localVars: ReadonlyMap<string, string>,
   themeVars: ReadonlyMap<string, string>,
-  depth = 0,
+  depth: number,
+  deps?: Set<string>,
 ): string {
   if (depth > 16 || !raw.includes("var(")) return raw;
 
@@ -93,14 +105,15 @@ export function resolveCssVars(
     const inner = raw.slice(idx + 4, closeIdx);
     const commaParts = splitTopLevelCommas(inner);
     const varName = commaParts[0]?.trim() ?? "";
+    if (deps && varName.length > 0) deps.add(varName);
     const fallback = commaParts.length > 1 ? commaParts.slice(1).join(", ").trim() : undefined;
 
     const lookedUp = localVars.get(varName) ?? themeVars.get(varName);
     const resolvedVal =
       lookedUp !== undefined && lookedUp.trim() !== "" && lookedUp.trim() !== "initial"
-        ? resolveCssVars(lookedUp, localVars, themeVars, depth + 1)
+        ? resolveCssVarsInner(lookedUp, localVars, themeVars, depth + 1, deps)
         : fallback !== undefined
-          ? resolveCssVars(fallback, localVars, themeVars, depth + 1)
+          ? resolveCssVarsInner(fallback, localVars, themeVars, depth + 1, deps)
           : "";
 
     out += resolvedVal;
@@ -108,6 +121,52 @@ export function resolveCssVars(
   }
 
   return out;
+}
+
+function getThemeVarCacheMap(themeVars: ReadonlyMap<string, string>): Map<string, CachedThemeVarResolution> {
+  if (themeVars.size === 0) return EMPTY_THEME_VAR_ENTRIES;
+  let bucket = THEME_VAR_CACHE.get(themeVars);
+  if (!bucket || bucket.themeSize !== themeVars.size) {
+    bucket = { themeSize: themeVars.size, entries: new Map() };
+    THEME_VAR_CACHE.set(themeVars, bucket);
+  }
+  return bucket.entries;
+}
+
+/**
+ * Recursively resolves `var(--name)` and `var(--name, fallback)` against local and theme vars.
+ * Treats the CSS guaranteed-invalid value `"initial"` as unset so fallbacks trigger correctly.
+ */
+export function resolveCssVars(
+  raw: string,
+  localVars: ReadonlyMap<string, string>,
+  themeVars: ReadonlyMap<string, string>,
+  depth = 0,
+): string {
+  if (depth > 16 || !raw.includes("var(")) return raw;
+  if (depth > 0) {
+    return resolveCssVarsInner(raw, localVars, themeVars, depth);
+  }
+
+  const cacheMap = getThemeVarCacheMap(themeVars);
+  let cached = cacheMap.get(raw);
+  if (!cached) {
+    const deps = new Set<string>();
+    const resolved = resolveCssVarsInner(raw, EMPTY_CSS_VARS, themeVars, 0, deps);
+    cached = { resolved, deps };
+    if (cacheMap.size >= VALUE_CACHE_MAX) cacheMap.clear();
+    cacheMap.set(raw, cached);
+  }
+
+  if (localVars.size === 0) {
+    return cached.resolved;
+  }
+  for (const localKey of localVars.keys()) {
+    if (cached.deps.has(localKey)) {
+      return resolveCssVarsInner(raw, localVars, themeVars, 0);
+    }
+  }
+  return cached.resolved;
 }
 
 /** Collects all `--custom-prop` names directly referenced via `var(--...)` in `raw`. */
@@ -232,14 +291,24 @@ function evalCalcExpr(expr: string): CalcValue | null {
   return res;
 }
 
+const NUMERIC_PARSE_CACHE = new Map<string, CalcValue | null>();
+
 /** Evaluates a CSS numeric expression (including `calc(...)`, `rem`, `px`, `%`, viewport units, `infinity`). */
 export function evaluateCssNumeric(raw: string): CalcValue | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
-  if (trimmed.startsWith("calc(") && findMatchingParen(trimmed, 4) === trimmed.length - 1) {
-    return evalCalcExpr(trimmed.slice(5, -1));
-  }
-  return evalCalcExpr(trimmed);
+  const cached = NUMERIC_PARSE_CACHE.get(trimmed);
+  if (cached !== undefined) return cached;
+
+  const expr =
+    trimmed.startsWith("calc(") && findMatchingParen(trimmed, 4) === trimmed.length - 1
+      ? trimmed.slice(5, -1)
+      : trimmed;
+  const evaluated = evalCalcExpr(expr);
+  const frozen = evaluated ? Object.freeze(evaluated) : null;
+  if (NUMERIC_PARSE_CACHE.size >= VALUE_CACHE_MAX) NUMERIC_PARSE_CACHE.clear();
+  NUMERIC_PARSE_CACHE.set(trimmed, frozen);
+  return frozen;
 }
 
 /** Parses a CSS pixel/rem/calc dimension into a finite logical pixel number. */
@@ -308,20 +377,22 @@ export function parseCssLineHeight(
 }
 
 const PORTION_SCALE = 1000;
+const LENGTH_SHRINK = Object.freeze({ kind: "length", mode: "shrink" } as const);
+const LENGTH_FILL = Object.freeze({ kind: "length", mode: "fill" } as const);
+const LENGTH_ZERO = Object.freeze({ kind: "length", mode: "fixed", value: 0 } as const);
+const LENGTH_PARSE_CACHE = new Map<string, Extract<IrValue, { kind: "length" }> | null>();
 
-/** Parses a CSS length value into Draki canonical `length` IR. */
-export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }> | null {
-  const s = raw.trim().toLowerCase();
+function parseCssLengthUncached(s: string): Extract<IrValue, { kind: "length" }> | null {
   if (s === "auto" || s === "fit-content" || s === "max-content" || s === "min-content") {
-    return { kind: "length", mode: "shrink" };
+    return LENGTH_SHRINK;
   }
 
   const evald = evaluateCssNumeric(s);
   if (!evald || !Number.isFinite(evald.value)) return null;
   if (evald.unit === "%" || evald.unit === "viewport") {
     if (evald.value < 0) return null;
-    if (evald.value === 0) return { kind: "length", mode: "fixed", value: 0 };
-    if (Math.abs(evald.value - 100) < 0.01) return { kind: "length", mode: "fill" };
+    if (evald.value === 0) return LENGTH_ZERO;
+    if (Math.abs(evald.value - 100) < 0.01) return LENGTH_FILL;
     // Preserve full numerator/denominator ratio on a fixed 1000-unit scale so
     // `w-1/2` (500), `w-1/3` (333), `w-1/4` (250), `w-1/12` (83), `50%` (500), and `50vw` (500)
     // share identical proportional semantics in Iced FillPortion(u16) and GPUI flex_grow.
@@ -329,9 +400,21 @@ export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }
       1,
       Math.min(65535, Math.round((evald.value / 100) * PORTION_SCALE)),
     );
-    return { kind: "length", mode: "portion", value: portion };
+    return Object.freeze({ kind: "length", mode: "portion", value: portion });
   }
-  return { kind: "length", mode: "fixed", value: Number(evald.value.toFixed(4)) };
+  return Object.freeze({ kind: "length", mode: "fixed", value: Number(evald.value.toFixed(4)) });
+}
+
+/** Parses a CSS length value into Draki canonical `length` IR. */
+export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }> | null {
+  const s = raw.trim().toLowerCase();
+  if (s.length === 0) return null;
+  const cached = LENGTH_PARSE_CACHE.get(s);
+  if (cached !== undefined) return cached;
+  const parsed = parseCssLengthUncached(s);
+  if (LENGTH_PARSE_CACHE.size >= VALUE_CACHE_MAX) LENGTH_PARSE_CACHE.clear();
+  LENGTH_PARSE_CACHE.set(s, parsed);
+  return parsed;
 }
 
 export function parseCssDurationMs(raw: string): number | null {
@@ -430,15 +513,21 @@ function splitTopLevelTokens(input: string): string[] {
   return out;
 }
 
-/**
- * Parses a CSS `box-shadow` value (including multi-layer Tailwind v4 shadows)
- * into a single canonical Draki `shadow` IR value (choosing the primary outer shadow).
- */
-export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }> | null {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
+const SHADOW_NONE = Object.freeze({
+  kind: "shadow",
+  r: 0,
+  g: 0,
+  b: 0,
+  a: 0,
+  offset_x: 0,
+  offset_y: 0,
+  blur_radius: 0,
+} as const);
+const SHADOW_PARSE_CACHE = new Map<string, Extract<IrValue, { kind: "shadow" }> | null>();
+
+function parseCssShadowUncached(trimmed: string): Extract<IrValue, { kind: "shadow" }> | null {
   if (trimmed.toLowerCase() === "none") {
-    return { kind: "shadow", r: 0, g: 0, b: 0, a: 0, offset_x: 0, offset_y: 0, blur_radius: 0 };
+    return SHADOW_NONE;
   }
 
   const layers = splitTopLevelCommas(trimmed);
@@ -520,19 +609,31 @@ export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }
     }
   }
 
-  if (best) return best;
+  if (best) return Object.freeze(best);
   if (sawExplicitZeroOrInsetLayer) {
-    return { kind: "shadow", r: 0, g: 0, b: 0, a: 0, offset_x: 0, offset_y: 0, blur_radius: 0 };
+    return SHADOW_NONE;
   }
   return null;
 }
 
 /**
- * Parses a CSS `linear-gradient(...)` value (including Tailwind v4's `in oklab`
- * color-space modifier) into canonical Draki `gradient` IR.
+ * Parses a CSS `box-shadow` value (including multi-layer Tailwind v4 shadows)
+ * into a single canonical Draki `shadow` IR value (choosing the primary outer shadow).
  */
-export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "gradient" }> | null {
-  const s = raw.trim();
+export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }> | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const cached = SHADOW_PARSE_CACHE.get(trimmed);
+  if (cached !== undefined) return cached;
+  const parsed = parseCssShadowUncached(trimmed);
+  if (SHADOW_PARSE_CACHE.size >= VALUE_CACHE_MAX) SHADOW_PARSE_CACHE.clear();
+  SHADOW_PARSE_CACHE.set(trimmed, parsed);
+  return parsed;
+}
+
+const GRADIENT_PARSE_CACHE = new Map<string, Extract<IrValue, { kind: "gradient" }> | null>();
+
+function parseCssLinearGradientUncached(s: string): Extract<IrValue, { kind: "gradient" }> | null {
   const match = LINEAR_GRADIENT_RE.exec(s);
   if (!match) return null;
 
@@ -589,13 +690,31 @@ export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "g
   const finalRaw = validStops.length >= 2 ? validStops : parsedStops;
   if (finalRaw.length < 2) return null;
 
-  const stops: IrGradientStop[] = finalRaw.map((st, idx) => ({
-    offset: st.offset ?? (finalRaw.length === 1 ? 0 : idx / (finalRaw.length - 1)),
-    r: st.r,
-    g: st.g,
-    b: st.b,
-    ...(st.a !== undefined ? { a: st.a } : {}),
-  }));
+  const stops: IrGradientStop[] = finalRaw.map((st, idx) =>
+    Object.freeze({
+      offset: st.offset ?? (finalRaw.length === 1 ? 0 : idx / (finalRaw.length - 1)),
+      r: st.r,
+      g: st.g,
+      b: st.b,
+      ...(st.a !== undefined ? { a: st.a } : {}),
+    }),
+  );
+  Object.freeze(stops);
 
-  return { kind: "gradient", angle_deg: Number(angleDeg.toFixed(2)), stops };
+  return Object.freeze({ kind: "gradient", angle_deg: Number(angleDeg.toFixed(2)), stops });
+}
+
+/**
+ * Parses a CSS `linear-gradient(...)` value (including Tailwind v4's `in oklab`
+ * color-space modifier) into canonical Draki `gradient` IR.
+ */
+export function parseCssLinearGradient(raw: string): Extract<IrValue, { kind: "gradient" }> | null {
+  const s = raw.trim();
+  if (s.length === 0) return null;
+  const cached = GRADIENT_PARSE_CACHE.get(s);
+  if (cached !== undefined) return cached;
+  const parsed = parseCssLinearGradientUncached(s);
+  if (GRADIENT_PARSE_CACHE.size >= VALUE_CACHE_MAX) GRADIENT_PARSE_CACHE.clear();
+  GRADIENT_PARSE_CACHE.set(s, parsed);
+  return parsed;
 }

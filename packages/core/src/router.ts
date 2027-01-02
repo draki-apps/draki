@@ -5,6 +5,7 @@ import { withBarrelImportWarningScope } from "./esbuild_eval.ts";
 import { evaluatePageFile } from "./eval.ts";
 import type { EngineCapabilities } from "./target.ts";
 import {
+  RUST_ROUTE_KEYWORDS,
   comparePrefixSpecificity,
   compareRouteSpecificity,
   formatRoutePattern,
@@ -14,6 +15,7 @@ import {
   isFsSegmentPrefix,
   isParamSegment,
   isSegmentPrefix,
+  isValidRouteParamIdent,
   matchHrefToRoute,
   parseDirSegment,
   parseHrefUrl,
@@ -23,6 +25,7 @@ import {
   toPascalCase,
   toSnakeCase,
   validateRouteSegments,
+  validateStaticRouteHref,
 } from "./router/url.ts";
 import {
   StaticEvalError,
@@ -41,6 +44,7 @@ import {
 } from "./types.ts";
 
 export {
+  RUST_ROUTE_KEYWORDS,
   comparePrefixSpecificity,
   compareRouteSpecificity,
   formatRoutePattern,
@@ -48,6 +52,7 @@ export {
   isFsSegmentPrefix,
   isParamSegment,
   isSegmentPrefix,
+  isValidRouteParamIdent,
   matchHrefToRoute,
   parseDirSegment,
   parseHrefUrl,
@@ -55,6 +60,7 @@ export {
   toPascalCase,
   toSnakeCase,
   validateRouteSegments,
+  validateStaticRouteHref,
 };
 
 function compareAscii(a: string, b: string): number {

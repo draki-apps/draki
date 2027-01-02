@@ -21,8 +21,11 @@ import {
   runInEvalSession,
 } from "./session.ts";
 import {
-  buildShortcutDecls,
   assertNoLoopScopedIrExpr,
+  assertNoShortcutCollision,
+  buildShortcutDecls,
+  formatCanonicalShortcut,
+  parseShortcutString,
   type ShortcutAction,
   type ShortcutOptions,
 } from "./shortcut.ts";
@@ -54,6 +57,7 @@ import {
   type DrakiChild,
   type IrChild,
   type IrExpr,
+  type IrShortcutDecl,
   type RawComponentNode,
   type SymbolicParams,
   type SymbolicRoute,
@@ -64,6 +68,7 @@ import {
 export interface ComponentScopeFrame {
   readonly prefix: string;
   readonly localUsedNames: Set<string>;
+  readonly localShortcuts: IrShortcutDecl[];
 }
 
 export interface EvalAmbientContext {
@@ -73,6 +78,7 @@ export interface EvalAmbientContext {
   theme: SymbolicTheme;
   target: DrakiTargetInfo;
   localStates: LocalStateCollector;
+  rootShortcuts: IrShortcutDecl[];
   componentScopeStack: ComponentScopeFrame[];
   loopIndexVarStack: string[];
   activeLoopIndexVar?: string;
@@ -176,6 +182,7 @@ export function runWithEvalContext<T>(
       theme: createThemeProxy(),
       target: createTargetInfo(options.engine, options.capabilities),
       localStates: new LocalStateCollector(),
+      rootShortcuts: [],
       componentScopeStack: [],
       loopIndexVarStack: [],
       loopKeyExprStack: [],
@@ -333,6 +340,7 @@ export function withComponentScope<T>(componentName: string, fn: () => T): T {
   const frame: ComponentScopeFrame = {
     prefix,
     localUsedNames: new Set(),
+    localShortcuts: [],
   };
   top.componentScopeStack.push(frame);
   try {
@@ -585,6 +593,11 @@ export function useWindowTitle(
   const ctx = currentEvalContext("useWindowTitle");
   const lowered: IrChild[] = [];
   for (const part of parts) {
+    if (typeof part === "number" && !Number.isFinite(part)) {
+      throw new StaticEvalError(
+        `useWindowTitle() received non-finite number (${String(part)}); expected a finite number.`,
+      );
+    }
     if (typeof part === "string" || typeof part === "number" || typeof part === "boolean") {
       lowered.push({ kind: "text", value: String(part) });
       continue;
@@ -630,6 +643,12 @@ export function useWindowTitle(
  * and any declarative Draki unit action (`useUiState` action, `actions.*`, `batch(...)`, `theme.*`,
  * `route.push(...)`, `route.goBack`, `route.goForward`, or `navigate(...)`).
  */
+function getActiveScopeShortcuts(ctx: EvalAmbientContext): IrShortcutDecl[] {
+  return ctx.componentScopeStack.length > 0
+    ? ctx.componentScopeStack[ctx.componentScopeStack.length - 1]!.localShortcuts
+    : ctx.rootShortcuts;
+}
+
 export function useShortcut(
   keys: string | readonly string[],
   action: ShortcutAction,
@@ -637,7 +656,12 @@ export function useShortcut(
 ): void {
   const ctx = currentEvalContext("useShortcut");
   const decls = buildShortcutDecls(keys, action, options);
-  ctx.localStates.shortcuts.push(...decls);
+  const scopeShortcuts = getActiveScopeShortcuts(ctx);
+  for (const decl of decls) {
+    assertNoShortcutCollision(scopeShortcuts, decl, "useShortcut");
+    scopeShortcuts.push(decl);
+    ctx.localStates.shortcuts.push(decl);
+  }
 }
 
 /**
@@ -652,8 +676,25 @@ export function useShortcuts(
   if (entries.length === 0) {
     throw new StaticEvalError(`useShortcuts() requires at least one shortcut binding entry.`);
   }
+  const seenInBatch = new Map<string, string>();
+  for (const [rawKey] of entries) {
+    const spec = parseShortcutString(rawKey);
+    const canonical = formatCanonicalShortcut(spec);
+    const prevRaw = seenInBatch.get(canonical);
+    if (prevRaw !== undefined) {
+      throw new StaticEvalError(
+        `Duplicate shortcut "${spec.raw}" in useShortcuts(): collides with "${prevRaw}" (both canonicalize to "${canonical}").`,
+      );
+    }
+    seenInBatch.set(canonical, spec.raw);
+  }
+  const scopeShortcuts = getActiveScopeShortcuts(ctx);
   for (const [keys, action] of entries) {
     const decls = buildShortcutDecls(keys, action, options);
-    ctx.localStates.shortcuts.push(...decls);
+    for (const decl of decls) {
+      assertNoShortcutCollision(scopeShortcuts, decl, "useShortcuts");
+      scopeShortcuts.push(decl);
+      ctx.localStates.shortcuts.push(decl);
+    }
   }
 }

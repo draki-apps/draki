@@ -21,6 +21,7 @@ import {
   type IrChartValueNotation,
   type IrExpr,
 } from "../types.ts";
+import { describeInvalidValue } from "./source_guard.ts";
 
 const VALID_CHART_TYPES = new Set<IrChartKind>([
   "line",
@@ -163,21 +164,27 @@ function lowerAxisSpec(raw: unknown, propLabel: string): IrChartAxisSpec | undef
   if (typeof rec.title === "string" && rec.title.length > 0) out.title = rec.title;
   if (rec.min !== undefined) {
     if (typeof rec.min !== "number" || !Number.isFinite(rec.min)) {
-      throw new StaticEvalError(`<Chart ${propLabel}.min> must be a finite number.`, {
-        tag: "Chart",
-        prop: propLabel,
-      });
+      throw new StaticEvalError(
+        `<Chart ${propLabel}.min> must be a finite number, got ${describeInvalidValue(rec.min)}.`,
+        { tag: "Chart", prop: propLabel },
+      );
     }
     out.min = rec.min;
   }
   if (rec.max !== undefined) {
     if (typeof rec.max !== "number" || !Number.isFinite(rec.max)) {
-      throw new StaticEvalError(`<Chart ${propLabel}.max> must be a finite number.`, {
-        tag: "Chart",
-        prop: propLabel,
-      });
+      throw new StaticEvalError(
+        `<Chart ${propLabel}.max> must be a finite number, got ${describeInvalidValue(rec.max)}.`,
+        { tag: "Chart", prop: propLabel },
+      );
     }
     out.max = rec.max;
+  }
+  if (out.min !== undefined && out.max !== undefined && out.min > out.max) {
+    throw new StaticEvalError(
+      `<Chart ${propLabel}> min (${out.min}) cannot be greater than max (${out.max}).`,
+      { tag: "Chart", prop: propLabel },
+    );
   }
   if (rec.scale !== undefined) {
     if (typeof rec.scale !== "string" || !VALID_AXIS_SCALES.has(rec.scale as IrChartAxisScale)) {
@@ -569,14 +576,27 @@ export function lowerChartSpec(rawProps: Record<string, unknown>): IrChartSpec {
       seriesCurve = rec.curve as IrChartCurve;
     }
 
-    const strokeWidth =
-      typeof rec.strokeWidth === "number" && Number.isFinite(rec.strokeWidth) && rec.strokeWidth > 0
-        ? rec.strokeWidth
-        : undefined;
-    const pointRadius =
-      typeof rec.pointRadius === "number" && Number.isFinite(rec.pointRadius) && rec.pointRadius > 0
-        ? rec.pointRadius
-        : undefined;
+    let strokeWidth: number | undefined;
+    if (rec.strokeWidth !== undefined) {
+      if (typeof rec.strokeWidth !== "number" || !Number.isFinite(rec.strokeWidth) || rec.strokeWidth <= 0) {
+        throw new StaticEvalError(
+          `<Chart series[${idx}].strokeWidth> must be a positive finite number, got ${describeInvalidValue(rec.strokeWidth)}.`,
+          { tag: "Chart", prop: "series" },
+        );
+      }
+      strokeWidth = rec.strokeWidth;
+    }
+
+    let pointRadius: number | undefined;
+    if (rec.pointRadius !== undefined) {
+      if (typeof rec.pointRadius !== "number" || !Number.isFinite(rec.pointRadius) || rec.pointRadius <= 0) {
+        throw new StaticEvalError(
+          `<Chart series[${idx}].pointRadius> must be a positive finite number, got ${describeInvalidValue(rec.pointRadius)}.`,
+          { tag: "Chart", prop: "series" },
+        );
+      }
+      pointRadius = rec.pointRadius;
+    }
 
     return {
       label,
@@ -638,31 +658,58 @@ export function lowerChartSpec(rawProps: Record<string, unknown>): IrChartSpec {
     legendPosition = rawProps.legendPosition as IrChartLegendPosition;
   }
 
-  const donutRatio =
-    typeof rawProps.donutRatio === "number" &&
-    Number.isFinite(rawProps.donutRatio) &&
-    rawProps.donutRatio >= 0 &&
-    rawProps.donutRatio < 0.95
-      ? rawProps.donutRatio
-      : chartType === "donut" || chartType === "radial"
-        ? 0.62
-        : undefined;
+  let donutRatio: number | undefined;
+  if (rawProps.donutRatio !== undefined) {
+    if (
+      typeof rawProps.donutRatio !== "number" ||
+      !Number.isFinite(rawProps.donutRatio) ||
+      rawProps.donutRatio < 0 ||
+      rawProps.donutRatio >= 0.95
+    ) {
+      throw new StaticEvalError(
+        `<Chart donutRatio={...}> must be a finite number in [0, 0.95), got ${describeInvalidValue(rawProps.donutRatio)}.`,
+        { tag: "Chart", prop: "donutRatio" },
+      );
+    }
+    donutRatio = rawProps.donutRatio;
+  } else if (chartType === "donut" || chartType === "radial") {
+    donutRatio = 0.62;
+  }
 
-  const barRadius =
-    typeof rawProps.barRadius === "number" && Number.isFinite(rawProps.barRadius) && rawProps.barRadius >= 0
-      ? rawProps.barRadius
-      : chartType === "bar" || chartType === "combo"
-        ? 4
-        : undefined;
+  let barRadius: number | undefined;
+  if (rawProps.barRadius !== undefined) {
+    if (typeof rawProps.barRadius !== "number" || !Number.isFinite(rawProps.barRadius) || rawProps.barRadius < 0) {
+      throw new StaticEvalError(
+        `<Chart barRadius={...}> must be a non-negative finite number, got ${describeInvalidValue(rawProps.barRadius)}.`,
+        { tag: "Chart", prop: "barRadius" },
+      );
+    }
+    barRadius = rawProps.barRadius;
+  } else if (chartType === "bar" || chartType === "combo") {
+    barRadius = 4;
+  }
 
-  const startAngle =
-    typeof rawProps.startAngle === "number" && Number.isFinite(rawProps.startAngle)
-      ? rawProps.startAngle
-      : undefined;
-  const endAngle =
-    typeof rawProps.endAngle === "number" && Number.isFinite(rawProps.endAngle)
-      ? rawProps.endAngle
-      : undefined;
+  let startAngle: number | undefined;
+  if (rawProps.startAngle !== undefined) {
+    if (typeof rawProps.startAngle !== "number" || !Number.isFinite(rawProps.startAngle)) {
+      throw new StaticEvalError(
+        `<Chart startAngle={...}> must be a finite number, got ${describeInvalidValue(rawProps.startAngle)}.`,
+        { tag: "Chart", prop: "startAngle" },
+      );
+    }
+    startAngle = rawProps.startAngle;
+  }
+
+  let endAngle: number | undefined;
+  if (rawProps.endAngle !== undefined) {
+    if (typeof rawProps.endAngle !== "number" || !Number.isFinite(rawProps.endAngle)) {
+      throw new StaticEvalError(
+        `<Chart endAngle={...}> must be a finite number, got ${describeInvalidValue(rawProps.endAngle)}.`,
+        { tag: "Chart", prop: "endAngle" },
+      );
+    }
+    endAngle = rawProps.endAngle;
+  }
 
   const xAxis = lowerAxisSpec(rawProps.xAxis, "xAxis");
   const yAxis = lowerAxisSpec(rawProps.yAxis, "yAxis");

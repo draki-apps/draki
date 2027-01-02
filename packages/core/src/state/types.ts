@@ -245,7 +245,12 @@ export type StateSetter<T> = [T] extends [boolean]
 
 export function lowerEffectArg(arg: unknown, label: string): EffectArgExpr {
   if (typeof arg === "string") return { kind: "string", value: arg };
-  if (typeof arg === "number" && Number.isFinite(arg)) {
+  if (typeof arg === "number") {
+    if (!Number.isFinite(arg)) {
+      throw new StaticEvalError(
+        `Non-finite numeric argument (${String(arg)}) in ${label}: expected a finite number.`,
+      );
+    }
     return { kind: "number", value: arg };
   }
   if (typeof arg === "boolean") return { kind: "boolean", value: arg };

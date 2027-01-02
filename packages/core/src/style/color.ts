@@ -396,14 +396,10 @@ function parseColorMix(inner: string): RgbaColor | null {
   return { r: clampByte(r), g: clampByte(g), b: clampByte(b), ...(aOut !== undefined ? { a: aOut } : {}) };
 }
 
-/**
- * Parse any standard CSS Color Level 4 color value into sRGB `RgbaColor`.
- * Supports `#hex`, `transparent`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `oklab()`, `oklch()`,
- * and `color-mix()`. Does NOT hardcode any Tailwind palette names.
- */
-export function parseCssColor(raw: string): RgbaColor | null {
-  const s = raw.trim();
-  if (s.length === 0) return null;
+const COLOR_CACHE_MAX = 2048;
+const COLOR_PARSE_CACHE = new Map<string, RgbaColor | null>();
+
+function parseCssColorUncached(s: string): RgbaColor | null {
   const lower = s.toLowerCase();
   if (lower === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
   if (lower === "white") return { r: 255, g: 255, b: 255 };
@@ -421,4 +417,24 @@ export function parseCssColor(raw: string): RgbaColor | null {
   if (fnName === "oklch") return parseOklabOrOklch("oklch", inner);
   if (fnName === "color-mix") return parseColorMix(inner);
   return null;
+}
+
+/**
+ * Parse any standard CSS Color Level 4 color value into sRGB `RgbaColor`.
+ * Supports `#hex`, `transparent`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `oklab()`, `oklch()`,
+ * and `color-mix()`. Does NOT hardcode any Tailwind palette names.
+ */
+export function parseCssColor(raw: string): RgbaColor | null {
+  const s = raw.trim();
+  if (s.length === 0) return null;
+  const cached = COLOR_PARSE_CACHE.get(s);
+  if (cached !== undefined) return cached;
+
+  const parsed = parseCssColorUncached(s);
+  const frozen = parsed ? Object.freeze(parsed) : null;
+  if (COLOR_PARSE_CACHE.size >= COLOR_CACHE_MAX) {
+    COLOR_PARSE_CACHE.clear();
+  }
+  COLOR_PARSE_CACHE.set(s, frozen);
+  return frozen;
 }

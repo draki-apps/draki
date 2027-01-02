@@ -195,6 +195,7 @@ export {
   type EngineCapabilities,
 } from "./target.ts";
 export {
+  assertNoShortcutCollision,
   formatCanonicalShortcut,
   navigate,
   parseShortcutString,
@@ -355,6 +356,7 @@ export {
 } from "./primitives/rich.ts";
 export { createStateProxy } from "./proxy.ts";
 export {
+  RUST_ROUTE_KEYWORDS,
   collectAllTreeRoots,
   comparePrefixSpecificity,
   compareRouteSpecificity,
@@ -364,6 +366,7 @@ export {
   isFsSegmentPrefix,
   isParamSegment,
   isSegmentPrefix,
+  isValidRouteParamIdent,
   matchHrefToRoute,
   parseDirSegment,
   parseHrefUrl,
@@ -371,6 +374,7 @@ export {
   toPascalCase,
   toSnakeCase,
   validateRouteSegments,
+  validateStaticRouteHref,
   type DiscoverAppTreeOptions,
 } from "./router.ts";
 export {

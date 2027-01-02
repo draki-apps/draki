@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractBinding } from "./proxy.ts";
 import { getActiveEvalSourceBaseDir, getEvalSession } from "./session.ts";
 import {
   evaluateReactComponentWrapper,
@@ -59,7 +60,8 @@ const SELF_RUNTIME_PATHS = (() => {
 })();
 
 export function getComponentStackSnapshot(): string[] {
-  return [...getEvalSession().componentEvalStack];
+  const stack = getEvalSession().componentEvalStack;
+  return stack.length === 0 ? [] : [...stack];
 }
 
 export function withComponentFrame<T>(name: string, fn: () => T): T {
@@ -187,12 +189,15 @@ function buildDebugMeta(
 ): IrDebugMeta | undefined {
   const source = normalizeJsxSource(devSource) ?? captureCallerSource();
   const currentStack = getEvalSession().componentEvalStack;
+  const hasStack = currentStack.length > 0 || extraComponent !== undefined;
+  if (!hasStack && !source) return undefined;
   const stack = extraComponent
     ? [...currentStack, extraComponent]
-    : [...currentStack];
-  if (stack.length === 0 && !source) return undefined;
+    : currentStack.length > 0
+      ? [...currentStack]
+      : undefined;
   return {
-    ...(stack.length > 0 ? { componentStack: stack } : {}),
+    ...(stack ? { componentStack: stack } : {}),
     ...(source ? { source } : {}),
   };
 }
@@ -204,6 +209,15 @@ function normalizeChildrenProp(children: unknown): unknown[] {
   return Array.isArray(children) ? children : [children];
 }
 
+function assertNotMisplacedSymbolicKey(key: unknown, elemLabel: string): void {
+  if (key !== undefined && extractBinding(key) !== null) {
+    throw new StaticEvalError(
+      `Reactive/symbolic JSX "key" prop cannot be placed on <${elemLabel}>; move key={(item) => ...} onto the enclosing <For each={...} key={(item) => ...}> (or list.each(render, { key: (item) => ... })) instead.`,
+      { tag: elemLabel, prop: "key" },
+    );
+  }
+}
+
 function createElementInternal(
   type: ComponentFn | typeof Fragment | string | Record<string, unknown>,
   props: Record<string, unknown> | null,
@@ -213,6 +227,7 @@ function createElementInternal(
   const safeProps = props ?? {};
 
   if (type === Fragment) {
+    assertNotMisplacedSymbolicKey(_key, "Fragment");
     return {
       [DRAKI_FRAGMENT_SYMBOL]: true,
       children: normalizeChildrenProp(safeProps.children),
@@ -232,6 +247,7 @@ function createElementInternal(
       typeof type.displayName === "string" && type.displayName.length > 0
         ? type.displayName
         : undefined;
+    assertNotMisplacedSymbolicKey(_key, wrapperName ?? "Icon");
     const evaluated = evaluateReactComponentWrapper(
       type as Record<string, unknown>,
       safeProps,
@@ -251,8 +267,12 @@ function createElementInternal(
     const spec = type[DRAKI_PRIMITIVE_SYMBOL];
     if (spec) {
       const { children, ...restProps } = safeProps;
-      if (_key !== undefined && spec.tag === "For" && !("key" in restProps)) {
-        restProps.key = _key;
+      if (spec.tag === "For") {
+        if (_key !== undefined && !("key" in restProps)) {
+          restProps.key = _key;
+        }
+      } else {
+        assertNotMisplacedSymbolicKey(_key, spec.tag);
       }
       const debug = buildDebugMeta(devSource);
       return {
@@ -266,6 +286,7 @@ function createElementInternal(
     }
 
     const componentName = type.displayName || type.name || "Anonymous";
+    assertNotMisplacedSymbolicKey(_key, componentName);
 
     const eagerMarked = (type as { [DRAKI_MDX_EAGER_SYMBOL]?: boolean })[DRAKI_MDX_EAGER_SYMBOL] === true;
     if (type[DRAKI_CONTEXT_PROVIDER_SYMBOL] === undefined && eagerMarked) {

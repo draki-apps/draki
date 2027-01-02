@@ -8,7 +8,113 @@ import {
 } from "../types.ts";
 
 const PARAM_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
+const RAW_PARAM_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const ROUTE_GROUP_RE = /^\([a-zA-Z0-9_-]+\)$/;
+const HREF_INVALID_CHARS_RE = /\s|[\x00-\x1f\x7f]/;
+const UNINTERPOLATED_BRACKET_SEG_RE = /^\[.+\]$/;
+
+export const RUST_ROUTE_KEYWORDS: ReadonlySet<string> = new Set([
+  "abstract",
+  "become",
+  "box",
+  "do",
+  "final",
+  "macro",
+  "override",
+  "priv",
+  "try",
+  "typeof",
+  "unsized",
+  "virtual",
+  "yield",
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "gen",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+  "_",
+]);
+
+export function isValidRouteParamIdent(snakeName: string): boolean {
+  return (
+    snakeName.length > 0 &&
+    snakeName !== "_" &&
+    PARAM_IDENT_RE.test(snakeName) &&
+    !RUST_ROUTE_KEYWORDS.has(snakeName)
+  );
+}
+
+/**
+ * Validates a static internal route href (used by `<Link href>`, `navigate()`, and `route.*`),
+ * rejecting missing leading `/`, protocol-relative `//...`, whitespace/control chars, and
+ * uninterpolated Next.js dynamic route templates like `"/users/[id]"`.
+ */
+export function validateStaticRouteHref(
+  href: unknown,
+  invalidPrefixMessage: string,
+  label = "Route href",
+): string {
+  if (typeof href !== "string" || !href.startsWith("/")) {
+    throw new StaticEvalError(invalidPrefixMessage);
+  }
+  if (href.startsWith("//")) {
+    throw new StaticEvalError(
+      `${label} received protocol-relative URL "${href}"; internal routes must start with a single "/" (e.g. "/settings").`,
+    );
+  }
+  if (HREF_INVALID_CHARS_RE.test(href)) {
+    throw new StaticEvalError(
+      `${label} "${href}" cannot contain unencoded whitespace or control characters.`,
+    );
+  }
+  const qIdx = href.indexOf("?");
+  const hIdx = href.indexOf("#");
+  let pathEnd = href.length;
+  if (qIdx !== -1 && qIdx < pathEnd) pathEnd = qIdx;
+  if (hIdx !== -1 && hIdx < pathEnd) pathEnd = hIdx;
+  const pathname = href.slice(0, pathEnd);
+  for (const seg of pathname.split("/")) {
+    if (seg.length >= 3 && UNINTERPOLATED_BRACKET_SEG_RE.test(seg)) {
+      throw new StaticEvalError(
+        `${label} "${href}" contains an uninterpolated dynamic route template segment "${seg}"; pass a concrete path value instead.`,
+      );
+    }
+  }
+  return href;
+}
 
 export function toSnakeCase(input: string): string {
   return input
@@ -118,6 +224,11 @@ export function validateRouteSegments(
       if (!PARAM_IDENT_RE.test(seg.name)) {
         throw new StaticEvalError(`Invalid route parameter identifier "${seg.name}".`);
       }
+      if (seg.name === "_" || RUST_ROUTE_KEYWORDS.has(seg.name)) {
+        throw new StaticEvalError(
+          `Invalid route parameter identifier "${seg.name}": cannot be "_" or a reserved Rust keyword.`,
+        );
+      }
       if (seenParams.has(seg.name)) {
         const where = context ? ` in ${context}` : "";
         throw new StaticEvalError(
@@ -133,17 +244,31 @@ function parseParamIdent(raw: string, errorMessage: string): string {
   const snake = toSnakeCase(raw);
   if (
     raw.length === 0 ||
+    raw.startsWith("-") ||
+    raw.endsWith("-") ||
     raw.includes(".") ||
     raw.includes("[") ||
     raw.includes("]") ||
+    !RAW_PARAM_SEGMENT_RE.test(raw) ||
     !PARAM_IDENT_RE.test(snake)
   ) {
     throw new StaticEvalError(errorMessage);
+  }
+  if (snake === "_" || RUST_ROUTE_KEYWORDS.has(snake)) {
+    throw new StaticEvalError(
+      `${errorMessage} Route parameter "${snake}" cannot be "_" or a reserved Rust keyword.`,
+    );
   }
   return snake;
 }
 
 export function parseDirSegment(name: string): FsRouteSegment {
+  if (name.length === 0 || name.trim().length !== name.length || name.includes("/") || name.includes("\\")) {
+    throw new StaticEvalError(
+      `Invalid route directory segment "${name}": segment must be a non-empty single directory name without leading/trailing whitespace or slashes.`,
+    );
+  }
+
   if (name.startsWith("[[") && name.endsWith("]]")) {
     if (!name.startsWith("[[...")) {
       throw new StaticEvalError(
@@ -171,6 +296,13 @@ export function parseDirSegment(name: string): FsRouteSegment {
   }
 
   if (name.includes("[") || name.includes("]")) {
+    const openIdx = name.indexOf("[");
+    const closeIdx = name.indexOf("]");
+    if (openIdx !== -1 && closeIdx > openIdx) {
+      throw new StaticEvalError(
+        `Invalid route segment "${name}": partial dynamic segments are not supported; place the dynamic parameter in its own directory segment (e.g. "users/[id]").`,
+      );
+    }
     throw new StaticEvalError(`Invalid route segment "${name}". Unbalanced brackets.`);
   }
 

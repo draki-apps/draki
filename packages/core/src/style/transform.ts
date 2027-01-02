@@ -64,6 +64,31 @@ const UNITLESS_STYLE_PROPS = new Set([
   "z-index",
 ]);
 
+const TRANSITION_COLORS_SHORTHAND_PROPS = new Set([
+  "colors",
+  "color",
+  "background",
+  "background-color",
+  "border-color",
+  "fill",
+  "stroke",
+]);
+
+const TRANSITION_ALL_SHORTHAND_PROPS = new Set([
+  "all",
+  "opacity",
+  "shadow",
+  "box-shadow",
+  "transform",
+]);
+
+const CSS_IMPORTANT_SUFFIX_RE = /!\s*important\s*$/i;
+
+const EMPTY_VARS_MAP: ReadonlyMap<string, string> = new Map();
+const CAMEL_TO_KEBAB_CACHE = new Map<string, string>();
+const CAMEL_CACHE_MAX = 1024;
+const TRANSFORM_CACHE_MAX = 2048;
+
 export interface DynamicStylePropSpec {
   readonly irKey: string;
   readonly kind: "num" | "str";
@@ -170,7 +195,12 @@ function createRuleGroupBuckets(): RuleGroupBuckets {
 
 function camelToKebab(key: string): string {
   if (key.startsWith("--")) return key;
-  return key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+  const cached = CAMEL_TO_KEBAB_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const kebab = key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+  if (CAMEL_TO_KEBAB_CACHE.size >= CAMEL_CACHE_MAX) CAMEL_TO_KEBAB_CACHE.clear();
+  CAMEL_TO_KEBAB_CACHE.set(key, kebab);
+  return kebab;
 }
 
 function assertPlainStyleObject(
@@ -441,12 +471,25 @@ interface LoweringAccumulator {
   absLineHeightPx: number | null;
 }
 
-function failStyle(decl: TrackedDecl, tag: PrimitiveTag, detail: string): never {
+function failStyle(
+  decl: TrackedDecl,
+  tag: PrimitiveTag,
+  detail: string,
+  resolvedValue?: string,
+): never {
   const origin =
     decl.propName === "class"
       ? `class "${decl.source}" (${decl.property}: ${decl.value})`
       : `${decl.propName}.${decl.source}`;
-  throw new StaticEvalError(`${detail} from ${origin} on <${tag}>.`, {
+  const varHint =
+    resolvedValue !== undefined &&
+    decl.value.includes("var(") &&
+    (resolvedValue.length === 0 || resolvedValue.includes("var("))
+      ? resolvedValue.includes("var(")
+        ? ` Circular CSS custom property reference detected in "${decl.value}".`
+        : ` Unresolved CSS custom property in "${decl.value}".`
+      : "";
+  throw new StaticEvalError(`${detail} from ${origin} on <${tag}>.${varHint}`, {
     tag,
     prop: decl.propName,
   });
@@ -464,6 +507,14 @@ function applySingleDeclaration(
   const prop = decl.property.toLowerCase();
   const val = resolvedValue.trim();
   const crossAxisProp = spec.crossAxisProp ?? "align_x";
+
+  if (CSS_IMPORTANT_SUFFIX_RE.test(val)) {
+    failStyle(
+      decl,
+      tag,
+      `Unsupported "!important" modifier in CSS ${prop} "${val}" (use inline style={{ ... }} or data-[...] variants for precedence)`,
+    );
+  }
 
   const ensurePad = () => (acc.pad ??= { top: 0, right: 0, bottom: 0, left: 0 });
   const ensureCorners = () => {
@@ -488,7 +539,7 @@ function applySingleDeclaration(
   if (prop === "padding") {
     const parts = splitCssBoxShorthand(val).map(parseCssPx);
     if (parts.length === 0 || parts.length > 4 || parts.some((p) => p === null || p < 0)) {
-      failStyle(decl, tag, `Invalid CSS padding "${val}"`);
+      failStyle(decl, tag, `Invalid CSS padding "${val}"`, val);
     }
     const nums = parts as number[];
     const [t, r, b, l] =
@@ -506,7 +557,7 @@ function applySingleDeclaration(
   if (prop === "padding-inline") {
     const parts = splitCssBoxShorthand(val).map(parseCssPx);
     if (parts.length === 0 || parts.length > 2 || parts.some((p) => p === null || p < 0)) {
-      failStyle(decl, tag, `Invalid CSS padding-inline "${val}"`);
+      failStyle(decl, tag, `Invalid CSS padding-inline "${val}"`, val);
     }
     const p = ensurePad();
     p.left = parts[0]!;
@@ -517,7 +568,7 @@ function applySingleDeclaration(
   if (prop === "padding-block") {
     const parts = splitCssBoxShorthand(val).map(parseCssPx);
     if (parts.length === 0 || parts.length > 2 || parts.some((p) => p === null || p < 0)) {
-      failStyle(decl, tag, `Invalid CSS padding-block "${val}"`);
+      failStyle(decl, tag, `Invalid CSS padding-block "${val}"`, val);
     }
     const p = ensurePad();
     p.top = parts[0]!;
@@ -536,7 +587,7 @@ function applySingleDeclaration(
     prop === "padding-block-end"
   ) {
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     const p = ensurePad();
     if (prop === "padding-top" || prop === "padding-block-start") p.top = px;
     else if (prop === "padding-right" || prop === "padding-inline-end") p.right = px;
@@ -550,7 +601,7 @@ function applySingleDeclaration(
   if (prop === "width" || prop === "height") {
     const len = parseCssLength(val);
     if (!len || (len.mode === "fixed" && len.value < 0)) {
-      failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+      failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     }
     setIr(prop, len);
     return;
@@ -587,7 +638,7 @@ function applySingleDeclaration(
       return;
     }
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     setIr(irKey, { kind: "number", value: px });
     return;
   }
@@ -611,13 +662,13 @@ function applySingleDeclaration(
       return;
     }
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     setIr(irKey, { kind: "number", value: px });
     return;
   }
   if (prop === "gap" || prop === "row-gap" || prop === "column-gap") {
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     setIr("spacing", { kind: "number", value: px });
     return;
   }
@@ -625,7 +676,7 @@ function applySingleDeclaration(
     if (val.toLowerCase() === "auto") return;
     const evald = evaluateCssNumeric(val);
     if (!evald || evald.unit !== "none" || !Number.isInteger(evald.value)) {
-      failStyle(decl, tag, `Invalid CSS z-index "${val}"`);
+      failStyle(decl, tag, `Invalid CSS z-index "${val}"`, val);
     }
     return;
   }
@@ -683,7 +734,7 @@ function applySingleDeclaration(
         return;
       }
     }
-    failStyle(decl, tag, `Unsupported CSS flex value "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS flex value "${val}"`, val);
   }
   if (prop === "flex-grow") {
     if (val.length > 0) {
@@ -693,7 +744,7 @@ function applySingleDeclaration(
         return;
       }
     }
-    failStyle(decl, tag, `Unsupported CSS flex-grow value "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS flex-grow value "${val}"`, val);
   }
   if (prop === "flex-shrink") {
     if (val.length > 0) {
@@ -703,12 +754,12 @@ function applySingleDeclaration(
         return;
       }
     }
-    failStyle(decl, tag, `Unsupported CSS flex-shrink value "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS flex-shrink value "${val}"`, val);
   }
   if (prop === "flex-wrap") {
     if (val === "wrap") { setIr("wrap", { kind: "boolean", value: true }); return; }
     if (val === "nowrap") { setIr("wrap", { kind: "boolean", value: false }); return; }
-    failStyle(decl, tag, `Unsupported CSS flex-wrap value "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS flex-wrap value "${val}"`, val);
   }
 
   // Border Radius
@@ -731,7 +782,7 @@ function applySingleDeclaration(
       setIr("radius", { kind: "radius", ...acc.corners });
       return;
     }
-    failStyle(decl, tag, `Invalid CSS border-radius "${val}"`);
+    failStyle(decl, tag, `Invalid CSS border-radius "${val}"`, val);
   }
   if (
     prop === "border-top-left-radius" || prop === "border-start-start-radius" ||
@@ -740,7 +791,7 @@ function applySingleDeclaration(
     prop === "border-bottom-left-radius" || prop === "border-end-start-radius"
   ) {
     const px = parseCssRadiusPx(val);
-    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     const c = ensureCorners();
     if (prop === "border-top-left-radius" || prop === "border-start-start-radius") c.top_left = px;
     else if (prop === "border-top-right-radius" || prop === "border-start-end-radius") c.top_right = px;
@@ -768,14 +819,14 @@ function applySingleDeclaration(
       }
       const col = parseCssColor(tok);
       if (col) { setIr("border_color", { kind: "color", ...col }); sawValid = true; continue; }
-      failStyle(decl, tag, `Invalid CSS border shorthand "${val}"`);
+      failStyle(decl, tag, `Invalid CSS border shorthand "${val}"`, val);
     }
-    if (!sawValid) failStyle(decl, tag, `Invalid CSS border shorthand "${val}"`);
+    if (!sawValid) failStyle(decl, tag, `Invalid CSS border shorthand "${val}"`, val);
     return;
   }
   if (prop === "border-width") {
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS border-width "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS border-width "${val}"`, val);
     setIr("border_width", { kind: "number", value: px });
     return;
   }
@@ -790,7 +841,7 @@ function applySingleDeclaration(
     prop === "border-block-end-width"
   ) {
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     const map: Record<string, string> = {
       "border-top-width": "border_top",
       "border-block-start-width": "border_top",
@@ -806,7 +857,7 @@ function applySingleDeclaration(
   }
   if (prop === "border-inline-width" || prop === "border-block-width") {
     const px = parseCssPx(val);
-    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (px === null || px < 0) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     if (prop === "border-inline-width") {
       setIr("border_left", { kind: "number", value: px });
       setIr("border_right", { kind: "number", value: px });
@@ -830,7 +881,7 @@ function applySingleDeclaration(
     prop === "border-block-end-color"
   ) {
     const col = parseCssColor(val);
-    if (!col) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`);
+    if (!col) failStyle(decl, tag, `Invalid CSS ${prop} "${val}"`, val);
     setIr("border_color", { kind: "color", ...col });
     return;
   }
@@ -860,20 +911,20 @@ function applySingleDeclaration(
       }
       return;
     }
-    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`, val);
   }
 
   // Backgrounds & Gradients
   if (prop === "background-color") {
     const col = parseCssColor(val);
-    if (!col) failStyle(decl, tag, `Invalid CSS background-color "${val}"`);
+    if (!col) failStyle(decl, tag, `Invalid CSS background-color "${val}"`, val);
     setIr("bg", { kind: "color", ...col });
     return;
   }
   if (prop === "background-image") {
     if (val === "none") return;
     const grad = parseCssLinearGradient(val);
-    if (!grad) failStyle(decl, tag, `Invalid or incomplete CSS linear-gradient "${val}"`);
+    if (!grad) failStyle(decl, tag, `Invalid or incomplete CSS linear-gradient "${val}"`, val);
     setIr("gradient", grad);
     return;
   }
@@ -881,13 +932,13 @@ function applySingleDeclaration(
   // Typography
   if (prop === "color") {
     const col = parseCssColor(val);
-    if (!col) failStyle(decl, tag, `Invalid CSS color "${val}"`);
+    if (!col) failStyle(decl, tag, `Invalid CSS color "${val}"`, val);
     setIr("color", { kind: "color", ...col });
     return;
   }
   if (prop === "font-size") {
     const px = parseCssPx(val);
-    if (px === null || px <= 0) failStyle(decl, tag, `Invalid CSS font-size "${val}"`);
+    if (px === null || px <= 0) failStyle(decl, tag, `Invalid CSS font-size "${val}"`, val);
     const wroteSize = setIr("size", { kind: "number", value: px });
     if (wroteSize && acc.absLineHeightPx !== null && out.line_height !== undefined) {
       out.line_height = {
@@ -902,7 +953,7 @@ function applySingleDeclaration(
     const parsed = parseCssLineHeight(val, baseFontPx);
     if (!parsed) {
       if (decl.optional) return;
-      failStyle(decl, tag, `Invalid CSS line-height "${val}"`);
+      failStyle(decl, tag, `Invalid CSS line-height "${val}"`, val);
     }
     const wroteLh = setIr("line_height", { kind: "number", value: parsed.multiplier });
     if (wroteLh) {
@@ -912,13 +963,13 @@ function applySingleDeclaration(
   }
   if (prop === "font-weight") {
     const weight = parseCssFontWeight(val);
-    if (!weight) failStyle(decl, tag, `Invalid CSS font-weight "${val}"`);
+    if (!weight) failStyle(decl, tag, `Invalid CSS font-weight "${val}"`, val);
     setIr("weight", { kind: "string", value: weight });
     return;
   }
   if (prop === "font-family") {
     const family = extractPrimaryFontFamily(val);
-    if (!family) failStyle(decl, tag, `Invalid CSS font-family "${val}"`);
+    if (!family) failStyle(decl, tag, `Invalid CSS font-family "${val}"`, val);
     setIr("font_family", { kind: "string", value: family });
     return;
   }
@@ -927,11 +978,11 @@ function applySingleDeclaration(
       setIr("font_style", { kind: "string", value: val });
       return;
     }
-    failStyle(decl, tag, `Unsupported CSS font-style "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS font-style "${val}"`, val);
   }
   if (prop === "text-align") {
     const align = parseCssAlignment(val);
-    if (!align) failStyle(decl, tag, `Unsupported CSS text-align "${val}"`);
+    if (!align) failStyle(decl, tag, `Unsupported CSS text-align "${val}"`, val);
     setIr("align_x", { kind: "string", value: align });
     return;
   }
@@ -940,23 +991,23 @@ function applySingleDeclaration(
     if (lower === "underline") { setIr("underline", { kind: "boolean", value: true }); return; }
     if (lower === "line-through") { setIr("strikethrough", { kind: "boolean", value: true }); return; }
     if (lower === "none") { setIr("underline", { kind: "boolean", value: false }); return; }
-    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`, val);
   }
   if (prop === "text-overflow") {
     if (val === "ellipsis") { setIr("truncate", { kind: "boolean", value: true }); return; }
     if (val === "clip") { setIr("truncate", { kind: "boolean", value: false }); return; }
-    failStyle(decl, tag, `Unsupported CSS text-overflow "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS text-overflow "${val}"`, val);
   }
   if (prop === "white-space") {
     if (val === "nowrap") { setIr("wrapping", { kind: "string", value: "none" }); return; }
     if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
-    failStyle(decl, tag, `Unsupported CSS white-space "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS white-space "${val}"`, val);
   }
   if (prop === "word-break") {
     if (val === "break-all") { setIr("wrapping", { kind: "string", value: "glyph" }); return; }
     if (val === "break-word") { setIr("wrapping", { kind: "string", value: "word-or-glyph" }); return; }
     if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
-    failStyle(decl, tag, `Unsupported CSS word-break "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS word-break "${val}"`, val);
   }
   if (prop === "overflow-wrap") {
     if (val === "break-word" || val === "anywhere") {
@@ -964,55 +1015,55 @@ function applySingleDeclaration(
       return;
     }
     if (val === "normal") { setIr("wrapping", { kind: "string", value: "word" }); return; }
-    failStyle(decl, tag, `Unsupported CSS overflow-wrap "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS overflow-wrap "${val}"`, val);
   }
 
   // Alignment, Clipping, Cursor
   if (prop === "align-items") {
     const align = parseCssAlignment(val);
-    if (!align) failStyle(decl, tag, `Unsupported CSS align-items "${val}"`);
+    if (!align) failStyle(decl, tag, `Unsupported CSS align-items "${val}"`, val);
     setIr(crossAxisProp, { kind: "string", value: align });
     return;
   }
   if (prop === "justify-content") {
     const align = parseCssAlignment(val);
-    if (!align) failStyle(decl, tag, `Unsupported CSS justify-content "${val}"`);
+    if (!align) failStyle(decl, tag, `Unsupported CSS justify-content "${val}"`, val);
     setIr("align_x", { kind: "string", value: align });
     return;
   }
   if (prop === "align-content") {
     const align = parseCssAlignment(val);
-    if (!align) failStyle(decl, tag, `Unsupported CSS align-content "${val}"`);
+    if (!align) failStyle(decl, tag, `Unsupported CSS align-content "${val}"`, val);
     setIr("align_y", { kind: "string", value: align });
     return;
   }
   if (prop === "overflow" || prop === "overflow-x" || prop === "overflow-y") {
     if (val === "hidden" || val === "clip") { setIr("clip", { kind: "boolean", value: true }); return; }
     if (val === "visible") { setIr("clip", { kind: "boolean", value: false }); return; }
-    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS ${prop} "${val}"`, val);
   }
   if (prop === "cursor") {
     const mapped = val === "default" ? "idle" : val;
     if (VALID_CURSORS.has(mapped)) { setIr("cursor", { kind: "string", value: mapped }); return; }
-    failStyle(decl, tag, `Unsupported CSS cursor "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS cursor "${val}"`, val);
   }
 
   // Shadow, Opacity, Animation, Transitions
   if (prop === "box-shadow") {
     const shadow = parseCssShadow(val);
-    if (!shadow) failStyle(decl, tag, `Invalid CSS box-shadow "${val}"`);
+    if (!shadow) failStyle(decl, tag, `Invalid CSS box-shadow "${val}"`, val);
     setIr("shadow", shadow);
     return;
   }
   if (prop === "opacity") {
     const op = parseCssOpacity(val);
-    if (op === null) failStyle(decl, tag, `Invalid CSS opacity "${val}"`);
+    if (op === null) failStyle(decl, tag, `Invalid CSS opacity "${val}"`, val);
     setIr("opacity", { kind: "number", value: op });
     return;
   }
   if (prop === "animation") {
     const kind = parseCssAnimationKind(val);
-    if (!kind) failStyle(decl, tag, `Unsupported CSS animation "${val}"`);
+    if (!kind) failStyle(decl, tag, `Unsupported CSS animation "${val}"`, val);
     setIr("animate", { kind: "string", value: kind });
     return;
   }
@@ -1024,13 +1075,13 @@ function applySingleDeclaration(
       setIr("transition", { kind: "string", value: "colors" });
       return;
     }
-    failStyle(decl, tag, `Unsupported CSS transition-property "${val}"`);
+    failStyle(decl, tag, `Unsupported CSS transition-property "${val}"`, val);
   }
   if (prop === "transition-duration") {
     const ms = parseCssDurationMs(val);
     if (ms === null) {
       if (decl.optional) return;
-      failStyle(decl, tag, `Invalid CSS transition-duration "${val}"`);
+      failStyle(decl, tag, `Invalid CSS transition-duration "${val}"`, val);
     }
     setIr("duration", { kind: "number", value: ms });
     return;
@@ -1039,27 +1090,43 @@ function applySingleDeclaration(
     const ease = parseCssTransitionTiming(val);
     if (!ease) {
       if (decl.optional) return;
-      failStyle(decl, tag, `Unsupported CSS transition-timing-function "${val}"`);
+      failStyle(decl, tag, `Unsupported CSS transition-timing-function "${val}"`, val);
     }
     setIr("ease", { kind: "string", value: ease });
     return;
   }
   if (prop === "transition") {
-    if (val === "none") { setIr("transition", { kind: "string", value: "none" }); return; }
+    const lowerVal = val.toLowerCase();
+    if (lowerVal === "none") { setIr("transition", { kind: "string", value: "none" }); return; }
     const tokens = splitCssBoxShorthand(val);
     let sawAny = false;
+    let sawDuration = false;
     for (const tok of tokens) {
-      if (tok === "all" || tok === "colors") {
-        setIr("transition", { kind: "string", value: tok });
+      const lowerTok = tok.toLowerCase();
+      if (TRANSITION_ALL_SHORTHAND_PROPS.has(lowerTok)) {
+        setIr("transition", { kind: "string", value: "all" });
+        sawAny = true;
+        continue;
+      }
+      if (TRANSITION_COLORS_SHORTHAND_PROPS.has(lowerTok)) {
+        setIr("transition", { kind: "string", value: "colors" });
         sawAny = true;
         continue;
       }
       const ms = parseCssDurationMs(tok);
-      if (ms !== null) { setIr("duration", { kind: "number", value: ms }); sawAny = true; continue; }
+      if (ms !== null) {
+        if (!sawDuration) {
+          setIr("duration", { kind: "number", value: ms });
+          sawDuration = true;
+        }
+        sawAny = true;
+        continue;
+      }
       const ease = parseCssTransitionTiming(tok);
       if (ease) { setIr("ease", { kind: "string", value: ease }); sawAny = true; continue; }
+      failStyle(decl, tag, `Unsupported CSS transition "${val}" (unrecognized token "${tok}")`, val);
     }
-    if (!sawAny) failStyle(decl, tag, `Unsupported CSS transition "${val}"`);
+    if (!sawAny) failStyle(decl, tag, `Unsupported CSS transition "${val}"`, val);
     return;
   }
 
@@ -1096,14 +1163,27 @@ function resolveBucket(
 
   let mergedVars: ReadonlyMap<string, string>;
   if (parentBuckets.length === 0) {
-    mergedVars = bucket.vars;
+    mergedVars = bucket.vars.size === 0 ? EMPTY_VARS_MAP : bucket.vars;
   } else {
-    const merged = new Map<string, string>();
-    for (const parent of parentBuckets) {
-      for (const [k, v] of parent.vars) merged.set(k, v);
+    let anyVars = bucket.vars.size > 0;
+    if (!anyVars) {
+      for (const parent of parentBuckets) {
+        if (parent.vars.size > 0) {
+          anyVars = true;
+          break;
+        }
+      }
     }
-    for (const [k, v] of bucket.vars) merged.set(k, v);
-    mergedVars = merged;
+    if (!anyVars) {
+      mergedVars = EMPTY_VARS_MAP;
+    } else {
+      const merged = new Map<string, string>();
+      for (const parent of parentBuckets) {
+        for (const [k, v] of parent.vars) merged.set(k, v);
+      }
+      for (const [k, v] of bucket.vars) merged.set(k, v);
+      mergedVars = merged;
+    }
   }
 
   // If this child bucket overrode CSS custom properties (e.g. `dark:from-indigo-900` or
@@ -1313,6 +1393,96 @@ function resolveGroupBuckets(
   return { props, darkProps, states, darkStates };
 }
 
+interface ClassOnlyCacheBucket {
+  themeSize: number;
+  bySpec: WeakMap<PrimitiveSpec, Map<string, TransformedNodeStyles>>;
+}
+
+const CLASS_ONLY_TRANSFORM_CACHE = new WeakMap<
+  ReadonlyMap<string, string>,
+  ClassOnlyCacheBucket
+>();
+const EMPTY_THEME_SPEC_CACHE = new WeakMap<PrimitiveSpec, Map<string, TransformedNodeStyles>>();
+
+function getClassOnlySpecCache(
+  themeVars: ReadonlyMap<string, string>,
+  spec: PrimitiveSpec,
+): Map<string, TransformedNodeStyles> {
+  if (themeVars.size === 0) {
+    let map = EMPTY_THEME_SPEC_CACHE.get(spec);
+    if (!map) {
+      map = new Map();
+      EMPTY_THEME_SPEC_CACHE.set(spec, map);
+    }
+    return map;
+  }
+  let bucket = CLASS_ONLY_TRANSFORM_CACHE.get(themeVars);
+  if (!bucket || bucket.themeSize !== themeVars.size) {
+    bucket = { themeSize: themeVars.size, bySpec: new WeakMap() };
+    CLASS_ONLY_TRANSFORM_CACHE.set(themeVars, bucket);
+  }
+  let map = bucket.bySpec.get(spec);
+  if (!map) {
+    map = new Map();
+    bucket.bySpec.set(spec, map);
+  }
+  return map;
+}
+
+function buildClassRulesCacheKey(tag: PrimitiveTag, rules: readonly CompiledStyleRule[]): string {
+  let key = `${tag}\0`;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i]!;
+    const sel = r.selector;
+    key += r.token;
+    key += "\x1f";
+    if (sel.dark) key += "d";
+    if (sel.state) key += `s:${sel.state}`;
+    if (sel.dataAttr) {
+      key += `a:${sel.dataAttr}`;
+      if (sel.dataValue !== undefined) key += `=${sel.dataValue}`;
+    }
+    key += "\x1f";
+    for (let j = 0; j < r.declarations.length; j++) {
+      const d = r.declarations[j]!;
+      key += d.property;
+      key += ":";
+      key += d.value;
+      if (d.optional) key += "?";
+      key += ";";
+    }
+    key += "\x1e";
+  }
+  return key;
+}
+
+function cloneStatesMap(
+  src: Partial<Record<InteractionState, Record<string, IrValue>>>,
+): Partial<Record<InteractionState, Record<string, IrValue>>> {
+  const out: Partial<Record<InteractionState, Record<string, IrValue>>> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v) out[k as InteractionState] = { ...v };
+  }
+  return out;
+}
+
+function cloneTransformedStyles(src: TransformedNodeStyles): TransformedNodeStyles {
+  return {
+    props: { ...src.props },
+    darkProps: { ...src.darkProps },
+    states: cloneStatesMap(src.states),
+    darkStates: cloneStatesMap(src.darkStates),
+    dataRules: src.dataRules.map((r) => ({
+      attr: r.attr,
+      ...(r.value !== undefined ? { value: r.value } : {}),
+      props: { ...r.props },
+      darkProps: { ...r.darkProps },
+      states: cloneStatesMap(r.states),
+      darkStates: cloneStatesMap(r.darkStates),
+    })),
+  };
+}
+
 /**
  * Built-in CSS-to-IR Attribute Transform.
  * Lowers both plugin-compiled `class`/`className` rules and inline `style={{ ... }}`
@@ -1342,7 +1512,24 @@ export function transformStylesToIr(options: {
     );
   }
 
-  const themeVars: ReadonlyMap<string, string> = classStyles?.themeVars ?? new Map();
+  const themeVars: ReadonlyMap<string, string> = classStyles?.themeVars ?? EMPTY_VARS_MAP;
+  const isClassOnly =
+    classStyles !== undefined &&
+    (!inlineDeclarations || inlineDeclarations.length === 0) &&
+    (!inlineHoverDeclarations || inlineHoverDeclarations.length === 0) &&
+    (!inlineDarkDeclarations || inlineDarkDeclarations.length === 0);
+
+  let classOnlyCacheMap: Map<string, TransformedNodeStyles> | undefined;
+  let classOnlyKey: string | undefined;
+  if (isClassOnly) {
+    classOnlyCacheMap = getClassOnlySpecCache(themeVars, spec);
+    classOnlyKey = buildClassRulesCacheKey(tag, classStyles.rules);
+    const cached = classOnlyCacheMap.get(classOnlyKey);
+    if (cached !== undefined) {
+      return cloneTransformedStyles(cached);
+    }
+  }
+
   const rootGroup = createRuleGroupBuckets();
   const dataGroups = new Map<string, { attr: string; value?: string; group: RuleGroupBuckets }>();
 
@@ -1417,11 +1604,18 @@ export function transformStylesToIr(options: {
     });
   }
 
-  return {
+  const result: TransformedNodeStyles = {
     props: rootResolved.props,
     states: rootResolved.states,
     darkProps: rootResolved.darkProps,
     darkStates: rootResolved.darkStates,
     dataRules,
   };
+
+  if (classOnlyCacheMap !== undefined && classOnlyKey !== undefined) {
+    if (classOnlyCacheMap.size >= TRANSFORM_CACHE_MAX) classOnlyCacheMap.clear();
+    classOnlyCacheMap.set(classOnlyKey, cloneTransformedStyles(result));
+  }
+
+  return result;
 }

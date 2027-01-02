@@ -106,7 +106,7 @@ export function stateBindingToIr(binding: {
   source?: StateSource;
   index_var?: string;
   key_expr?: IrExpr;
-}): IrValue {
+}): Extract<IrExpr, { kind: "state" }> {
   return {
     kind: "state",
     path: binding.path,

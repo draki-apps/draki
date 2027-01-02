@@ -91,6 +91,18 @@ const MOTION_ALLOWED_KEYS = new Set([
   "layoutId",
 ]);
 
+const CLASS_TOKEN_SPLIT_CACHE = new Map<string, string[]>();
+const CLASS_SPLIT_CACHE_MAX = 2048;
+
+function splitClassTokens(rawJoined: string): string[] {
+  const cached = CLASS_TOKEN_SPLIT_CACHE.get(rawJoined);
+  if (cached !== undefined) return cached;
+  const tokens = rawJoined.split(/\s+/).filter(Boolean);
+  if (CLASS_TOKEN_SPLIT_CACHE.size >= CLASS_SPLIT_CACHE_MAX) CLASS_TOKEN_SPLIT_CACHE.clear();
+  CLASS_TOKEN_SPLIT_CACHE.set(rawJoined, tokens);
+  return tokens;
+}
+
 function lowerDataAttrValue(tag: string, rawKey: string, value: unknown): IrValue {
   if (typeof value === "boolean") return { kind: "boolean", value };
   if (typeof value === "string") return { kind: "string", value };
@@ -193,10 +205,39 @@ function lowerBindingChild(binding: DrakiBinding, tag: string, allowStateChild: 
   };
 }
 
+function exprDependsOnLoopVars(expr: IrExpr, itemVar: string, indexVar: string): boolean {
+  switch (expr.kind) {
+    case "loop_item":
+      return expr.var_name === itemVar;
+    case "loop_index":
+      return expr.var_name === indexVar;
+    case "state":
+      return (
+        expr.index_var === indexVar ||
+        (expr.key_expr !== undefined && exprDependsOnLoopVars(expr.key_expr, itemVar, indexVar))
+      );
+    case "op_call":
+    case "method_call":
+      return expr.args.some((arg) => exprDependsOnLoopVars(arg, itemVar, indexVar));
+    case "op_lambda":
+      return exprDependsOnLoopVars(expr.body, itemVar, indexVar);
+    case "literal_struct":
+      return Object.values(expr.fields).some((f) => exprDependsOnLoopVars(f, itemVar, indexVar));
+    case "literal_struct_list":
+      return expr.items.some((row) =>
+        Object.values(row).some((f) => exprDependsOnLoopVars(f, itemVar, indexVar)),
+      );
+    default:
+      return false;
+  }
+}
+
 function lowerForKeyExpr(
   rawKey: unknown,
   itemProxy: unknown,
   indexProxy: unknown,
+  itemVar: string,
+  indexVar: string,
   componentStack: readonly string[] | undefined,
 ): { irValue: IrValue; irExpr: IrExpr } {
   if (typeof rawKey !== "function") {
@@ -225,21 +266,42 @@ function lowerForKeyExpr(
       { tag: "For", prop: "key" },
     );
   }
+
+  let lowered: { irValue: IrValue; irExpr: IrExpr } | undefined;
   if (binding.kind === "loop_item") {
     const ir = { kind: "loop_item" as const, var_name: binding.varName, path: binding.path };
-    return { irValue: ir, irExpr: ir };
-  }
-  if (binding.kind === "loop_index") {
+    lowered = { irValue: ir, irExpr: ir };
+  } else if (binding.kind === "loop_index") {
     const ir = { kind: "loop_index" as const, var_name: binding.varName };
-    return { irValue: ir, irExpr: ir };
+    lowered = { irValue: ir, irExpr: ir };
+  } else if (binding.kind === "state" && binding.path.length > 0) {
+    const ir = stateBindingToIr(binding);
+    lowered = { irValue: ir, irExpr: ir };
+  } else if (binding.kind === "expr") {
+    if (binding.expr.kind === "literal_string" || binding.expr.kind === "literal_number") {
+      throw new StaticEvalError(
+        `<For key={...}> must return a symbolic string/number expression, loop item field, or loop index (got constant literal).`,
+        { tag: "For", prop: "key" },
+      );
+    }
+    lowered = { irValue: { kind: "expr", expr: binding.expr }, irExpr: binding.expr };
   }
-  if (binding.kind === "expr") {
-    return { irValue: { kind: "expr", expr: binding.expr }, irExpr: binding.expr };
+
+  if (!lowered) {
+    throw new StaticEvalError(
+      `<For key={...}> must return a symbolic loop_item, loop_index, or string/number expression, got "${binding.kind}" binding.`,
+      { tag: "For", prop: "key" },
+    );
   }
-  throw new StaticEvalError(
-    `<For key={...}> must return a symbolic loop_item, loop_index, or string/number expression, got "${binding.kind}" binding.`,
-    { tag: "For", prop: "key" },
-  );
+
+  if (!exprDependsOnLoopVars(lowered.irExpr, itemVar, indexVar)) {
+    throw new StaticEvalError(
+      `<For key={...}> expression must depend on the current loop's item ("${itemVar}") or index ("${indexVar}") parameter; loop-invariant or outer-loop key expressions produce duplicate keys for every row.`,
+      { tag: "For", prop: "key" },
+    );
+  }
+
+  return lowered;
 }
 
 function getContextProviderTarget(node: RawComponentNode): DrakiContext<unknown> | null {
@@ -391,6 +453,39 @@ function validateSingleFromRawList(rawItems: unknown[], ctx: ValidationContext):
   );
 }
 
+function validateForCallbackOutput(rendered: unknown, ctx: ValidationContext): IrNode {
+  if (isPromiseLike(rendered)) {
+    throw new StaticEvalError(
+      `<For> render callback cannot be async or return a Promise.`,
+      { tag: "For" },
+    );
+  }
+  if (rendered === null || rendered === undefined || typeof rendered === "boolean") {
+    throw new StaticEvalError(
+      `<For> render callback must return a single primitive H-Tree element (got ${String(rendered)}). Filter items via list.filter(...) or wrap conditional content in <Show>.`,
+      { tag: "For" },
+    );
+  }
+  if (isRawFragment(rendered) || Array.isArray(rendered)) {
+    const rawList = Array.isArray(rendered) ? rendered : rendered.children;
+    const flat = flattenChildren(rawList);
+    if (flat.length === 0) {
+      throw new StaticEvalError(
+        `<For> render callback returned an empty Fragment/array; wrap conditional content in <Show> or filter items via list.filter(...).`,
+        { tag: "For" },
+      );
+    }
+    if (flat.length > 1) {
+      throw new StaticEvalError(
+        `<For> render callback must return a single root primitive element, got ${flat.length} sibling elements; wrap them in a layout container such as <Row> or <Column>.`,
+        { tag: "For" },
+      );
+    }
+    return validateForCallbackOutput(flat[0], ctx);
+  }
+  return validateNodeInner(rendered, ctx);
+}
+
 export interface ValidateOptions {
   allowSlot?: boolean;
   /** Expected named slots when validating a layout (defaults to ["children"] when allowSlot is true). */
@@ -440,7 +535,7 @@ function buildDebugMeta(
     meta.source = { ...rawDebug.source };
   }
   if (hasClass) {
-    meta.className = classParts!.join(" ");
+    meta.className = classParts!.length === 1 ? classParts![0]! : classParts!.join(" ");
   } else if (rawDebug?.className) {
     meta.className = rawDebug.className;
   }
@@ -510,6 +605,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
   }
   const dataAttrs: Record<string, IrValue> = {};
   const attrs: Record<string, IrValue> = {};
+  let dataAttrKeys: string[] | undefined;
   for (const [rawKey, value] of Object.entries(rawProps)) {
     if (!rawKey.startsWith("data-") || value === undefined) continue;
     const attr = rawKey.slice(5);
@@ -517,6 +613,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     const lowered = lowerDataAttrValue(tag, rawKey, value);
     dataAttrs[attr] = lowered;
     attrs[rawKey] = lowered;
+    (dataAttrKeys ??= []).push(attr);
   }
 
   // 2. Transform `class` / `className` (via installed StylePlugin) and inline `style={{ ... }}`
@@ -529,7 +626,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
 
   let resolvedClassStyles;
   if (classParts.length > 0) {
-    const tokens = classParts.join(" ").split(/\s+/).filter(Boolean);
+    const rawClassStr = classParts.length === 1 ? classParts[0]! : classParts.join(" ");
+    const tokens = splitClassTokens(rawClassStr);
     if (tokens.length > 0) {
       const stylePlugin = getActiveStylePlugin();
       if (!stylePlugin) {
@@ -801,6 +899,8 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
         rawProps.key,
         itemProxy,
         indexProxy,
+        itemVar,
+        indexVar,
         raw.debug?.componentStack,
       );
       props.key_expr = loweredKey.irValue;
@@ -817,12 +917,12 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
             indexProxy,
           ),
         );
-        return validateNodeInner(rendered, childCtx);
+        return validateForCallbackOutput(rendered, childCtx);
       },
       keyIrExpr,
     );
     const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
-    const forDebug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
+    const forDebug = buildDebugMeta(raw.debug, classParts, dataAttrKeys, testId);
     return {
       tag: "For",
       props,
@@ -863,7 +963,7 @@ function validateNodeInner(raw: unknown, ctx: ValidationContext): IrNode {
     node.dynamic_dark_styles = dynamicDarkStyles;
   }
   const testId = dataAttrs.testid?.kind === "string" ? dataAttrs.testid.value : undefined;
-  const debug = buildDebugMeta(raw.debug, classParts, Object.keys(dataAttrs), testId);
+  const debug = buildDebugMeta(raw.debug, classParts, dataAttrKeys, testId);
   if (debug) node.debug = debug;
   return node;
 }

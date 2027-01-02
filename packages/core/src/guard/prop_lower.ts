@@ -1,4 +1,5 @@
 import { extractBinding } from "../proxy.ts";
+import { validateStaticRouteHref } from "../router/url.ts";
 import { CSS_STYLE_IR_PROPS } from "../style/transform.ts";
 import {
   StaticEvalError,
@@ -52,12 +53,14 @@ function normalizeSemanticPadding(
     typeof value[0] === "number" &&
     typeof value[1] === "number" &&
     Number.isFinite(value[0]) &&
-    Number.isFinite(value[1])
+    Number.isFinite(value[1]) &&
+    value[0] >= 0 &&
+    value[1] >= 0
   ) {
     return { kind: "padding", top: value[0], bottom: value[0], right: value[1], left: value[1] };
   }
   throw new StaticEvalError(
-    `Invalid padding value for <${tag} ${prop}={...}>; expected non-negative number or [v, h].`,
+    `Invalid padding value for <${tag} ${prop}={...}>; expected non-negative finite number or [v, h], got ${describeInvalidValue(value)}.`,
     { tag, prop },
   );
 }
@@ -276,6 +279,12 @@ export function lowerExplicitProp(
     case "selected": {
       if (typeof value === "string") return { kind: "string", value };
       if (typeof value === "number" && Number.isFinite(value)) return { kind: "number", value };
+      if (typeof value === "number") {
+        throw new StaticEvalError(
+          `Expected finite number for <${tag} ${rawKey}={...}>, got ${describeInvalidValue(value)}.`,
+          { tag, prop: rawKey },
+        );
+      }
       const binding = extractBinding(value);
       if (binding?.kind === "state" && binding.path.length > 0) return stateBindingToIr(binding);
       if (binding?.kind === "loop_item") return { kind: "loop_item", var_name: binding.varName, path: binding.path };
@@ -332,15 +341,36 @@ export function lowerExplicitProp(
             prop: rawKey,
           });
         }
-        return { kind: "string", value: value.trim() };
+        const trimmedHref = value.trim();
+        if (trimmedHref.startsWith("/")) {
+          try {
+            validateStaticRouteHref(
+              trimmedHref,
+              `<Span href={...}> internal route must start with "/".`,
+              `<Span ${rawKey}={...}>`,
+            );
+          } catch (err) {
+            if (err instanceof StaticEvalError) {
+              throw new StaticEvalError(err.message, { tag, prop: rawKey });
+            }
+            throw err;
+          }
+        }
+        return { kind: "string", value: trimmedHref };
       }
-      if (typeof value !== "string" || !value.startsWith("/")) {
-        throw new StaticEvalError(`<Link href={...}> must be a static route string starting with "/".`, {
-          tag,
-          prop: rawKey,
-        });
+      try {
+        validateStaticRouteHref(
+          value,
+          `<Link href={...}> must be a static route string starting with "/".`,
+          `<Link ${rawKey}={...}>`,
+        );
+      } catch (err) {
+        if (err instanceof StaticEvalError) {
+          throw new StaticEvalError(err.message, { tag, prop: rawKey });
+        }
+        throw err;
       }
-      return { kind: "string", value };
+      return { kind: "string", value: value as string };
     case "scroll_to_index": {
       if (typeof value === "number" && Number.isFinite(value)) {
         return { kind: "number", value };
