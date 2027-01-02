@@ -16,8 +16,10 @@ use draki_runtime::{
 pub use controller::WindowController;
 pub use error::WindowError;
 pub use state::{
-    FileWindowStateStore, InMemoryWindowStateStore, MockIoWindowStateStore, VibrancyEffect,
+    FileWindowStateStore, InMemoryWindowStateStore, MAX_WINDOW_DIMENSION, MAX_WINDOW_POSITION,
+    MAX_WINDOW_TITLE_CHARS, MIN_WINDOW_DIMENSION, MockIoWindowStateStore, VibrancyEffect,
     WEB_STORAGE_KEY_PREFIX, WebWindowStateStore, WindowState, WindowStateStore, WindowStateTracker,
+    sanitize_window_title,
 };
 pub use vibrancy::{
     MockIoVibrancyBackend, NativeVibrancyBackend, VibrancyBackend, apply_vibrancy_effect,
@@ -25,6 +27,7 @@ pub use vibrancy::{
 
 /// Updates the browser tab title via `document.title` on `wasm32` (no-op on native targets).
 pub fn apply_web_window_title(title: &str) -> Result<(), WindowError> {
+    let sanitized = sanitize_window_title(title);
     #[cfg(target_arch = "wasm32")]
     {
         let window = web_sys::window().ok_or_else(|| WindowError::WebStorage {
@@ -35,12 +38,12 @@ pub fn apply_web_window_title(title: &str) -> Result<(), WindowError> {
             operation: "set_title",
             reason: "browser document is unavailable".to_string(),
         })?;
-        document.set_title(title);
+        document.set_title(&sanitized);
         Ok(())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = title;
+        let _ = sanitized;
         Ok(())
     }
 }
@@ -274,6 +277,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use draki_runtime::sync::lock_or_recover;
     use draki_runtime::{
         ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_TARGETS, EngineKind,
         GUI_ENGINES, NATIVE_GUI_ENGINES, WindowCommand,
@@ -302,13 +306,13 @@ mod tests {
 
     impl WindowStateStore for CountingStore {
         fn load(&self) -> Result<Option<WindowState>, WindowError> {
-            let guard = self.state.lock().expect("counting store mutex poisoned");
+            let guard = lock_or_recover(&self.state);
             Ok(guard.clone())
         }
 
         fn save(&self, state: &WindowState) -> Result<(), WindowError> {
             state.validate()?;
-            let mut guard = self.state.lock().expect("counting store mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             *guard = Some(state.clone());
             self.saves.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -1001,5 +1005,98 @@ mod tests {
         for pair in journal.windows(2) {
             assert!(pair[0].seq < pair[1].seq);
         }
+    }
+
+    #[test]
+    fn callback_reentrancy_and_panic_safety_in_window_state_tracker() {
+        let plugin = WindowPlugin::new(InMemoryWindowStateStore::new(None).unwrap());
+        let tracker = plugin.tracker();
+        let tracker_inside = tracker.clone();
+        tracker
+            .update(|s| {
+                let current = tracker_inside.snapshot();
+                s.width = current.width + 120.0;
+            })
+            .expect("re-entrant snapshot inside tracker.update must not deadlock");
+        assert_eq!(tracker.snapshot().width, 1400.0);
+
+        let tracker_panic = tracker.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = tracker_panic.update(|s| {
+                s.width = 9999.0;
+                panic!("simulated user callback panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(tracker.snapshot().width, 1400.0);
+    }
+
+    #[test]
+    fn bounds_clamping_and_title_sanitization_guard_against_extreme_values_and_control_chars() {
+        let host = AppLifecycle::with_target_and_capacity(
+            "ClampHost",
+            "dev.draki.clamp",
+            EngineKind::Gpui,
+            TargetPlatform::Macos,
+            16,
+        );
+        let rx = host.command_receiver();
+        let ctrl = WindowController::new(host.handle());
+
+        ctrl.set_size(0.25, 999_999.0)
+            .expect("clamp valid extremes");
+        ctrl.set_position(-500_000.0, 250_000.0)
+            .expect("clamp extreme finite coordinates");
+        ctrl.set_title("Draki\0Studio\nLine2\tTab\u{202E}Spoof")
+            .expect("sanitize title");
+
+        let cmds: Vec<AppCommand> = rx.try_iter().collect();
+        assert_eq!(
+            cmds,
+            vec![
+                AppCommand::Window(WindowCommand::SetSize {
+                    width: MIN_WINDOW_DIMENSION,
+                    height: MAX_WINDOW_DIMENSION,
+                }),
+                AppCommand::Window(WindowCommand::SetPosition {
+                    x: -MAX_WINDOW_POSITION,
+                    y: MAX_WINDOW_POSITION,
+                }),
+                AppCommand::Window(WindowCommand::SetTitle(
+                    "DrakiStudio Line2 TabSpoof".to_string()
+                )),
+            ]
+        );
+
+        let huge_title = "a".repeat(MAX_WINDOW_TITLE_CHARS + 200);
+        assert_eq!(
+            sanitize_window_title(&huge_title).chars().count(),
+            MAX_WINDOW_TITLE_CHARS
+        );
+
+        assert!(matches!(
+            ctrl.set_size(-0.0, 400.0),
+            Err(WindowError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            ctrl.set_size(400.0, f32::NEG_INFINITY),
+            Err(WindowError::InvalidDimensions { .. })
+        ));
+
+        let store = InMemoryWindowStateStore::new(Some(
+            WindowState::default()
+                .with_size(0.1, 100_000.0)
+                .with_position(-100_000.0, 100_000.0),
+        ))
+        .expect("extreme finite geometry clamps in store");
+        let snap = store.load().unwrap().unwrap();
+        assert_eq!(
+            (snap.width, snap.height),
+            (MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION)
+        );
+        assert_eq!(
+            (snap.x, snap.y),
+            (Some(-MAX_WINDOW_POSITION), Some(MAX_WINDOW_POSITION))
+        );
     }
 }

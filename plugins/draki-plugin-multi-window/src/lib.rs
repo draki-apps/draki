@@ -19,9 +19,10 @@ pub use error::MultiWindowError;
 pub use manager::MultiWindowManager;
 pub use registry::WindowRegistry;
 pub use spec::{
-    ClosePolicy, DEFAULT_MAX_WINDOWS, DummyMultiWindowEventListener, MultiWindowConfig,
-    MultiWindowEvent, MultiWindowEventListener, WindowInfo, WindowMessage, validate_dimensions,
-    validate_label, validate_open_options, validate_position, validate_route,
+    ClosePolicy, DEFAULT_MAX_WINDOWS, DummyMultiWindowEventListener, MAX_WINDOW_DIMENSION,
+    MAX_WINDOW_POSITION, MAX_WINDOW_TITLE_CHARS, MIN_WINDOW_DIMENSION, MultiWindowConfig,
+    MultiWindowEvent, MultiWindowEventListener, WindowInfo, WindowMessage, sanitize_window_title,
+    validate_dimensions, validate_label, validate_open_options, validate_position, validate_route,
     validate_secondary_label, validate_topic,
 };
 pub use web::{DEFAULT_WEB_LOG_CAPACITY, WebMultiWindowBridge, WebPopupRecord};
@@ -302,8 +303,17 @@ fn dispatch_plugin_command(
         "open" => {
             let opts: WindowOpenOptions = serde_json::from_str(payload)
                 .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
-            let info = manager.open(opts.clone())?;
-            mirror_web(bridge, |bridge| bridge.open_popup(&opts).map(|_| ()))?;
+            let (info, created_new) = manager.open_with_outcome(opts.clone())?;
+            if created_new {
+                if let Err(err) = mirror_web(bridge, |bridge| bridge.open_popup(&opts).map(|_| ()))
+                {
+                    let _ = manager.close(&info.label);
+                    let _ = manager.registry().remove(&info.label);
+                    return Err(err);
+                }
+            } else {
+                mirror_web(bridge, |bridge| bridge.focus_popup(&info.label))?;
+            }
             Ok(Some(("open_result", json_string(&info.label))))
         }
         "close" => {
@@ -350,7 +360,11 @@ fn dispatch_plugin_command(
             let info = manager.set_size(&req.label, req.width, req.height)?;
             Ok(Some((
                 "set_size_result",
-                json_string(&format!("{}x{}", info.width as i32, info.height as i32)),
+                json_string(&format!(
+                    "{}x{}",
+                    info.width.round() as i32,
+                    info.height.round() as i32
+                )),
             )))
         }
         "set_position" => {
@@ -370,6 +384,24 @@ fn dispatch_plugin_command(
                 .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
             let _ = manager.set_always_on_top(&req.label, req.value)?;
             Ok(Some(("set_always_on_top_result", json_string(&req.label))))
+        }
+        "set_decorations" => {
+            let req: BoolLabelPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            let _ = manager.set_decorations(&req.label, req.value)?;
+            Ok(Some(("set_decorations_result", json_string(&req.label))))
+        }
+        "set_minimized" => {
+            let req: BoolLabelPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            manager.set_minimized(&req.label, req.value)?;
+            Ok(Some(("set_minimized_result", json_string(&req.label))))
+        }
+        "set_maximized" => {
+            let req: BoolLabelPayload = serde_json::from_str(payload)
+                .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
+            manager.set_maximized(&req.label, req.value)?;
+            Ok(Some(("set_maximized_result", json_string(&req.label))))
         }
         "broadcast" => {
             let req: BroadcastPayload = serde_json::from_str(payload)
@@ -488,6 +520,9 @@ impl DrakiPlugin for MultiWindowPlugin {
                     });
                 }
             }
+            SystemEvent::WindowBlurred { window_id } => {
+                let _ = self.registry.mark_blurred(window_id);
+            }
             SystemEvent::Plugin(plugin_event) if plugin_event.plugin == PLUGIN_NAME => {
                 self.handle_plugin_command(ctx, plugin_event);
             }
@@ -501,10 +536,18 @@ impl DrakiPlugin for MultiWindowPlugin {
     }
 }
 
+impl Drop for MultiWindowPlugin {
+    fn drop(&mut self) {
+        self.manager = None;
+        self.registry.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
+    use draki_runtime::sync::lock_or_recover;
     use draki_runtime::{
         AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, Location, WindowCommand,
     };
@@ -515,10 +558,7 @@ mod tests {
 
     impl MultiWindowEventListener for RecordingListener {
         fn on_window_event(&self, event: &MultiWindowEvent) {
-            self.0
-                .lock()
-                .expect("multi-window listener mutex poisoned")
-                .push(event.clone());
+            lock_or_recover(&self.0).push(event.clone());
         }
     }
 
@@ -710,10 +750,7 @@ mod tests {
         assert_eq!(registry.len(), 2);
         assert_eq!(registry.focused_label(), None);
 
-        let emitted = recorded
-            .lock()
-            .expect("multi-window listener mutex poisoned")
-            .clone();
+        let emitted = lock_or_recover(&recorded).clone();
         assert_eq!(
             emitted,
             vec![
@@ -1148,15 +1185,11 @@ mod tests {
         let captured = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&captured);
         host.on_boot(move |ctx| {
-            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            *lock_or_recover(&slot) = Some(ctx.clone());
             Ok(())
         });
         host.boot().expect("boot host");
-        let ctx = captured
-            .lock()
-            .expect("ctx mutex poisoned")
-            .take()
-            .expect("boot context");
+        let ctx = lock_or_recover(&captured).take().expect("boot context");
 
         let mut plugin = plugin;
         plugin.on_boot(&ctx).expect("boot plugin");
@@ -1285,11 +1318,11 @@ mod tests {
         let ctx_slot = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&ctx_slot);
         lifecycle_host.on_boot(move |ctx| {
-            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            *lock_or_recover(&capture) = Some(ctx.clone());
             Ok(())
         });
         lifecycle_host.boot().unwrap();
-        let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let boot_ctx = lock_or_recover(&ctx_slot).take().unwrap();
         let rx = lifecycle_host.command_receiver();
 
         let mut direct = MultiWindowPlugin::with_config(
@@ -1418,11 +1451,11 @@ mod tests {
         let ctx_slot = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&ctx_slot);
         tiny_host.on_boot(move |ctx| {
-            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            *lock_or_recover(&capture) = Some(ctx.clone());
             Ok(())
         });
         tiny_host.boot().unwrap();
-        let tiny_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let tiny_ctx = lock_or_recover(&ctx_slot).take().unwrap();
         let tiny_rx = tiny_host.command_receiver();
 
         let err = plugin
@@ -1479,11 +1512,11 @@ mod tests {
         let ctx_slot2 = Arc::new(Mutex::new(None));
         let capture2 = Arc::clone(&ctx_slot2);
         host.on_boot(move |ctx| {
-            *capture2.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            *lock_or_recover(&capture2) = Some(ctx.clone());
             Ok(())
         });
         host.boot().unwrap();
-        let boot_ctx2 = ctx_slot2.lock().expect("ctx slot poisoned").take().unwrap();
+        let boot_ctx2 = lock_or_recover(&ctx_slot2).take().unwrap();
         let rx = host.command_receiver();
 
         let injected_ok = Arc::new(AtomicBool::new(false));
@@ -1552,11 +1585,11 @@ mod tests {
         let ctx_slot = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&ctx_slot);
         host.on_boot(move |ctx| {
-            *capture.lock().expect("ctx slot poisoned") = Some(ctx.clone());
+            *lock_or_recover(&capture) = Some(ctx.clone());
             Ok(())
         });
         host.boot().unwrap();
-        let boot_ctx = ctx_slot.lock().expect("ctx slot poisoned").take().unwrap();
+        let boot_ctx = lock_or_recover(&ctx_slot).take().unwrap();
         let rx = host.command_receiver();
 
         let cfg = MultiWindowConfig::new()
@@ -1730,5 +1763,170 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["second"]
         );
+    }
+
+    #[test]
+    fn bounds_clamping_min_size_floor_title_sanitization_blur_drop_and_web_dedup() {
+        let bridge = WebMultiWindowBridge::new()
+            .with_channel_name("draki:multi-window:hardening")
+            .unwrap();
+        let plugin = MultiWindowPlugin::new().with_web_bridge(bridge.clone());
+        let registry = plugin.registry();
+
+        {
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "HardenedMulti",
+                "dev.draki.hardened.multi",
+                EngineKind::Gpui,
+                TargetPlatform::Wasm,
+                64,
+            );
+            let rx = host.command_receiver();
+            host.register_plugin(plugin).unwrap();
+            host.boot().unwrap();
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "open",
+                r#"{"label":"inspector","route":"/inspector","title":"Inspector\u0000\nPane\u202e","width":120,"height":999999,"minSize":[320,240],"x":-500000,"y":500000,"focusIfExists":true}"#,
+            )));
+            let info = registry.get("inspector").expect("inspector registered");
+            assert_eq!((info.width, info.height), (320.0, MAX_WINDOW_DIMENSION));
+            assert_eq!(
+                (info.x, info.y),
+                (Some(-MAX_WINDOW_POSITION), Some(MAX_WINDOW_POSITION))
+            );
+            assert_eq!(info.title.as_deref(), Some("Inspector Pane"));
+            assert_eq!(bridge.opened_popups().len(), 1);
+            let _ = rx.try_iter().count();
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "open",
+                r#"{"label":"inspector","route":"/inspector","focusIfExists":true}"#,
+            )));
+            assert_eq!(
+                bridge.opened_popups().len(),
+                1,
+                "focusIfExists must not open a duplicate browser popup"
+            );
+            assert_eq!(bridge.focused_labels(), vec!["inspector".to_string()]);
+            let _ = rx.try_iter().count();
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_size",
+                r#"{"label":"inspector","width":80,"height":100}"#,
+            )));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                AppCommand::Window(WindowCommand::for_window(
+                    "inspector",
+                    WindowCommand::SetSize {
+                        width: 320.0,
+                        height: 240.0,
+                    },
+                ))
+            );
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                AppCommand::Plugin(PluginEvent::new(
+                    PLUGIN_NAME,
+                    "set_size_result",
+                    "\"320x240\""
+                ))
+            );
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_decorations",
+                r#"{"label":"inspector","value":false}"#,
+            )));
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_minimized",
+                r#"{"label":"inspector","value":true}"#,
+            )));
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_maximized",
+                r#"{"label":"inspector","value":true}"#,
+            )));
+            assert!(!registry.get("inspector").unwrap().decorations);
+            let parity_cmds: Vec<AppCommand> = rx.try_iter().collect();
+            assert_eq!(
+                parity_cmds,
+                vec![
+                    AppCommand::Window(WindowCommand::for_window(
+                        "inspector",
+                        WindowCommand::SetDecorations(false)
+                    )),
+                    AppCommand::Plugin(PluginEvent::new(
+                        PLUGIN_NAME,
+                        "set_decorations_result",
+                        "\"inspector\""
+                    )),
+                    AppCommand::Window(WindowCommand::for_window(
+                        "inspector",
+                        WindowCommand::SetMinimized(true)
+                    )),
+                    AppCommand::Plugin(PluginEvent::new(
+                        PLUGIN_NAME,
+                        "set_minimized_result",
+                        "\"inspector\""
+                    )),
+                    AppCommand::Window(WindowCommand::for_window(
+                        "inspector",
+                        WindowCommand::SetMaximized(true)
+                    )),
+                    AppCommand::Plugin(PluginEvent::new(
+                        PLUGIN_NAME,
+                        "set_maximized_result",
+                        "\"inspector\""
+                    )),
+                ]
+            );
+
+            host.dispatch_event(&SystemEvent::WindowFocused {
+                window_id: "inspector".to_string(),
+            });
+            assert_eq!(registry.focused_label().as_deref(), Some("inspector"));
+            host.dispatch_event(&SystemEvent::WindowBlurred {
+                window_id: "inspector".to_string(),
+            });
+            assert_eq!(registry.focused_label(), None);
+            assert!(!registry.get("inspector").unwrap().focused);
+
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "set_visible",
+                r#"{"label":"inspector","value":false}"#,
+            )));
+            let _ = rx.try_iter().count();
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "send_message",
+                r#"{"from":"main","to":"inspector","topic":"ping","payload":"hidden-ok"}"#,
+            )));
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                AppCommand::Plugin(ev) if ev.kind == "message"
+            ));
+
+            host.dispatch_event(&SystemEvent::WindowClosed {
+                window_id: "inspector".to_string(),
+            });
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "broadcast",
+                r#"{"from":"inspector","topic":"after.close","payload":"safe"}"#,
+            )));
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                AppCommand::Plugin(ev) if ev.kind == "message"
+            ));
+        }
+
+        assert!(registry.is_empty());
     }
 }

@@ -7,6 +7,7 @@ import {
   type DrakiChild,
   type NumInput,
   type StrInput,
+  type WindowControlRegionProps,
 } from "@draki/core";
 import { GpuiGlass, GpuiSidebar } from "@draki/gpui-core";
 import { cn } from "./utils.ts";
@@ -49,7 +50,7 @@ export function GlassSidebar({
   );
 }
 
-export interface GlassToolbarProps extends ExtraHtmlAttrs {
+export interface GlassToolbarProps extends ExtraHtmlAttrs, WindowControlRegionProps {
   className?: string;
   class?: string;
   children?: DrakiChild;
@@ -59,6 +60,9 @@ export interface GlassToolbarProps extends ExtraHtmlAttrs {
 export function GlassToolbar({
   className,
   class: klass,
+  windowControlArea,
+  windowDrag,
+  "data-window-drag": dataWindowDrag,
   children,
   ...rest
 }: GlassToolbarProps) {
@@ -72,7 +76,14 @@ export function GlassToolbar({
         klass,
       )}
     >
-      <Row class="w-full items-center gap-2">{children}</Row>
+      <Row
+        windowControlArea={windowControlArea}
+        windowDrag={windowDrag}
+        data-window-drag={dataWindowDrag}
+        class="w-full items-center gap-2"
+      >
+        {children}
+      </Row>
     </GpuiGlass>
   );
 }

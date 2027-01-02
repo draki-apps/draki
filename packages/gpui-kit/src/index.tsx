@@ -24,6 +24,7 @@ export {
   type KitAlertProps,
   type KitBadgeProps,
   type KitButtonProps,
+  type KitDividerProps,
   type KitInputProps,
   type KitKbdProps,
   type KitSwitchProps,

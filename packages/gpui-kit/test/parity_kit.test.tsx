@@ -20,6 +20,7 @@ import { formatRustCode, generateGpuiAppRs } from "@draki/gpui-core";
 import { SidebarItem } from "../../ui/src/navigation.tsx";
 import {
   GlassSidebar,
+  GlassToolbar,
   KitAlert,
   KitAlertDialog,
   KitBadge,
@@ -36,6 +37,7 @@ import {
   KitInput,
   KitKbd,
   KitModal,
+  KitResizableSplit,
   KitSheet,
   KitSidebarItem,
   KitSwitch,
@@ -86,13 +88,16 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
     setActiveStylePlugin(null);
   });
 
-  test("KitTabs manual branch sets role='tablist' and KitTabTrigger/KitSidebarItem/SidebarItem forward data-* & aria-* props", () => {
+  test("KitTabs manual branch sets role='tablist' and forwards data-*/aria-* props across all kit components", () => {
     const { ir, uiSidebarIr, decls, shortcuts } = runWithEvalContext({}, (ctx) => {
       const [tab, setTab] = useUiState("general", "tab");
       const [open, setOpen] = useUiState(true, "open");
       const lowered = validateAndLowerNode(
         <Column>
-          <KitTabs value={tab} onValueChange={setTab}>
+          <GlassToolbar windowDrag data-chrome="top">
+            <Text>Titlebar</Text>
+          </GlassToolbar>
+          <KitTabs value={tab} onValueChange={setTab} data-tabs-root="settings">
             <KitTabsList data-testid="kit-tablist">
               <KitTabTrigger
                 value="general"
@@ -103,7 +108,7 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
                 General
               </KitTabTrigger>
             </KitTabsList>
-            <KitTabContent value="general">
+            <KitTabContent value="general" data-panel="general" aria-label="General Panel">
               <Text>General Content</Text>
             </KitTabContent>
           </KitTabs>
@@ -118,12 +123,21 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
           <KitButton data-testid="save-btn" aria-label="Save">
             Save
           </KitButton>
-          <KitBadge data-kind="status" aria-label="Ready Badge">
+          <KitBadge count={3} dot data-kind="status" aria-label="Ready Badge">
             Ready
           </KitBadge>
-          <KitCard data-card="summary" aria-label="Summary Card">
-            <Text>Body</Text>
+          <KitCard class="w-full" data-card="summary" aria-label="Summary Card">
+            <KitCardHeader data-section="header">
+              <Text>Header</Text>
+            </KitCardHeader>
+            <KitCardContent data-section="body">
+              <Text>Body</Text>
+            </KitCardContent>
           </KitCard>
+          <KitResizableSplit id="split-v03" axis="horizontal" ratio={0.4} spacing={4} data-split="main">
+            <Text>Left</Text>
+            <Text>Right</Text>
+          </KitResizableSplit>
           <KitDialog
             open={open}
             onClose={setOpen(false)}
@@ -150,7 +164,7 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
       };
     });
 
-    // KitTabs manual branch and KitTabsList both lower to GpuiTabBar with role="tablist" AND forward data-manual="true"
+    // KitTabs manual branch and KitTabsList both lower to GpuiTabBar with role="tablist" AND preserve data-manual!
     const tabBars = collectTags(ir, "GpuiTabBar");
     assert.equal(tabBars.length, 2);
     assert.ok(
@@ -171,7 +185,41 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
           tb.attrs?.["data-manual"]?.kind === "string" &&
           tb.attrs["data-manual"].value === "true",
       ),
+      "KitTabs manual branch must forward data-manual onto GpuiTabBar",
     );
+
+    // Check forwarded data-* and aria-* on KitTabContent, KitCardHeader, KitCardContent, GlassToolbar, KitResizableSplit
+    const containers = collectTags(ir, "Container");
+    assert.ok(
+      containers.some(
+        (c) =>
+          c.attrs?.["data-panel"]?.kind === "string" &&
+          c.attrs?.["aria-label"]?.kind === "string",
+      ),
+      "KitTabContent must forward arbitrary data-* and aria-* onto Container",
+    );
+
+    const glassNodes = collectTags(ir, "GpuiGlass");
+    assert.ok(
+      glassNodes.some(
+        (g) => g.attrs?.["data-chrome"]?.kind === "string" && g.attrs["data-chrome"].value === "top",
+      ),
+    );
+    const rows = collectTags(ir, "Row");
+    assert.ok(
+      rows.some(
+        (r) =>
+          r.props.window_control_area?.kind === "string" &&
+          r.props.window_control_area.value === "drag",
+      ),
+      "GlassToolbar windowDrag must lower to window_control_area='drag' on inner Row",
+    );
+
+    const splits = collectTags(ir, "GpuiResizable");
+    assert.equal(splits.length, 1);
+    assert.deepEqual(splits[0]!.props.ratio, { kind: "number", value: 0.4 });
+    assert.deepEqual(splits[0]!.props.spacing, { kind: "number", value: 4 });
+    assert.equal(splits[0]!.attrs?.["data-split"]?.kind, "string");
 
     // Check forwarded data-* and aria-* on KitTabTrigger
     const gpuiTabs = collectTags(ir, "GpuiTab");
@@ -184,9 +232,11 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
     assert.ok(gpuiButtons.some((b) => b.attrs?.["data-nav"]?.kind === "string"));
     assert.ok(gpuiButtons.some((b) => b.attrs?.["data-testid"]?.kind === "string"));
 
-    // Check forwarded data-* and aria-* on KitBadge, KitCard, KitDialog
+    // Check forwarded data-* and aria-* on KitBadge (with count & dot), KitCard, KitCardHeader, KitDialog
     const badges = collectTags(ir, "GpuiBadge");
     assert.equal(badges.length, 1);
+    assert.deepEqual(badges[0]!.props.count, { kind: "number", value: 3 });
+    assert.deepEqual(badges[0]!.props.dot, { kind: "boolean", value: true });
     assert.equal(badges[0]!.attrs?.["data-kind"]?.kind, "string");
     assert.equal(badges[0]!.attrs?.["aria-label"]?.kind, "string");
     const surfaces = collectTags(ir, "GpuiSurface");
@@ -198,6 +248,8 @@ describe("@draki/gpui-kit & @draki/ui parity (B-19, B-31, P0-04)", () => {
       ),
     );
     const cols = collectTags(ir, "Column");
+    assert.ok(cols.some((c) => c.attrs?.["data-tabs-root"]?.kind === "string"));
+    assert.ok(cols.some((c) => c.attrs?.["data-section"]?.kind === "string"));
     assert.ok(
       cols.some(
         (c) =>

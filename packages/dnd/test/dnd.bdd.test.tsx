@@ -106,8 +106,20 @@ function createKanbanContract(): RustContractSpec {
     messageName: "Message",
     enums: [],
     fields: [
-      { name: "todo_items", rustType: "Vec<String>", tsType: "readonly string[]" },
-      { name: "done_items", rustType: "Vec<String>", tsType: "readonly string[]" },
+      {
+        name: "todo_items",
+        rustType: "Vec<String>",
+        tsType: "readonly string[]",
+        autoSet: false,
+        autoToggle: false,
+      },
+      {
+        name: "done_items",
+        rustType: "Vec<String>",
+        tsType: "readonly string[]",
+        autoSet: false,
+        autoToggle: false,
+      },
     ],
     methods: [
       {
@@ -683,4 +695,73 @@ test("wrapDndStyle preserves color, shrink, min_*, and flex* parity across Iced 
   assert.ok(icedCode.includes(".width(iced::Length::FillPortion(2))"), icedCode);
   assert.ok(icedCode.includes("text_color: Some(iced::Color::from_rgb8(255, 128, 0))"), icedCode);
   assertValidRustSyntax(`fn check() { let _el = ${icedCode}; }`);
+
+  // Negative box dimensions/padding/border/radius clamp identically across GPUI and Iced.
+  const negativeStyleNode = {
+    tag: "Draggable",
+    props: {
+      min_width: { kind: "number" as const, value: -20 },
+      min_height: { kind: "number" as const, value: -10 },
+      max_width: { kind: "number" as const, value: -50 },
+      border_width: { kind: "number" as const, value: -2 },
+      radius: { kind: "number" as const, value: -8 },
+      padding: { kind: "padding" as const, top: -4, right: 6, bottom: -1, left: 0 },
+    },
+    children: [],
+  };
+  const clampedGpui = wrapDndStyle("inner", negativeStyleNode, "gpui", mockHelpers);
+  assert.ok(clampedGpui.includes(".min_w_0()"), clampedGpui);
+  assert.ok(clampedGpui.includes(".min_h_0()"), clampedGpui);
+  assert.ok(clampedGpui.includes(".max_w(gpui::px(0.0_f32))"), clampedGpui);
+  assert.ok(!clampedGpui.includes(".border("), clampedGpui);
+  assert.ok(clampedGpui.includes(".rounded(gpui::px(0.0_f32))"), clampedGpui);
+  assert.ok(clampedGpui.includes(".pr(gpui::px(6.0_f32))") && !clampedGpui.includes(".pt("), clampedGpui);
+  assertValidRustSyntax(`fn check() { let _el = ${clampedGpui}; }`);
+
+  const clampedIced = wrapDndStyle("inner", negativeStyleNode, "iced", { ...mockHelpers, engine: "iced" });
+  assert.ok(!clampedIced.includes("min_size("), clampedIced);
+  assert.ok(clampedIced.includes(".max_width(0.0_f32)"), clampedIced);
+  assert.ok(!clampedIced.includes("width: -"), clampedIced);
+  assert.ok(clampedIced.includes("radius: 0.0_f32.into()"), clampedIced);
+  assertValidRustSyntax(`fn check() { let _el = ${clampedIced}; }`);
+});
+
+test("validateDragData rejects overflowing/unsafe index, empty attrs keys, and unknown keys", () => {
+  assert.throws(
+    () =>
+      validateAndLowerNode(
+        <Draggable id="c1" data={{ index: 1e25 }}>
+          <Text>Overflow</Text>
+        </Draggable>,
+      ),
+    /data\.index/,
+  );
+  assert.throws(
+    () =>
+      validateAndLowerNode(
+        <Draggable id="c1" data={{ index: 0x1_0000_0000 }}>
+          <Text>Over 32-bit</Text>
+        </Draggable>,
+      ),
+    /data\.index/,
+  );
+  assert.throws(
+    () =>
+      validateAndLowerNode(
+        <Draggable id="c1" data={{ attrs: { "   ": "val" } }}>
+          <Text>Empty key</Text>
+        </Draggable>,
+      ),
+    /data\.attrs/,
+  );
+  assert.throws(
+    () =>
+      validateAndLowerNode(
+        // @ts-expect-error intentional unknown key test
+        <Droppable id="z1" data={{ unknownKey: "x" }}>
+          <Text>Unknown key</Text>
+        </Droppable>,
+      ),
+    /data\.unknownKey/,
+  );
 });

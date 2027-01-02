@@ -11,6 +11,18 @@ pub const DEFAULT_MAX_WINDOWS: usize = 16;
 /// Maximum length of a logical window label.
 const MAX_LABEL_LEN: usize = 64;
 
+/// Minimum clamped window dimension in logical pixels (prevents sub-pixel 0x0 rounding).
+pub const MIN_WINDOW_DIMENSION: f32 = 1.0;
+
+/// Maximum clamped window dimension in logical pixels (prevents swapchain/integer overflow).
+pub const MAX_WINDOW_DIMENSION: f32 = 32_768.0;
+
+/// Maximum absolute window coordinate in logical pixels (prevents integer overflow).
+pub const MAX_WINDOW_POSITION: f32 = 65_536.0;
+
+/// Maximum sanitized window title length in Unicode scalar values.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 512;
+
 /// Application exit behavior when windows are closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +118,8 @@ pub struct WindowInfo {
     pub width: f32,
     pub height: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
@@ -125,6 +139,7 @@ impl WindowInfo {
             title: None,
             width: 1280.0,
             height: 820.0,
+            min_size: None,
             x: None,
             y: None,
             is_primary: true,
@@ -143,6 +158,7 @@ impl WindowInfo {
             title: opts.title.clone(),
             width: opts.width,
             height: opts.height,
+            min_size: opts.min_size,
             x: opts.x,
             y: opts.y,
             is_primary: false,
@@ -263,12 +279,73 @@ pub fn validate_dimensions(width: f32, height: f32) -> Result<(), MultiWindowErr
     Ok(())
 }
 
+/// Validates and clamps window dimensions into `[MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION]`,
+/// respecting an optional `min_size` floor.
+pub(crate) fn clamp_dimensions_with_min(
+    width: f32,
+    height: f32,
+    min_size: Option<(f32, f32)>,
+) -> Result<(f32, f32), MultiWindowError> {
+    validate_dimensions(width, height)?;
+    let (floor_w, floor_h) = match min_size {
+        Some((mw, mh)) => (
+            mw.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+            mh.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+        ),
+        None => (MIN_WINDOW_DIMENSION, MIN_WINDOW_DIMENSION),
+    };
+    Ok((
+        width.clamp(floor_w, MAX_WINDOW_DIMENSION),
+        height.clamp(floor_h, MAX_WINDOW_DIMENSION),
+    ))
+}
+
 /// Validates that window coordinates are finite.
 pub fn validate_position(x: f32, y: f32) -> Result<(), MultiWindowError> {
     if !x.is_finite() || !y.is_finite() {
         return Err(MultiWindowError::InvalidPosition { x, y });
     }
     Ok(())
+}
+
+/// Validates and clamps window coordinates into `[-MAX_WINDOW_POSITION, MAX_WINDOW_POSITION]`.
+pub(crate) fn clamp_position(x: f32, y: f32) -> Result<(f32, f32), MultiWindowError> {
+    validate_position(x, y)?;
+    Ok((
+        x.clamp(-MAX_WINDOW_POSITION, MAX_WINDOW_POSITION),
+        y.clamp(-MAX_WINDOW_POSITION, MAX_WINDOW_POSITION),
+    ))
+}
+
+/// Sanitizes a window title by replacing control whitespace (`\r`, `\n`, `\t`) with ASCII spaces,
+/// stripping NUL/control characters and BiDi directional overrides, and capping length.
+pub fn sanitize_window_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_WINDOW_TITLE_CHARS));
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= MAX_WINDOW_TITLE_CHARS {
+            break;
+        }
+        match ch {
+            '\r' | '\n' | '\t' => {
+                out.push(' ');
+                count += 1;
+            }
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => {
+                out.push(c);
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
 }
 
 /// Validates a cross-window message topic.
@@ -290,31 +367,49 @@ pub fn validate_open_options(
     let route = validate_route(&options.route)?;
     validate_dimensions(options.width, options.height)?;
 
-    match (options.x, options.y) {
-        (Some(x), Some(y)) => validate_position(x, y)?,
-        (None, None) => {}
+    let (x, y) = match (options.x, options.y) {
+        (Some(px), Some(py)) => {
+            let (cx, cy) = clamp_position(px, py)?;
+            (Some(cx), Some(cy))
+        }
+        (None, None) => (None, None),
         (Some(_), None) | (None, Some(_)) => return Err(MultiWindowError::IncompletePosition),
-    }
+    };
 
-    if let Some((min_w, min_h)) = options.min_size
-        && (!min_w.is_finite() || !min_h.is_finite() || min_w <= 0.0 || min_h <= 0.0)
-    {
-        return Err(MultiWindowError::InvalidMinSize {
-            width: min_w,
-            height: min_h,
-        });
-    }
+    let clamped_min_size = match options.min_size {
+        Some((min_w, min_h)) => {
+            if !min_w.is_finite() || !min_h.is_finite() || min_w <= 0.0 || min_h <= 0.0 {
+                return Err(MultiWindowError::InvalidMinSize {
+                    width: min_w,
+                    height: min_h,
+                });
+            }
+            Some((
+                min_w.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+                min_h.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+            ))
+        }
+        None => None,
+    };
+
+    let (width, height) =
+        clamp_dimensions_with_min(options.width, options.height, clamped_min_size)?;
 
     let title = options
         .title
         .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+        .map(sanitize_window_title)
+        .map(|s| s.trim().to_string())
+        .filter(|t| !t.is_empty());
 
     let mut normalized = options.clone();
     normalized.label = label;
     normalized.route = route;
+    normalized.width = width;
+    normalized.height = height;
+    normalized.min_size = clamped_min_size;
+    normalized.x = x;
+    normalized.y = y;
     normalized.title = title;
     Ok(normalized)
 }

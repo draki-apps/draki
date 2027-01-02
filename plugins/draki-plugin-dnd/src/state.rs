@@ -195,8 +195,16 @@ impl DndEngine {
         self.context_bounds = Some(bounds);
     }
 
+    pub fn context_bounds(&self) -> Option<Rect> {
+        self.context_bounds
+    }
+
     pub fn set_viewport_bounds(&mut self, bounds: Rect) {
         self.viewport_bounds = Some(bounds);
+    }
+
+    pub fn viewport_bounds(&self) -> Option<Rect> {
+        self.viewport_bounds
     }
 
     pub fn begin_layout_pass(&mut self) {
@@ -421,6 +429,9 @@ impl DndEngine {
 
     /// Handles pointer press at `point` and timestamp `now_ms`.
     pub fn on_pointer_down(&mut self, point: Point, now_ms: u64) -> Vec<DndEvent> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Vec::new();
+        }
         let Some(sensor) = self.config.pointer_sensor() else {
             return Vec::new();
         };
@@ -450,6 +461,12 @@ impl DndEngine {
 
     /// Handles pointer movement at `point` and timestamp `now_ms`.
     pub fn on_pointer_move(&mut self, point: Point, now_ms: u64) -> Vec<DndEvent> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            if self.active.is_some() || self.pending.is_some() {
+                return self.cancel(DragCancelReason::PointerLost);
+            }
+            return Vec::new();
+        }
         let mut events = Vec::new();
 
         if let Some(mut pending) = self.pending.take() {
@@ -500,6 +517,9 @@ impl DndEngine {
 
     /// Handles pointer release, completing any active drag or clearing a pending press.
     pub fn on_pointer_up(&mut self, point: Point) -> Vec<DndEvent> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return self.cancel(DragCancelReason::PointerLost);
+        }
         self.pending = None;
         if self.active.is_none() {
             return Vec::new();
@@ -540,17 +560,22 @@ impl DndEngine {
     /// Handles keyboard input when [`KeyboardSensorConfig`] is enabled.
     pub fn on_key_down(&mut self, key: KeyboardKey, focused_id: Option<&str>) -> Vec<DndEvent> {
         let Some(kb) = self.config.keyboard_sensor() else {
-            if key == KeyboardKey::Escape && self.active.is_some() {
+            if key == KeyboardKey::Escape && (self.active.is_some() || self.pending.is_some()) {
                 return self.cancel(DragCancelReason::KeyboardEscape);
             }
             return Vec::new();
         };
 
         if self.active.is_none() {
+            if key == KeyboardKey::Escape {
+                self.pending = None;
+                return Vec::new();
+            }
             if matches!(key, KeyboardKey::Space | KeyboardKey::Enter)
                 && let Some(id) = focused_id
                 && let Some(node) = self.draggables.iter().find(|d| d.id == id && !d.disabled)
             {
+                self.pending = None;
                 let origin = node.rect.center();
                 return self.activate_drag(id, origin, true);
             }
@@ -831,10 +856,62 @@ impl DndEngine {
             return target_center;
         }
 
-        current.translate(Delta::new(dir_x * step_px, dir_y * step_px))
+        let effective_step = if step_px.is_finite() && step_px > 0.0 {
+            step_px
+        } else {
+            24.0
+        };
+        current.translate(Delta::new(dir_x * effective_step, dir_y * effective_step))
     }
 
     fn notify(&self, event: &DndEvent) {
         self.listener.on_dnd_event(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_pointer_coordinates_and_escape_during_pending_clean_up_safely() {
+        let mut engine = DndEngine::new(DndConfig::new("board").with_sensors(vec![
+            SensorConfig::Pointer(PointerSensorConfig::with_delay(250, 8.0)),
+            SensorConfig::Keyboard(KeyboardSensorConfig::with_step(0.0)),
+        ]));
+        engine.register_draggable(DraggableNode::new("c1", Rect::new(0.0, 0.0, 40.0, 40.0)));
+
+        // Non-finite pointer press is ignored cleanly.
+        assert!(
+            engine
+                .on_pointer_down(Point::new(f32::NAN, 10.0), 0)
+                .is_empty()
+        );
+        assert!(!engine.has_pending());
+        assert!(engine.active().is_none());
+
+        // Pending delay press cancelled by Escape does not activate a ghost drag on tick.
+        assert!(engine.on_pointer_down(Point::new(10.0, 10.0), 0).is_empty());
+        assert!(engine.has_pending());
+        assert!(engine.on_key_down(KeyboardKey::Escape, None).is_empty());
+        assert!(!engine.has_pending());
+        assert!(engine.on_tick(500).is_empty());
+        assert!(engine.active().is_none());
+
+        // Keyboard sensor with 0.0 step_px falls back to 24.0px movement; non-finite move cancels.
+        let started = engine.on_key_down(KeyboardKey::Space, Some("c1"));
+        assert_eq!(started.len(), 1);
+        let moved = engine.on_key_down(KeyboardKey::ArrowRight, Some("c1"));
+        assert!(matches!(
+            moved.as_slice(),
+            [DndEvent::Move(m)] if (m.delta.x - 24.0).abs() < 1e-3
+        ));
+
+        let cancelled = engine.on_pointer_move(Point::new(f32::INFINITY, 20.0), 600);
+        assert!(matches!(
+            cancelled.as_slice(),
+            [DndEvent::Cancel(c)] if c.active_id == "c1" && c.reason == DragCancelReason::PointerLost
+        ));
+        assert!(engine.active().is_none());
     }
 }

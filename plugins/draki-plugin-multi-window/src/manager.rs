@@ -7,8 +7,8 @@ use crate::PLUGIN_NAME;
 use crate::registry::{OpenReservation, WindowRegistry};
 use crate::spec::{
     DummyMultiWindowEventListener, MultiWindowEvent, MultiWindowEventListener, WindowInfo,
-    WindowMessage, validate_dimensions, validate_label, validate_open_options, validate_position,
-    validate_route, validate_topic,
+    WindowMessage, clamp_position, sanitize_window_title, validate_dimensions, validate_label,
+    validate_open_options, validate_route, validate_topic,
 };
 
 /// Thread-safe controller for opening, navigating, commanding, and messaging multiple windows.
@@ -70,6 +70,15 @@ impl MultiWindowManager {
     /// When `options.focus_if_exists` is `true` and the window is already open, focuses that window
     /// (and navigates it when `options.route` differs) without creating a duplicate window.
     pub fn open(&self, options: WindowOpenOptions) -> Result<WindowInfo, MultiWindowError> {
+        self.open_with_outcome(options).map(|(info, _)| info)
+    }
+
+    /// Same as [`Self::open`], also returning `true` when a brand-new window was created and
+    /// `false` when an existing window was focused via `focus_if_exists`.
+    pub(crate) fn open_with_outcome(
+        &self,
+        options: WindowOpenOptions,
+    ) -> Result<(WindowInfo, bool), MultiWindowError> {
         let normalized = validate_open_options(&options)?;
         match self.registry.reserve_open(&normalized)? {
             OpenReservation::Opened(info) => {
@@ -81,7 +90,7 @@ impl MultiWindowManager {
                     label: info.label.clone(),
                     route: info.route.clone(),
                 });
-                Ok(info)
+                Ok((info, true))
             }
             OpenReservation::FocusExisting { info, navigate_to } => {
                 self.handle.window_for(&info.label, WindowCommand::Focus)?;
@@ -92,9 +101,9 @@ impl MultiWindowManager {
                         label: updated.label.clone(),
                         route: updated.route.clone(),
                     });
-                    return Ok(updated);
+                    return Ok((updated, false));
                 }
-                Ok(info)
+                Ok((info, false))
             }
         }
     }
@@ -135,14 +144,15 @@ impl MultiWindowManager {
         Ok(updated)
     }
 
-    /// Updates the native title of window `label`.
+    /// Updates the sanitized native title of window `label`.
     pub fn set_title(
         &self,
         label: &str,
         title: impl Into<String>,
     ) -> Result<WindowInfo, MultiWindowError> {
         let label = self.require_existing_label(label)?;
-        let title = title.into();
+        let raw_title = title.into();
+        let title = sanitize_window_title(&raw_title);
         self.dispatch_window_command(&label, WindowCommand::SetTitle(title.clone()))?;
         let updated = self.registry.update_title(&label, title.clone())?;
         self.listener
@@ -150,7 +160,7 @@ impl MultiWindowManager {
         Ok(updated)
     }
 
-    /// Resizes window `label` to validated logical dimensions.
+    /// Resizes window `label` to validated, clamped logical dimensions (respecting `min_size`).
     pub fn set_size(
         &self,
         label: &str,
@@ -159,18 +169,19 @@ impl MultiWindowManager {
     ) -> Result<WindowInfo, MultiWindowError> {
         validate_dimensions(width, height)?;
         let label = self.require_existing_label(label)?;
+        let (width, height) = self.registry.resolve_clamped_size(&label, width, height)?;
         self.dispatch_window_command(&label, WindowCommand::SetSize { width, height })?;
         self.registry.update_size(&label, width, height)
     }
 
-    /// Moves window `label` to validated screen coordinates.
+    /// Moves window `label` to validated, clamped screen coordinates.
     pub fn set_position(
         &self,
         label: &str,
         x: f32,
         y: f32,
     ) -> Result<WindowInfo, MultiWindowError> {
-        validate_position(x, y)?;
+        let (x, y) = clamp_position(x, y)?;
         let label = self.require_existing_label(label)?;
         self.dispatch_window_command(&label, WindowCommand::SetPosition { x, y })?;
         self.registry.update_position(&label, x, y)
@@ -191,6 +202,29 @@ impl MultiWindowManager {
         let label = self.require_existing_label(label)?;
         self.dispatch_window_command(&label, WindowCommand::SetAlwaysOnTop(always_on_top))?;
         self.registry.update_always_on_top(&label, always_on_top)
+    }
+
+    /// Sets native chrome decorations on window `label`.
+    pub fn set_decorations(
+        &self,
+        label: &str,
+        decorations: bool,
+    ) -> Result<WindowInfo, MultiWindowError> {
+        let label = self.require_existing_label(label)?;
+        self.dispatch_window_command(&label, WindowCommand::SetDecorations(decorations))?;
+        self.registry.update_decorations(&label, decorations)
+    }
+
+    /// Minimizes or restores window `label`.
+    pub fn set_minimized(&self, label: &str, minimized: bool) -> Result<(), MultiWindowError> {
+        let label = self.require_existing_label(label)?;
+        self.dispatch_window_command(&label, WindowCommand::SetMinimized(minimized))
+    }
+
+    /// Maximizes or unmaximizes window `label`.
+    pub fn set_maximized(&self, label: &str, maximized: bool) -> Result<(), MultiWindowError> {
+        let label = self.require_existing_label(label)?;
+        self.dispatch_window_command(&label, WindowCommand::SetMaximized(maximized))
     }
 
     /// Sends a structured cross-window message to a single existing target window `to`.

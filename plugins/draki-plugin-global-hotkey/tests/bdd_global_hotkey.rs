@@ -10,6 +10,7 @@ use draki_plugin_global_hotkey::{
     HotkeyEventSource, HotkeyListener, HotkeyPressState, KeyCode, PLUGIN_NAME, RawHotkeyEvent,
     Shortcut, WebHotkeyBackend,
 };
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     ALL_TARGETS, AppCommand, AppLifecycle, BootContext, CommandReceiver, DrakiPlugin, EngineKind,
     GUI_ENGINES, PluginError, TargetPlatform,
@@ -22,10 +23,7 @@ struct TrackingHotkeyEventSource {
 
 impl Drop for TrackingHotkeyEventSource {
     fn drop(&mut self) {
-        self.teardown_log
-            .lock()
-            .expect("teardown log mutex poisoned")
-            .push("pump_stopped".to_string());
+        lock_or_recover(&self.teardown_log).push("pump_stopped".to_string());
     }
 }
 
@@ -68,41 +66,25 @@ impl HotkeyBackend for MockHotkeyBackend {
             });
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.registered_log
-            .lock()
-            .expect("registered log mutex poisoned")
-            .push((id, *shortcut));
+        lock_or_recover(&self.registered_log).push((id, *shortcut));
         Ok(id)
     }
 
     fn unregister(&self, native_id: u32) -> Result<(), HotkeyError> {
-        let should_fail = *self
-            .fail_unregister_id
-            .lock()
-            .expect("fail_unregister_id mutex poisoned")
-            == Some(native_id);
+        let should_fail = *lock_or_recover(&self.fail_unregister_id) == Some(native_id);
         if should_fail {
             return Err(HotkeyError::RegistrationFailed {
                 shortcut: native_id.to_string(),
                 message: "simulated unregister failure".to_string(),
             });
         }
-        self.unregistered_log
-            .lock()
-            .expect("unregistered log mutex poisoned")
-            .push(native_id);
-        self.teardown_log
-            .lock()
-            .expect("teardown log mutex poisoned")
-            .push(format!("unregister:{native_id}"));
+        lock_or_recover(&self.unregistered_log).push(native_id);
+        lock_or_recover(&self.teardown_log).push(format!("unregister:{native_id}"));
         Ok(())
     }
 
     fn event_source(&self) -> Box<dyn HotkeyEventSource> {
-        let rx = self
-            .event_rx
-            .lock()
-            .expect("event_rx mutex poisoned")
+        let rx = lock_or_recover(&self.event_rx)
             .take()
             .unwrap_or_else(|| flume::bounded(1).1);
         Box::new(TrackingHotkeyEventSource {
@@ -119,10 +101,7 @@ struct RecordingHotkeyListener {
 
 impl HotkeyListener for RecordingHotkeyListener {
     fn on_hotkey(&self, event: &HotkeyEvent) {
-        self.events
-            .lock()
-            .expect("hotkey events mutex poisoned")
-            .push(event.clone());
+        lock_or_recover(&self.events).push(event.clone());
         let _ = self.notify_tx.send(());
     }
 }
@@ -192,11 +171,7 @@ impl HotkeyWorld {
             .position(|(id, _)| id == logical_id)
             .unwrap_or_else(|| panic!("unknown logical hotkey id `{logical_id}`"));
         let backend = self.mock_backend.as_ref().expect("mock backend");
-        backend
-            .registered_log
-            .lock()
-            .expect("registered log mutex poisoned")[idx]
-            .0
+        lock_or_recover(&backend.registered_log)[idx].0
     }
 
     fn exec_step(&mut self, step: &Step) {
@@ -236,19 +211,13 @@ impl HotkeyWorld {
             }
             "the mock backend rolled back the 2 registered hotkeys in reverse order" => {
                 let backend = self.mock_backend.as_ref().expect("mock backend");
-                let reg_ids: Vec<u32> = backend
-                    .registered_log
-                    .lock()
-                    .expect("registered log mutex poisoned")
+                let reg_ids: Vec<u32> = lock_or_recover(&backend.registered_log)
                     .iter()
                     .map(|(id, _)| *id)
                     .collect();
                 assert_eq!(reg_ids.len(), 2);
                 assert_eq!(
-                    *backend
-                        .unregistered_log
-                        .lock()
-                        .expect("unregistered log mutex poisoned"),
+                    *lock_or_recover(&backend.unregistered_log),
                     vec![reg_ids[1], reg_ids[0]]
                 );
                 return;
@@ -305,10 +274,7 @@ impl HotkeyWorld {
                     }
                 }
                 assert_eq!(
-                    *self
-                        .recorded_events
-                        .lock()
-                        .expect("recorded events mutex poisoned"),
+                    *lock_or_recover(&self.recorded_events),
                     self.expected_events
                 );
                 return;
@@ -320,10 +286,7 @@ impl HotkeyWorld {
             "teardown stopped the hotkey pump strictly before unregistering hotkeys in reverse order" =>
             {
                 let backend = self.mock_backend.as_ref().expect("mock backend");
-                let reg_ids: Vec<u32> = backend
-                    .registered_log
-                    .lock()
-                    .expect("registered log mutex poisoned")
+                let reg_ids: Vec<u32> = lock_or_recover(&backend.registered_log)
                     .iter()
                     .map(|(id, _)| *id)
                     .collect();
@@ -333,21 +296,12 @@ impl HotkeyWorld {
                     format!("unregister:{}", reg_ids[1]),
                     format!("unregister:{}", reg_ids[0]),
                 ];
-                assert_eq!(
-                    *backend
-                        .teardown_log
-                        .lock()
-                        .expect("teardown log mutex poisoned"),
-                    expected_log
-                );
+                assert_eq!(*lock_or_recover(&backend.teardown_log), expected_log);
                 return;
             }
             "the mock backend unregister failure is cleared" => {
                 let backend = self.mock_backend.as_ref().expect("mock backend");
-                *backend
-                    .fail_unregister_id
-                    .lock()
-                    .expect("fail_unregister_id mutex poisoned") = None;
+                *lock_or_recover(&backend.fail_unregister_id) = None;
                 return;
             }
             "the hotkey plugin has no active OS pump thread" => {
@@ -559,15 +513,11 @@ impl HotkeyWorld {
             let booted_ctx = Arc::new(Mutex::new(None));
             let slot = Arc::clone(&booted_ctx);
             host.on_boot(move |ctx| {
-                *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+                *lock_or_recover(&slot) = Some(ctx.clone());
                 Ok(())
             });
             host.boot().unwrap();
-            let ctx = booted_ctx
-                .lock()
-                .expect("ctx mutex poisoned")
-                .take()
-                .unwrap();
+            let ctx = lock_or_recover(&booted_ctx).take().unwrap();
             self.plugin
                 .as_mut()
                 .expect("direct plugin")
@@ -597,10 +547,7 @@ impl HotkeyWorld {
         {
             let native_id = self.native_id_for_logical_id(id);
             let backend = self.mock_backend.as_ref().expect("mock backend");
-            *backend
-                .fail_unregister_id
-                .lock()
-                .expect("fail_unregister_id mutex poisoned") = Some(native_id);
+            *lock_or_recover(&backend.fail_unregister_id) = Some(native_id);
             return;
         }
 
@@ -648,10 +595,7 @@ impl HotkeyWorld {
             plugin.on_shutdown(ctx);
             let backend = self.mock_backend.as_ref().expect("mock backend");
             assert_eq!(
-                *backend
-                    .unregistered_log
-                    .lock()
-                    .expect("unregistered log mutex poisoned"),
+                *lock_or_recover(&backend.unregistered_log),
                 vec![native_id],
                 "shutdown must not double-unregister an already-unregistered shortcut"
             );
@@ -680,7 +624,6 @@ impl HotkeyWorld {
                     parse_flag("meta"),
                 )
                 .expect("expected WebHotkeyBackend key match");
-            // Inline dispatch delivers immediately without queuing into the undrained channel.
             assert_eq!(web.try_recv_event(), None);
             self.last_web_raw = Some(raw);
             return;
@@ -692,12 +635,8 @@ impl HotkeyWorld {
         {
             let raw = self.last_web_raw.expect("web raw event");
             let rx = self.cmd_rx.as_ref().expect("cmd_rx");
-            // First delivery already arrived inline from WebHotkeyBackend::dispatch_key_event.
             let inline_event = {
-                let recorded = self
-                    .recorded_events
-                    .lock()
-                    .expect("recorded events mutex poisoned");
+                let recorded = lock_or_recover(&self.recorded_events);
                 assert_eq!(recorded.len(), 1);
                 assert_eq!(recorded[0].id, expected_id);
                 recorded[0].clone()
@@ -718,7 +657,6 @@ impl HotkeyWorld {
                 rx.try_recv().is_err(),
                 "inline dispatch must emit exactly one AppCommand"
             );
-            // Direct dispatch_raw_event also notifies HotkeyListener and AppHandle cleanly.
             let dispatched = self
                 .plugin
                 .as_ref()
@@ -727,10 +665,7 @@ impl HotkeyWorld {
                 .expect("dispatch_raw_event must resolve registered shortcut");
             assert_eq!(dispatched.id, expected_id);
             assert_eq!(
-                *self
-                    .recorded_events
-                    .lock()
-                    .expect("recorded events mutex poisoned"),
+                *lock_or_recover(&self.recorded_events),
                 vec![inline_event, dispatched.clone()],
                 "direct dispatch_raw_event must append a second listener event"
             );

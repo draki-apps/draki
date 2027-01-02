@@ -1,7 +1,6 @@
 use draki_runtime::{AppHandle, WindowCommand};
 
 use crate::WindowError;
-use crate::state::{validate_dimensions, validate_position};
 
 /// Ergonomic wrapper over [`AppHandle`] for dispatching validated window commands.
 #[derive(Debug, Clone)]
@@ -19,19 +18,21 @@ impl WindowController {
     }
 
     pub fn set_title(&self, title: impl Into<String>) -> Result<(), WindowError> {
-        self.handle.window(WindowCommand::SetTitle(title.into()))?;
+        let raw = title.into();
+        let sanitized = crate::state::sanitize_window_title(&raw);
+        self.handle.window(WindowCommand::SetTitle(sanitized))?;
         Ok(())
     }
 
     pub fn set_size(&self, width: f32, height: f32) -> Result<(), WindowError> {
-        validate_dimensions(width, height)?;
+        let (width, height) = crate::state::clamp_dimensions(width, height)?;
         self.handle
             .window(WindowCommand::SetSize { width, height })?;
         Ok(())
     }
 
     pub fn set_position(&self, x: f32, y: f32) -> Result<(), WindowError> {
-        validate_position(x, y)?;
+        let (x, y) = crate::state::clamp_position(x, y)?;
         self.handle.window(WindowCommand::SetPosition { x, y })?;
         Ok(())
     }

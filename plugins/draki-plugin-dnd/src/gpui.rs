@@ -470,8 +470,9 @@ impl Element for DndContext {
             let (events, capture) = {
                 let mut st = state_move.borrow_mut();
                 let was_active = st.engine.active().is_some();
-                if was_active && !window.is_window_active() {
-                    (st.engine.cancel(DragCancelReason::PointerLost), true)
+                let has_pending = st.engine.has_pending();
+                if (was_active || has_pending) && !window.is_window_active() {
+                    (st.engine.cancel(DragCancelReason::PointerLost), was_active)
                 } else {
                     let ms = st.now_ms();
                     let evs = st.engine.on_pointer_move(pt, ms);
@@ -496,7 +497,8 @@ impl Element for DndContext {
             let (events, was_active) = {
                 let mut st = state_up.borrow_mut();
                 let active = st.engine.active().is_some();
-                let evs = if active && !vp_rect.contains_point(pt) {
+                let has_pending = st.engine.has_pending();
+                let evs = if (active || has_pending) && !vp_rect.contains_point(pt) {
                     st.engine.cancel(DragCancelReason::PointerLost)
                 } else {
                     st.engine.on_pointer_up(pt)
@@ -514,15 +516,16 @@ impl Element for DndContext {
             if phase != DispatchPhase::Capture {
                 return;
             }
-            let events = {
+            let (events, was_active) = {
                 let mut st = state_exit.borrow_mut();
-                if st.engine.active().is_some() {
-                    st.engine.cancel(DragCancelReason::PointerLost)
+                let active = st.engine.active().is_some();
+                if active || st.engine.has_pending() {
+                    (st.engine.cancel(DragCancelReason::PointerLost), active)
                 } else {
-                    Vec::new()
+                    (Vec::new(), false)
                 }
             };
-            if !events.is_empty() {
+            if was_active || !events.is_empty() {
                 cx.stop_propagation();
                 dispatch_gpui_events(&state_exit, events, window, cx);
             }

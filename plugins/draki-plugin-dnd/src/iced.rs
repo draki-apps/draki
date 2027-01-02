@@ -95,13 +95,31 @@ impl IcedDndState {
                 capture = was_active || self.engine.active().is_some();
             }
             Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                // If released outside the window (`cursor.position()` is `None`), cancel with
-                // `PointerLost` instead of teleporting the drop to `(0, 0)`.
+                // If released outside the window (`cursor.position()` is `None` or outside
+                // `viewport_bounds`), cancel with `PointerLost` instead of teleporting the drop.
                 events = match cursor.position() {
-                    Some(pos) => self.engine.on_pointer_up(point_from_iced(pos)),
+                    Some(pos) => {
+                        let pt = point_from_iced(pos);
+                        let escaped_viewport = self
+                            .engine
+                            .viewport_bounds()
+                            .is_some_and(|vp| !vp.contains_point(pt));
+                        if (was_active || self.engine.has_pending()) && escaped_viewport {
+                            self.engine.cancel(DragCancelReason::PointerLost)
+                        } else {
+                            self.engine.on_pointer_up(pt)
+                        }
+                    }
                     None => self.engine.cancel(DragCancelReason::PointerLost),
                 };
                 capture = was_active;
+            }
+            Event::Mouse(iced::mouse::Event::CursorLeft)
+            | Event::Window(iced::window::Event::Unfocused | iced::window::Event::Closed) => {
+                if was_active || self.engine.has_pending() {
+                    events = self.engine.cancel(DragCancelReason::PointerLost);
+                    capture = was_active;
+                }
             }
             Event::Window(iced::window::Event::RedrawRequested(t)) => {
                 let ms = self.now_ms(*t);
@@ -1958,5 +1976,82 @@ mod tests {
             msgs,
             vec!["drop:card-1".to_string(), "end:card-1".to_string()]
         );
+    }
+
+    #[test]
+    fn iced_cursor_left_window_unfocused_and_escaped_viewport_release_cancel_active_and_pending_drags()
+     {
+        let mut st =
+            IcedDndState::new(
+                DndConfig::new("board").with_sensors(vec![SensorConfig::Pointer(
+                    crate::sensor::PointerSensorConfig::with_delay(200, 8.0),
+                )]),
+            );
+        st.engine
+            .set_viewport_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        st.engine.register_draggable(DraggableNode::new(
+            "card-1",
+            Rect::new(20.0, 20.0, 60.0, 40.0),
+        ));
+
+        let t0 = st.epoch;
+        let press = Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+
+        // 1. Pending delay press cancelled when window loses focus; later tick must NOT start ghost drag.
+        let _ = st.handle_event(
+            &press,
+            iced::mouse::Cursor::Available(IcedPoint::new(30.0, 30.0)),
+            t0,
+        );
+        assert!(st.engine.has_pending());
+        let blur = Event::Window(iced::window::Event::Unfocused);
+        let blur_out = st.handle_event(&blur, iced::mouse::Cursor::Unavailable, t0);
+        assert!(blur_out.events.is_empty());
+        assert!(!st.engine.has_pending());
+        let tick = Event::Window(iced::window::Event::RedrawRequested(
+            t0 + std::time::Duration::from_millis(400),
+        ));
+        let tick_out = st.handle_event(&tick, iced::mouse::Cursor::Unavailable, t0);
+        assert!(tick_out.events.is_empty());
+        assert!(st.engine.active().is_none());
+
+        // 2. Active drag cancelled on CursorLeft with PointerLost.
+        st.engine.set_config(DndConfig::new("board"));
+        let _ = st.handle_event(
+            &press,
+            iced::mouse::Cursor::Available(IcedPoint::new(30.0, 30.0)),
+            t0,
+        );
+        assert_eq!(st.engine.active_id(), Some("card-1"));
+        let left = Event::Mouse(iced::mouse::Event::CursorLeft);
+        let left_out = st.handle_event(&left, iced::mouse::Cursor::Unavailable, t0);
+        assert!(left_out.capture);
+        assert!(st.engine.active().is_none());
+        assert!(matches!(
+            left_out.events.as_slice(),
+            [DndEvent::Cancel(c)] if c.active_id == "card-1" && c.reason == DragCancelReason::PointerLost
+        ));
+
+        // 3. Active drag released at Available cursor outside viewport_bounds cancels with PointerLost.
+        let _ = st.handle_event(
+            &press,
+            iced::mouse::Cursor::Available(IcedPoint::new(30.0, 30.0)),
+            t0,
+        );
+        assert_eq!(st.engine.active_id(), Some("card-1"));
+        let release = Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ));
+        let escaped_out = st.handle_event(
+            &release,
+            iced::mouse::Cursor::Available(IcedPoint::new(260.0, 50.0)),
+            t0,
+        );
+        assert!(escaped_out.capture);
+        assert!(st.engine.active().is_none());
+        assert!(matches!(
+            escaped_out.events.as_slice(),
+            [DndEvent::Cancel(c)] if c.active_id == "card-1" && c.reason == DragCancelReason::PointerLost
+        ));
     }
 }

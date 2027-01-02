@@ -111,8 +111,8 @@ export function KitTabs({
   children,
   ...rest
 }: KitTabsProps) {
-  const resolvedId = resolveOptionalTabsId(id);
   const mergedClass = cn(className, klass) || undefined;
+  const resolvedId = resolveOptionalTabsId(id);
   if (defaultValue === undefined && value === undefined) {
     return (
       <GpuiTabBar
@@ -157,7 +157,7 @@ export function KitTabs({
 
   if (hasContent) {
     const triggers = flat.filter((c) => isComponentOf(c, KitTabTrigger)) as DrakiChild[];
-    const others = flat.filter((c) => !isComponentOf(c, KitTabTrigger)) as DrakiChild[];
+    const remaining = flat.filter((c) => !isComponentOf(c, KitTabTrigger)) as DrakiChild[];
     return (
       <KitTabsContext.Provider value={{ active, setActive }}>
         <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
@@ -166,7 +166,7 @@ export function KitTabs({
               {triggers}
             </KitTabsList>
           ) : null}
-          {others}
+          {remaining}
         </Column>
       </KitTabsContext.Provider>
     );
@@ -177,12 +177,7 @@ export function KitTabs({
   if (allTriggers) {
     return (
       <KitTabsContext.Provider value={{ active, setActive }}>
-        <KitTabsList
-          {...rest}
-          id={resolvedId}
-          variant={variant}
-          className={mergedClass}
-        >
+        <KitTabsList {...rest} id={resolvedId} variant={variant} className={mergedClass}>
           {children}
         </KitTabsList>
       </KitTabsContext.Provider>
@@ -427,5 +422,5 @@ export function KitBreadcrumbItem({
 
 /** Subtle breadcrumb slash separator. */
 export function KitBreadcrumbSeparator() {
-  return <Text class="text-[13px] text-[#5a5c60]/45 dark:text-[#97989b]/45">/</Text>;
+  return <Text aria-hidden="true" class="text-[13px] text-[#5a5c60]/45 dark:text-[#97989b]/45">/</Text>;
 }

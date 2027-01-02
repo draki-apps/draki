@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::mock_io::MockIoHub;
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     ALL_TARGETS, DESKTOP_TARGETS, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, TargetPlatform,
     validate_app_id,
@@ -23,6 +24,18 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Key prefix used by [`WebWindowStateStore`] inside browser `localStorage`.
 pub const WEB_STORAGE_KEY_PREFIX: &str = "draki:window:";
+
+/// Minimum clamped window dimension in logical pixels (prevents sub-pixel 0x0 rounding).
+pub const MIN_WINDOW_DIMENSION: f32 = 1.0;
+
+/// Maximum clamped window dimension in logical pixels (prevents swapchain/integer overflow).
+pub const MAX_WINDOW_DIMENSION: f32 = 32_768.0;
+
+/// Maximum absolute window coordinate in logical pixels (prevents integer overflow).
+pub const MAX_WINDOW_POSITION: f32 = 65_536.0;
+
+/// Maximum sanitized window title length in Unicode scalar values.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 512;
 
 /// Platform-native window backdrop vibrancy/blur material.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,6 +131,26 @@ impl WindowState {
             (Some(_), None) | (None, Some(_)) => Err(WindowError::IncompletePosition),
         }
     }
+
+    /// Validates and returns a copy with dimensions and coordinates clamped to safe OS bounds.
+    pub fn normalized(&self) -> Result<Self, WindowError> {
+        let (width, height) = clamp_dimensions(self.width, self.height)?;
+        let (x, y) = match (self.x, self.y) {
+            (Some(px), Some(py)) => {
+                let (cx, cy) = clamp_position(px, py)?;
+                (Some(cx), Some(cy))
+            }
+            (None, None) => (None, None),
+            (Some(_), None) | (None, Some(_)) => return Err(WindowError::IncompletePosition),
+        };
+        Ok(Self {
+            width,
+            height,
+            x,
+            y,
+            ..self.clone()
+        })
+    }
 }
 
 pub(crate) fn validate_dimensions(width: f32, height: f32) -> Result<(), WindowError> {
@@ -127,11 +160,55 @@ pub(crate) fn validate_dimensions(width: f32, height: f32) -> Result<(), WindowE
     Ok(())
 }
 
+pub(crate) fn clamp_dimensions(width: f32, height: f32) -> Result<(f32, f32), WindowError> {
+    validate_dimensions(width, height)?;
+    Ok((
+        width.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+        height.clamp(MIN_WINDOW_DIMENSION, MAX_WINDOW_DIMENSION),
+    ))
+}
+
 pub(crate) fn validate_position(x: f32, y: f32) -> Result<(), WindowError> {
     if !x.is_finite() || !y.is_finite() {
         return Err(WindowError::InvalidPosition { x, y });
     }
     Ok(())
+}
+
+pub(crate) fn clamp_position(x: f32, y: f32) -> Result<(f32, f32), WindowError> {
+    validate_position(x, y)?;
+    Ok((
+        x.clamp(-MAX_WINDOW_POSITION, MAX_WINDOW_POSITION),
+        y.clamp(-MAX_WINDOW_POSITION, MAX_WINDOW_POSITION),
+    ))
+}
+
+/// Sanitizes a window title by replacing control whitespace (`\r`, `\n`, `\t`) with ASCII spaces,
+/// stripping NUL/control characters and BiDi directional overrides, and capping length.
+pub fn sanitize_window_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_WINDOW_TITLE_CHARS));
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= MAX_WINDOW_TITLE_CHARS {
+            break;
+        }
+        match ch {
+            '\r' | '\n' | '\t' => {
+                out.push(' ');
+                count += 1;
+            }
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => {
+                out.push(c);
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
 }
 
 /// Persistence backend for storing and restoring [`WindowState`].
@@ -255,20 +332,20 @@ impl WindowStateStore for FileWindowStateStore {
                 }
             };
             let state: WindowState = serde_json::from_str(&raw)?;
-            state.validate()?;
-            Ok(Some(state))
+            Ok(Some(state.normalized()?))
         }
     }
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
-        state.validate()?;
+        let normalized = state.normalized()?;
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = normalized;
             Err(WindowError::FileStoreUnsupportedOnWasm)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let payload = serde_json::to_vec_pretty(state)?;
+            let payload = serde_json::to_vec_pretty(&normalized)?;
 
             let parent = match self.path.parent() {
                 Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -397,10 +474,7 @@ impl WindowStateStore for WebWindowStateStore {
 
         #[cfg(not(target_arch = "wasm32"))]
         let raw = {
-            let guard = self
-                .entries
-                .lock()
-                .expect("web window state store mutex poisoned");
+            let guard = lock_or_recover(&self.entries);
             guard.get(&self.storage_key).cloned()
         };
 
@@ -408,13 +482,12 @@ impl WindowStateStore for WebWindowStateStore {
             return Ok(None);
         };
         let state: WindowState = serde_json::from_str(&json)?;
-        state.validate()?;
-        Ok(Some(state))
+        Ok(Some(state.normalized()?))
     }
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
-        state.validate()?;
-        let payload = serde_json::to_string(state)?;
+        let normalized = state.normalized()?;
+        let payload = serde_json::to_string(&normalized)?;
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -430,10 +503,7 @@ impl WindowStateStore for WebWindowStateStore {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut guard = self
-                .entries
-                .lock()
-                .expect("web window state store mutex poisoned");
+            let mut guard = lock_or_recover(&self.entries);
             guard.insert(self.storage_key.clone(), payload);
             Ok(())
         }
@@ -456,11 +526,12 @@ pub struct InMemoryWindowStateStore {
 
 impl InMemoryWindowStateStore {
     pub fn new(initial: Option<WindowState>) -> Result<Self, WindowError> {
-        if let Some(ref state) = initial {
-            state.validate()?;
-        }
+        let normalized = match initial {
+            Some(state) => Some(state.normalized()?),
+            None => None,
+        };
         Ok(Self {
-            state: Mutex::new(initial),
+            state: Mutex::new(normalized),
         })
     }
 }
@@ -468,25 +539,19 @@ impl InMemoryWindowStateStore {
 impl WindowStateStore for InMemoryWindowStateStore {
     fn load(&self) -> Result<Option<WindowState>, WindowError> {
         let snapshot = {
-            let guard = self
-                .state
-                .lock()
-                .expect("in-memory window state store mutex poisoned");
+            let guard = lock_or_recover(&self.state);
             guard.clone()
         };
-        if let Some(ref state) = snapshot {
-            state.validate()?;
+        match snapshot {
+            Some(state) => Ok(Some(state.normalized()?)),
+            None => Ok(None),
         }
-        Ok(snapshot)
     }
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
-        state.validate()?;
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory window state store mutex poisoned");
-        *guard = Some(state.clone());
+        let normalized = state.normalized()?;
+        let mut guard = lock_or_recover(&self.state);
+        *guard = Some(normalized);
         Ok(())
     }
 }
@@ -513,13 +578,12 @@ impl WindowStateStore for MockIoWindowStateStore {
             return Ok(None);
         };
         let state: WindowState = serde_json::from_str(&raw)?;
-        state.validate()?;
-        Ok(Some(state))
+        Ok(Some(state.normalized()?))
     }
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
-        state.validate()?;
-        let payload = serde_json::to_string(state)?;
+        let normalized = state.normalized()?;
+        let payload = serde_json::to_string(&normalized)?;
         self.hub.window_save_state(&payload);
         Ok(())
     }
@@ -547,20 +611,13 @@ impl WindowStateTracker {
     }
 
     pub fn snapshot(&self) -> WindowState {
-        let guard = self
-            .state
-            .lock()
-            .expect("window state tracker mutex poisoned");
-        guard.clone()
+        lock_or_recover(&self.state).clone()
     }
 
     pub fn replace(&self, next: WindowState) -> Result<(), WindowError> {
-        next.validate()?;
-        let mut guard = self
-            .state
-            .lock()
-            .expect("window state tracker mutex poisoned");
-        *guard = next;
+        let normalized = next.normalized()?;
+        let mut guard = lock_or_recover(&self.state);
+        *guard = normalized;
         Ok(())
     }
 
@@ -568,14 +625,65 @@ impl WindowStateTracker {
     where
         F: FnOnce(&mut WindowState),
     {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("window state tracker mutex poisoned");
-        let mut candidate = guard.clone();
+        let mut candidate = self.snapshot();
         mutate(&mut candidate);
-        candidate.validate()?;
-        *guard = candidate;
+        let normalized = candidate.normalized()?;
+        let mut guard = lock_or_recover(&self.state);
+        *guard = normalized;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_mutexes_recover_cleanly_in_stores_and_tracker() {
+        let mem_store =
+            Arc::new(InMemoryWindowStateStore::new(Some(WindowState::default())).unwrap());
+        {
+            let poisoned_ref = Arc::clone(&mem_store);
+            let _ = std::thread::spawn(move || {
+                let _g = poisoned_ref.state.lock().unwrap();
+                panic!("poison in-memory store");
+            })
+            .join();
+        }
+        assert!(mem_store.state.lock().is_err());
+        assert_eq!(mem_store.load().unwrap(), Some(WindowState::default()));
+        mem_store
+            .save(&WindowState::default().with_size(800.0, 600.0))
+            .unwrap();
+        assert_eq!(mem_store.load().unwrap().unwrap().width, 800.0);
+
+        let web_store = WebWindowStateStore::new("dev.draki.poison-web").unwrap();
+        {
+            let entries = Arc::clone(&web_store.entries);
+            let _ = std::thread::spawn(move || {
+                let _g = entries.lock().unwrap();
+                panic!("poison web store");
+            })
+            .join();
+        }
+        assert!(web_store.entries.lock().is_err());
+        web_store
+            .save(&WindowState::default().with_size(960.0, 540.0))
+            .unwrap();
+        assert_eq!(web_store.load().unwrap().unwrap().width, 960.0);
+
+        let tracker = WindowStateTracker::new(WindowState::default());
+        {
+            let state_arc = Arc::clone(&tracker.state);
+            let _ = std::thread::spawn(move || {
+                let _g = state_arc.lock().unwrap();
+                panic!("poison tracker");
+            })
+            .join();
+        }
+        assert!(tracker.state.lock().is_err());
+        assert_eq!(tracker.snapshot().width, 1280.0);
+        tracker.update(|s| s.width = 1024.0).unwrap();
+        assert_eq!(tracker.snapshot().width, 1024.0);
     }
 }

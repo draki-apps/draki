@@ -123,17 +123,9 @@ export function KitCardTitle({ className, class: klass, children, ...rest }: Kit
   );
 }
 
-export function KitCardDescription({
-  className,
-  class: klass,
-  children,
-  ...rest
-}: KitCardProps) {
+export function KitCardDescription({ className, class: klass, children, ...rest }: KitCardProps) {
   return (
-    <Text
-      {...rest}
-      class={cn("text-xs text-[#5a5c60] dark:text-[#97989b]", className, klass)}
-    >
+    <Text {...rest} class={cn("text-xs text-[#5a5c60] dark:text-[#97989b]", className, klass)}>
       {children}
     </Text>
   );
@@ -539,11 +531,7 @@ export type KitMarkdownEditorProps = Omit<TextEditorProps, "class" | "className"
 };
 
 /** Typora-inspired distraction-free Markdown editor surface backed by `gpui-component` Textarea. */
-export function KitMarkdownEditor({
-  className,
-  class: klass,
-  ...rest
-}: KitMarkdownEditorProps) {
+export function KitMarkdownEditor({ className, class: klass, ...rest }: KitMarkdownEditorProps) {
   return (
     <GpuiSurface
       variant="canvas"
@@ -596,6 +584,8 @@ export function KitMarkdownView({
 export interface KitResizableSplitProps {
   id?: string;
   axis?: "horizontal" | "vertical";
+  ratio?: number;
+  spacing?: number;
   className?: string;
   class?: string;
   children?: DrakiChild;
@@ -607,6 +597,8 @@ export interface KitResizableSplitProps {
 export function KitResizableSplit({
   id,
   axis = "horizontal",
+  ratio,
+  spacing,
   className,
   class: klass,
   children,
@@ -617,6 +609,8 @@ export function KitResizableSplit({
       {...rest}
       id={id}
       axis={axis}
+      ratio={ratio}
+      spacing={spacing}
       class={cn("w-full h-full", className, klass)}
     >
       {children}

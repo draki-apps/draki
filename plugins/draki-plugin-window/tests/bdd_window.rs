@@ -11,6 +11,7 @@ use draki_plugin_window::{
     WindowController, WindowError, WindowPlugin, WindowState, WindowStateStore, WindowStateTracker,
     apply_web_window_title,
 };
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     ALL_TARGETS, AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, DESKTOP_TARGETS,
     DrakiPlugin, EngineKind, GUI_ENGINES, NATIVE_GUI_ENGINES, PluginError, TargetPlatform,
@@ -36,10 +37,7 @@ impl CountingStore {
     }
 
     fn last_saved(&self) -> Option<WindowState> {
-        self.state
-            .lock()
-            .expect("counting store mutex poisoned")
-            .clone()
+        lock_or_recover(&self.state).clone()
     }
 }
 
@@ -50,7 +48,7 @@ impl WindowStateStore for CountingStore {
 
     fn save(&self, state: &WindowState) -> Result<(), WindowError> {
         state.validate()?;
-        let mut guard = self.state.lock().expect("counting store mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         *guard = Some(state.clone());
         self.saves.fetch_add(1, Ordering::SeqCst);
         Ok(())

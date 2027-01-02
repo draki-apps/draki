@@ -49,6 +49,9 @@ const VALID_STRATEGIES = new Set<DndSortingStrategyName>([
   "grid_sorting",
 ]);
 
+const VALID_DRAG_DATA_KEYS = new Set(["group", "container", "index", "attrs"]);
+const MAX_DND_INDEX = 0xffff_ffff;
+
 function validateSensor(raw: unknown): DndSensorSpec {
   if (!raw || typeof raw !== "object") {
     throw new StaticEvalError(
@@ -196,6 +199,14 @@ function validateDragData(tag: string, raw: unknown): DragDataInput {
     });
   }
   const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!VALID_DRAG_DATA_KEYS.has(key)) {
+      throw new StaticEvalError(
+        `<${tag} data.${key}> is not supported; allowed keys are group, container, index, and attrs.`,
+        { tag, prop: "data" },
+      );
+    }
+  }
   const out: DragDataInput = {};
   if (obj.group !== undefined) {
     if (typeof obj.group !== "string" || obj.group.trim().length === 0) {
@@ -216,11 +227,16 @@ function validateDragData(tag: string, raw: unknown): DragDataInput {
     out.container = obj.container.trim();
   }
   if (obj.index !== undefined) {
-    if (typeof obj.index !== "number" || !Number.isInteger(obj.index) || obj.index < 0) {
-      throw new StaticEvalError(`<${tag} data.index> must be a non-negative integer.`, {
-        tag,
-        prop: "data",
-      });
+    if (
+      typeof obj.index !== "number" ||
+      !Number.isSafeInteger(obj.index) ||
+      obj.index < 0 ||
+      obj.index > MAX_DND_INDEX
+    ) {
+      throw new StaticEvalError(
+        `<${tag} data.index> must be a non-negative 32-bit safe integer.`,
+        { tag, prop: "data" },
+      );
     }
     out.index = obj.index;
   }
@@ -233,6 +249,12 @@ function validateDragData(tag: string, raw: unknown): DragDataInput {
     }
     const cleanAttrs: Record<string, string> = {};
     for (const [k, v] of Object.entries(obj.attrs as Record<string, unknown>)) {
+      if (k.trim().length === 0) {
+        throw new StaticEvalError(`<${tag} data.attrs> keys must not be empty.`, {
+          tag,
+          prop: "data",
+        });
+      }
       if (typeof v !== "string") {
         throw new StaticEvalError(`<${tag} data.attrs["${k}"]> must be a string.`, {
           tag,

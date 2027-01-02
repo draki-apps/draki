@@ -208,55 +208,70 @@ impl DrakiPlugin for DndPlugin {
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
-        let SystemEvent::Plugin(plugin_ev) = event else {
-            return;
-        };
-        if plugin_ev.plugin != "dnd" {
-            return;
-        }
+        match event {
+            SystemEvent::WindowBlurred { .. } | SystemEvent::WindowClosed { .. } => {
+                let _ = self.registry.cancel(None, DragCancelReason::PointerLost);
+            }
+            SystemEvent::Plugin(plugin_ev) if plugin_ev.plugin == "dnd" => {
+                if matches!(
+                    plugin_ev.kind.as_str(),
+                    "drag_start"
+                        | "drag_move"
+                        | "drag_over"
+                        | "drag_end"
+                        | "drag_cancel"
+                        | "query_state_result"
+                        | "error"
+                ) {
+                    return;
+                }
 
-        match plugin_ev.kind.as_str() {
-            "cancel" => {
-                let parsed_target = parse_dnd_target_context(&plugin_ev.payload);
-                match parsed_target {
-                    Ok(target_ctx) => {
-                        if let Err(err) = self
-                            .registry
-                            .cancel(target_ctx.as_deref(), DragCancelReason::Programmatic)
-                        {
-                            let err_payload =
-                                draki_runtime::StructuredPluginError::new(err.to_string())
+                match plugin_ev.kind.as_str() {
+                    "cancel" => {
+                        let parsed_target = parse_dnd_target_context(&plugin_ev.payload);
+                        match parsed_target {
+                            Ok(target_ctx) => {
+                                if let Err(err) = self
+                                    .registry
+                                    .cancel(target_ctx.as_deref(), DragCancelReason::Programmatic)
+                                {
+                                    let err_payload =
+                                        draki_runtime::StructuredPluginError::new(err.to_string())
+                                            .with_kind("cancel")
+                                            .with_command("cancel")
+                                            .with_correlation_from_payload(&plugin_ev.payload)
+                                            .to_json_string();
+                                    let _ =
+                                        ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                                }
+                            }
+                            Err(msg) => {
+                                let err_payload = draki_runtime::StructuredPluginError::new(msg)
                                     .with_kind("cancel")
                                     .with_command("cancel")
                                     .with_correlation_from_payload(&plugin_ev.payload)
                                     .to_json_string();
-                            let _ = ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                                let _ = ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                            }
                         }
                     }
-                    Err(msg) => {
-                        let err_payload = draki_runtime::StructuredPluginError::new(msg)
-                            .with_kind("cancel")
-                            .with_command("cancel")
-                            .with_correlation_from_payload(&plugin_ev.payload)
-                            .to_json_string();
-                        let _ = ctx.handle().emit_plugin_event("dnd", "error", err_payload);
+                    "reset" => {
+                        let trimmed = plugin_ev.payload.trim();
+                        if trimmed.is_empty() {
+                            self.registry.clear();
+                        } else {
+                            self.registry.remove(trimmed);
+                        }
                     }
-                }
-            }
-            "reset" => {
-                let trimmed = plugin_ev.payload.trim();
-                if trimmed.is_empty() {
-                    self.registry.clear();
-                } else {
-                    self.registry.remove(trimmed);
-                }
-            }
-            "query_state" => {
-                let snapshots = self.registry.snapshots();
-                if let Ok(json) = serde_json::to_string(&snapshots) {
-                    let _ = ctx
-                        .handle()
-                        .emit_plugin_event("dnd", "query_state_result", json);
+                    "query_state" => {
+                        let snapshots = self.registry.snapshots();
+                        if let Ok(json) = serde_json::to_string(&snapshots) {
+                            let _ =
+                                ctx.handle()
+                                    .emit_plugin_event("dnd", "query_state_result", json);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -264,6 +279,13 @@ impl DrakiPlugin for DndPlugin {
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
+        self.registry.clear();
+        self.registry.detach_handle();
+    }
+}
+
+impl Drop for DndPlugin {
+    fn drop(&mut self) {
         self.registry.clear();
         self.registry.detach_handle();
     }
@@ -299,6 +321,7 @@ fn parse_dnd_target_context(raw: &str) -> Result<Option<String>, String> {
 mod tests {
     use super::*;
     use crate::geometry::{Point, Rect};
+    use crate::sensor::{PointerSensorConfig, SensorConfig};
     use crate::types::DraggableNode;
     use draki_runtime::{AppCommand, AppLifecycle, CommandTryRecvError, EngineKind};
     use std::sync::Weak;
@@ -320,10 +343,7 @@ mod tests {
                     .upgrade()
                     .expect("registry must remain alive during callback")
                     .snapshots();
-                let mut guard = self
-                    .observed
-                    .lock()
-                    .expect("reentrant observed mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(&self.observed);
                 guard.push((cancel.active_id.clone(), cancel.reason, snapshots));
             }
         }
@@ -371,10 +391,7 @@ mod tests {
             start_drag("ctx-clear", "c3");
             registry.clear();
 
-            let records = observed
-                .lock()
-                .expect("reentrant observed mutex poisoned")
-                .clone();
+            let records = draki_runtime::lock_or_recover(&observed).clone();
             assert_eq!(records.len(), 3);
 
             assert_eq!(records[0].0, "c1");
@@ -413,7 +430,6 @@ mod tests {
                 "card-1",
                 Rect::new(0.0, 0.0, 60.0, 40.0),
             ));
-            // Drag before boot runs cleanly without panicking even though AppHandle is not attached yet.
             let started = eng.on_pointer_down(Point::new(10.0, 10.0), 0);
             assert!(matches!(
                 started.as_slice(),
@@ -433,7 +449,6 @@ mod tests {
         lifecycle.register_plugin(plugin).unwrap();
         lifecycle.boot().unwrap();
 
-        // Trigger a drag on the pre-boot context now that the plugin has booted.
         {
             let mut eng = draki_runtime::lock_or_recover(&pre_boot_engine);
             let started = eng.on_pointer_down(Point::new(10.0, 10.0), 100);
@@ -456,7 +471,6 @@ mod tests {
             other => panic!("expected AppCommand::Plugin(drag_start), got {other:?}"),
         }
 
-        // Shutdown cancels active drags (emitting drag_cancel), clears contexts, and detaches AppHandle.
         lifecycle.shutdown();
         match cmd_rx
             .try_recv()
@@ -477,7 +491,6 @@ mod tests {
         assert_eq!(cmd_rx.try_recv(), Err(CommandTryRecvError::Empty));
         assert!(registry.snapshots().is_empty());
 
-        // Subsequent drag on the detached engine emits nothing on the old AppHandle.
         {
             let mut eng = draki_runtime::lock_or_recover(&pre_boot_engine);
             let started = eng.on_pointer_down(Point::new(10.0, 10.0), 200);
@@ -530,5 +543,82 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn window_blur_and_close_cancel_active_and_pending_drags_and_poisoned_registry_recovers() {
+        let registry = DndRegistry::new();
+        let plugin = DndPlugin::with_registry(Arc::clone(&registry));
+        let mut host = AppLifecycle::new("DndBlurHost", "dev.draki.dnd.blur", EngineKind::Gpui);
+        let rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        let active_ctx = registry.get_or_create(DndConfig::new("board-active"));
+        let pending_ctx =
+            registry.get_or_create(DndConfig::new("board-pending").with_sensors(vec![
+                SensorConfig::Pointer(PointerSensorConfig::with_delay(300, 8.0)),
+            ]));
+
+        {
+            let mut eng = draki_runtime::lock_or_recover(&active_ctx);
+            eng.register_draggable(DraggableNode::new(
+                "card-a",
+                Rect::new(0.0, 0.0, 50.0, 50.0),
+            ));
+            let _ = eng.on_pointer_down(Point::new(10.0, 10.0), 0);
+            assert_eq!(eng.active_id(), Some("card-a"));
+        }
+        {
+            let mut eng = draki_runtime::lock_or_recover(&pending_ctx);
+            eng.register_draggable(DraggableNode::new(
+                "card-p",
+                Rect::new(0.0, 0.0, 50.0, 50.0),
+            ));
+            let _ = eng.on_pointer_down(Point::new(10.0, 10.0), 0);
+            assert!(eng.has_pending());
+        }
+        let _ = rx.try_iter().count(); // drain drag_start
+
+        host.dispatch_event(&SystemEvent::WindowBlurred {
+            window_id: "main".to_string(),
+        });
+        assert!(
+            draki_runtime::lock_or_recover(&active_ctx)
+                .active()
+                .is_none()
+        );
+        assert!(!draki_runtime::lock_or_recover(&pending_ctx).has_pending());
+
+        match rx
+            .try_recv()
+            .expect("expected drag_cancel on WindowBlurred")
+        {
+            AppCommand::Plugin(pe) => {
+                assert_eq!(pe.plugin, "dnd");
+                assert_eq!(pe.kind, "drag_cancel");
+                let decoded: DndEvent = serde_json::from_str(&pe.payload).unwrap();
+                assert!(matches!(
+                    decoded,
+                    DndEvent::Cancel(c)
+                        if c.active_id == "card-a" && c.reason == DragCancelReason::PointerLost
+                ));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Poison DndRegistry mutexes and verify operations recover cleanly without panicking.
+        {
+            let reg_poison = Arc::clone(&registry);
+            let _ = std::thread::spawn(move || {
+                let _g = reg_poison.contexts.lock().unwrap();
+                panic!("poison dnd registry contexts");
+            })
+            .join();
+        }
+        assert!(registry.contexts.lock().is_err());
+        assert_eq!(registry.snapshots().len(), 2);
+        registry.clear();
+        assert!(registry.snapshots().is_empty());
     }
 }

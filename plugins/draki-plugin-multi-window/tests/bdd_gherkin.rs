@@ -8,6 +8,7 @@ use draki_plugin_multi_window::{
     MultiWindowPlugin, PLUGIN_NAME, WebMultiWindowBridge, WebPopupRecord, WindowMessage,
     WindowRegistry, validate_label, validate_route, validate_secondary_label,
 };
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     ALL_TARGETS, AppCommand, AppLifecycle, CommandReceiver, CommandTryRecvError, DrakiPlugin,
     EngineKind, GUI_ENGINES, Location, PluginError, PluginEvent, SystemEvent, TargetPlatform,
@@ -18,10 +19,7 @@ struct EventLog(Arc<Mutex<Vec<MultiWindowEvent>>>);
 
 impl MultiWindowEventListener for EventLog {
     fn on_window_event(&self, event: &MultiWindowEvent) {
-        self.0
-            .lock()
-            .expect("bdd event log mutex poisoned")
-            .push(event.clone());
+        lock_or_recover(&self.0).push(event.clone());
     }
 }
 
@@ -261,7 +259,7 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
     }
 
     if text == "the listener recorded multi-window events:" {
-        let recorded = world.events.lock().expect("events mutex poisoned").clone();
+        let recorded = lock_or_recover(&world.events).clone();
         let actual: Vec<(String, String, String)> = recorded
             .into_iter()
             .map(|ev| match ev {

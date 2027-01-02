@@ -9,6 +9,7 @@ import {
   Text,
   Tooltip,
   type BoolInput,
+  type DividerProps,
   type DrakiChild,
   type NumInput,
   type StrInput,
@@ -172,6 +173,8 @@ export const kitBadgeVariants = cva(
 );
 
 export interface KitBadgeProps extends VariantProps<typeof kitBadgeVariants> {
+  count?: NumInput;
+  dot?: boolean;
   className?: string;
   class?: string;
   children?: DrakiChild;
@@ -203,6 +206,8 @@ function mapGpuiBadgeVariant(
 /** Compact pill badge with frosted glass and semantic status variants. */
 export function KitBadge({
   variant = "glass",
+  count,
+  dot,
   className,
   class: klass,
   children,
@@ -211,6 +216,8 @@ export function KitBadge({
   return (
     <GpuiBadge
       variant={mapGpuiBadgeVariant(variant)}
+      count={count}
+      dot={dot}
       class={cn(kitBadgeVariants({ variant }), className, klass)}
       {...rest}
     >
@@ -349,13 +356,13 @@ export function KitSwitch({ className, class: klass, ...rest }: KitSwitchProps) 
   );
 }
 
+export type KitDividerProps = Omit<DividerProps, "class" | "className" | "style">;
+
 /** Hairline horizontal or vertical divider. */
 export function KitDivider({
   orientation = "horizontal",
   thickness = 1,
-}: {
-  orientation?: "horizontal" | "vertical";
-  thickness?: number;
-}) {
-  return <Divider orientation={orientation} thickness={thickness} />;
+  ...rest
+}: KitDividerProps) {
+  return <Divider {...rest} orientation={orientation} thickness={thickness} />;
 }

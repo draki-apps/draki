@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::WindowOpenOptions;
+use draki_runtime::sync::lock_or_recover;
 use serde::{Deserialize, Serialize};
 
 use crate::MultiWindowError;
@@ -173,10 +174,7 @@ impl WebMultiWindowBridge {
         }
 
         {
-            let mut guard = self
-                .log
-                .lock()
-                .expect("web multi-window bridge mutex poisoned");
+            let mut guard = lock_or_recover(&self.log);
             guard.push_popup(record.clone());
         }
         Ok(record)
@@ -215,10 +213,7 @@ impl WebMultiWindowBridge {
         let _ = serialized;
 
         {
-            let mut guard = self
-                .log
-                .lock()
-                .expect("web multi-window bridge mutex poisoned");
+            let mut guard = lock_or_recover(&self.log);
             guard.push_message(channel_name.to_string(), message.clone());
         }
         Ok(())
@@ -226,29 +221,20 @@ impl WebMultiWindowBridge {
 
     /// Returns a snapshot of bounded popup records opened through this bridge.
     pub fn opened_popups(&self) -> Vec<WebPopupRecord> {
-        let guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let guard = lock_or_recover(&self.log);
         guard.opened_popups.iter().cloned().collect()
     }
 
     /// Returns a snapshot of bounded `(channel_name, message)` pairs posted through this bridge.
     pub fn posted_messages(&self) -> Vec<(String, WindowMessage)> {
-        let guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let guard = lock_or_recover(&self.log);
         guard.posted_messages.iter().cloned().collect()
     }
 
     /// Records a focus request for `label` so web hosts can activate an existing popup.
     pub fn focus_popup(&self, label: &str) -> Result<(), MultiWindowError> {
         let label = validate_label(label)?;
-        let mut guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let mut guard = lock_or_recover(&self.log);
         let max_entries = guard.max_entries;
         BridgeLog::push_label(&mut guard.focused_labels, max_entries, label);
         Ok(())
@@ -257,10 +243,7 @@ impl WebMultiWindowBridge {
     /// Records a close request for `label` so web hosts can dismiss an existing popup.
     pub fn close_popup(&self, label: &str) -> Result<(), MultiWindowError> {
         let label = validate_label(label)?;
-        let mut guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let mut guard = lock_or_recover(&self.log);
         let max_entries = guard.max_entries;
         BridgeLog::push_label(&mut guard.closed_labels, max_entries, label);
         Ok(())
@@ -268,19 +251,38 @@ impl WebMultiWindowBridge {
 
     /// Returns labels focused through [`WebMultiWindowBridge::focus_popup`].
     pub fn focused_labels(&self) -> Vec<String> {
-        let guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let guard = lock_or_recover(&self.log);
         guard.focused_labels.iter().cloned().collect()
     }
 
     /// Returns labels closed through [`WebMultiWindowBridge::close_popup`].
     pub fn closed_labels(&self) -> Vec<String> {
-        let guard = self
-            .log
-            .lock()
-            .expect("web multi-window bridge mutex poisoned");
+        let guard = lock_or_recover(&self.log);
         guard.closed_labels.iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_web_bridge_mutex_recovers_without_panicking() {
+        let bridge = WebMultiWindowBridge::new()
+            .with_channel_name("draki:multi-window:poison")
+            .unwrap();
+        {
+            let arc = Arc::clone(&bridge.log);
+            let _ = std::thread::spawn(move || {
+                let _g = arc.lock().unwrap();
+                panic!("poison web bridge log");
+            })
+            .join();
+        }
+        assert!(bridge.log.lock().is_err());
+        bridge
+            .open_popup(&WindowOpenOptions::new("inspector").route("/inspector"))
+            .unwrap();
+        assert_eq!(bridge.opened_popups().len(), 1);
     }
 }

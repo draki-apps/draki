@@ -409,8 +409,7 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         let rect_str = text.rsplit("at rect ").next().unwrap();
         let reg = world.registry.as_ref().expect("registry initialized");
         let eng = reg.get_or_create(DndConfig::new(quoted[0]));
-        eng.lock()
-            .expect("engine lock")
+        draki_runtime::lock_or_recover(&eng)
             .register_draggable(DraggableNode::new(quoted[1], parse_rect(rect_str)));
     } else if text.starts_with("the pointer presses at ") {
         let after = text.strip_prefix("the pointer presses at ").unwrap();
@@ -460,10 +459,7 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         let pt_str = text.rsplit(" at ").next().unwrap();
         let reg = world.registry.as_ref().expect("registry");
         let eng = reg.get(quoted[0]).expect("context exists");
-        let _ = eng
-            .lock()
-            .expect("engine lock")
-            .on_pointer_down(parse_point(pt_str), 0);
+        let _ = draki_runtime::lock_or_recover(&eng).on_pointer_down(parse_point(pt_str), 0);
         world.drain_lifecycle_commands();
     } else if text.starts_with("the host sends plugin event ") {
         let ev = SystemEvent::Plugin(PluginEvent::new(quoted[0], quoted[1], quoted[2]));
@@ -704,7 +700,7 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
     {
         let reg = world.registry.as_ref().expect("registry");
         let eng = reg.get(quoted[0]).expect("context");
-        assert!(eng.lock().expect("engine lock").active().is_none());
+        assert!(draki_runtime::lock_or_recover(&eng).active().is_none());
     } else if text.starts_with("the DndPlugin registry should have ") && text.ends_with(" contexts")
     {
         let count: usize = text

@@ -6,6 +6,7 @@ use draki_plugin_multi_window::{
     ClosePolicy, MultiWindowConfig, MultiWindowError, MultiWindowEvent, MultiWindowEventListener,
     MultiWindowPlugin, PLUGIN_NAME, WindowMessage,
 };
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     AppCommand, AppLifecycle, CommandTryRecvError, EngineKind, Location, PRIMARY_WINDOW_LABEL,
     PluginEvent, SystemEvent, TargetPlatform, WindowCommand, WindowHandleRef, WindowOpenOptions,
@@ -15,10 +16,7 @@ struct EventLog(Arc<Mutex<Vec<MultiWindowEvent>>>);
 
 impl MultiWindowEventListener for EventLog {
     fn on_window_event(&self, event: &MultiWindowEvent) {
-        self.0
-            .lock()
-            .expect("bdd event log mutex poisoned")
-            .push(event.clone());
+        lock_or_recover(&self.0).push(event.clone());
     }
 }
 
@@ -118,7 +116,7 @@ fn bdd_scenario_open_multiple_named_windows_and_query_registry() {
         ))
     );
 
-    let recorded = events.lock().expect("bdd event log mutex poisoned").clone();
+    let recorded = lock_or_recover(&events).clone();
     assert_eq!(
         recorded,
         vec![
@@ -374,7 +372,7 @@ fn bdd_scenario_targeted_window_commands_and_cross_window_messaging() {
     }
     assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
 
-    let recorded = events.lock().expect("bdd event log mutex poisoned");
+    let recorded = lock_or_recover(&events);
     assert!(recorded.contains(&MultiWindowEvent::Message(msg1)));
     assert!(recorded.contains(&MultiWindowEvent::Message(msg2)));
 }

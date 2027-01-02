@@ -167,6 +167,33 @@ fn dispatch_with_web_state(
     Some(raw)
 }
 
+fn parse_shifted_dom_symbol(raw: &str) -> Option<KeyCode> {
+    match raw {
+        "!" => Some(KeyCode::Digit1),
+        "@" => Some(KeyCode::Digit2),
+        "#" => Some(KeyCode::Digit3),
+        "$" => Some(KeyCode::Digit4),
+        "%" => Some(KeyCode::Digit5),
+        "^" => Some(KeyCode::Digit6),
+        "&" => Some(KeyCode::Digit7),
+        "*" => Some(KeyCode::Digit8),
+        "(" => Some(KeyCode::Digit9),
+        ")" => Some(KeyCode::Digit0),
+        "_" => Some(KeyCode::Minus),
+        "+" => Some(KeyCode::Equal),
+        "{" => Some(KeyCode::BracketLeft),
+        "}" => Some(KeyCode::BracketRight),
+        "|" => Some(KeyCode::Backslash),
+        ":" => Some(KeyCode::Semicolon),
+        "\"" => Some(KeyCode::Quote),
+        "<" => Some(KeyCode::Comma),
+        ">" => Some(KeyCode::Period),
+        "?" => Some(KeyCode::Slash),
+        "~" => Some(KeyCode::Backquote),
+        _ => None,
+    }
+}
+
 /// Browser/in-memory [`HotkeyBackend`] for `wasm32` (`TargetPlatform::Wasm`) hosts.
 ///
 /// Registers [`Shortcut`] bindings in memory without spawning OS threads and exposes
@@ -242,7 +269,8 @@ impl WebHotkeyBackend {
         entries
     }
 
-    /// Maps DOM `KeyboardEvent.code` (falling back to `KeyboardEvent.key`) into a [`KeyCode`].
+    /// Maps DOM `KeyboardEvent.code` (falling back to `KeyboardEvent.key` and US shifted punctuation)
+    /// into a [`KeyCode`].
     pub fn parse_dom_key_code(code: &str, key: &str) -> Option<KeyCode> {
         let normalized_code = code.trim().to_ascii_uppercase();
         if let Some(parsed) = KeyCode::parse_token(&normalized_code) {
@@ -253,7 +281,7 @@ impl WebHotkeyBackend {
         } else {
             key.trim().to_ascii_uppercase()
         };
-        KeyCode::parse_token(&normalized_key)
+        KeyCode::parse_token(&normalized_key).or_else(|| parse_shifted_dom_symbol(key.trim()))
     }
 
     /// Attaches a `keydown` event listener to the browser `window` that forwards non-repeat
@@ -404,11 +432,17 @@ impl HotkeyBackend for MockIoHotkeyBackend {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
         let native_id = self.inner.register(shortcut)?;
         let shortcut_str = shortcut.to_string();
+        if !self.hub.global_hotkey_register(&shortcut_str) {
+            let _ = self.inner.unregister(native_id);
+            return Err(HotkeyError::RegistrationFailed {
+                shortcut: shortcut_str,
+                message: "shortcut is already registered".to_string(),
+            });
+        }
         {
             let mut guard = lock_or_recover(&self.shortcuts);
-            guard.insert(native_id, shortcut_str.clone());
+            guard.insert(native_id, shortcut_str);
         }
-        let _ = self.hub.global_hotkey_register(&shortcut_str);
         Ok(native_id)
     }
 
@@ -464,6 +498,7 @@ mod wasm_keydown {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use draki_runtime::sync::lock_or_recover;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
@@ -510,7 +545,7 @@ mod wasm_keydown {
                 );
                 if event.repeat() {
                     let is_registered = {
-                        let guard = draki_runtime::sync::lock_or_recover(&state);
+                        let guard = lock_or_recover(&state);
                         guard
                             .registered
                             .values()
@@ -584,6 +619,22 @@ struct HotkeyThreadRegistry {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HotkeyThreadRegistry {
+    fn try_claim_owner(&self, native_id: u32, owner: ThreadId) -> bool {
+        let mut guard = lock_or_recover(&self.state);
+        if guard.owners.contains_key(&native_id) {
+            return false;
+        }
+        guard.owners.insert(native_id, owner);
+        true
+    }
+
+    fn release_owner_if_matches(&self, native_id: u32, owner: ThreadId) {
+        let mut guard = lock_or_recover(&self.state);
+        if guard.owners.get(&native_id) == Some(&owner) {
+            guard.owners.remove(&native_id);
+        }
+    }
+
     fn record_owner(&self, native_id: u32, owner: ThreadId) {
         lock_or_recover(&self.state).owners.insert(native_id, owner);
     }
@@ -757,9 +808,16 @@ impl NativeHotkeyBackend {
 impl HotkeyBackend for NativeHotkeyBackend {
     fn register(&self, shortcut: &Shortcut) -> Result<u32, HotkeyError> {
         let _ = drain_pending_on_current_thread();
+        let caller = std::thread::current().id();
         let native = crate::shortcut::to_native_hotkey(*shortcut);
         let native_id = native.id();
-        MAIN_THREAD_HOTKEYS.with(|cell| {
+        if !hotkey_thread_registry().try_claim_owner(native_id, caller) {
+            return Err(HotkeyError::RegistrationFailed {
+                shortcut: shortcut.to_string(),
+                message: "shortcut is already registered".to_string(),
+            });
+        }
+        let os_result = MAIN_THREAD_HOTKEYS.with(|cell| {
             let mut state = cell.borrow_mut();
             let reg_result = {
                 let manager = state.ensure_manager()?;
@@ -776,8 +834,11 @@ impl HotkeyBackend for NativeHotkeyBackend {
             }
             state.registered.insert(native_id, native);
             Ok(())
-        })?;
-        hotkey_thread_registry().record_owner(native_id, std::thread::current().id());
+        });
+        if let Err(err) = os_result {
+            hotkey_thread_registry().release_owner_if_matches(native_id, caller);
+            return Err(err);
+        }
         Ok(native_id)
     }
 
@@ -844,13 +905,18 @@ impl HotkeyBackend for NativeHotkeyBackend {
 mod tests {
     use super::*;
     use draki_runtime::TargetPlatform;
+    use draki_runtime::mock_io::{GlobalHotkeyMockState, MockIoSeed};
     use std::sync::Arc;
 
     #[test]
     fn hotkey_registry_atomically_routes_same_thread_defers_cross_thread_and_isolates_clear() {
         let registry = Arc::new(HotkeyThreadRegistry::default());
         let owner = std::thread::current().id();
-        registry.record_owner(10, owner);
+        assert!(registry.try_claim_owner(10, owner));
+        assert!(
+            !registry.try_claim_owner(10, owner),
+            "duplicate claim on active owner must be rejected"
+        );
         registry.record_owner(20, owner);
         registry.record_owner(30, owner);
 
@@ -1010,6 +1076,58 @@ mod tests {
         );
         mock.unregister(mock_id)
             .expect("mock unregister after poison");
+        assert!(hub.global_hotkey_snapshot().registered.is_empty());
+    }
+
+    #[test]
+    fn mock_io_backend_surfaces_os_conflicts_rolls_back_inner_id_and_recovers_poisoned_locks() {
+        let conflict_sc =
+            Shortcut::parse_for_platform("Ctrl+Shift+K", TargetPlatform::Linux).unwrap();
+        let hub = Arc::new(MockIoHub::from_seed(MockIoSeed {
+            global_hotkey: GlobalHotkeyMockState {
+                registered: vec![conflict_sc.to_string()],
+            },
+            ..Default::default()
+        }));
+        let backend = MockIoHotkeyBackend::new(Arc::clone(&hub));
+
+        // Seeded OS conflict in MockIoHub must NOT be swallowed and must NOT leak inner native_id!
+        let err = backend
+            .register(&conflict_sc)
+            .expect_err("seeded OS conflict must surface RegistrationFailed");
+        assert!(matches!(
+            err,
+            HotkeyError::RegistrationFailed { ref shortcut, .. } if shortcut == "Ctrl+Shift+K"
+        ));
+        assert!(
+            backend.inner().registered_shortcuts().is_empty(),
+            "failed MockIo registration must roll back inner WebHotkeyBackend entry"
+        );
+
+        // Once the external conflict is released, registering succeeds cleanly.
+        assert!(hub.global_hotkey_unregister("Ctrl+Shift+K"));
+        let id = backend
+            .register(&conflict_sc)
+            .expect("register after conflict cleared");
+        assert_eq!(backend.inner().registered_shortcuts().len(), 1);
+
+        // Poison WebHotkeyBackend and MockIoHotkeyBackend mutexes and verify clean recovery.
+        {
+            let web_state = Arc::clone(&backend.inner.state);
+            let _ = std::thread::spawn(move || {
+                let _g = web_state.lock().unwrap();
+                panic!("poison web hotkey state");
+            })
+            .join();
+        }
+        assert!(backend.inner.state.lock().is_err());
+        let guard = backend
+            .start_inline_dispatch(Arc::new(|_| {}))
+            .unwrap()
+            .unwrap();
+        drop(guard); // Must not panic even when mutex is poisoned outside unwind!
+        backend.unregister(id).expect("unregister after poison");
+        assert!(backend.inner().registered_shortcuts().is_empty());
         assert!(hub.global_hotkey_snapshot().registered.is_empty());
     }
 }
