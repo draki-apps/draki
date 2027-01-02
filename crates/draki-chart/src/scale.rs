@@ -47,6 +47,9 @@ impl NumericScale {
         forced_min: Option<f32>,
         forced_max: Option<f32>,
     ) -> Self {
+        let valid_forced_min = forced_min.filter(|v| v.is_finite());
+        let valid_forced_max = forced_max.filter(|v| v.is_finite());
+
         let mut lo = if raw_min.is_finite() {
             f64::from(raw_min)
         } else {
@@ -70,10 +73,10 @@ impl NumericScale {
         }
         // Forced bounds are applied before the ordering check so an inverted
         // `forced_min > forced_max` cannot produce a negative span.
-        if let Some(fmin) = forced_min.filter(|v| v.is_finite()) {
+        if let Some(fmin) = valid_forced_min {
             lo = f64::from(fmin);
         }
-        if let Some(fmax) = forced_max.filter(|v| v.is_finite()) {
+        if let Some(fmax) = valid_forced_max {
             hi = f64::from(fmax);
         }
         if lo > hi {
@@ -88,12 +91,12 @@ impl NumericScale {
                 let pad = (hi.abs() * 0.2).max(1.0);
                 let base_lo = lo;
                 let base_hi = hi;
-                lo = if include_zero && base_lo >= 0.0 {
+                lo = if include_zero && base_lo >= 0.0 && valid_forced_min.is_none() {
                     0.0
                 } else {
                     base_lo - pad
                 };
-                hi = if include_zero && base_hi <= 0.0 {
+                hi = if include_zero && base_hi <= 0.0 && valid_forced_max.is_none() {
                     0.0
                 } else {
                     base_hi + pad
@@ -113,12 +116,12 @@ impl NumericScale {
         };
         let step = nice_step_f64(raw_step).max(1e-6);
 
-        let nice_min = if forced_min.is_some() {
+        let nice_min = if valid_forced_min.is_some() {
             lo
         } else {
             (lo / step).floor() * step
         };
-        let mut nice_max = if forced_max.is_some() {
+        let mut nice_max = if valid_forced_max.is_some() {
             hi
         } else {
             (hi / step).ceil() * step
@@ -130,20 +133,37 @@ impl NumericScale {
             nice_max = nice_min + step;
         }
 
-        let min = finite_domain(nice_min, 0.0);
+        let mut min = finite_domain(nice_min, 0.0);
         let mut max = finite_domain(nice_max, min);
+        // Guarantee strictly ordered finite `min < max` even at high magnitudes (`> 2^24`)
+        // where `min + 1.0 == min` in `f32` ULP precision, or when `min == f32::MAX`.
+        if !min.is_finite() {
+            min = 0.0;
+        }
         if !max.is_finite() || max <= min {
-            let room = if min.is_finite() { f32::MAX - min } else { 1.0 };
-            max = if room.is_finite() && room > 0.0 {
-                min + room.clamp(f32::MIN_POSITIVE, 1.0)
+            if min < f32::MAX {
+                let delta = (min.abs() * 1e-4).max(1.0);
+                let candidate = min + delta;
+                max = if candidate.is_finite() && candidate > min {
+                    candidate
+                } else {
+                    min.next_up()
+                };
+                if !max.is_finite() || max <= min {
+                    max = f32::MAX;
+                    if min >= max {
+                        min = max.next_down();
+                    }
+                }
             } else {
-                min
-            };
+                max = f32::MAX;
+                min = max.next_down();
+            }
         }
         let step_f = finite_domain(step.abs().max(1e-6), 1.0);
 
         let mut ticks = Vec::new();
-        if forced_min.is_some() || forced_max.is_some() {
+        if valid_forced_min.is_some() || valid_forced_max.is_some() {
             for i in 0..tick_count {
                 let frac = i as f64 / (tick_count - 1).max(1) as f64;
                 let v = f64::from(min) + (f64::from(max) - f64::from(min)) * frac;
@@ -304,38 +324,53 @@ impl NumericScale {
     #[inline]
     pub fn baseline(&self) -> f32 {
         match self.scale {
-            AxisScale::Linear => 0.0_f32.clamp(self.min, self.max),
-            AxisScale::Log => self.min,
+            AxisScale::Linear => safe_clamp_f32(0.0, self.min, self.max),
+            AxisScale::Log => {
+                if self.min.is_finite() && self.min > 0.0 {
+                    self.min
+                } else {
+                    1.0
+                }
+            }
         }
     }
 
     /// Returns `true` if `0.0` lies strictly inside `(min, max)` on a linear scale.
     #[inline]
     pub fn crosses_zero(&self) -> bool {
-        self.scale == AxisScale::Linear && self.min < 0.0 && self.max > 0.0
+        self.scale == AxisScale::Linear
+            && self.min.is_finite()
+            && self.max.is_finite()
+            && self.min < 0.0
+            && self.max > 0.0
     }
 }
 
-/// Rounds a positive step size up to a clean `{1, 2, 2.5, 5, 10} × 10^n` multiple.
+/// Panic-free `f32` clamp that handles inverted `min > max` or non-finite bounds safely.
+#[inline]
+pub(crate) fn safe_clamp_f32(v: f32, min: f32, max: f32) -> f32 {
+    if !v.is_finite() {
+        return if min.is_finite() { min } else { 0.0 };
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return v;
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Rounds a positive step size up to a clean `{1, 2, 2.5, 5, 10} × 10^n` multiple without `f32` overflow.
 pub fn nice_step(raw: f32) -> f32 {
     if raw <= 0.0 || !raw.is_finite() {
         return 1.0;
     }
-    let exp = raw.log10().floor();
-    let mag = 10.0_f32.powf(exp);
-    let norm = raw / mag;
-    let nice = if norm <= 1.0 {
-        1.0
-    } else if norm <= 2.0 {
-        2.0
-    } else if norm <= 2.5 {
-        2.5
-    } else if norm <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
-    nice * mag
+    finite_domain(nice_step_f64(f64::from(raw)), 1.0)
 }
 
 /// Computes a clean upper bound for `[0, raw]` (preserved for backwards compatibility).

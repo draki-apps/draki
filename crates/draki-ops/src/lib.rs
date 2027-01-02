@@ -1,8 +1,9 @@
 //! Pure, borrow-friendly derivation operators for Draki frontend expressions.
 //!
 //! Every operator accepts references/owned values uniformly via `AsRef<str>` /
-//! `AsRef<[T]>` so `@draki/iced-core` can emit 1-to-1 calls with zero
-//! type-coercion guesswork.
+//! `AsRef<[T]>` so `@draki/iced-core` and `@draki/gpui-core` can emit 1-to-1
+//! calls with zero type-coercion guesswork and zero panics on UTF-8, empty, or
+//! non-finite (`NaN`/`Inf`) inputs.
 
 use std::fmt::{Display, Write as _};
 
@@ -20,6 +21,14 @@ pub fn str_ne(a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
 
 pub fn str_contains(haystack: impl AsRef<str>, needle: impl AsRef<str>) -> bool {
     haystack.as_ref().contains(needle.as_ref())
+}
+
+pub fn str_starts_with(haystack: impl AsRef<str>, prefix: impl AsRef<str>) -> bool {
+    haystack.as_ref().starts_with(prefix.as_ref())
+}
+
+pub fn str_ends_with(haystack: impl AsRef<str>, suffix: impl AsRef<str>) -> bool {
+    haystack.as_ref().ends_with(suffix.as_ref())
 }
 
 /// Case-insensitive substring search with **zero heap allocations**.
@@ -57,6 +66,11 @@ pub fn str_eq_ci(a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
     FoldedStrIter::new(a).eq(FoldedStrIter::new(b))
 }
 
+/// Case-insensitive (Unicode case-folded) inequality with **zero heap allocations**.
+pub fn str_ne_ci(a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
+    !str_eq_ci(a, b)
+}
+
 /// Case-insensitive (Unicode case-folded) prefix test with **zero heap allocations**.
 pub fn str_starts_with_ci(haystack: impl AsRef<str>, prefix: impl AsRef<str>) -> bool {
     let (h, p) = (haystack.as_ref(), prefix.as_ref());
@@ -67,6 +81,28 @@ pub fn str_starts_with_ci(haystack: impl AsRef<str>, prefix: impl AsRef<str>) ->
         return h.len() >= p.len() && h.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes());
     }
     folded_starts_with(FoldedStrIter::new(h), FoldedStrIter::new(p))
+}
+
+/// Case-insensitive (Unicode case-folded) suffix test with **zero heap allocations**.
+pub fn str_ends_with_ci(haystack: impl AsRef<str>, suffix: impl AsRef<str>) -> bool {
+    let (h, s) = (haystack.as_ref(), suffix.as_ref());
+    if s.is_empty() {
+        return true;
+    }
+    if h.is_ascii() && s.is_ascii() {
+        return h.len() >= s.len()
+            && h.as_bytes()[h.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes());
+    }
+    let h_len = FoldedStrIter::new(h).count();
+    let s_len = FoldedStrIter::new(s).count();
+    if h_len < s_len {
+        return false;
+    }
+    let mut hay = FoldedStrIter::new(h);
+    for _ in 0..(h_len - s_len) {
+        let _ = hay.next();
+    }
+    hay.eq(FoldedStrIter::new(s))
 }
 
 fn folded_starts_with(mut hay: FoldedStrIter<'_>, prefix: FoldedStrIter<'_>) -> bool {
@@ -406,6 +442,64 @@ pub fn num_rem(a: f64, b: f64) -> f64 {
     if b == 0.0 { 0.0 } else { a % b }
 }
 
+pub fn num_neg(a: f64) -> f64 {
+    -a
+}
+
+pub fn num_abs(a: f64) -> f64 {
+    a.abs()
+}
+
+/// IEEE/JS-compatible minimum that propagates `NaN` (unlike `f64::min`).
+pub fn num_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || (a == 0.0 && b == 0.0 && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// IEEE/JS-compatible maximum that propagates `NaN` (unlike `f64::max`).
+pub fn num_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a > b || (a == 0.0 && b == 0.0 && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Panic-free numeric clamp: propagates `NaN` and normalizes inverted `min > max` bounds
+/// (unlike `f64::clamp`, which panics on `NaN` bounds or `min > max`).
+pub fn num_clamp(val: f64, min: f64, max: f64) -> f64 {
+    if val.is_nan() || min.is_nan() || max.is_nan() {
+        return f64::NAN;
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+pub fn num_floor(a: f64) -> f64 {
+    a.floor()
+}
+
+pub fn num_ceil(a: f64) -> f64 {
+    a.ceil()
+}
+
+pub fn num_round(a: f64) -> f64 {
+    a.round()
+}
+
 // ---------------------------------------------------------------------------
 // Collections (Map / Filter / Reduce / Find / Reverse / Count)
 // ---------------------------------------------------------------------------
@@ -441,6 +535,12 @@ pub fn find<T: Clone>(list: impl AsRef<[T]>, pred: impl Fn(&T) -> bool) -> Optio
     list.as_ref().iter().find(|item| pred(item)).cloned()
 }
 
+/// Borrowing [`find`]: returns a reference to the first matching element without cloning.
+#[allow(clippy::needless_lifetimes)]
+pub fn find_ref<'a, T>(list: &'a [T], pred: impl Fn(&T) -> bool) -> Option<&'a T> {
+    list.iter().find(|item| pred(item))
+}
+
 pub fn any<T>(list: impl AsRef<[T]>, pred: impl Fn(&T) -> bool) -> bool {
     list.as_ref().iter().any(pred)
 }
@@ -469,6 +569,38 @@ pub fn get<T: Clone>(list: impl AsRef<[T]>, idx: usize) -> Option<T> {
     list.as_ref().get(idx).cloned()
 }
 
+/// Borrowing [`get`]: returns a reference to the element at `idx` without cloning.
+#[allow(clippy::needless_lifetimes)]
+pub fn get_ref<'a, T>(list: &'a [T], idx: usize) -> Option<&'a T> {
+    list.get(idx)
+}
+
+/// Safe float-indexed lookup (`None` on `NaN`, `±Inf`, negative, or out-of-bounds indices).
+pub fn get_f64<T: Clone>(list: impl AsRef<[T]>, idx: f64) -> Option<T> {
+    if !idx.is_finite() || idx < 0.0 || idx >= (usize::MAX as f64) {
+        return None;
+    }
+    list.as_ref().get(idx as usize).cloned()
+}
+
+pub fn first<T: Clone>(list: impl AsRef<[T]>) -> Option<T> {
+    list.as_ref().first().cloned()
+}
+
+#[allow(clippy::needless_lifetimes)]
+pub fn first_ref<'a, T>(list: &'a [T]) -> Option<&'a T> {
+    list.first()
+}
+
+pub fn last<T: Clone>(list: impl AsRef<[T]>) -> Option<T> {
+    list.as_ref().last().cloned()
+}
+
+#[allow(clippy::needless_lifetimes)]
+pub fn last_ref<'a, T>(list: &'a [T]) -> Option<&'a T> {
+    list.last()
+}
+
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
@@ -487,6 +619,19 @@ pub fn unwrap_or_str(opt: Option<impl AsRef<str>>, fallback: impl AsRef<str>) ->
 
 pub fn opt_str_eq(opt: Option<impl AsRef<str>>, rhs: impl AsRef<str>) -> bool {
     opt.is_some_and(|v| v.as_ref() == rhs.as_ref())
+}
+
+pub fn opt_str_ne(opt: Option<impl AsRef<str>>, rhs: impl AsRef<str>) -> bool {
+    !opt_str_eq(opt, rhs)
+}
+
+/// Case-insensitive `Option<str>` equality with **zero heap allocations**.
+pub fn opt_str_eq_ci(opt: Option<impl AsRef<str>>, rhs: impl AsRef<str>) -> bool {
+    opt.is_some_and(|v| str_eq_ci(v, rhs))
+}
+
+pub fn opt_eq<T: PartialEq>(opt: Option<T>, rhs: T) -> bool {
+    opt.is_some_and(|v| v == rhs)
 }
 
 #[cfg(test)]
@@ -516,6 +661,14 @@ mod tests {
         assert_eq!(sum, 60);
         assert_eq!(select_str(true, "Unsaved", "Saved"), "Unsaved");
         assert!(opt_str_eq(get(["a".to_string()], 0), "a"));
+        assert!(!opt_str_ne(Some("a"), "a"));
+        assert!(opt_str_ne(Some("a"), "b"));
+        assert!(opt_str_ne(None::<&str>, "a"));
+        assert!(opt_str_eq_ci(Some("Stra\u{00DF}e"), "STRASSE"));
+        assert!(!opt_str_eq_ci(None::<&str>, ""));
+        assert!(opt_eq(Some(42), 42));
+        assert!(!opt_eq(Some(42), 7));
+        assert!(!opt_eq(None::<i32>, 0));
         assert_eq!(unwrap_or_str(None::<String>, "Direct"), "Direct");
         assert_eq!(num_fmt(14.0, "px"), "14px");
         assert_eq!(num_fmt(42.0, "%"), "42%");
@@ -526,7 +679,7 @@ mod tests {
         assert_eq!(unwrap_or(Some("ok".to_string()), "no".to_string()), "ok");
     }
 
-    /// Deliberately NOT `Clone`: proves `filter_ref` needs no `T: Clone`.
+    /// Deliberately NOT `Clone`: proves `filter_ref` and borrowing helpers need no `T: Clone`.
     #[derive(Debug, PartialEq)]
     struct Task {
         title: String,
@@ -555,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_ref_borrows_non_clone_structs_without_cloning() {
+    fn filter_ref_and_borrowing_list_helpers_work_without_clone() {
         let list = tasks();
         let done = filter_ref(&list, |t| t.done);
         assert_eq!(done.len(), 2);
@@ -563,8 +716,31 @@ mod tests {
         assert!(std::ptr::eq(done[1], &list[2]));
         assert_eq!(done[1].title, "Review");
         assert!(filter_ref(&list, |t| t.title.is_empty()).is_empty());
+
+        assert_eq!(find_ref(&list, |t| !t.done), Some(&list[1]));
+        assert_eq!(find_ref(&list, |t| t.title == "Missing"), None);
+        assert_eq!(get_ref(&list, 2), Some(&list[2]));
+        assert_eq!(get_ref(&list, 99), None);
+        assert_eq!(first_ref(&list), Some(&list[0]));
+        assert_eq!(last_ref(&list), Some(&list[2]));
+
         let empty: Vec<Task> = Vec::new();
         assert!(filter_ref(&empty, |_| true).is_empty());
+        assert_eq!(first_ref(&empty), None);
+        assert_eq!(last_ref(&empty), None);
+
+        let nums = [10, 20, 30];
+        assert_eq!(first(nums), Some(10));
+        assert_eq!(last(nums), Some(30));
+        assert_eq!(first::<i32>([]), None);
+        assert_eq!(last::<i32>([]), None);
+        assert_eq!(get_f64(nums, 1.0), Some(20));
+        assert_eq!(get_f64(nums, 1.9), Some(20));
+        assert_eq!(get_f64(nums, -1.0), None);
+        assert_eq!(get_f64(nums, f64::NAN), None);
+        assert_eq!(get_f64(nums, f64::INFINITY), None);
+        assert_eq!(get_f64(nums, f64::NEG_INFINITY), None);
+        assert_eq!(get_f64(nums, 1e30), None);
     }
 
     #[test]
@@ -725,11 +901,14 @@ mod tests {
     }
 
     #[test]
-    fn eq_ci_and_starts_with_ci() {
+    fn eq_ne_starts_and_ends_with_ci_and_cs() {
         assert!(str_eq_ci("Draki", "dRAKI"));
+        assert!(!str_ne_ci("Draki", "dRAKI"));
         assert!(!str_eq_ci("Draki", "Drak"));
+        assert!(str_ne_ci("Draki", "Drak"));
         assert!(str_eq_ci("", ""));
         assert!(str_eq_ci("Stra\u{00DF}e", "STRASSE"));
+        assert!(!str_ne_ci("Stra\u{00DF}e", "STRASSE"));
         assert!(str_eq_ci("\u{1E9E}", "ss"));
         assert!(!str_eq_ci("\u{00DF}", "s"));
         assert!(str_eq_ci("\u{03A3}\u{03C2}", "\u{03C3}\u{03C3}"));
@@ -741,6 +920,16 @@ mod tests {
         ));
         assert!(!str_eq_ci("\u{4F60}", "\u{597D}"));
 
+        // Case-sensitive starts_with / ends_with
+        assert!(str_starts_with("README.md", "README"));
+        assert!(!str_starts_with("README.md", "readme"));
+        assert!(str_starts_with("", ""));
+        assert!(str_ends_with("README.md", ".md"));
+        assert!(!str_ends_with("README.md", ".MD"));
+        assert!(str_ends_with("你好🚀", "🚀"));
+        assert!(str_ends_with("", ""));
+
+        // Case-insensitive starts_with_ci
         assert!(str_starts_with_ci("README.md", "read"));
         assert!(str_starts_with_ci("README.md", ""));
         assert!(!str_starts_with_ci("RE", "read"));
@@ -751,6 +940,19 @@ mod tests {
         assert!(!str_starts_with_ci("STRAS", "stra\u{00DF}e"));
         assert!(str_starts_with_ci("\u{0130}zmir", "i"));
         assert!(str_starts_with_ci("\u{4F60}\u{597D}", "\u{4F60}"));
+
+        // Case-insensitive ends_with_ci (ASCII + Unicode expansion + mid-expansion boundary)
+        assert!(str_ends_with_ci("README.MD", ".md"));
+        assert!(str_ends_with_ci("README.md", ""));
+        assert!(!str_ends_with_ci("md", ".md"));
+        assert!(str_ends_with_ci("GRO\u{1E9E}", "ss"));
+        assert!(str_ends_with_ci("gro\u{00DF}", "S"));
+        assert!(str_ends_with_ci("GROSS", "gro\u{00DF}"));
+        assert!(!str_ends_with_ci("GROS", "gro\u{00DF}"));
+        assert!(str_ends_with_ci("o\u{FB03}", "FI"));
+        assert!(str_ends_with_ci("\u{4F60}\u{597D}", "\u{597D}"));
+        assert!(!str_ends_with_ci("", "\u{00DF}"));
+
         // Empty haystack / needle boundaries with non-ASCII inputs.
         assert!(str_contains_ci("Stra\u{00DF}e", ""));
         assert!(!str_contains_ci("", "\u{00DF}"));
@@ -812,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_arithmetic_and_zero_divisor_guards() {
+    fn numeric_arithmetic_zero_divisor_and_nan_safety() {
         assert_eq!(num_add(3.5, 2.5), 6.0);
         assert_eq!(num_add(-4.0, 1.5), -2.5);
         assert_eq!(num_sub(10.0, 3.5), 6.5);
@@ -820,8 +1022,39 @@ mod tests {
         assert_eq!(num_div(15.0, 4.0), 3.75);
         assert_eq!(num_div(15.0, 0.0), 0.0);
         assert_eq!(num_div(-15.0, -0.0), 0.0);
+        assert_eq!(num_div(f64::NAN, 0.0), 0.0);
+        assert!(num_div(1.0, f64::NAN).is_nan());
         assert_eq!(num_rem(10.0, 3.0), 1.0);
         assert_eq!(num_rem(10.0, 0.0), 0.0);
         assert_eq!(num_rem(10.0, -0.0), 0.0);
+        assert!(num_rem(10.0, f64::NAN).is_nan());
+
+        assert_eq!(num_neg(4.5), -4.5);
+        assert_eq!(num_abs(-4.5), 4.5);
+        assert!(num_abs(f64::NAN).is_nan());
+
+        assert_eq!(num_min(3.0, 7.0), 3.0);
+        assert!(num_min(-0.0, 0.0).is_sign_negative());
+        assert!(num_min(f64::NAN, 3.0).is_nan());
+        assert!(num_min(3.0, f64::NAN).is_nan());
+
+        assert_eq!(num_max(3.0, 7.0), 7.0);
+        assert!(num_max(-0.0, 0.0).is_sign_positive());
+        assert!(num_max(f64::NAN, 3.0).is_nan());
+        assert!(num_max(3.0, f64::NAN).is_nan());
+
+        // `num_clamp` never panics even on inverted bounds or `NaN` arguments.
+        assert_eq!(num_clamp(5.0, 0.0, 10.0), 5.0);
+        assert_eq!(num_clamp(-2.0, 0.0, 10.0), 0.0);
+        assert_eq!(num_clamp(25.0, 0.0, 10.0), 10.0);
+        assert_eq!(num_clamp(25.0, 10.0, 0.0), 10.0);
+        assert!(num_clamp(f64::NAN, 0.0, 10.0).is_nan());
+        assert!(num_clamp(5.0, f64::NAN, 10.0).is_nan());
+        assert!(num_clamp(5.0, 0.0, f64::NAN).is_nan());
+
+        assert_eq!(num_floor(2.9), 2.0);
+        assert_eq!(num_ceil(2.1), 3.0);
+        assert_eq!(num_round(2.5), 3.0);
+        assert!(num_round(f64::NAN).is_nan());
     }
 }

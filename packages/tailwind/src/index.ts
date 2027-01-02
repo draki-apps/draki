@@ -7,11 +7,19 @@ import {
   StaticEvalError,
   setActiveStylePlugin,
   type CompiledStyleRule,
+  type CssDeclaration,
+  type InteractionState,
   type ResolvedClassStyles,
   type StylePlugin,
   type StylePluginInitOptions,
 } from "@draki/core";
 import { parseCompiledTailwindCss } from "./ast.ts";
+
+/**
+ * Default maximum number of unique class-list combinations retained in `resolveCache`.
+ * Bounds memory growth during long-running `draki dev` / warm daemon sessions via O(1) LRU eviction.
+ */
+export const DEFAULT_RESOLVE_CACHE_MAX_ENTRIES = 4096;
 
 const DEFAULT_TAILWIND_ENTRY_CSS = [
   '@import "tailwindcss/theme.css" layer(theme);',
@@ -27,6 +35,7 @@ const BUILTIN_TW_SHEETS = new Map<string, { path: string; base: string; content:
 const SIMPLE_THEME_FN_RE = /^--theme\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)$/;
 const PLAIN_CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
 const CSS_THEME_FUNC_CHECK_RE = /(?:--alpha|--spacing|--theme|\btheme)\s*\(/;
+const CSS_VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
 const THEME_OPTION_REFERENCE = 2;
 
 const DRAKI_TAILWIND_DEBUG_STATS_SYMBOL = Symbol.for("draki.tailwind.debugStats");
@@ -151,6 +160,11 @@ function tryExtractDefaultThemeVars(
 export interface TailwindPluginOptions extends StylePluginInitOptions {
   /** Optional inline CSS source (useful for tests or programmatic `@theme` injection). */
   cssSource?: string;
+  /**
+   * Maximum number of unique class-list combinations retained in `resolveCache` (LRU).
+   * Defaults to `DEFAULT_RESOLVE_CACHE_MAX_ENTRIES` (`4096`).
+   */
+  maxResolveCacheEntries?: number;
 }
 
 type MatchedRuleEntry = {
@@ -246,6 +260,293 @@ function computeVariantBits(
   return bits;
 }
 
+function scanDirectVarRefs(raw: string, target: string[]): void {
+  if (!raw.includes("var(")) return;
+  CSS_VAR_REF_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CSS_VAR_REF_RE.exec(raw)) !== null) {
+    target.push(m[1]!);
+  }
+}
+
+function collectTransitiveDarkVarNames(
+  rawValues: readonly string[],
+  localVars: ReadonlyMap<string, string>,
+  themeVars: ReadonlyMap<string, string>,
+  effectiveDarkVars: ReadonlyMap<string, string>,
+): Set<string> {
+  const queue: string[] = [];
+  for (const raw of rawValues) {
+    scanDirectVarRefs(raw, queue);
+  }
+  if (queue.length === 0) return new Set();
+
+  const visited = new Set<string>();
+  const needed = new Set<string>();
+
+  for (let idx = 0; idx < queue.length; idx++) {
+    const name = queue[idx]!;
+    if (visited.has(name)) continue;
+    visited.add(name);
+
+    const localVal = localVars.get(name);
+    if (localVal && localVal !== "initial") {
+      scanDirectVarRefs(localVal, queue);
+    }
+    const lightVal = themeVars.get(name);
+    if (lightVal && lightVal !== "initial") {
+      scanDirectVarRefs(lightVal, queue);
+    }
+    const darkVal = effectiveDarkVars.get(name);
+    if (darkVal !== undefined) {
+      needed.add(name);
+      if (darkVal !== "initial") {
+        scanDirectVarRefs(darkVal, queue);
+      }
+    }
+  }
+
+  return needed;
+}
+
+function buildOrderedDarkVarDecls(
+  needed: ReadonlySet<string>,
+  effectiveDarkVars: ReadonlyMap<string, string>,
+): CssDeclaration[] {
+  const decls: CssDeclaration[] = [];
+  for (const [k, v] of effectiveDarkVars) {
+    if (needed.has(k)) {
+      decls.push({ property: k, value: v });
+    }
+  }
+  return decls;
+}
+
+function dataScopeKey(rule: CompiledStyleRule): string {
+  const { dataAttr, dataValue } = rule.selector;
+  if (dataAttr === undefined) return "";
+  return dataValue === undefined ? `d:${dataAttr}` : `d:${dataAttr}=${dataValue}`;
+}
+
+/**
+ * Injects dark-mode CSS custom property overrides (`.dark` / `[data-draki-dark]` /
+ * `@media (prefers-color-scheme: dark)`) for any matched rules whose declarations
+ * transitively reference overridden custom properties, placed before explicit `dark:*`
+ * rules so explicit `dark:*` utilities always take precedence.
+ */
+function injectDarkThemeVariableRules(
+  orderedRules: CompiledStyleRule[],
+  effectiveDarkVars: ReadonlyMap<string, string>,
+  themeVars: ReadonlyMap<string, string>,
+): CompiledStyleRule[] {
+  if (effectiveDarkVars.size === 0 || orderedRules.length === 0) {
+    return orderedRules;
+  }
+
+  // Fast scan: skip allocation completely when no declaration contains `var(`.
+  let anyVarRef = false;
+  for (let i = 0; i < orderedRules.length && !anyVarRef; i++) {
+    const decls = orderedRules[i]!.declarations;
+    for (let j = 0; j < decls.length; j++) {
+      if (decls[j]!.value.includes("var(")) {
+        anyVarRef = true;
+        break;
+      }
+    }
+  }
+  if (!anyVarRef) return orderedRules;
+
+  const rootBaseLocalVars = new Map<string, string>();
+  const rootBaseValues: string[] = [];
+  let firstRootBaseToken: string | undefined;
+
+  type ScopeGroupInfo = {
+    dataAttr?: string;
+    dataValue?: string;
+    baseLocalVars: Map<string, string>;
+    baseValues: string[];
+    firstBaseToken?: string;
+    stateRules: Map<InteractionState, CompiledStyleRule[]>;
+  };
+
+  const scopeGroups = new Map<string, ScopeGroupInfo>();
+  const ensureScope = (key: string, dataAttr?: string, dataValue?: string): ScopeGroupInfo => {
+    let g = scopeGroups.get(key);
+    if (!g) {
+      g = {
+        ...(dataAttr !== undefined ? { dataAttr } : {}),
+        ...(dataValue !== undefined ? { dataValue } : {}),
+        baseLocalVars: new Map(),
+        baseValues: [],
+        stateRules: new Map(),
+      };
+      scopeGroups.set(key, g);
+    }
+    return g;
+  };
+
+  for (const rule of orderedRules) {
+    const sel = rule.selector;
+    const key = dataScopeKey(rule);
+    const scope = ensureScope(key, sel.dataAttr, sel.dataValue);
+
+    if (!sel.dark && !sel.state) {
+      scope.firstBaseToken ??= rule.token;
+      if (key === "") firstRootBaseToken ??= rule.token;
+      for (const d of rule.declarations) {
+        if (d.property.startsWith("--")) {
+          scope.baseLocalVars.set(d.property, d.value);
+          if (key === "") rootBaseLocalVars.set(d.property, d.value);
+        }
+        scope.baseValues.push(d.value);
+        if (key === "") rootBaseValues.push(d.value);
+      }
+    } else if (!sel.dark && sel.state) {
+      const list = scope.stateRules.get(sel.state) ?? [];
+      list.push(rule);
+      scope.stateRules.set(sel.state, list);
+    }
+  }
+
+  // Build synthetic dark rules keyed by `(scopeKey, state ?? "")`, inserted right before the
+  // first explicit `dark` rule of that bucket (or appended at the end if no explicit dark rule exists).
+  const pendingInjections = new Map<string, CompiledStyleRule>();
+
+  for (const [scopeKey, scope] of scopeGroups) {
+    const mergedBaseVars =
+      scopeKey === ""
+        ? scope.baseLocalVars
+        : new Map<string, string>([...rootBaseLocalVars, ...scope.baseLocalVars]);
+
+    if (scope.baseValues.length > 0 && scope.firstBaseToken !== undefined) {
+      const neededBaseDark = collectTransitiveDarkVarNames(
+        scope.baseValues,
+        mergedBaseVars,
+        themeVars,
+        effectiveDarkVars,
+      );
+      if (neededBaseDark.size > 0) {
+        pendingInjections.set(`${scopeKey}|`, {
+          token: scope.firstBaseToken,
+          selector: {
+            dark: true,
+            ...(scope.dataAttr !== undefined ? { dataAttr: scope.dataAttr } : {}),
+            ...(scope.dataValue !== undefined ? { dataValue: scope.dataValue } : {}),
+          },
+          declarations: buildOrderedDarkVarDecls(neededBaseDark, effectiveDarkVars),
+        });
+      }
+    }
+
+    // Interactive `!dark && state` rules (`hover:bg-[var(--accent)]`) need their dark-evaluated
+    // declarations emitted into `darkStates[state]` before any explicit `dark:hover:*` rules.
+    for (const [state, sRules] of scope.stateRules) {
+      const mergedStateVars = new Map<string, string>(mergedBaseVars);
+      const stateVarDecls: CssDeclaration[] = [];
+      const stateNonVarDecls: CssDeclaration[] = [];
+      const allStateValues: string[] = [];
+
+      for (const sr of sRules) {
+        for (const d of sr.declarations) {
+          allStateValues.push(d.value);
+          if (d.property.startsWith("--")) {
+            mergedStateVars.set(d.property, d.value);
+            stateVarDecls.push(d);
+          } else {
+            stateNonVarDecls.push(d);
+          }
+        }
+      }
+
+      const neededStateDark = collectTransitiveDarkVarNames(
+        allStateValues,
+        mergedStateVars,
+        themeVars,
+        effectiveDarkVars,
+      );
+      if (neededStateDark.size === 0) continue;
+
+      const affectedNonVarDecls = stateNonVarDecls.filter(
+        (d) =>
+          collectTransitiveDarkVarNames(
+            [d.value],
+            mergedStateVars,
+            themeVars,
+            effectiveDarkVars,
+          ).size > 0,
+      );
+      if (affectedNonVarDecls.length === 0 && stateVarDecls.length === 0) continue;
+
+      // Also carry base `--*` declarations when state rules override multi-var utilities (gradients/shadows).
+      const baseVarDecls: CssDeclaration[] = [];
+      if (stateVarDecls.length > 0) {
+        for (const [k, v] of mergedBaseVars) {
+          baseVarDecls.push({ property: k, value: v });
+        }
+      }
+
+      pendingInjections.set(`${scopeKey}|${state}`, {
+        token: sRules[0]!.token,
+        selector: {
+          dark: true,
+          state,
+          ...(scope.dataAttr !== undefined ? { dataAttr: scope.dataAttr } : {}),
+          ...(scope.dataValue !== undefined ? { dataValue: scope.dataValue } : {}),
+        },
+        declarations: [
+          ...baseVarDecls,
+          ...stateVarDecls,
+          ...buildOrderedDarkVarDecls(neededStateDark, effectiveDarkVars),
+          ...affectedNonVarDecls,
+        ],
+      });
+    }
+  }
+
+  // Ensure root dark vars are also present when a child state/data rule depends on dark vars
+  // inherited from root base local vars (e.g. `bg-linear-to-r from-blue-500 hover:to-[var(--accent)]`).
+  if (
+    pendingInjections.size > 0 &&
+    !pendingInjections.has("|") &&
+    firstRootBaseToken !== undefined
+  ) {
+    const allNeeded = new Set<string>();
+    for (const inj of pendingInjections.values()) {
+      for (const d of inj.declarations) {
+        if (effectiveDarkVars.has(d.property)) {
+          allNeeded.add(d.property);
+        }
+      }
+    }
+    if (allNeeded.size > 0 && rootBaseLocalVars.size > 0) {
+      pendingInjections.set("|", {
+        token: firstRootBaseToken,
+        selector: { dark: true },
+        declarations: buildOrderedDarkVarDecls(allNeeded, effectiveDarkVars),
+      });
+    }
+  }
+
+  if (pendingInjections.size === 0) return orderedRules;
+
+  const out: CompiledStyleRule[] = [];
+  for (const rule of orderedRules) {
+    if (rule.selector.dark) {
+      const bucketKey = `${dataScopeKey(rule)}|${rule.selector.state ?? ""}`;
+      const inj = pendingInjections.get(bucketKey);
+      if (inj) {
+        out.push(inj);
+        pendingInjections.delete(bucketKey);
+      }
+    }
+    out.push(rule);
+  }
+  for (const inj of pendingInjections.values()) {
+    out.push(inj);
+  }
+  return out;
+}
+
 /**
  * Creates a Draki `StylePlugin` powered by official Tailwind CSS v4 + LightningCSS.
  * Compiles only newly-seen class candidates incrementally (O(1) amortized per unique token)
@@ -254,6 +555,18 @@ function computeVariantBits(
 export async function createStylePlugin(
   options: TailwindPluginOptions = { projectDir: process.cwd() },
 ): Promise<StylePlugin> {
+  const maxResolveCacheEntries =
+    options.maxResolveCacheEntries ?? DEFAULT_RESOLVE_CACHE_MAX_ENTRIES;
+  if (
+    typeof maxResolveCacheEntries !== "number" ||
+    !Number.isInteger(maxResolveCacheEntries) ||
+    maxResolveCacheEntries < 1
+  ) {
+    throw new StaticEvalError(
+      `Invalid maxResolveCacheEntries "${String(options.maxResolveCacheEntries)}" in @draki/tailwind; expected positive integer.`,
+    );
+  }
+
   const projectDir = resolve(options.projectDir ?? process.cwd());
   let userCss = options.cssSource;
   let baseDir = projectDir;
@@ -275,6 +588,7 @@ export async function createStylePlugin(
   // variables directly from the already-loaded DesignSystem to avoid compiling the stylesheet
   // graph a second time and re-parsing 400+ `:root` variables through LightningCSS.
   let themeVars: Map<string, string>;
+  const effectiveDarkVars = new Map<string, string>();
   let baseRulesByToken: Map<string, Array<{ order: number; rule: CompiledStyleRule }>>;
   let baseErrorsByToken: Map<string, string>;
 
@@ -288,7 +602,7 @@ export async function createStylePlugin(
   } else {
     // Compile theme variables and static user CSS once via Tailwind v4's official compiler so
     // `@theme` CSS functions (`--alpha()`, `--theme()`, `--spacing()`), escaping, `reference`
-    // exclusion, `:root` overrides, and plain/`@apply` user rules follow Tailwind's exact semantics.
+    // exclusion, `:root`/`.dark` overrides, and plain/`@apply` user rules follow Tailwind's exact semantics.
     const themeVarCandidates: string[] = [];
     for (const [key] of designSystem.theme.entries()) {
       if (key.startsWith("--")) {
@@ -302,6 +616,11 @@ export async function createStylePlugin(
     const parsedBase = parseCompiledTailwindCss(baseCompiler.build(themeVarCandidates));
 
     themeVars = parsedBase.themeVars;
+    for (const [k, v] of parsedBase.darkThemeVars) {
+      if (themeVars.get(k) !== v) {
+        effectiveDarkVars.set(k, v);
+      }
+    }
     baseRulesByToken = parsedBase.rulesByToken;
     baseErrorsByToken = parsedBase.errorsByToken;
   }
@@ -319,6 +638,7 @@ export async function createStylePlugin(
   let sortKeyComputeCalls = 0;
   let resolveCacheHits = 0;
   let resolveCacheMisses = 0;
+  let resolveCacheEvictions = 0;
   let sortCalls = 0;
 
   function ensureCompiled(tokens: readonly string[]): void {
@@ -397,6 +717,9 @@ export async function createStylePlugin(
       const cached = resolveCache.get(cacheKey);
       if (cached) {
         resolveCacheHits++;
+        // Refresh key insertion order for O(1) LRU eviction.
+        resolveCache.delete(cacheKey);
+        resolveCache.set(cacheKey, cached);
         return {
           themeVars,
           rules: cached.rules.slice(),
@@ -486,7 +809,19 @@ export async function createStylePlugin(
         });
       }
 
-      const rules = matched.map((m) => m.rule);
+      const rules = injectDarkThemeVariableRules(
+        matched.map((m) => m.rule),
+        effectiveDarkVars,
+        themeVars,
+      );
+
+      if (resolveCache.size >= maxResolveCacheEntries) {
+        const oldestKey = resolveCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          resolveCache.delete(oldestKey);
+          resolveCacheEvictions++;
+        }
+      }
       resolveCache.set(cacheKey, { rules, unknownTokens });
 
       return {
@@ -506,6 +841,9 @@ export async function createStylePlugin(
         sortKeyComputeCalls,
         resolveCacheHits,
         resolveCacheMisses,
+        resolveCacheEvictions,
+        resolveCacheSize: resolveCache.size,
+        resolveCacheMaxEntries: maxResolveCacheEntries,
         sortCalls,
         tokenOrderCacheSize: tokenOrderCache.size,
       };

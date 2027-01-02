@@ -12,6 +12,7 @@ import {
   clipboard,
   type DrakiElement,
 } from "@draki/core";
+import type { ProseColor } from "./prose_theme.ts";
 import {
   highlightCodeSync,
   type HighlightedToken,
@@ -33,12 +34,17 @@ export interface CodeBlockProps {
   showLineNumbers?: boolean;
   /** Tailwind font-size utility for code content (default: `"text-sm"`). */
   textSizeClass?: string;
+  /** Neutral color palette for chrome borders, header bar, and line numbers (default: `"neutral"`). */
+  palette?: ProseColor;
 }
 
 function normalizeHexForClass(hex?: string): string | undefined {
   if (!hex) return undefined;
   const clean = hex.trim();
-  if (/^#[0-9a-fA-F]{3}$/.test(clean) || /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(clean)) {
+  if (
+    /^#[0-9a-fA-F]{3,4}$/.test(clean) ||
+    /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(clean)
+  ) {
     return clean;
   }
   return undefined;
@@ -172,6 +178,7 @@ function buildHighlightedLineSpans(
   textSizeClass: string,
   showLineNumbers: boolean,
   fgClass: string,
+  palette: ProseColor,
   normLightFg?: string,
   normDarkFg?: string,
 ): DrakiElement {
@@ -185,7 +192,7 @@ function buildHighlightedLineSpans(
             <Row key={idx} class="w-full gap-3 items-start">
               <Text
                 style={{ width: gutterWidth }}
-                class={`font-mono ${textSizeClass} leading-relaxed text-right text-neutral-400 dark:text-neutral-600`}
+                class={`font-mono ${textSizeClass} leading-relaxed text-right text-${palette}-400 dark:text-${palette}-600`}
               >
                 {String(idx + 1)}
               </Text>
@@ -215,6 +222,44 @@ function buildHighlightedLineSpans(
   );
 }
 
+function buildPlainCodeBody(
+  code: string,
+  textSizeClass: string,
+  showLineNumbers: boolean,
+  fgClass: string,
+  palette: ProseColor,
+): DrakiElement {
+  if (showLineNumbers) {
+    const rawLines = code.split("\n");
+    const gutterWidth = Math.max(24, String(rawLines.length).length * 10 + 8);
+    return (
+      <Column class="w-full gap-0.5">
+        {rawLines.map((line, idx) => (
+          <Row key={idx} class="w-full gap-3 items-start">
+            <Text
+              style={{ width: gutterWidth }}
+              class={`font-mono ${textSizeClass} leading-relaxed text-right text-${palette}-400 dark:text-${palette}-600`}
+            >
+              {String(idx + 1)}
+            </Text>
+            <RichText
+              class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}
+            >
+              {line.length > 0 ? line : " "}
+            </RichText>
+          </Row>
+        ))}
+      </Column>
+    );
+  }
+
+  return (
+    <RichText class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}>
+      {code.length > 0 ? code : " "}
+    </RichText>
+  );
+}
+
 /**
  * Compile-time Shiki syntax-highlighted code block component.
  * Compiles every syntax token into static dual-theme `<RichText>` + `<Span>` IR nodes
@@ -228,8 +273,9 @@ export function CodeBlock({
   copyable = true,
   showLineNumbers = false,
   textSizeClass = "text-sm",
+  palette = "neutral",
 }: CodeBlockProps): DrakiElement {
-  const trimmedCode = code.replace(/\n$/, "");
+  const trimmedCode = code.replace(/\r\n/g, "\n").replace(/\n$/, "");
   const highlighted = highlightCodeSync(trimmedCode, lang, themes);
 
   const lightBg = normalizeHexForClass(highlighted?.lightBg);
@@ -237,54 +283,49 @@ export function CodeBlock({
   const lightFg = normalizeHexForClass(highlighted?.lightFg);
   const darkFg = normalizeHexForClass(highlighted?.darkFg);
 
-  const bodyBgClass =
-    lightBg && darkBg
-      ? `bg-[${lightBg}] dark:bg-[${darkBg}]`
-      : "bg-neutral-50 dark:bg-neutral-900";
-  const fgClass =
-    lightFg && darkFg
-      ? `text-[${lightFg}] dark:text-[${darkFg}]`
-      : "text-neutral-800 dark:text-neutral-200";
+  const bodyBgClass = `${lightBg ? `bg-[${lightBg}]` : `bg-${palette}-50`} ${
+    darkBg ? `dark:bg-[${darkBg}]` : `dark:bg-${palette}-900`
+  }`;
+  const fgClass = `${lightFg ? `text-[${lightFg}]` : `text-${palette}-800`} ${
+    darkFg ? `dark:text-[${darkFg}]` : `dark:text-${palette}-200`
+  }`;
 
   const displayLabel = title ?? (lang ? lang.toLowerCase() : undefined);
   const showHeader = Boolean(displayLabel || copyable);
 
-  const codeBody = highlighted ? (
-    buildHighlightedLineSpans(
-      highlighted.lines,
-      textSizeClass,
-      showLineNumbers,
-      fgClass,
-      lightFg?.toLowerCase(),
-      darkFg?.toLowerCase(),
-    )
-  ) : (
-    <RichText class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}>
-      {trimmedCode.length > 0 ? trimmedCode : " "}
-    </RichText>
-  );
+  const codeBody = highlighted
+    ? buildHighlightedLineSpans(
+        highlighted.lines,
+        textSizeClass,
+        showLineNumbers,
+        fgClass,
+        palette,
+        lightFg?.toLowerCase(),
+        darkFg?.toLowerCase(),
+      )
+    : buildPlainCodeBody(trimmedCode, textSizeClass, showLineNumbers, fgClass, palette);
 
   return (
     <Container
-      class={`w-full rounded-xl border border-neutral-200 dark:border-neutral-800 overflow-hidden ${bodyBgClass}`}
+      class={`w-full rounded-xl border border-${palette}-200 dark:border-${palette}-800 overflow-hidden ${bodyBgClass}`}
     >
       <Column class="w-full">
         {showHeader ? (
-          <Container class="w-full px-4 py-2 bg-neutral-100/80 dark:bg-neutral-900/90 border-b border-neutral-200 dark:border-neutral-800">
+          <Container class={`w-full px-4 py-2 bg-${palette}-100/80 dark:bg-${palette}-900/90 border-b border-${palette}-200 dark:border-${palette}-800`}>
             <Row class="w-full items-center gap-2">
               {title ? (
-                <Text class="font-mono text-xs font-medium text-neutral-700 dark:text-neutral-300">
+                <Text class={`font-mono text-xs font-medium text-${palette}-700 dark:text-${palette}-300`}>
                   {title}
                 </Text>
               ) : null}
               {lang && title ? (
-                <Container class="px-1.5 py-0.5 rounded bg-neutral-200/70 dark:bg-neutral-800">
-                  <Text class="font-mono text-xs text-neutral-600 dark:text-neutral-400">
+                <Container class={`px-1.5 py-0.5 rounded bg-${palette}-200/70 dark:bg-${palette}-800`}>
+                  <Text class={`font-mono text-xs text-${palette}-600 dark:text-${palette}-400`}>
                     {lang.toLowerCase()}
                   </Text>
                 </Container>
               ) : lang ? (
-                <Text class="font-mono text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                <Text class={`font-mono text-xs font-medium text-${palette}-500 dark:text-${palette}-400`}>
                   {lang.toLowerCase()}
                 </Text>
               ) : null}
@@ -292,7 +333,7 @@ export function CodeBlock({
               {copyable ? (
                 <Button
                   onClick={clipboard.write(trimmedCode)}
-                  class="px-2 py-1 rounded-md text-xs font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-50 dark:hover:bg-neutral-700"
+                  class={`px-2 py-1 rounded-md text-xs font-medium text-${palette}-600 dark:text-${palette}-300 bg-white dark:bg-${palette}-800 border border-${palette}-200 dark:border-${palette}-700 hover:bg-${palette}-50 dark:hover:bg-${palette}-700`}
                 >
                   Copy
                 </Button>

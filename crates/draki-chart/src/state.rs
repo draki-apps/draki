@@ -100,6 +100,13 @@ impl ChartState {
     /// Advances entrance and data-transition clocks by `dt_secs`.
     /// Returns `true` while animation frames should continue to be requested.
     pub fn tick(&mut self, animate: bool, dt_secs: f32) -> bool {
+        if !self.elapsed.is_finite() || self.elapsed < 0.0 {
+            self.elapsed = 0.0;
+        }
+        if !self.data_anim_elapsed.is_finite() || self.data_anim_elapsed < 0.0 {
+            self.data_anim_elapsed = CHART_DATA_TRANSITION_SECS;
+        }
+
         let replay_epoch = draki_runtime::anim_debug::anim_replay_epoch();
         if replay_epoch != self.last_replay_epoch {
             self.last_replay_epoch = replay_epoch;
@@ -151,8 +158,9 @@ impl ChartState {
         {
             return false;
         }
-        self.elapsed < CHART_ENTRANCE_DURATION_SECS
-            || self.data_anim_elapsed < CHART_DATA_TRANSITION_SECS
+        (self.elapsed.is_finite() && self.elapsed < CHART_ENTRANCE_DURATION_SECS)
+            || (self.data_anim_elapsed.is_finite()
+                && self.data_anim_elapsed < CHART_DATA_TRANSITION_SECS)
     }
 
     /// Cubic ease-out entrance progress in `[0.0, 1.0]`, respecting `anim_debug` scrubbing.
@@ -162,6 +170,9 @@ impl ChartState {
             return 1.0;
         }
         let elapsed = draki_runtime::anim_debug::anim_scrub_secs().unwrap_or(self.elapsed);
+        if !elapsed.is_finite() {
+            return 1.0;
+        }
         let t = (elapsed / CHART_ENTRANCE_DURATION_SECS).clamp(0.0, 1.0);
         1.0 - (1.0 - t).powi(3)
     }
@@ -169,11 +180,28 @@ impl ChartState {
     /// Cubic ease-out data update transition progress in `[0.0, 1.0]`.
     #[inline]
     pub fn data_progress(&self, animate: bool) -> f32 {
-        if !animate || self.data_anim_elapsed >= CHART_DATA_TRANSITION_SECS {
+        if !animate
+            || !self.data_anim_elapsed.is_finite()
+            || self.data_anim_elapsed >= CHART_DATA_TRANSITION_SECS
+        {
             return 1.0;
         }
         let t = (self.data_anim_elapsed / CHART_DATA_TRANSITION_SECS).clamp(0.0, 1.0);
         1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Returns sanitized `(zoom_start, zoom_end)` inside `[0.0, 1.0]` with minimum span.
+    #[inline]
+    pub(crate) fn sanitized_zoom_range(&self) -> (f32, f32) {
+        if !self.zoom_start.is_finite()
+            || !self.zoom_end.is_finite()
+            || self.zoom_end <= self.zoom_start
+        {
+            return (0.0, 1.0);
+        }
+        let lo = self.zoom_start.clamp(0.0, 1.0 - MIN_ZOOM_SPAN);
+        let hi = self.zoom_end.clamp(lo + MIN_ZOOM_SPAN, 1.0);
+        (lo, hi)
     }
 
     fn blend_into_prev(&mut self, animate: bool) {
@@ -282,11 +310,15 @@ impl ChartState {
 
     #[inline]
     pub fn is_zoomed(&self) -> bool {
-        self.zoom_start > 0.002 || self.zoom_end < 0.998
+        let (lo, hi) = self.sanitized_zoom_range();
+        lo > 0.002 || hi < 0.998
     }
 
     pub fn reset_zoom(&mut self) -> bool {
-        if !self.is_zoomed() {
+        let was_invalid = !self.zoom_start.is_finite()
+            || !self.zoom_end.is_finite()
+            || self.zoom_end <= self.zoom_start;
+        if !was_invalid && !self.is_zoomed() {
             return false;
         }
         self.zoom_start = 0.0;
@@ -348,6 +380,11 @@ impl ChartState {
         spec: &ChartSpec,
         click_count: u8,
     ) -> PointerDownOutcome {
+        self.recover_zoom();
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return PointerDownOutcome::default();
+        }
+
         if let Some(reset_rect) = scene.reset_zoom_rect
             && reset_rect.contains(pos)
             && self.reset_zoom()
@@ -380,7 +417,7 @@ impl ChartState {
         if spec.zoomable && self.is_zoomed() && scene.plot_rect.is_some_and(|r| r.contains(pos)) {
             self.is_panning = true;
             self.pan_anchor_x = pos.x;
-            self.pan_start_range = (self.zoom_start, self.zoom_end);
+            self.pan_start_range = self.sanitized_zoom_range();
         }
 
         if let Some(clicked) = scene.hovered_click.clone() {
@@ -409,7 +446,12 @@ impl ChartState {
         if !spec.zoomable || !delta_y.is_finite() || delta_y.abs() < 1e-4 {
             return false;
         }
-        if !pos.x.is_finite() || !pos.y.is_finite() || !size.width.is_finite() || size.width <= 0.0
+        if !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !size.width.is_finite()
+            || size.width <= 0.0
+            || !size.height.is_finite()
+            || size.height <= 0.0
         {
             return false;
         }
@@ -437,7 +479,7 @@ impl ChartState {
     fn recover_zoom(&mut self) {
         if !self.zoom_start.is_finite()
             || !self.zoom_end.is_finite()
-            || self.zoom_end < self.zoom_start
+            || self.zoom_end <= self.zoom_start
         {
             self.zoom_start = 0.0;
             self.zoom_end = 1.0;

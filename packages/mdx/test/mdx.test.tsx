@@ -26,6 +26,7 @@ import {
   clearCompiledMdxSources,
   compileMdxSource,
   disposeShiki,
+  extractPlainText,
   getCompiledMdxSource,
   highlightCodeSync,
   normalizeShikiLang,
@@ -236,6 +237,155 @@ empty = []
       tags: ["a", "b"],
       empty: [],
     });
+  });
+
+  test("handles UTF-8 BOM, missing/explicit frontmatter exports, multi-line & literal TOML, hard breaks, tables, and CodeBlock blank lines", async () => {
+    // 1. UTF-8 BOM before YAML frontmatter parses frontmatter cleanly.
+    const bomCompiled = await compileMdxSource(
+      `\uFEFF---\ntitle: BOM Guide\n---\n\n# {frontmatter.title}\n`,
+    );
+    assert.deepEqual(bomCompiled.frontmatter, { title: "BOM Guide" });
+    assert.ok(bomCompiled.code.includes('export const frontmatter = {"title":"BOM Guide"};'));
+
+    // 2. MDX without frontmatter still emits `export const frontmatter = undefined;` per mdx.d.ts,
+    //    unless the MDX document explicitly exports `frontmatter`.
+    const noFm = await compileMdxSource("# Plain Heading\n\nEscaped \\*asterisks\\* and \\`ticks\\`.\n");
+    assert.equal(noFm.frontmatter, undefined);
+    assert.ok(
+      noFm.code.includes("export const frontmatter = undefined;"),
+      "MDX without frontmatter must export frontmatter = undefined to match mdx.d.ts",
+    );
+
+    const explicitFm = await compileMdxSource(
+      'export const frontmatter = { custom: true };\n\n# Custom\n',
+    );
+    const fmExportMatches = explicitFm.code.match(/export\s+const\s+frontmatter\b/g) ?? [];
+    assert.equal(fmExportMatches.length, 1, "must not emit duplicate frontmatter export");
+
+    // 3. Multi-line TOML arrays, nested tables, inline tables, underscore numbers, and raw literal strings.
+    const richToml = await compileMdxSource(`+++
+title = "Rich TOML"
+win_path = 'C:\\raw\\config\\app.toml'
+escaped = "line1\\nline2\\u0021"
+budget = 1_000_000
+gain = +3.5e-2
+tags = [
+  "alpha",
+  # comment inside multi-line array
+  "beta",
+]
+inline = { retries = 3, enabled = true }
+
+[author]
+handle = "draki"
++++
+
+# Content
+`);
+    assert.deepEqual(richToml.frontmatter, {
+      title: "Rich TOML",
+      win_path: "C:\\raw\\config\\app.toml",
+      escaped: "line1\nline2!",
+      budget: 1000000,
+      gain: 0.035,
+      tags: ["alpha", "beta"],
+      inline: { retries: 3, enabled: true },
+      author: { handle: "draki" },
+    });
+
+    // 4. Hard line breaks (`br`) must not double into `\n\n`.
+    const pMap = prose({ color: "slate", size: "base" });
+    const P = pMap.p!;
+    const Br = pMap.br!;
+    const pIr = validateAndLowerNode(
+      <P>
+        {"First line"}
+        <Br />
+        {"\nSecond line"}
+      </P>,
+    );
+    const pText = pIr.children
+      .map((c) =>
+        c.kind === "text"
+          ? c.value
+          : c.kind === "node"
+            ? c.node.children.map((sc) => (sc.kind === "text" ? sc.value : "")).join("")
+            : "",
+      )
+      .join("");
+    assert.equal(pText, "First line\nSecond line");
+
+    // 5. extractPlainText traverses nested <Span> / Fragment nodes and CodeBlock preserves blank line height + CRLF cleanup.
+    assert.equal(
+      extractPlainText(
+        <>
+          {"let a = "}
+          <Span>{"42;"}</Span>
+        </>,
+      ),
+      "let a = 42;",
+    );
+
+    await prepareShiki(["rust"]);
+    const blankLineCodeIr = validateAndLowerNode(
+      <CodeBlock
+        code={"fn a() {}\r\n\r\nfn b() {}\r\n"}
+        lang="rust"
+        showLineNumbers
+        palette="slate"
+      />,
+    );
+    const lineRichNodes = collectNodes(blankLineCodeIr, "RichText");
+    assert.equal(lineRichNodes.length, 3, "numbered 3-line block with blank middle line renders 3 rows");
+    // Blank line #2 must preserve vertical line height via non-empty `" "` fallback.
+    assert.deepEqual(lineRichNodes[1]?.children, [{ kind: "text", value: " " }]);
+    const copyAction = collectNodes(blankLineCodeIr, "Button")[0]?.props.on_press;
+    assert.deepEqual(copyAction, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "clipboard_write",
+          value: { kind: "string", value: "fn a() {}\n\nfn b() {}" },
+        },
+      ],
+    });
+
+    // 6. Tables handle empty cells with alignment, CSS string style alignment, header-only tables, and direct <tr> rows.
+    const Table = pMap.table!;
+    const Thead = pMap.thead!;
+    const Tbody = pMap.tbody!;
+    const Tr = pMap.tr!;
+    const Th = pMap.th!;
+    const Td = pMap.td!;
+
+    const headerOnlyTableIr = validateAndLowerNode(
+      <Table>
+        <Thead>
+          <Tr>
+            <Th style="text-align: center;">Centered Header</Th>
+            <Th align="right" />
+          </Tr>
+        </Thead>
+        <Tbody />
+      </Table>,
+    );
+    const headerCells = collectNodes(headerOnlyTableIr, "RichText");
+    assert.equal(headerCells.length, 2);
+    assert.deepEqual(headerCells[0]?.props.align_x, { kind: "string", value: "center" });
+    assert.deepEqual(headerCells[1]?.props.align_x, { kind: "string", value: "end" });
+    assert.deepEqual(headerCells[1]?.props.width, { kind: "length", mode: "fill" });
+    // Header-only table suppresses redundant bottom border on thead.
+    const theadContainer =
+      headerOnlyTableIr.children[0]?.kind === "node" &&
+      headerOnlyTableIr.children[0].node.children[0]?.kind === "node"
+        ? headerOnlyTableIr.children[0].node.children[0].node
+        : undefined;
+    assert.equal(theadContainer?.props.border_bottom, undefined);
+
+    // 7. Blockquote with direct inline text lowers cleanly without Container/Column child errors.
+    const Blockquote = pMap.blockquote!;
+    const bqIr = validateAndLowerNode(<Blockquote>Direct inline quote</Blockquote>);
+    assert.equal(collectNodes(bqIr, "RichText").length, 1);
   });
 
   test("flattens nested <Span> styles inside <RichText>, validates decorated <Text>, and rejects invalid children", () => {
@@ -455,8 +605,6 @@ export const Hello = () => <Text>Hi</Text>;
         "utf8",
       );
 
-      // Use NON-DEFAULT Shiki themes (vitesse-light / vitesse-dark) and copyableCode: false
-      // to verify build-wide config flows into BOTH page.mdx AND <Prose content={Intro} />.
       const icedOut = join(dir, "out-iced");
       const gpuiOut = join(dir, "out-gpui");
 
@@ -483,7 +631,6 @@ export const Hello = () => <Text>Hi</Text>;
       assertValidRustSyntax(icedRs);
       assertValidRustSyntax(gpuiRs);
 
-      // vitesse-dark background is #121212 (18, 18, 18) — proves non-default Shiki config propagated into <Prose>!
       assert.ok(
         icedRs.includes("from_rgb8(18, 18, 18)"),
         "Iced output should carry vitesse-dark background color",
@@ -492,7 +639,6 @@ export const Hello = () => <Text>Hi</Text>;
         gpuiRs.includes("rgb_u8(18, 18, 18)"),
         "GPUI output should carry vitesse-dark background color",
       );
-      // copyableCode: false propagated from draki.json into both page.mdx and <Prose content={Intro} />
       assert.ok(!icedRs.includes('"Copy"'), "copyableCode: false should suppress Iced Copy button");
       assert.ok(!icedRs.includes("iced::clipboard::write"), "copyableCode: false should omit Iced clipboard writes");
       assert.ok(!gpuiRs.includes('"Copy"'), "copyableCode: false should suppress GPUI Copy button");
@@ -686,7 +832,6 @@ export const Hello = () => <Text>Hi</Text>;
           >
         )[stateSym]?.stats;
 
-      // 1. Cold compile: all 12 files compiled with concurrency bounded to <= 8 and sorted languages.
       const cold = await prepareMdxProject(dir);
       assert.equal(cold.files.length, 12);
       assert.deepEqual(cold.languages, ["rust", "typescript"]);
@@ -698,7 +843,6 @@ export const Hello = () => <Text>Hi</Text>;
         `expected bounded concurrency in [2, 8], got ${coldStats?.lastMaxConcurrency}`,
       );
 
-      // 2. Warm rebuild: 0 files recompiled, all 12 served from cache.
       const warm = await prepareMdxProject(dir);
       assert.equal(warm.files.length, 12);
       assert.deepEqual(warm.languages, ["rust", "typescript"]);
@@ -706,7 +850,6 @@ export const Hello = () => <Text>Hi</Text>;
       assert.equal(warmStats?.lastCompiledCount, 0);
       assert.equal(warmStats?.lastCacheHits, 12);
 
-      // 3. Edit 1 file: only that 1 file recompiles, and new content & language appear.
       const editedPath = join(dir, "doc-00.mdx");
       await writeFile(
         editedPath,
@@ -720,7 +863,6 @@ export const Hello = () => <Text>Hi</Text>;
       assert.equal(editStats?.lastCacheHits, 11);
       assert.ok(getCompiledMdxSource(editedPath)?.includes("Updated Doc 0"));
 
-      // 4. Delete 1 file: evicted from compiled source map, remaining 11 stay warm.
       await rm(editedPath);
       const afterDelete = await prepareMdxProject(dir);
       assert.equal(afterDelete.files.length, 11);
@@ -730,7 +872,6 @@ export const Hello = () => <Text>Hi</Text>;
       assert.equal(deleteStats?.lastCompiledCount, 0);
       assert.equal(deleteStats?.lastCacheHits, 11);
 
-      // 5. Shiki LRU cache hits return identical frozen result for repeated blocks.
       const firstHit = highlightCodeSync("const x = 1;", "typescript");
       const secondHit = highlightCodeSync("const x = 1;", "typescript");
       assert.ok(firstHit && secondHit);
@@ -762,7 +903,6 @@ export const Hello = () => <Text>Hi</Text>;
       const mdxPage = join(dir, "app", "page.mdx");
       await writeFile(mdxPage, "# Release Safe MDX\n\nClean output.\n", "utf8");
 
-      // 1. Release mode (`DRAKI_RELEASE=1`) with `devtools: true` must NOT emit jsxDEV.
       process.env.DRAKI_RELEASE = "1";
       process.env.NODE_ENV = "development";
       await buildProject(
@@ -780,7 +920,6 @@ export const Hello = () => <Text>Hi</Text>;
         "DRAKI_RELEASE=1 with devtools: true must not emit MDX jsxDEV runtime",
       );
 
-      // 2. NODE_ENV=production with `devtools: true` must also NOT emit jsxDEV.
       delete process.env.DRAKI_RELEASE;
       process.env.NODE_ENV = "production";
       await buildProject(
@@ -794,7 +933,6 @@ export const Hello = () => <Text>Hi</Text>;
       const prodMdxJs = getCompiledMdxSource(mdxPage);
       assert.ok(prodMdxJs && !prodMdxJs.includes("jsxDEV"));
 
-      // 3. Positive control: non-release dev build with `devtools: true` emits jsxDEV metadata.
       delete process.env.DRAKI_RELEASE;
       process.env.NODE_ENV = "development";
       await buildProject(

@@ -302,4 +302,155 @@ describe("@draki/motion standalone package", () => {
       );
     }
   });
+
+  test("validates springFromBounce, defineVariants, AnimatePresence ergonomics, Collapsible bounds, and MotionGroup", () => {
+    const lowBounce = springFromBounce(-0.95, 0.25);
+    const highBounce = springFromBounce(0.95, 0.5);
+    assert.equal(lowBounce.type, "spring");
+    assert.equal(highBounce.type, "spring");
+    for (const badBounce of [-0.96, 0.96, Number.NaN, Number.POSITIVE_INFINITY, "0" as unknown as number]) {
+      assert.throws(
+        () => springFromBounce(badBounce, 0.35),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Motion" &&
+          err.prop === "transition" &&
+          /bounce/.test(err.message),
+      );
+    }
+    for (const badDuration of [0, -0.1, Number.NaN, Number.POSITIVE_INFINITY, "0.3" as unknown as number]) {
+      assert.throws(
+        () => springFromBounce(0, badDuration),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Motion" &&
+          err.prop === "transition" &&
+          /visualDuration/.test(err.message),
+      );
+    }
+
+    for (const badVariants of [null, [], "invalid", 42]) {
+      assert.throws(
+        () => defineVariants(badVariants as never),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Motion" &&
+          err.prop === "variants",
+      );
+    }
+
+    const presenceIr = runWithEvalContext({}, () => {
+      const [shown] = useUiState(true, "shown");
+      return validateAndLowerNode(
+        <AnimatePresence
+          when={shown}
+          unmountOnExit={false}
+          skipInitialEnter
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+        >
+          <Text>Persistent Toast</Text>
+        </AnimatePresence>,
+      );
+    });
+    assert.equal(presenceIr.props.motion?.kind, "motion");
+    if (presenceIr.props.motion?.kind === "motion") {
+      assert.equal(presenceIr.props.motion.unmount_on_exit, undefined);
+      assert.equal(presenceIr.props.motion.skip_initial_enter, true);
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [shown] = useUiState(true, "shown");
+          return validateAndLowerNode(
+            <AnimatePresence when={shown} unmountOnExit={"no" as unknown as boolean}>
+              <Text>Bad</Text>
+            </AnimatePresence>,
+          );
+        }),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "AnimatePresence" &&
+        err.prop === "unmountOnExit",
+    );
+
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () => {
+          const [open] = useUiState(true, "open");
+          return validateAndLowerNode(
+            <Collapsible open={open} axis="x" openSize={100} closedSize={140}>
+              <Text>Bad</Text>
+            </Collapsible>,
+          );
+        }),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "Collapsible" &&
+        err.prop === "closedSize" &&
+        /cannot exceed/.test(err.message),
+    );
+    for (const badOffset of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          runWithEvalContext({}, () => {
+            const [open] = useUiState(true, "open");
+            return validateAndLowerNode(
+              <Collapsible open={open} axis="x" openSize={200} slideOffset={badOffset}>
+                <Text>Bad</Text>
+              </Collapsible>,
+            );
+          }),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "Collapsible" &&
+          err.prop === "slideOffset",
+      );
+    }
+
+    for (const badStagger of [-0.05, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          runWithEvalContext({}, () =>
+            validateAndLowerNode(
+              <MotionGroup stagger={badStagger}>
+                <Text>Bad</Text>
+              </MotionGroup>,
+            ),
+          ),
+        (err) =>
+          err instanceof StaticEvalError &&
+          err.tag === "MotionGroup" &&
+          err.prop === "stagger",
+      );
+    }
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(
+            <MotionGroup delayChildren={-0.1}>
+              <Text>Bad</Text>
+            </MotionGroup>,
+          ),
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "MotionGroup" &&
+        err.prop === "delayChildren",
+    );
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          validateAndLowerNode(
+            <MotionGroup direction={0 as 1}>
+              <Text>Bad</Text>
+            </MotionGroup>,
+          ),
+        ),
+      (err) =>
+        err instanceof StaticEvalError &&
+        err.tag === "MotionGroup" &&
+        err.prop === "direction",
+    );
+  });
 });

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use crate::render::{
     LegendEntry, RenderContext, draw_empty_state, draw_legend, draw_tooltip, measure_legend,
 };
-use crate::scale::NumericScale;
+use crate::scale::{NumericScale, safe_clamp_f32};
 use crate::scene::{
     ChartScene, DrawCommand, Point, Rect, StrokeStyle, TextAlignH, TextAlignV, TextCmd,
     estimate_text_width,
@@ -84,6 +84,38 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         return;
     }
 
+    // Include finite reference annotations in scatter domain so thresholds remain visible.
+    for rl in &spec.reference_lines {
+        if !rl.value.is_finite() {
+            continue;
+        }
+        match rl.axis {
+            RefAxis::X => {
+                x_min = x_min.min(rl.value);
+                x_max = x_max.max(rl.value);
+            }
+            RefAxis::Y | RefAxis::YRight => {
+                y_min = y_min.min(rl.value);
+                y_max = y_max.max(rl.value);
+            }
+        }
+    }
+    for rb in &spec.reference_bands {
+        if !rb.from.is_finite() || !rb.to.is_finite() {
+            continue;
+        }
+        match rb.axis {
+            RefAxis::X => {
+                x_min = x_min.min(rb.from).min(rb.to);
+                x_max = x_max.max(rb.from).max(rb.to);
+            }
+            RefAxis::Y | RefAxis::YRight => {
+                y_min = y_min.min(rb.from).min(rb.to);
+                y_max = y_max.max(rb.from).max(rb.to);
+            }
+        }
+    }
+
     let x_scale = NumericScale::from_range(
         x_min,
         x_max,
@@ -157,8 +189,11 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         .commands
         .reserve(total_points * 2 + y_scale.ticks.len() * 2 + x_scale.ticks.len() * 2 + 32);
 
-    let zoom_lo = if spec.zoomable { state.zoom_start } else { 0.0 };
-    let zoom_hi = if spec.zoomable { state.zoom_end } else { 1.0 };
+    let (zoom_lo, zoom_hi) = if spec.zoomable {
+        state.sanitized_zoom_range()
+    } else {
+        (0.0, 1.0)
+    };
     let inv_zoom_span = 1.0 / (zoom_hi - zoom_lo).max(0.05);
 
     let x_inv_span = linear_inv_span(&x_scale);
@@ -168,22 +203,26 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         let raw_norm = if let Some(inv) = x_inv_span
             && xv.is_finite()
         {
-            ((f64::from(xv) - f64::from(x_scale.min)) * inv) as f32
+            let n = (f64::from(xv) - f64::from(x_scale.min)) * inv;
+            if n.is_finite() { n as f32 } else { 0.0 }
         } else {
             x_scale.normalize(xv)
         };
         let z_norm = (raw_norm - zoom_lo) * inv_zoom_span;
-        plot.x + z_norm * plot.width
+        let px = plot.x + z_norm * plot.width;
+        if px.is_finite() { px } else { plot.x }
     };
     let y_for = |yv: f32| -> f32 {
         let norm = if let Some(inv) = y_inv_span
             && yv.is_finite()
         {
-            ((f64::from(yv) - f64::from(y_scale.min)) * inv) as f32
+            let n = (f64::from(yv) - f64::from(y_scale.min)) * inv;
+            if n.is_finite() { n as f32 } else { 0.0 }
         } else {
             y_scale.normalize(yv)
         };
-        plot.y + plot.height * (1.0 - norm)
+        let py = plot.y + plot.height * (1.0 - norm);
+        if py.is_finite() { py } else { plot.bottom() }
     };
 
     // Gridlines and ticks.
@@ -278,12 +317,53 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         }));
     }
 
+    // Reference bands (behind points).
+    for band in &spec.reference_bands {
+        if !band.from.is_finite() || !band.to.is_finite() {
+            continue;
+        }
+        let col = if is_dark { band.dark_color } else { band.color };
+        let rect = match band.axis {
+            RefAxis::X => {
+                let x1 = safe_clamp_f32(x_for(band.from), plot.x, plot.right());
+                let x2 = safe_clamp_f32(x_for(band.to), plot.x, plot.right());
+                Rect::new(x1.min(x2), plot.y, (x2 - x1).abs(), plot.height)
+            }
+            RefAxis::Y | RefAxis::YRight => {
+                let y1 = safe_clamp_f32(y_for(band.from), plot.y, plot.bottom());
+                let y2 = safe_clamp_f32(y_for(band.to), plot.y, plot.bottom());
+                Rect::new(plot.x, y1.min(y2), plot.width, (y2 - y1).abs())
+            }
+        };
+        if rect.width > 0.5 && rect.height > 0.5 {
+            scene.push(DrawCommand::FillRect {
+                rect,
+                color: col.scale_alpha(0.14),
+                radius: 0.0,
+            });
+            if let Some(ref lbl) = band.label {
+                scene.push(DrawCommand::Text(TextCmd {
+                    content: lbl.clone(),
+                    position: Point::new(rect.right() - 6.0, rect.y + 10.0),
+                    color: col,
+                    size: 9.5,
+                    align_x: TextAlignH::Right,
+                    align_y: TextAlignV::Center,
+                    bold: false,
+                }));
+            }
+        }
+    }
+
     if spec.show_legend {
         draw_legend(scene, legend_entries, spec.legend_position, palette, pad_l);
     }
 
     // Reference lines.
     for rl in &spec.reference_lines {
+        if !rl.value.is_finite() {
+            continue;
+        }
         let col = if is_dark { rl.dark_color } else { rl.color };
         let stroke = if rl.dashed {
             StrokeStyle::dashed(col, 1.2, 5.0, 4.0)
@@ -299,6 +379,17 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                         to: Point::new(x, plot.bottom()),
                         stroke,
                     });
+                    if let Some(ref lbl) = rl.label {
+                        scene.push(DrawCommand::Text(TextCmd {
+                            content: lbl.clone(),
+                            position: Point::new(x + 4.0, plot.y + 9.0),
+                            color: col,
+                            size: 9.5,
+                            align_x: TextAlignH::Left,
+                            align_y: TextAlignV::Center,
+                            bold: true,
+                        }));
+                    }
                 }
             }
             RefAxis::Y | RefAxis::YRight => {
@@ -309,6 +400,17 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                         to: Point::new(plot.right(), y),
                         stroke,
                     });
+                    if let Some(ref lbl) = rl.label {
+                        scene.push(DrawCommand::Text(TextCmd {
+                            content: lbl.clone(),
+                            position: Point::new(plot.right() - 4.0, (y - 7.0).max(plot.y + 6.0)),
+                            color: col,
+                            size: 9.5,
+                            align_x: TextAlignH::Right,
+                            align_y: TextAlignV::Center,
+                            bold: true,
+                        }));
+                    }
                 }
             }
         }
@@ -339,13 +441,23 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         plot.height + 24.0,
     )));
 
+    let s_span = if s_min.is_finite() && s_max.is_finite() {
+        f64::from(s_max) - f64::from(s_min)
+    } else {
+        0.0
+    };
+    let has_s_span = s_span.is_finite() && s_span.abs() >= 1e-6;
+
     for &si in &visible_indices {
         let ser = &spec.series[si];
         let col = ser.resolved_color(is_dark);
         let fill_col = col.scale_alpha(0.72);
         let stroke = StrokeStyle::solid(col, 1.3);
-        let s_span = s_max - s_min;
-        let has_s_span = s_span.abs() >= 1e-6;
+        let fallback_r = if ser.point_radius.is_finite() {
+            ser.point_radius.max(4.5)
+        } else {
+            4.5
+        };
         for (pi, &yv) in values[si].iter().enumerate() {
             if !yv.is_finite() {
                 continue;
@@ -355,7 +467,13 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 continue;
             }
             let pt = Point::new(x_for(xv), y_for(yv));
-            if pt.x < cull_min_x || pt.x > cull_max_x || pt.y < cull_min_y || pt.y > cull_max_y {
+            if !pt.x.is_finite()
+                || !pt.y.is_finite()
+                || pt.x < cull_min_x
+                || pt.x > cull_max_x
+                || pt.y < cull_min_y
+                || pt.y > cull_max_y
+            {
                 continue;
             }
             let sv = ser
@@ -365,13 +483,13 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 .filter(|v| v.is_finite() && *v >= 0.0);
             let base_r = if let Some(size_val) = sv {
                 let norm = if has_s_span {
-                    (size_val - s_min) / s_span
+                    (((f64::from(size_val) - f64::from(s_min)) / s_span) as f32).clamp(0.0, 1.0)
                 } else {
                     0.5
                 };
                 5.0 + norm * 13.0
             } else {
-                ser.point_radius.max(4.5)
+                fallback_r
             };
             let r = (base_r * progress).max(1.5);
 

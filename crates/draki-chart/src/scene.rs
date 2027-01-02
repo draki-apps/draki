@@ -49,7 +49,9 @@ impl Rect {
 
     #[inline]
     pub fn contains(self, pt: Point) -> bool {
-        pt.x >= self.x
+        self.width >= 0.0
+            && self.height >= 0.0
+            && pt.x >= self.x
             && pt.x <= self.x + self.width
             && pt.y >= self.y
             && pt.y <= self.y + self.height
@@ -259,6 +261,9 @@ impl ChartThemePalette {
 
 /// Estimates display width in logical pixels accounting for narrow Latin and wide CJK glyphs.
 pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
     let mut units = 0.0_f32;
     for ch in text.chars() {
         units += if is_wide_char(ch) {

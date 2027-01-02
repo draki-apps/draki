@@ -1,5 +1,6 @@
 import {
   Chart,
+  StaticEvalError,
   type ChartProps,
   type ChartReferenceLineDef,
   type ChartSeriesDef,
@@ -12,6 +13,20 @@ export { Chart, type ChartProps, type ChartSeriesDef };
 
 function createChartNode(props: ChartProps): RawHNode {
   return jsx(Chart, { ...props }) as RawHNode;
+}
+
+function assertPositiveDimension(
+  val: number | undefined,
+  tag: string,
+  prop: "width" | "height",
+): void {
+  if (val === undefined) return;
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+    throw new StaticEvalError(
+      `Expected positive finite number for <${tag} ${prop}={...}>, got ${String(val)}.`,
+      { tag, prop },
+    );
+  }
 }
 
 export type BaseChartComponentProps = Omit<ChartProps, "chartType"> & {
@@ -29,6 +44,7 @@ export function LineChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "LineChart", "height");
   return createChartNode({
     chartType: "line",
     style: { height, ...style },
@@ -52,6 +68,7 @@ export function AreaChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "AreaChart", "height");
   return createChartNode({
     chartType: "area",
     style: { height, ...style },
@@ -75,6 +92,7 @@ export function BarChart({
   barRadius = 5,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "BarChart", "height");
   return createChartNode({
     chartType: "bar",
     style: { height, ...style },
@@ -113,6 +131,7 @@ export function DonutChart({
   donutRatio = 0.62,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "DonutChart", "height");
   return createChartNode({
     chartType: "donut",
     style: { height, ...style },
@@ -142,6 +161,7 @@ export function ScatterChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "ScatterChart", "height");
   return createChartNode({
     chartType: "scatter",
     style: { height, ...style },
@@ -164,6 +184,7 @@ export function RadarChart({
   animate = true,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "RadarChart", "height");
   return createChartNode({
     chartType: "radar",
     style: { height, ...style },
@@ -188,6 +209,7 @@ export function ComboChart({
   barRadius = 5,
   ...rest
 }: BaseChartComponentProps): RawHNode {
+  assertPositiveDimension(height, "ComboChart", "height");
   return createChartNode({
     chartType: "combo",
     style: { height, ...style },
@@ -218,6 +240,13 @@ export function RadialChart({
   donutRatio = 0.62,
   ...rest
 }: RadialChartProps): RawHNode {
+  assertPositiveDimension(height, "RadialChart", "height");
+  if (typeof semiCircle !== "boolean") {
+    throw new StaticEvalError(
+      `Expected boolean for <RadialChart semiCircle={...}>, got ${String(semiCircle)}.`,
+      { tag: "RadialChart", prop: "semiCircle" },
+    );
+  }
   const resolvedStart = startAngle ?? (semiCircle ? -180 : -90);
   const resolvedEnd = endAngle ?? (semiCircle ? 0 : 270);
   return createChartNode({
@@ -253,8 +282,8 @@ export interface SparklineProps {
 export function Sparkline({
   values,
   variant = "area",
-  color = "#6366f1",
-  darkColor = "#818cf8",
+  color,
+  darkColor,
   width,
   height = 38,
   area,
@@ -263,11 +292,33 @@ export function Sparkline({
   showMinMax = false,
   referenceValue,
 }: SparklineProps): RawHNode {
+  assertPositiveDimension(width, "Sparkline", "width");
+  assertPositiveDimension(height, "Sparkline", "height");
+  if (variant !== "line" && variant !== "area" && variant !== "bar") {
+    throw new StaticEvalError(
+      `Invalid <Sparkline variant="${String(variant)}">. Expected "line", "area", or "bar".`,
+      { tag: "Sparkline", prop: "variant" },
+    );
+  }
+  if (
+    referenceValue !== undefined &&
+    (typeof referenceValue !== "number" || !Number.isFinite(referenceValue))
+  ) {
+    throw new StaticEvalError(
+      `Expected finite number for <Sparkline referenceValue={...}>, got ${String(referenceValue)}.`,
+      { tag: "Sparkline", prop: "referenceValue" },
+    );
+  }
+
+  // Inherit custom `color` for `darkColor` when only `color` is specified (matching `<Chart>` series behavior).
+  const resolvedColor = color ?? "#6366f1";
+  const resolvedDarkColor = darkColor ?? (color !== undefined ? color : "#818cf8");
+
   const fillArea = area ?? variant === "area";
   const seriesType = variant === "bar" ? "bar" : variant === "area" ? "area" : "line";
   const referenceLines: ChartReferenceLineDef[] | undefined =
     referenceValue !== undefined
-      ? [{ value: referenceValue, dashed: true, color, darkColor }]
+      ? [{ value: referenceValue, dashed: true, color: resolvedColor, darkColor: resolvedDarkColor }]
       : undefined;
 
   return createChartNode({
@@ -284,8 +335,8 @@ export function Sparkline({
       {
         label: "Trend",
         values,
-        color,
-        darkColor,
+        color: resolvedColor,
+        darkColor: resolvedDarkColor,
         seriesType,
         area: fillArea,
         showPoints: showMinMax,

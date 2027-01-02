@@ -138,6 +138,7 @@ fn value_format_supports_compact_currency_percent_fixed_billions_and_non_finite(
     };
     assert_eq!(ms.format(12.345), "12.35 ms");
     assert_eq!(ms.format(-0.0), "0.00 ms");
+    assert_eq!(ms.format(-0.001), "0.00 ms");
 }
 
 #[test]
@@ -585,6 +586,51 @@ fn scales_reject_non_finite_and_extreme_domains() {
     assert!(wide.ticks.iter().all(|t| t.is_finite()));
     assert!(wide.normalize(-10.0).is_finite());
 
+    // High-magnitude identical forced bounds (`1e12` where `1e12_f32 + 1.0 == 1e12_f32`, and `f32::MAX`)
+    // must still maintain strictly positive span `min < max` and never panic in `baseline()`.
+    let high_mag_eq = NumericScale::from_range(
+        1.0e12,
+        1.0e12,
+        5,
+        false,
+        AxisScale::Linear,
+        Some(1.0e12),
+        Some(1.0e12),
+    );
+    assert!(high_mag_eq.min.is_finite() && high_mag_eq.max.is_finite());
+    assert!(high_mag_eq.min < high_mag_eq.max);
+    assert!(high_mag_eq.baseline().is_finite());
+
+    let max_eq = NumericScale::from_range(
+        f32::MAX,
+        f32::MAX,
+        4,
+        false,
+        AxisScale::Linear,
+        Some(f32::MAX),
+        Some(f32::MAX),
+    );
+    assert!(max_eq.min.is_finite() && max_eq.max.is_finite());
+    assert!(max_eq.min < max_eq.max);
+    assert!(scale::nice_step(f32::MAX).is_finite());
+    assert!(scale::nice_max(f32::MAX).is_finite());
+
+    // Manual inverted or NaN NumericScale must never panic in `baseline()`.
+    let manual_inverted = NumericScale {
+        min: 100.0,
+        max: 20.0,
+        scale: AxisScale::Linear,
+        ticks: vec![],
+    };
+    assert!(manual_inverted.baseline().is_finite());
+    let manual_nan = NumericScale {
+        min: f32::NAN,
+        max: f32::NAN,
+        scale: AxisScale::Linear,
+        ticks: vec![],
+    };
+    assert!(manual_nan.baseline().is_finite());
+
     let huge_log = NumericScale::from_range(3.4e37, 1.0e38, 6, false, AxisScale::Log, None, None);
     assert!(huge_log.min.is_finite() && huge_log.max.is_finite() && huge_log.max > huge_log.min);
     assert!(huge_log.min > 0.0);
@@ -625,6 +671,7 @@ fn chart_state_sanitizes_time_pointer_and_scroll() {
         Size::new(400.0, 200.0),
         &spec
     ));
+    assert!(!state.on_scroll(Point::new(20.0, 20.0), 1.0, Size::new(400.0, 0.0), &spec));
 
     state.zoom_start = 0.2;
     state.zoom_end = 0.8;
@@ -643,6 +690,337 @@ fn chart_state_sanitizes_time_pointer_and_scroll() {
     assert_eq!(state.elapsed, before);
     assert!(!state.tick(true, 1.0e9));
     assert!(state.elapsed.is_finite() && (state.elapsed - 0.65).abs() < 1e-4);
+
+    // Directly corrupted `elapsed` (`NaN`) self-heals on `entrance_progress` and `tick`.
+    state.elapsed = f32::NAN;
+    assert_eq!(state.entrance_progress(true), 1.0);
+    assert!(state.tick(true, 0.1));
+    assert!(state.elapsed.is_finite());
+}
+
+#[test]
+fn non_finite_zero_viewports_single_point_all_nan_and_poisoned_specs_never_panic_or_emit_nan() {
+    let mut state = ChartState::default();
+    state.cursor = Some(Point::new(120.0, 80.0));
+    state.zoom_start = f32::NAN;
+    state.zoom_end = f32::INFINITY;
+
+    let base = sample_line_spec();
+
+    // Zero, negative, NaN, and Infinite viewports must return empty scene cleanly.
+    for bad_size in [
+        Size::new(0.0, 200.0),
+        Size::new(200.0, 0.0),
+        Size::new(-50.0, 200.0),
+        Size::new(f32::NAN, 200.0),
+        Size::new(200.0, f32::NAN),
+        Size::new(f32::INFINITY, 200.0),
+        Size::new(200.0, f32::NEG_INFINITY),
+    ] {
+        let sc = render_chart_scene(&base, &state, bad_size, false);
+        assert!(
+            sc.commands.is_empty(),
+            "expected empty scene for {bad_size:?}"
+        );
+        let svg = scene_to_svg(&sc);
+        assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    }
+
+    // Non-finite pointer down must never trigger phantom clicks even when scene has `hovered_click`.
+    let mut click_scene = render_chart_scene(&base, &state, Size::new(400.0, 220.0), false);
+    assert!(click_scene.hovered_click.is_some());
+    let down_nan = state.on_pointer_down(Point::new(f32::NAN, 80.0), &click_scene, &base, 1);
+    assert!(!down_nan.needs_redraw);
+    assert!(down_nan.clicked_point.is_none());
+    click_scene.hovered_click = None;
+
+    // Single-point, identical-value, all-NaN, and poisoned spec props across all chart kinds.
+    let size = Size::new(360.0, 220.0);
+    for kind in [
+        ChartKind::Line,
+        ChartKind::Area,
+        ChartKind::Bar,
+        ChartKind::Combo,
+        ChartKind::Sparkline,
+        ChartKind::Donut,
+        ChartKind::Scatter,
+        ChartKind::Radar,
+        ChartKind::Radial,
+    ] {
+        // Single-point identical value series
+        let single_pt = ChartSpec {
+            kind,
+            labels: vec!["Only".into()],
+            series: vec![ChartSeries {
+                label: "S".into(),
+                values: vec![42.0],
+                x_values: vec![42.0],
+                size_values: vec![10.0],
+                stroke_width: f32::NAN,
+                point_radius: f32::NAN,
+                ..ChartSeries::default()
+            }],
+            zoomable: true,
+            donut_ratio: f32::NAN,
+            bar_radius: f32::NAN,
+            y_axis: AxisSpec {
+                max: Some(f32::NAN),
+                ..AxisSpec::default()
+            },
+            reference_lines: vec![ReferenceLine {
+                value: f32::NAN,
+                axis: RefAxis::Y,
+                label: Some("BadRef".into()),
+                color: ChartColor::WHITE,
+                dark_color: ChartColor::WHITE,
+                dashed: true,
+            }],
+            reference_bands: vec![ReferenceBand {
+                from: f32::NAN,
+                to: f32::INFINITY,
+                axis: RefAxis::Y,
+                label: Some("BadBand".into()),
+                color: ChartColor::WHITE,
+                dark_color: ChartColor::WHITE,
+            }],
+            animate: false,
+            ..ChartSpec::default()
+        };
+        let sc = render_chart_scene(&single_pt, &state, size, false);
+        let svg = scene_to_svg(&sc);
+        assert!(
+            !svg.contains("NaN")
+                && !svg.contains("inf")
+                && !svg.contains("BadRef")
+                && !svg.contains("BadBand"),
+            "{kind:?} single-point / poisoned spec leaked NaN/Inf or rendered NaN reference annotations"
+        );
+
+        // All-NaN series
+        let all_nan = ChartSpec {
+            kind,
+            labels: vec!["A".into(), "B".into(), "C".into()],
+            series: vec![ChartSeries {
+                label: "NaNs".into(),
+                values: vec![f32::NAN, f32::NAN, f32::NAN],
+                ..ChartSeries::default()
+            }],
+            animate: false,
+            ..ChartSpec::default()
+        };
+        let nan_sc = render_chart_scene(&all_nan, &state, size, false);
+        assert!(
+            nan_sc.hovered_click.is_none(),
+            "{kind:?} all-NaN series must never emit hovered_click"
+        );
+        let nan_svg = scene_to_svg(&nan_sc);
+        assert!(
+            !nan_svg.contains("NaN") && !nan_svg.contains("inf"),
+            "{kind:?} all-NaN series emitted non-finite SVG"
+        );
+    }
+
+    assert_eq!(estimate_text_width("Draki", f32::NAN), 0.0);
+    assert_eq!(estimate_text_width("Draki", -12.0), 0.0);
+}
+
+#[test]
+fn hit_testing_distinguishes_grouped_stacked_horizontal_bars_and_semicircle_radial_angles() {
+    let size = Size::new(400.0, 240.0);
+
+    // 1. Grouped vertical bars with EQUAL height (50 vs 50) at index 0:
+    // Clicking left bar vs right bar in slot 0 must select Series 0 vs Series 1 accurately.
+    let grouped_spec = ChartSpec {
+        kind: ChartKind::Bar,
+        labels: vec!["Q1".into(), "Q2".into()],
+        series: vec![
+            ChartSeries {
+                label: "LeftBar".into(),
+                values: vec![50.0, 30.0],
+                ..ChartSeries::default()
+            },
+            ChartSeries {
+                label: "RightBar".into(),
+                values: vec![50.0, 80.0],
+                ..ChartSeries::default()
+            },
+        ],
+        bar_radius: 0.0,
+        animate: false,
+        show_tooltip: true,
+        ..ChartSpec::default()
+    };
+    let base_scene = render_chart_scene(&grouped_spec, &ChartState::default(), size, false);
+    let bar_rects: Vec<Rect> = base_scene
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.width < 120.0 && rect.height > 20.0 => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    // 2 series * 2 categories = 4 square bars: [S0@Q1, S0@Q2, S1@Q1, S1@Q2]
+    assert_eq!(bar_rects.len(), 4);
+    let s0_q1 = bar_rects[0];
+    let s1_q1 = bar_rects[2];
+
+    let hit_left = render_chart_scene_with_cursor(
+        &grouped_spec,
+        &ChartState::default(),
+        Some(Point::new(
+            s0_q1.x + s0_q1.width * 0.5,
+            s0_q1.y + s0_q1.height * 0.5,
+        )),
+        size,
+        false,
+    )
+    .hovered_click
+    .expect("expected left bar click hit");
+    assert_eq!(hit_left.series_index, 0);
+    assert_eq!(hit_left.point_index, 0);
+
+    let hit_right = render_chart_scene_with_cursor(
+        &grouped_spec,
+        &ChartState::default(),
+        Some(Point::new(
+            s1_q1.x + s1_q1.width * 0.5,
+            s1_q1.y + s1_q1.height * 0.5,
+        )),
+        size,
+        false,
+    )
+    .hovered_click
+    .expect("expected right bar click hit");
+    assert_eq!(hit_right.series_index, 1);
+    assert_eq!(hit_right.point_index, 0);
+
+    // 2. Stacked vertical bars: clicking lower segment vs upper segment selects Series 0 vs Series 1.
+    let stacked_spec = ChartSpec {
+        stacking: StackingMode::Stacked,
+        ..grouped_spec.clone()
+    };
+    let stacked_base = render_chart_scene(&stacked_spec, &ChartState::default(), size, false);
+    let stacked_rects: Vec<Rect> = stacked_base
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.width < 120.0 && rect.height > 20.0 => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    // Slot 0 stacked bars: [bottom S0@Q1, top S1@Q1, ...]
+    assert!(stacked_rects.len() >= 2);
+    let bottom_seg = stacked_rects[0];
+    let top_seg = stacked_rects[1];
+
+    let hit_bottom = render_chart_scene_with_cursor(
+        &stacked_spec,
+        &ChartState::default(),
+        Some(Point::new(
+            bottom_seg.x + bottom_seg.width * 0.5,
+            bottom_seg.y + bottom_seg.height * 0.5,
+        )),
+        size,
+        false,
+    )
+    .hovered_click
+    .expect("expected bottom stacked segment hit");
+    assert_eq!(hit_bottom.series_index, 0);
+
+    let hit_top = render_chart_scene_with_cursor(
+        &stacked_spec,
+        &ChartState::default(),
+        Some(Point::new(
+            top_seg.x + top_seg.width * 0.5,
+            top_seg.y + top_seg.height * 0.5,
+        )),
+        size,
+        false,
+    )
+    .hovered_click
+    .expect("expected top stacked segment hit");
+    assert_eq!(hit_top.series_index, 1);
+
+    // 3. Grouped horizontal bars: clicking second sub-bar in row 0 selects Series 1 (not hardcoded Series 0).
+    let horiz_spec = ChartSpec {
+        horizontal: true,
+        ..grouped_spec
+    };
+    let horiz_base = render_chart_scene(&horiz_spec, &ChartState::default(), size, false);
+    let horiz_rects: Vec<Rect> = horiz_base
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.height < 60.0 && rect.width > 30.0 => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(horiz_rects.len(), 4);
+    // Row 0 has [S0@row0, S1@row0]
+    let h_s1_row0 = horiz_rects[1];
+    let hit_horiz_s1 = render_chart_scene_with_cursor(
+        &horiz_spec,
+        &ChartState::default(),
+        Some(Point::new(
+            h_s1_row0.x + h_s1_row0.width * 0.5,
+            h_s1_row0.y + h_s1_row0.height * 0.5,
+        )),
+        size,
+        false,
+    )
+    .hovered_click
+    .expect("expected horizontal second bar hit");
+    assert_eq!(hit_horiz_s1.series_index, 1);
+    assert_eq!(hit_horiz_s1.point_index, 0);
+
+    // 4. Semi-circle radial gauge (`-180°..0°`, upper half): cursor below `cy` in empty lower half must NOT hit!
+    let semi_radial = ChartSpec {
+        kind: ChartKind::Radial,
+        labels: vec!["Load".into()],
+        series: vec![ChartSeries {
+            label: "Load".into(),
+            values: vec![75.0],
+            ..ChartSeries::default()
+        }],
+        start_angle_deg: -180.0,
+        end_angle_deg: 0.0,
+        animate: false,
+        ..ChartSpec::default()
+    };
+    // Center `cy` for semi-circle is `240 * 0.72 = 172.8`, ring radius ~ `240 * 0.54 = 129.6` (inner ~ 80).
+    // Top of arc (`x = 200, y = 172.8 - 100 = 72.8`) MUST hit; bottom empty half (`x = 200, y = 172.8 + 100`) MUST NOT!
+    // Wait: use smaller size / height where bottom point is still inside viewport (`cy + r_mid`).
+    let tall_size = Size::new(300.0, 360.0);
+    // For 300x360: avail_w=300, avail_h=360, cx=150, cy=259.2, max_r=300*0.54=162? No, min(300,360)*0.54 = 162, ring_w=18, r_mid = 153 -> top y = 106, bottom y = 259.2 + 95? Wait: r_inner = 162 - 18 = 144 -> 259 + 144 > 360, so test at 45° below horizontal: dx = 120, dy = +95 (`r = 153`, `y = 354` inside 360!).
+    let hit_upper = render_chart_scene_with_cursor(
+        &semi_radial,
+        &ChartState::default(),
+        Some(Point::new(150.0, 259.2 - 153.0)),
+        tall_size,
+        false,
+    );
+    assert!(
+        hit_upper.hovered_click.is_some(),
+        "upper arc of semi-circle gauge must hit-test"
+    );
+
+    let miss_lower = render_chart_scene_with_cursor(
+        &semi_radial,
+        &ChartState::default(),
+        Some(Point::new(150.0 + 120.0, 259.2 + 95.0)),
+        tall_size,
+        false,
+    );
+    assert!(
+        miss_lower.hovered_click.is_none(),
+        "open bottom sector of semi-circle gauge must not falsely hit-test"
+    );
 }
 
 #[test]

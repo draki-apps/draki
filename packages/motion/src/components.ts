@@ -14,6 +14,19 @@ import { springs } from "./presets.ts";
 
 export { Motion, type MotionProps };
 
+function assertOptionalBoolean(
+  val: unknown,
+  tag: string,
+  prop: string,
+): void {
+  if (val !== undefined && typeof val !== "boolean") {
+    throw new StaticEvalError(
+      `<${tag} ${prop}> must be a boolean, got ${JSON.stringify(val)}.`,
+      { tag, prop },
+    );
+  }
+}
+
 export interface AnimatePresenceProps {
   /** Controls presence: animates to `animate` when true, plays `exit` and unmounts when false. */
   when: BoolInput;
@@ -21,6 +34,10 @@ export interface AnimatePresenceProps {
   animate?: MotionKeyframePose;
   exit?: MotionPose;
   transition?: MotionTransition;
+  /** Unmount/collapse completely after exit finishes (default: `true`). */
+  unmountOnExit?: boolean;
+  /** Start settled when initially mounted visible, while animating subsequent toggles (default: `false`). */
+  skipInitialEnter?: boolean;
   clip?: boolean;
   layout?: boolean;
   layoutId?: string;
@@ -37,17 +54,24 @@ export function AnimatePresence({
   animate = { opacity: 1 },
   exit,
   transition = springs.smooth,
+  unmountOnExit = true,
+  skipInitialEnter,
   clip,
   layout,
   layoutId,
   children,
 }: AnimatePresenceProps): RawHNode {
+  assertOptionalBoolean(unmountOnExit, "AnimatePresence", "unmountOnExit");
+  assertOptionalBoolean(skipInitialEnter, "AnimatePresence", "skipInitialEnter");
+  assertOptionalBoolean(clip, "AnimatePresence", "clip");
+  assertOptionalBoolean(layout, "AnimatePresence", "layout");
   return jsx(Motion, {
     when,
     initial,
     animate,
     exit: exit ?? initial,
-    unmountOnExit: true,
+    unmountOnExit,
+    ...(skipInitialEnter !== undefined ? { skipInitialEnter } : {}),
     ...(clip !== undefined ? { clip } : {}),
     ...(layout !== undefined ? { layout } : {}),
     ...(layoutId !== undefined ? { layoutId } : {}),
@@ -112,6 +136,22 @@ export function Collapsible({
       { tag: "Collapsible", prop: "closedSize" },
     );
   }
+  if (closedSize > openSize) {
+    throw new StaticEvalError(
+      `<Collapsible closedSize> (${closedSize}) cannot exceed <Collapsible openSize> (${openSize}).`,
+      { tag: "Collapsible", prop: "closedSize" },
+    );
+  }
+  if (typeof slideOffset !== "number" || !Number.isFinite(slideOffset)) {
+    throw new StaticEvalError(
+      `<Collapsible slideOffset> must be a finite number, got ${JSON.stringify(slideOffset)}.`,
+      { tag: "Collapsible", prop: "slideOffset" },
+    );
+  }
+  assertOptionalBoolean(fade, "Collapsible", "fade");
+  assertOptionalBoolean(unmountOnExit, "Collapsible", "unmountOnExit");
+  assertOptionalBoolean(skipInitialEnter, "Collapsible", "skipInitialEnter");
+
   const shouldFade = fade ?? closedSize === 0;
   const shouldUnmount = unmountOnExit ?? closedSize === 0;
   const sizeKey = axis === "x" ? "width" : "height";
@@ -158,6 +198,28 @@ export function MotionGroup({
   direction = 1,
   children,
 }: MotionGroupProps): RawHNode {
+  if (typeof stagger !== "number" || !Number.isFinite(stagger) || stagger < 0) {
+    throw new StaticEvalError(
+      `<MotionGroup stagger> must be a non-negative finite number, got ${JSON.stringify(stagger)}.`,
+      { tag: "MotionGroup", prop: "stagger" },
+    );
+  }
+  if (
+    typeof delayChildren !== "number" ||
+    !Number.isFinite(delayChildren) ||
+    delayChildren < 0
+  ) {
+    throw new StaticEvalError(
+      `<MotionGroup delayChildren> must be a non-negative finite number, got ${JSON.stringify(delayChildren)}.`,
+      { tag: "MotionGroup", prop: "delayChildren" },
+    );
+  }
+  if (direction !== 1 && direction !== -1) {
+    throw new StaticEvalError(
+      `<MotionGroup direction> must be 1 or -1, got ${JSON.stringify(direction)}.`,
+      { tag: "MotionGroup", prop: "direction" },
+    );
+  }
   return jsx(Motion, {
     transition: {
       staggerChildren: stagger,

@@ -6,6 +6,7 @@ pub mod scatter;
 
 use std::borrow::Cow;
 
+use crate::scale::safe_clamp_f32;
 use crate::scene::{
     ChartScene, ChartThemePalette, DrawCommand, LegendHitItem, PathCmd, Point, Rect, Size,
     StrokeStyle, TextAlignH, TextAlignV, TextCmd, estimate_text_width,
@@ -50,7 +51,8 @@ pub fn render_chart_scene_with_cursor(
     is_dark: bool,
 ) -> ChartScene {
     let mut scene = ChartScene::new(size);
-    if size.width < 4.0 || size.height < 4.0 {
+    if !size.width.is_finite() || !size.height.is_finite() || size.width < 4.0 || size.height < 4.0
+    {
         return scene;
     }
     let palette = ChartThemePalette::resolve(is_dark);
@@ -59,7 +61,7 @@ pub fn render_chart_scene_with_cursor(
     let ctx = RenderContext {
         spec,
         state,
-        cursor,
+        cursor: cursor.filter(|p| p.x.is_finite() && p.y.is_finite()),
         values: &interp_values,
         palette,
         is_dark,
@@ -299,15 +301,20 @@ pub(crate) fn draw_tooltip(
     if rows.is_empty() && title.is_empty() {
         return;
     }
+    let anchor = Point::new(
+        if anchor.x.is_finite() { anchor.x } else { 8.0 },
+        if anchor.y.is_finite() { anchor.y } else { 8.0 },
+    );
     let title_w = estimate_text_width(title, 11.5);
     let max_row_w = rows
         .iter()
         .map(|(_, k, v)| estimate_text_width(k, 10.5) + estimate_text_width(v, 10.5) + 36.0)
         .fold(0.0_f32, f32::max);
-    let card_w = title_w
-        .max(max_row_w)
-        .clamp(112.0, (scene.size.width - 12.0).max(112.0))
-        + 20.0;
+    let card_w = safe_clamp_f32(
+        title_w.max(max_row_w),
+        112.0,
+        (scene.size.width - 12.0).max(112.0),
+    ) + 20.0;
     let card_h = 26.0 + rows.len() as f32 * 17.5 + 4.0;
 
     let tx = if anchor.x + 14.0 + card_w <= scene.size.width - 4.0 {
@@ -315,7 +322,11 @@ pub(crate) fn draw_tooltip(
     } else {
         (anchor.x - 14.0 - card_w).max(4.0)
     };
-    let ty = (anchor.y - card_h * 0.5).clamp(4.0, (scene.size.height - card_h - 4.0).max(4.0));
+    let ty = safe_clamp_f32(
+        anchor.y - card_h * 0.5,
+        4.0,
+        (scene.size.height - card_h - 4.0).max(4.0),
+    );
     let card_rect = Rect::new(tx, ty, card_w, card_h);
 
     scene.push(DrawCommand::FillRect {
@@ -421,11 +432,11 @@ pub(crate) fn build_curve_commands(
                 let p3 = if i + 2 < pts.len() { pts[i + 2] } else { p2 };
                 let c1 = Point::new(
                     p1.x + (p2.x - p0.x) / 6.0,
-                    (p1.y + (p2.y - p0.y) / 6.0).clamp(clamp_y_min, clamp_y_max),
+                    safe_clamp_f32(p1.y + (p2.y - p0.y) / 6.0, clamp_y_min, clamp_y_max),
                 );
                 let c2 = Point::new(
                     p2.x - (p3.x - p1.x) / 6.0,
-                    (p2.y - (p3.y - p1.y) / 6.0).clamp(clamp_y_min, clamp_y_max),
+                    safe_clamp_f32(p2.y - (p3.y - p1.y) / 6.0, clamp_y_min, clamp_y_max),
                 );
                 cmds.push(PathCmd::CubicTo { c1, c2, to: p2 });
             }
@@ -460,7 +471,14 @@ pub(crate) fn push_bar_rect(
     cap: BarCapSide,
     color: ChartColor,
 ) {
-    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+    let base_r = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    let r = base_r
+        .min(rect.width.max(0.0) * 0.5)
+        .min(rect.height.max(0.0) * 0.5);
     if r <= 0.1 {
         scene.push(DrawCommand::FillRect {
             rect,
@@ -477,7 +495,14 @@ pub(crate) fn push_bar_rect(
 
 /// Builds a rounded rectangle path with rounding on the outer cap edge of a bar.
 pub(crate) fn rounded_bar_path(rect: Rect, radius: f32, cap: BarCapSide) -> Vec<PathCmd> {
-    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+    let base_r = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    let r = base_r
+        .min(rect.width.max(0.0) * 0.5)
+        .min(rect.height.max(0.0) * 0.5);
     if r <= 0.1 {
         return vec![
             PathCmd::MoveTo(Point::new(rect.x, rect.y)),

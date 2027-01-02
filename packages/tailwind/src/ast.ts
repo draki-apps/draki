@@ -8,6 +8,7 @@ import * as lightningcss from "lightningcss";
 
 export interface ParsedTailwindCss {
   themeVars: Map<string, string>;
+  darkThemeVars: Map<string, string>;
   rulesByToken: Map<string, Array<{ order: number; rule: CompiledStyleRule }>>;
   errorsByToken: Map<string, string>;
 }
@@ -47,7 +48,10 @@ function extractDirectDeclarationsFromSlice(css: string, startIdx: number): CssD
   while (i < css.length) {
     const ch = css[i]!;
     if (quote) {
-      if (ch === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (ch === "\\" && i + 1 < css.length) {
+        i += 2;
+        continue;
+      }
       if (ch === quote) quote = null;
     } else if (ch === "\\" && i + 1 < css.length) {
       i += 2;
@@ -95,7 +99,10 @@ function extractDirectDeclarationsFromSlice(css: string, startIdx: number): CssD
   while (i < css.length) {
     const ch = css[i]!;
     if (quote) {
-      if (ch === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (ch === "\\" && i + 1 < css.length) {
+        i += 2;
+        continue;
+      }
       if (ch === quote) quote = null;
       i++;
       continue;
@@ -223,15 +230,154 @@ function extractRuleDeclarations(
   return decls;
 }
 
-function isRootOrHostSelector(selectors: unknown[]): boolean {
-  if (!Array.isArray(selectors) || selectors.length === 0) return false;
-  return selectors.some(
-    (sel) =>
-      Array.isArray(sel) &&
-      sel.length === 1 &&
-      sel[0]?.type === "pseudo-class" &&
-      (sel[0]?.kind === "root" || sel[0]?.kind === "host"),
-  );
+interface SelectorAstComponent {
+  type?: string;
+  name?: string;
+  kind?: string;
+  value?: string;
+  selectors?: unknown[][];
+  argument?: unknown;
+  operation?: { operator?: string; value?: unknown };
+}
+
+function isRootAnchorComponent(comp: SelectorAstComponent): boolean {
+  if (comp.type === "pseudo-class" && (comp.kind === "root" || comp.kind === "host")) {
+    return true;
+  }
+  if (comp.type === "type" && comp.name?.toLowerCase() === "html") {
+    return true;
+  }
+  return false;
+}
+
+function isLightScopeMarker(comp: SelectorAstComponent): boolean {
+  if (comp.type === "class" && comp.name === "light") return true;
+  if (comp.type === "attribute") {
+    const attrName = comp.name?.toLowerCase() ?? "";
+    if (attrName === "data-draki-light") {
+      return !(
+        comp.operation?.operator === "equal" &&
+        String(comp.operation.value).toLowerCase() === "false"
+      );
+    }
+    if (
+      (attrName === "data-theme" ||
+        attrName === "data-mode" ||
+        attrName === "data-color-scheme") &&
+      comp.operation?.operator === "equal" &&
+      String(comp.operation.value).toLowerCase() === "light"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDarkScopeMarker(comp: SelectorAstComponent): boolean {
+  if (comp.type === "class" && comp.name === "dark") return true;
+  if (comp.type === "attribute") {
+    const attrName = comp.name?.toLowerCase() ?? "";
+    if (attrName === "data-draki-dark") {
+      return !(
+        comp.operation?.operator === "equal" &&
+        String(comp.operation.value).toLowerCase() === "false"
+      );
+    }
+    if (
+      (attrName === "data-theme" ||
+        attrName === "data-mode" ||
+        attrName === "data-color-scheme") &&
+      comp.operation?.operator === "equal" &&
+      String(comp.operation.value).toLowerCase() === "dark"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Classifies a theme variable scope selector (e.g. `:root`, `:host`, `html`, `.dark`,
+ * `[data-draki-dark]`, `:root.dark`, `html.dark`, `[data-theme="dark"]`, `:where(.dark)`).
+ * Returns `"light"` or `"dark"` when the selector is strictly a root/theme scope selector,
+ * or `null` when it is a regular utility/component selector.
+ */
+function classifyThemeScopeSelector(
+  sel: unknown,
+  mediaDark: boolean,
+): "light" | "dark" | null {
+  if (!Array.isArray(sel) || sel.length === 0) return null;
+
+  let sawRootAnchor = false;
+  let sawLightMarker = false;
+  let sawDarkMarker = false;
+
+  for (const raw of sel) {
+    const comp = raw as SelectorAstComponent | undefined;
+    if (!comp) return null;
+
+    if (isRootAnchorComponent(comp)) {
+      sawRootAnchor = true;
+      continue;
+    }
+    if (isLightScopeMarker(comp)) {
+      sawLightMarker = true;
+      continue;
+    }
+    if (isDarkScopeMarker(comp)) {
+      sawDarkMarker = true;
+      continue;
+    }
+    if (
+      comp.type === "pseudo-class" &&
+      (comp.kind === "where" || comp.kind === "is") &&
+      Array.isArray(comp.selectors) &&
+      comp.selectors.length > 0
+    ) {
+      let allDark = true;
+      let allLight = true;
+      for (const inner of comp.selectors) {
+        const cls = classifyThemeScopeSelector(inner, false);
+        if (cls !== "dark") allDark = false;
+        if (cls !== "light") allLight = false;
+      }
+      if (allDark) {
+        sawDarkMarker = true;
+        continue;
+      }
+      if (allLight) {
+        sawRootAnchor = true;
+        continue;
+      }
+    }
+    return null;
+  }
+
+  if (sawDarkMarker && sawLightMarker) return null;
+  if (sawDarkMarker) return "dark";
+  if (sawLightMarker) return "light";
+  if (sawRootAnchor) return mediaDark ? "dark" : "light";
+  return null;
+}
+
+function isDarkVariantBranch(branch: unknown): boolean {
+  if (!Array.isArray(branch) || branch.length === 0) return false;
+  if (classifyThemeScopeSelector(branch, false) === "dark") return true;
+
+  // Match `.dark *`, `[data-draki-dark] *`, `:root.dark *`, `[data-theme="dark"] *`
+  // emitted by `@custom-variant dark (&:where(.dark, .dark *));` or `(&:is(.dark *));`.
+  if (branch.length >= 3) {
+    const last = branch[branch.length - 1] as SelectorAstComponent | undefined;
+    const prev = branch[branch.length - 2] as SelectorAstComponent | undefined;
+    if (
+      last?.type === "universal" &&
+      prev?.type === "combinator" &&
+      prev.value === "descendant"
+    ) {
+      return classifyThemeScopeSelector(branch.slice(0, -2), false) === "dark";
+    }
+  }
+  return false;
 }
 
 function parseMediaContext(
@@ -281,6 +427,7 @@ function parseUtilitySelector(
 ): { token: string; selector?: CssRuleSelector; error?: string } | null {
   if (!Array.isArray(selectorComponents) || selectorComponents.length === 0) return null;
 
+  let components = selectorComponents as SelectorAstComponent[];
   let token: string | undefined;
   let dark = mediaDark;
   let state: InteractionState | undefined;
@@ -288,19 +435,22 @@ function parseUtilitySelector(
   let dataValue: string | undefined;
   let errorReason: string | undefined;
 
+  // Support `@custom-variant dark (.dark &);` / `.dark .my-utility` ancestor dark prefixes.
+  const firstCombIdx = components.findIndex((c) => c?.type === "combinator");
+  if (
+    firstCombIdx > 0 &&
+    components[firstCombIdx]?.value === "descendant" &&
+    classifyThemeScopeSelector(components.slice(0, firstCombIdx), false) === "dark"
+  ) {
+    dark = true;
+    components = components.slice(firstCombIdx + 1);
+  }
+
   const recordError = (reason: string): void => {
     errorReason ??= reason;
   };
 
-  for (const rawComp of selectorComponents) {
-    const comp = rawComp as {
-      type?: string;
-      name?: string;
-      kind?: string;
-      selectors?: unknown[][];
-      argument?: unknown;
-      operation?: { operator?: string; value?: unknown };
-    };
+  for (const comp of components) {
     if (comp.type === "class") {
       if (token !== undefined) recordError(`chained class ".${comp.name}"`);
       else token = comp.name;
@@ -323,11 +473,8 @@ function parseUtilitySelector(
         const innerSels = comp.selectors;
         if (
           Array.isArray(innerSels) &&
-          innerSels.length === 1 &&
-          Array.isArray(innerSels[0]) &&
-          innerSels[0].length === 1 &&
-          (innerSels[0][0] as { type?: string; name?: string } | undefined)?.type === "attribute" &&
-          (innerSels[0][0] as { type?: string; name?: string } | undefined)?.name === "data-draki-dark"
+          innerSels.length > 0 &&
+          innerSels.every((branch) => isDarkVariantBranch(branch))
         ) {
           dark = true;
           continue;
@@ -394,12 +541,13 @@ function parseUtilitySelector(
 }
 
 /**
- * Parses compiled Tailwind CSS v4 output using Rust `lightningcss` into theme variables
- * and cascade-ordered `CompiledStyleRule` entries indexed by unescaped candidate token.
+ * Parses compiled Tailwind CSS v4 output using Rust `lightningcss` into light/dark
+ * theme variables and cascade-ordered `CompiledStyleRule` entries indexed by token.
  */
 export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
   const lineOffsets = buildLineOffsets(rawCss);
   const themeVars = new Map<string, string>();
+  const darkThemeVars = new Map<string, string>();
   const rulesByToken = new Map<string, Array<{ order: number; rule: CompiledStyleRule }>>();
   const errorsByToken = new Map<string, string>();
   let orderCounter = 0;
@@ -417,7 +565,7 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
   });
 
   if (!ast || !Array.isArray(ast.rules)) {
-    return { themeVars, rulesByToken, errorsByToken };
+    return { themeVars, darkThemeVars, rulesByToken, errorsByToken };
   }
 
   const walkRules = (
@@ -468,25 +616,46 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
 
       if (rule.type === "style") {
         const selectors = rule.value?.selectors;
-        if (!Array.isArray(selectors)) continue;
+        if (!Array.isArray(selectors) || !rule.value) continue;
 
-        // Collect theme / `:root` custom properties.
-        if (!rule.value) continue;
-        if (isRootOrHostSelector(selectors)) {
-          const decls = extractRuleDeclarations(rawCss, lineOffsets, rule.value);
-          for (const d of decls) {
-            if (d.property.startsWith("--")) {
+        let sawLightScope = false;
+        let sawDarkScope = false;
+        const utilitySelectors: unknown[] = [];
+
+        for (const sel of selectors) {
+          const scope = classifyThemeScopeSelector(sel, mediaDark);
+          if (scope === "light") {
+            sawLightScope = true;
+          } else if (scope === "dark") {
+            sawDarkScope = true;
+          } else {
+            utilitySelectors.push(sel);
+          }
+        }
+
+        let cachedDecls: CssDeclaration[] | undefined;
+        const getDecls = (): CssDeclaration[] =>
+          (cachedDecls ??= extractRuleDeclarations(rawCss, lineOffsets, rule.value!));
+
+        if (!unsupportedMedia && (sawLightScope || sawDarkScope)) {
+          for (const d of getDecls()) {
+            if (!d.property.startsWith("--")) continue;
+            if (sawLightScope) {
               themeVars.set(d.property, d.value);
             }
+            if (sawDarkScope) {
+              darkThemeVars.set(d.property, d.value);
+            }
           }
-          continue;
         }
+
+        if (utilitySelectors.length === 0) continue;
 
         // Skip keyframes/base resets outside utilities & unlayered user rules.
         if (layerName === "base" || layerName === "theme") continue;
 
-        const decls = extractRuleDeclarations(rawCss, lineOffsets, rule.value);
-        for (const selComponents of selectors) {
+        const decls = getDecls();
+        for (const selComponents of utilitySelectors) {
           const parsedSel = parseUtilitySelector(selComponents, mediaDark, unsupportedMedia);
           if (!parsedSel) continue;
           if (parsedSel.error) {
@@ -512,5 +681,5 @@ export function parseCompiledTailwindCss(rawCss: string): ParsedTailwindCss {
 
   walkRules(ast.rules, null, false, undefined);
 
-  return { themeVars, rulesByToken, errorsByToken };
+  return { themeVars, darkThemeVars, rulesByToken, errorsByToken };
 }

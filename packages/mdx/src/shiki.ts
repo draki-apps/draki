@@ -211,7 +211,7 @@ function tokensHaveSameStyle(a: HighlightedToken, b: HighlightedToken): boolean 
 }
 
 function coalesceLineTokens(tokens: HighlightedToken[]): HighlightedToken[] {
-  if (tokens.length <= 1) return tokens;
+  if (tokens.length === 0) return [];
   const merged: HighlightedToken[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
@@ -220,7 +220,7 @@ function coalesceLineTokens(tokens: HighlightedToken[]): HighlightedToken[] {
     if (prev && tokensHaveSameStyle(prev, tok)) {
       prev.text += tok.text;
     } else {
-      merged.push(tok);
+      merged.push({ ...tok });
     }
   }
   return merged;

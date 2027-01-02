@@ -1,4 +1,5 @@
 import {
+  StaticEvalError,
   springParamsFromBounce,
   type CubicBezierTuple,
   type MotionEase,
@@ -14,6 +15,27 @@ export function springFromBounce(
   bounce = 0,
   visualDuration = 0.35,
 ): MotionTransition {
+  if (
+    typeof bounce !== "number" ||
+    !Number.isFinite(bounce) ||
+    bounce < -0.95 ||
+    bounce > 0.95
+  ) {
+    throw new StaticEvalError(
+      `springFromBounce bounce must be a finite number in [-0.95, 0.95], got ${JSON.stringify(bounce)}.`,
+      { tag: "Motion", prop: "transition" },
+    );
+  }
+  if (
+    typeof visualDuration !== "number" ||
+    !Number.isFinite(visualDuration) ||
+    visualDuration <= 0
+  ) {
+    throw new StaticEvalError(
+      `springFromBounce visualDuration must be a positive finite number (seconds), got ${JSON.stringify(visualDuration)}.`,
+      { tag: "Motion", prop: "transition" },
+    );
+  }
   const { stiffness, damping, mass } = springParamsFromBounce(bounce, visualDuration);
   return {
     type: "spring",
@@ -55,5 +77,11 @@ export const easings = {
 
 /** Identity type helper for authoring strongly-typed `<Motion variants={...}>` dictionaries. */
 export function defineVariants<T extends MotionVariants>(variants: T): T {
+  if (typeof variants !== "object" || variants === null || Array.isArray(variants)) {
+    throw new StaticEvalError(
+      `defineVariants expects a non-null plain object dictionary of named poses, got ${JSON.stringify(variants)}.`,
+      { tag: "Motion", prop: "variants" },
+    );
+  }
   return variants;
 }

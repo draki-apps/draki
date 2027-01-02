@@ -257,6 +257,55 @@ test("chartFormats and chartPalettes build expected formatting and color tokens"
   }
 });
 
+test("Sparkline inherits custom color for darkColor when darkColor is omitted and validates props", () => {
+  const customSpark = validateAndLowerNode(
+    <Sparkline values={[2, 5, 3]} color="#10b981" referenceValue={3} />,
+  );
+  assert.equal(customSpark.props.chart_spec?.kind, "chart_spec");
+  if (customSpark.props.chart_spec?.kind === "chart_spec") {
+    assert.deepEqual(customSpark.props.chart_spec.series[0]?.color, {
+      r: 0x10,
+      g: 0xb9,
+      b: 0x81,
+    });
+    assert.deepEqual(customSpark.props.chart_spec.series[0]?.dark_color, {
+      r: 0x10,
+      g: 0xb9,
+      b: 0x81,
+    });
+    assert.deepEqual(customSpark.props.chart_spec.reference_lines?.[0]?.dark_color, {
+      r: 0x10,
+      g: 0xb9,
+      b: 0x81,
+    });
+  }
+
+  assert.throws(
+    () => validateAndLowerNode(<Sparkline values={[1, 2]} height={0} />),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "height",
+  );
+  assert.throws(
+    () => validateAndLowerNode(<Sparkline values={[1, 2]} width={Number.NaN} />),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "width",
+  );
+  assert.throws(
+    () => validateAndLowerNode(<Sparkline values={[1, 2]} referenceValue={Number.NaN} />),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "referenceValue",
+  );
+  assert.throws(
+    () => validateAndLowerNode(<Sparkline values={[1, 2]} variant={"pie" as never} />),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "variant",
+  );
+  assert.throws(
+    () => chartFormats.decimal(-1),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "decimals",
+  );
+  assert.throws(
+    () => chartFormats.compact(15),
+    (err: unknown) => err instanceof StaticEvalError && err.prop === "decimals",
+  );
+});
+
 test("rejects invalid chart axis scale, stacking, empty series, and non-finite values with exact StaticEvalError", () => {
   assert.throws(
     () =>

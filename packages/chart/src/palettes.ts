@@ -1,8 +1,23 @@
-import type { ChartValueFormat } from "@draki/core";
+import { StaticEvalError, type ChartValueFormat } from "@draki/core";
 
 export interface ChartPaletteEntry {
   color: string;
   darkColor: string;
+}
+
+function assertValidDecimals(decimals: number, helper: string): number {
+  if (
+    typeof decimals !== "number" ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > 12
+  ) {
+    throw new StaticEvalError(
+      `Invalid decimals "${String(decimals)}" in chartFormats.${helper}(); expected integer in 0..12.`,
+      { prop: "decimals" },
+    );
+  }
+  return decimals;
 }
 
 /** Curated light/dark accessible chart color palettes. */
@@ -50,21 +65,29 @@ export const chartPalettes = {
 /** Declarative zero-JS value formatter presets for axes, data labels, and tooltips. */
 export const chartFormats = {
   compact(decimals = 1): ChartValueFormat {
-    return { notation: "compact", decimals };
+    return { notation: "compact", decimals: assertValidDecimals(decimals, "compact") };
   },
   integer(): ChartValueFormat {
     return { notation: "fixed", decimals: 0 };
   },
   decimal(decimals = 2): ChartValueFormat {
-    return { notation: "fixed", decimals };
+    return { notation: "fixed", decimals: assertValidDecimals(decimals, "decimal") };
   },
   percent(decimals = 0): ChartValueFormat {
-    return { notation: "percent", decimals };
+    return { notation: "percent", decimals: assertValidDecimals(decimals, "percent") };
   },
   currency(symbol = "$", decimals = 1): ChartValueFormat {
-    return { notation: "compact", decimals, prefix: symbol };
+    return {
+      notation: "compact",
+      decimals: assertValidDecimals(decimals, "currency"),
+      prefix: symbol,
+    };
   },
   unit(suffix: string, decimals = 1): ChartValueFormat {
-    return { notation: "compact", decimals, suffix };
+    return {
+      notation: "compact",
+      decimals: assertValidDecimals(decimals, "unit"),
+      suffix,
+    };
   },
 } as const;

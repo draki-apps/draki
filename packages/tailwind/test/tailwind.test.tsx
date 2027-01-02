@@ -26,7 +26,11 @@ import {
   type DrakiChild,
 } from "@draki/core";
 import { parseCompiledTailwindCss } from "../src/ast.ts";
-import { createStylePlugin, registerTailwindStylePlugin } from "../src/index.ts";
+import {
+  DEFAULT_RESOLVE_CACHE_MAX_ENTRIES,
+  createStylePlugin,
+  registerTailwindStylePlugin,
+} from "../src/index.ts";
 
 const panelStyle = cva("p-4 rounded-md border", {
   variants: {
@@ -971,5 +975,258 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
       sortKeysBefore,
       "already-known tokens must read cached sort keys without recomputation",
     );
+  });
+
+  test("resolves :root vs .dark / [data-draki-dark] / @media (prefers-color-scheme: dark) CSS custom properties across arbitrary var(), @theme, @theme inline, states, and data variants", async () => {
+    const projectDir = resolve(import.meta.dirname, "../../..");
+    const state = createStateProxy<ProfileState>();
+    const save = createContractAction<[]>("Save");
+
+    // 1. Standard shadcn/Tailwind v4 `@layer base` `:root` + `.dark` + `@theme inline` + `@theme`
+    const shadcnPlugin = await createStylePlugin({
+      projectDir,
+      cssSource: `
+        @import "tailwindcss";
+        @layer base {
+          :root {
+            --raw-card: #f4f4f5;
+            --card: var(--raw-card);
+            --foreground: #09090b;
+            --border: #e4e4e7;
+            --accent: #dbeafe;
+          }
+          .dark {
+            --dark-surface: #18181b;
+            --raw-card: var(--dark-surface);
+            --foreground: #fafafa;
+            --border: #27272a;
+            --accent: #1e3a8a;
+          }
+        }
+        @theme inline {
+          --color-card: var(--card);
+          --color-foreground: var(--foreground);
+        }
+        @theme {
+          --color-accent-theme: var(--accent);
+        }
+      `,
+    });
+
+    // Non-referencing utilities (`p-4`) must not receive extraneous synthetic dark rules.
+    assert.equal(shadcnPlugin.resolveTokens(["p-4"]).rules.length, 1);
+
+    const ir = withStylePlugin(shadcnPlugin, () =>
+      validateAndLowerNode(
+        <Container class="bg-[var(--card)] border border-[var(--border)] p-4">
+          <Text class="text-[var(--foreground)]">Arbitrary var()</Text>
+          <Container class="bg-card/80">
+            <Text class="text-foreground">Theme inline token</Text>
+          </Container>
+          <Button
+            onClick={save}
+            data-active={state.isActive}
+            class="bg-accent-theme hover:bg-[var(--accent)] data-[active]:bg-[var(--card)]"
+          >
+            Interactive
+          </Button>
+          <Container class="bg-[var(--card)] dark:bg-[#ef4444]" />
+        </Container>,
+      ),
+    );
+
+    // Light (:root) vs Dark (.dark) on arbitrary `bg-[var(--card)]` and `border-[var(--border)]`
+    assert.deepEqual(ir.props.bg, { kind: "color", r: 0xf4, g: 0xf4, b: 0xf5 });
+    assert.deepEqual(ir.dark?.props?.bg, { kind: "color", r: 0x18, g: 0x18, b: 0x1b });
+    assert.deepEqual(ir.props.border_color, { kind: "color", r: 0xe4, g: 0xe4, b: 0xe7 });
+    assert.deepEqual(ir.dark?.props?.border_color, { kind: "color", r: 0x27, g: 0x27, b: 0x2a });
+
+    // `text-[var(--foreground)]`
+    const arbTxt = ir.children[0];
+    assert.equal(arbTxt?.kind, "node");
+    if (arbTxt?.kind === "node") {
+      assert.deepEqual(arbTxt.node.props.color, { kind: "color", r: 0x09, g: 0x09, b: 0x0b });
+      assert.deepEqual(arbTxt.node.dark?.props?.color, { kind: "color", r: 0xfa, g: 0xfa, b: 0xfa });
+    }
+
+    // `@theme inline` (`bg-card/80` + `text-foreground`)
+    const inlineCard = ir.children[1];
+    assert.equal(inlineCard?.kind, "node");
+    if (inlineCard?.kind === "node") {
+      assert.deepEqual(inlineCard.node.props.bg, {
+        kind: "color",
+        r: 0xf4,
+        g: 0xf4,
+        b: 0xf5,
+        a: 0.8,
+      });
+      assert.deepEqual(inlineCard.node.dark?.props?.bg, {
+        kind: "color",
+        r: 0x18,
+        g: 0x18,
+        b: 0x1b,
+        a: 0.8,
+      });
+      const inlineTxt = inlineCard.node.children[0];
+      assert.equal(inlineTxt?.kind, "node");
+      if (inlineTxt?.kind === "node") {
+        assert.deepEqual(inlineTxt.node.props.color, { kind: "color", r: 0x09, g: 0x09, b: 0x0b });
+        assert.deepEqual(inlineTxt.node.dark?.props?.color, {
+          kind: "color",
+          r: 0xfa,
+          g: 0xfa,
+          b: 0xfa,
+        });
+      }
+    }
+
+    // `@theme` (`bg-accent-theme`), `hover:bg-[var(--accent)]`, and `data-[active]:bg-[var(--card)]`
+    const btn = ir.children[2];
+    assert.equal(btn?.kind, "node");
+    if (btn?.kind === "node") {
+      assert.deepEqual(btn.node.props.bg, { kind: "color", r: 0xdb, g: 0xea, b: 0xfe });
+      assert.deepEqual(btn.node.dark?.props?.bg, { kind: "color", r: 0x1e, g: 0x3a, b: 0x8a });
+      assert.deepEqual(btn.node.states?.hovered?.bg, { kind: "color", r: 0xdb, g: 0xea, b: 0xfe });
+      assert.deepEqual(btn.node.dark?.states?.hovered?.bg, {
+        kind: "color",
+        r: 0x1e,
+        g: 0x3a,
+        b: 0x8a,
+      });
+      const activeRule = btn.node.data_styles?.find((r) => r.attr === "active");
+      assert.deepEqual(activeRule?.props?.bg, { kind: "color", r: 0xf4, g: 0xf4, b: 0xf5 });
+      assert.deepEqual(activeRule?.dark_props?.bg, { kind: "color", r: 0x18, g: 0x18, b: 0x1b });
+    }
+
+    // Explicit `dark:bg-[#ef4444]` must always override `.dark` variable value
+    const explicitDark = ir.children[3];
+    assert.equal(explicitDark?.kind, "node");
+    if (explicitDark?.kind === "node") {
+      assert.deepEqual(explicitDark.node.props.bg, { kind: "color", r: 0xf4, g: 0xf4, b: 0xf5 });
+      assert.deepEqual(explicitDark.node.dark?.props?.bg, {
+        kind: "color",
+        r: 0xef,
+        g: 0x44,
+        b: 0x44,
+      });
+    }
+
+    // 2. Unlayered `[data-draki-dark]`, `@media (prefers-color-scheme: dark) { :root { ... } }`,
+    // and user-supplied `@custom-variant dark (&:where(.dark, .dark *));`
+    const attrAndMediaPlugin = await createStylePlugin({
+      projectDir,
+      cssSource: `
+        @import "tailwindcss";
+        @custom-variant dark (&:where(.dark, .dark *));
+        :root {
+          --panel: #ffffff;
+          --ink: #111827;
+        }
+        [data-draki-dark] {
+          --panel: #0f172a;
+        }
+        @media (prefers-color-scheme: dark) {
+          :root {
+            --ink: #e2e8f0;
+          }
+        }
+      `,
+    });
+
+    const attrIr = withStylePlugin(attrAndMediaPlugin, () =>
+      validateAndLowerNode(
+        <Container class="bg-[var(--panel)] dark:border-[#334155] border">
+          <Text class="text-[var(--ink)]">Media + Attribute Dark</Text>
+        </Container>,
+      ),
+    );
+    assert.deepEqual(attrIr.props.bg, { kind: "color", r: 0xff, g: 0xff, b: 0xff });
+    assert.deepEqual(attrIr.dark?.props?.bg, { kind: "color", r: 0x0f, g: 0x17, b: 0x2a });
+    assert.deepEqual(attrIr.dark?.props?.border_color, { kind: "color", r: 0x33, g: 0x41, b: 0x55 });
+    const mediaTxt = attrIr.children[0];
+    assert.equal(mediaTxt?.kind, "node");
+    if (mediaTxt?.kind === "node") {
+      // `@media (prefers-color-scheme: dark) { :root }` must NOT overwrite light `:root`!
+      assert.deepEqual(mediaTxt.node.props.color, { kind: "color", r: 0x11, g: 0x18, b: 0x27 });
+      assert.deepEqual(mediaTxt.node.dark?.props?.color, {
+        kind: "color",
+        r: 0xe2,
+        g: 0xe8,
+        b: 0xf0,
+      });
+    }
+  });
+
+  test("bounds resolveCache with O(1) LRU eviction and validates maxResolveCacheEntries", async () => {
+    const projectDir = resolve(import.meta.dirname, "../../..");
+    assert.ok(
+      DEFAULT_RESOLVE_CACHE_MAX_ENTRIES >= 4096 && DEFAULT_RESOLVE_CACHE_MAX_ENTRIES <= 8192,
+    );
+
+    await assert.rejects(
+      () => createStylePlugin({ projectDir, maxResolveCacheEntries: 0 }),
+      (err) => err instanceof StaticEvalError && /maxResolveCacheEntries/.test(err.message),
+    );
+    await assert.rejects(
+      () => createStylePlugin({ projectDir, maxResolveCacheEntries: -4 }),
+      (err) => err instanceof StaticEvalError && /maxResolveCacheEntries/.test(err.message),
+    );
+    await assert.rejects(
+      () => createStylePlugin({ projectDir, maxResolveCacheEntries: 2.5 }),
+      (err) => err instanceof StaticEvalError && /maxResolveCacheEntries/.test(err.message),
+    );
+
+    const cappedPlugin = await createStylePlugin({
+      projectDir,
+      maxResolveCacheEntries: 4,
+    });
+    const statsSym = Symbol.for("draki.tailwind.debugStats");
+    const getStats = () =>
+      (cappedPlugin as unknown as Record<
+        symbol,
+        {
+          resolveCacheHits: number;
+          resolveCacheMisses: number;
+          resolveCacheEvictions: number;
+          resolveCacheSize: number;
+          resolveCacheMaxEntries: number;
+        }
+      >)[statsSym]!;
+
+    assert.equal(getStats().resolveCacheMaxEntries, 4);
+
+    // Fill cache to capacity: [p-1, p-2, p-3, p-4]
+    for (const tok of ["p-1", "p-2", "p-3", "p-4"]) {
+      cappedPlugin.resolveTokens([tok]);
+    }
+    assert.equal(getStats().resolveCacheSize, 4);
+    assert.equal(getStats().resolveCacheEvictions, 0);
+
+    // Touch `p-1` so it becomes most-recently-used -> LRU order: [p-2, p-3, p-4, p-1]
+    cappedPlugin.resolveTokens(["p-1"]);
+    assert.equal(getStats().resolveCacheHits, 1);
+
+    // Insert `p-5` -> must evict `p-2` (oldest), keeping `p-1` resident!
+    cappedPlugin.resolveTokens(["p-5"]);
+    assert.equal(getStats().resolveCacheSize, 4);
+    assert.equal(getStats().resolveCacheEvictions, 1);
+
+    const hitsBeforeP1 = getStats().resolveCacheHits;
+    cappedPlugin.resolveTokens(["p-1"]);
+    assert.equal(getStats().resolveCacheHits, hitsBeforeP1 + 1, "recently touched p-1 must stay cached");
+
+    const missesBeforeP2 = getStats().resolveCacheMisses;
+    cappedPlugin.resolveTokens(["p-2"]);
+    assert.equal(getStats().resolveCacheMisses, missesBeforeP2 + 1, "LRU p-2 must have been evicted");
+    assert.equal(getStats().resolveCacheSize, 4);
+
+    // Stress 32 distinct combinations: cache size never exceeds cap (4).
+    for (let i = 0; i < 32; i++) {
+      const res = cappedPlugin.resolveTokens([`p-[${i}px]`, "rounded-md"]);
+      assert.equal(res.unknownTokens.length, 0);
+      assert.ok(getStats().resolveCacheSize <= 4);
+    }
+    assert.equal(getStats().resolveCacheSize, 4);
+    assert.ok(getStats().resolveCacheEvictions >= 30);
   });
 });

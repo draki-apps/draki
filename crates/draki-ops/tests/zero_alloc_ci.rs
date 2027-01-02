@@ -8,7 +8,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use draki_ops::{filter_ref, num_fmt, str_contains_ci, str_eq_ci, str_len, str_starts_with_ci};
+use draki_ops::{
+    filter_ref, num_fmt, opt_str_eq_ci, str_contains_ci, str_ends_with_ci, str_eq_ci, str_len,
+    str_ne_ci, str_starts_with_ci,
+};
 
 struct CountingAlloc;
 
@@ -110,7 +113,7 @@ fn str_contains_ci_never_allocates() {
 }
 
 #[test]
-fn str_eq_ci_never_allocates() {
+fn str_eq_ci_and_ne_ci_and_opt_str_eq_ci_never_allocate() {
     let cases: &[(&str, &str, bool)] = &[
         ("Draki", "dRAKI", true),
         ("Draki", "Drak", false),
@@ -128,12 +131,28 @@ fn str_eq_ci_never_allocates() {
             allocs_during(|| str_eq_ci(std::hint::black_box(a), std::hint::black_box(b)));
         assert_eq!(got, expected, "str_eq_ci({a:?}, {b:?})");
         assert_eq!(allocs, 0, "str_eq_ci({a:?}, {b:?}) allocated {allocs}x");
+
+        let (got_ne, allocs_ne) =
+            allocs_during(|| str_ne_ci(std::hint::black_box(a), std::hint::black_box(b)));
+        assert_eq!(got_ne, !expected, "str_ne_ci({a:?}, {b:?})");
+        assert_eq!(
+            allocs_ne, 0,
+            "str_ne_ci({a:?}, {b:?}) allocated {allocs_ne}x"
+        );
+
+        let (got_opt, allocs_opt) =
+            allocs_during(|| opt_str_eq_ci(std::hint::black_box(Some(a)), std::hint::black_box(b)));
+        assert_eq!(got_opt, expected, "opt_str_eq_ci(Some({a:?}), {b:?})");
+        assert_eq!(
+            allocs_opt, 0,
+            "opt_str_eq_ci(Some({a:?}), {b:?}) allocated {allocs_opt}x"
+        );
     }
 }
 
 #[test]
-fn str_starts_with_ci_never_allocates() {
-    let cases: &[(&str, &str, bool)] = &[
+fn str_starts_with_ci_and_ends_with_ci_never_allocate() {
+    let prefix_cases: &[(&str, &str, bool)] = &[
         ("README.md", "read", true),
         ("README.md", "", true),
         ("xREADME", "read", false),
@@ -145,7 +164,7 @@ fn str_starts_with_ci_never_allocates() {
         ("\u{4F60}\u{597D}", "\u{4F60}", true),
         ("\u{4F60}\u{597D}", "\u{597D}", false),
     ];
-    for &(hay, prefix, expected) in cases {
+    for &(hay, prefix, expected) in prefix_cases {
         let (got, allocs) = allocs_during(|| {
             str_starts_with_ci(std::hint::black_box(hay), std::hint::black_box(prefix))
         });
@@ -153,6 +172,29 @@ fn str_starts_with_ci_never_allocates() {
         assert_eq!(
             allocs, 0,
             "str_starts_with_ci({hay:?}, {prefix:?}) allocated {allocs}x"
+        );
+    }
+
+    let suffix_cases: &[(&str, &str, bool)] = &[
+        ("README.MD", ".md", true),
+        ("README.md", "", true),
+        ("md", ".md", false),
+        ("GRO\u{1E9E}", "ss", true),
+        ("gro\u{00DF}", "S", true),
+        ("GROSS", "gro\u{00DF}", true),
+        ("GROS", "gro\u{00DF}", false),
+        ("o\u{FB03}", "FI", true),
+        ("\u{4F60}\u{597D}", "\u{597D}", true),
+        ("", "\u{00DF}", false),
+    ];
+    for &(hay, suffix, expected) in suffix_cases {
+        let (got, allocs) = allocs_during(|| {
+            str_ends_with_ci(std::hint::black_box(hay), std::hint::black_box(suffix))
+        });
+        assert_eq!(got, expected, "str_ends_with_ci({hay:?}, {suffix:?})");
+        assert_eq!(
+            allocs, 0,
+            "str_ends_with_ci({hay:?}, {suffix:?}) allocated {allocs}x"
         );
     }
 }

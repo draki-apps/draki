@@ -267,37 +267,47 @@ impl ValueFormat {
             out.push('—');
             return;
         }
-        let is_neg = val < 0.0 && val.abs() >= 1e-6;
         let abs = val.abs();
+        let effective_decimals: u8 = match self.notation {
+            ValueNotation::Percent => self.decimals.unwrap_or(0).min(12),
+            ValueNotation::Fixed => self.decimals.unwrap_or(1).min(12),
+            ValueNotation::Compact | ValueNotation::Auto => {
+                if abs >= 1_000.0 {
+                    self.decimals.unwrap_or(1).min(12)
+                } else if let Some(dec) = self.decimals {
+                    dec.min(12)
+                } else if abs.fract() < 0.05 {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        let zero_cutoff = 0.5_f64 * 10.0_f64.powi(-i32::from(effective_decimals));
+        let is_neg = val < 0.0 && f64::from(abs) >= zero_cutoff.max(1e-9);
         if is_neg {
             out.push('-');
         }
         if !self.prefix.is_empty() {
             out.push_str(&self.prefix);
         }
+        let d = usize::from(effective_decimals);
         match self.notation {
             ValueNotation::Percent => {
-                let d = usize::from(self.decimals.unwrap_or(0));
                 let _ = write!(out, "{abs:.d$}%");
             }
             ValueNotation::Fixed => {
-                let d = usize::from(self.decimals.unwrap_or(1));
                 let _ = write!(out, "{abs:.d$}");
             }
             ValueNotation::Compact | ValueNotation::Auto => {
-                let d = usize::from(self.decimals.unwrap_or(1));
                 if abs >= 1_000_000_000.0 {
                     let _ = write!(out, "{:.*}B", d, abs / 1_000_000_000.0);
                 } else if abs >= 1_000_000.0 {
                     let _ = write!(out, "{:.*}M", d, abs / 1_000_000.0);
                 } else if abs >= 1_000.0 {
                     let _ = write!(out, "{:.*}k", d, abs / 1_000.0);
-                } else if let Some(dec) = self.decimals {
-                    let _ = write!(out, "{:.*}", usize::from(dec), abs);
-                } else if abs.fract() < 0.05 {
-                    let _ = write!(out, "{abs:.0}");
                 } else {
-                    let _ = write!(out, "{abs:.1}");
+                    let _ = write!(out, "{abs:.d$}");
                 }
             }
         }
@@ -664,7 +674,7 @@ pub fn build_live_chart_snapshot(
         .map(|s| {
             let mut min = f32::INFINITY;
             let mut max = f32::NEG_INFINITY;
-            let mut sum = 0.0_f32;
+            let mut sum = 0.0_f64;
             let mut count = 0usize;
             for &v in &s.values {
                 if v.is_finite() {
@@ -674,14 +684,25 @@ pub fn build_live_chart_snapshot(
                     if v > max {
                         max = v;
                     }
-                    sum += v;
+                    sum += f64::from(v);
                     count += 1;
                 }
             }
             let (min, max, avg, sum) = if count == 0 {
                 (0.0, 0.0, 0.0, 0.0)
             } else {
-                (min, max, sum / count as f32, sum)
+                let avg = (sum / count as f64) as f32;
+                let sum_f = sum as f32;
+                (
+                    min,
+                    max,
+                    if avg.is_finite() { avg } else { 0.0 },
+                    if sum_f.is_finite() {
+                        sum_f
+                    } else {
+                        f32::MAX.copysign(sum as f32)
+                    },
+                )
             };
             LiveChartSeries {
                 label: s.label.clone(),

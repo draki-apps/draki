@@ -8,7 +8,7 @@ use crate::render::{
     BarCapSide, LegendEntry, LegendInsets, RenderContext, build_curve_commands, draw_empty_state,
     draw_legend, draw_tooltip, measure_legend, push_bar_rect,
 };
-use crate::scale::NumericScale;
+use crate::scale::{NumericScale, safe_clamp_f32};
 use crate::scene::{
     ChartScene, ChartThemePalette, DrawCommand, PathCmd, Point, Rect, StrokeStyle, TextAlignH,
     TextAlignV, TextCmd, estimate_text_width,
@@ -98,10 +98,11 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         return;
     }
 
-    // Zoom window slicing over X indices.
+    // Zoom window slicing over X indices using sanitized `[0.0, 1.0]` zoom bounds.
     let (vis_start, vis_end) = if spec.zoomable && n_points > 2 {
-        let s = (state.zoom_start * (n_points - 1) as f32).floor() as usize;
-        let e = (state.zoom_end * (n_points - 1) as f32).ceil() as usize;
+        let (z_lo, z_hi) = state.sanitized_zoom_range();
+        let s = (z_lo * (n_points - 1) as f32).floor().max(0.0) as usize;
+        let e = (z_hi * (n_points - 1) as f32).ceil().max(0.0) as usize;
         let s = s.min(n_points - 2);
         let e = e.max(s + 1).min(n_points - 1);
         (s, e)
@@ -387,8 +388,8 @@ fn compute_axis_bounds(
     let stacked = spec.stacking == StackingMode::Stacked && side == AxisSide::Left;
     if stacked {
         for pi in vis_start..=vis_end {
-            let mut pos_sum = 0.0_f32;
-            let mut neg_sum = 0.0_f32;
+            let mut pos_sum = 0.0_f64;
+            let mut neg_sum = 0.0_f64;
             let mut any = false;
             for &si in visible_indices {
                 let s = &spec.series[si];
@@ -400,15 +401,17 @@ fn compute_axis_bounds(
                 {
                     any = true;
                     if v >= 0.0 {
-                        pos_sum += v;
+                        pos_sum += f64::from(v);
                     } else {
-                        neg_sum += v;
+                        neg_sum += f64::from(v);
                     }
                 }
             }
             if any {
-                min_v = min_v.min(neg_sum);
-                max_v = max_v.max(pos_sum);
+                let neg_f = (neg_sum as f32).clamp(f32::MIN, 0.0);
+                let pos_f = (pos_sum as f32).clamp(0.0, f32::MAX);
+                min_v = min_v.min(neg_f);
+                max_v = max_v.max(pos_f);
             }
         }
     } else {
@@ -498,7 +501,7 @@ impl<'a> CartesianContext<'a> {
         } else {
             scale.normalize(v)
         };
-        self.plot.y + self.plot.height * (1.0 - norm.clamp(-0.05, 1.05))
+        self.plot.y + self.plot.height * (1.0 - safe_clamp_f32(norm, -0.05, 1.05))
     }
 
     #[inline]
@@ -530,6 +533,50 @@ fn linear_inv_span(scale: &NumericScale) -> Option<f64> {
     } else {
         Some(1.0 / span)
     }
+}
+
+#[inline]
+fn rect_distance_sq(rect: Rect, pt: Point) -> f32 {
+    let dx = if pt.x < rect.x {
+        rect.x - pt.x
+    } else if pt.x > rect.right() {
+        pt.x - rect.right()
+    } else {
+        0.0
+    };
+    let dy = if pt.y < rect.y {
+        rect.y - pt.y
+    } else if pt.y > rect.bottom() {
+        pt.y - rect.bottom()
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+#[inline]
+fn find_outer_stacked_series(
+    values: &[Cow<'_, [f32]>],
+    indices: &[usize],
+    point_idx: usize,
+) -> (Option<usize>, Option<usize>) {
+    let mut last_pos = None;
+    let mut last_zero = None;
+    let mut last_neg = None;
+    for &si in indices {
+        if let Some(&v) = values[si].get(point_idx)
+            && v.is_finite()
+        {
+            if v > 0.0 {
+                last_pos = Some(si);
+            } else if v < 0.0 {
+                last_neg = Some(si);
+            } else {
+                last_zero = Some(si);
+            }
+        }
+    }
+    (last_pos.or(last_zero), last_neg)
 }
 
 fn draw_cartesian_grid_and_axes(
@@ -630,7 +677,7 @@ fn draw_cartesian_grid_and_axes(
         .take(count)
         .map(|l| estimate_text_width(l, 10.0) + 14.0)
         .fold(44.0_f32, f32::max);
-    let step = ((count as f32 * max_lbl_w) / ctx.plot.width)
+    let step = ((count as f32 * max_lbl_w) / ctx.plot.width.max(1.0))
         .ceil()
         .max(1.0) as usize;
 
@@ -679,6 +726,9 @@ fn draw_cartesian_grid_and_axes(
 
 fn draw_reference_bands(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
     for band in &ctx.spec.reference_bands {
+        if !band.from.is_finite() || !band.to.is_finite() {
+            continue;
+        }
         let col = if ctx.is_dark {
             band.dark_color
         } else {
@@ -691,21 +741,20 @@ fn draw_reference_bands(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
                 } else {
                     AxisSide::Left
                 };
-                let y1 = ctx
-                    .y_for_raw(band.from, side)
-                    .clamp(ctx.plot.y, ctx.plot.bottom());
-                let y2 = ctx
-                    .y_for_raw(band.to, side)
-                    .clamp(ctx.plot.y, ctx.plot.bottom());
+                let y1 = safe_clamp_f32(
+                    ctx.y_for_raw(band.from, side),
+                    ctx.plot.y,
+                    ctx.plot.bottom(),
+                );
+                let y2 =
+                    safe_clamp_f32(ctx.y_for_raw(band.to, side), ctx.plot.y, ctx.plot.bottom());
                 Rect::new(ctx.plot.x, y1.min(y2), ctx.plot.width, (y2 - y1).abs())
             }
             RefAxis::X => {
-                let x1 = ctx
-                    .x_for(band.from.max(0.0).round() as usize)
-                    .clamp(ctx.plot.x, ctx.plot.right());
-                let x2 = ctx
-                    .x_for(band.to.max(0.0).round() as usize)
-                    .clamp(ctx.plot.x, ctx.plot.right());
+                let idx1 = (band.from.clamp(0.0, ctx.vis_end as f32).round()) as usize;
+                let idx2 = (band.to.clamp(0.0, ctx.vis_end as f32).round()) as usize;
+                let x1 = safe_clamp_f32(ctx.x_for(idx1), ctx.plot.x, ctx.plot.right());
+                let x2 = safe_clamp_f32(ctx.x_for(idx2), ctx.plot.x, ctx.plot.right());
                 Rect::new(x1.min(x2), ctx.plot.y, (x2 - x1).abs(), ctx.plot.height)
             }
         };
@@ -732,6 +781,9 @@ fn draw_reference_bands(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
 
 fn draw_reference_lines(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
     for rl in &ctx.spec.reference_lines {
+        if !rl.value.is_finite() {
+            continue;
+        }
         let col = if ctx.is_dark { rl.dark_color } else { rl.color };
         let stroke = if rl.dashed {
             StrokeStyle::dashed(col, 1.25, 5.0, 4.0)
@@ -770,10 +822,11 @@ fn draw_reference_lines(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
                 }
             }
             RefAxis::X => {
-                let idx = rl.value.max(0.0).round() as usize;
-                if idx < ctx.vis_start || idx > ctx.vis_end {
+                let rounded = rl.value.round();
+                if rounded < ctx.vis_start as f32 || rounded > ctx.vis_end as f32 {
                     continue;
                 }
+                let idx = rounded as usize;
                 let x = ctx.x_for(idx);
                 scene.push(DrawCommand::Line {
                     from: Point::new(x, ctx.plot.y),
@@ -812,6 +865,11 @@ fn draw_bar_series(
         return;
     }
 
+    let bar_radius = if ctx.spec.bar_radius.is_finite() {
+        ctx.spec.bar_radius.max(0.0)
+    } else {
+        0.0
+    };
     let count = ctx.visible_count().max(1);
     let slot_w = ctx.plot.width / count as f32;
     let group_w = (slot_w * 0.72).max(4.0);
@@ -831,11 +889,13 @@ fn draw_bar_series(
             } else {
                 1.0
             };
+            let (last_pos_si, last_neg_si) =
+                find_outer_stacked_series(ctx.values, &bar_indices, idx);
             let mut pos_acc = 0.0_f32;
             let mut neg_acc = 0.0_f32;
             let x = ctx.x_for(idx) - bar_w * 0.5;
 
-            for (pos_in_stack, &si) in bar_indices.iter().enumerate() {
+            for &si in &bar_indices {
                 let raw = ctx.values[si].get(idx).copied().unwrap_or(f32::NAN);
                 if !raw.is_finite() {
                     continue;
@@ -864,8 +924,12 @@ fn draw_bar_series(
                 } else {
                     base_col.scale_alpha(0.88)
                 };
-                let is_topmost = pos_in_stack == bar_indices.len() - 1;
-                let radius = if is_topmost { ctx.spec.bar_radius } else { 0.0 };
+                let is_outer = if val >= 0.0 {
+                    last_pos_si == Some(si)
+                } else {
+                    last_neg_si == Some(si)
+                };
+                let radius = if is_outer { bar_radius } else { 0.0 };
                 let cap = if val >= 0.0 {
                     BarCapSide::Top
                 } else {
@@ -905,7 +969,7 @@ fn draw_bar_series(
                 } else {
                     BarCapSide::Bottom
                 };
-                push_bar_rect(scene, rect, ctx.spec.bar_radius, cap, col);
+                push_bar_rect(scene, rect, bar_radius, cap, col);
 
                 if ctx.spec.show_values && h > 4.0 {
                     let ly = if raw >= 0.0 {
@@ -986,6 +1050,16 @@ fn draw_line_and_area_series(
     for &si in &line_indices {
         let s = &ctx.spec.series[si];
         let col = s.resolved_color(ctx.is_dark);
+        let stroke_w = if s.stroke_width.is_finite() && s.stroke_width >= 0.0 {
+            s.stroke_width
+        } else {
+            2.0
+        };
+        let point_r = if s.point_radius.is_finite() && s.point_radius >= 0.5 {
+            s.point_radius
+        } else {
+            3.5
+        };
         let curve_mode = ctx.spec.effective_curve(s);
         let fill_area = s.fill_area || s.resolved_kind(ctx.spec.kind) == SeriesKind::Area;
         let baseline_y = ctx.baseline_y(s.y_axis);
@@ -1034,9 +1108,9 @@ fn draw_line_and_area_series(
 
             if top_pts.len() >= 2 {
                 let stroke = if s.dashed {
-                    StrokeStyle::dashed(col, s.stroke_width, 6.0, 4.0)
+                    StrokeStyle::dashed(col, stroke_w, 6.0, 4.0)
                 } else {
-                    StrokeStyle::solid(col, s.stroke_width)
+                    StrokeStyle::solid(col, stroke_w)
                 };
                 scene.push(DrawCommand::StrokePath {
                     commands: curve_cmds,
@@ -1048,12 +1122,12 @@ fn draw_line_and_area_series(
                 for &pt in top_pts.iter() {
                     scene.push(DrawCommand::FillCircle {
                         center: pt,
-                        radius: s.point_radius + 1.2,
+                        radius: point_r + 1.2,
                         color: ctx.palette.point_ring_bg,
                     });
                     scene.push(DrawCommand::FillCircle {
                         center: pt,
-                        radius: s.point_radius,
+                        radius: point_r,
                         color: col,
                     });
                 }
@@ -1163,7 +1237,7 @@ fn draw_line_and_area_series(
 
 fn compute_hover(ctx: &CartesianContext<'_>) -> Option<(usize, Point)> {
     let pos = ctx.cursor?;
-    if !pos.x.is_finite() || !pos.y.is_finite() {
+    if !pos.x.is_finite() || !pos.y.is_finite() || ctx.plot.width <= 0.0 {
         return None;
     }
     if pos.x < ctx.plot.x - 8.0
@@ -1195,6 +1269,14 @@ fn draw_cartesian_hover(
     y_fmt: &ValueFormat,
     scene: &mut ChartScene,
 ) {
+    let any_finite_at_hi = ctx
+        .visible_indices
+        .iter()
+        .any(|&si| ctx.values[si].get(hi).is_some_and(|v| v.is_finite()));
+    if !any_finite_at_hi {
+        return;
+    }
+
     let hx = ctx.x_for(hi);
     if ctx.spec.show_tooltip {
         scene.push(DrawCommand::Line {
@@ -1213,14 +1295,39 @@ fn draw_cartesian_hover(
 
     let mut rows = Vec::new();
     let mut best_click: Option<(f32, ChartClickEvent)> = None;
-    let stacked_area = ctx.spec.stacking != StackingMode::None && ctx.spec.kind == ChartKind::Area;
-    let mut stack_acc = 0.0_f32;
+    let stacked = ctx.spec.stacking != StackingMode::None;
+    let stacked_area = stacked && ctx.spec.kind == ChartKind::Area;
+    let mut area_stack_acc = 0.0_f32;
+    let mut bar_pos_acc = 0.0_f32;
+    let mut bar_neg_acc = 0.0_f32;
     let right_axis = ctx.spec.effective_right_axis_ref();
     let right_fmt = &right_axis.format;
+
+    // Precompute grouped/stacked bar geometry parameters at `hi` with zero heap allocations.
+    let bar_count = ctx
+        .visible_indices
+        .iter()
+        .filter(|&&i| ctx.spec.series[i].resolved_kind(ctx.spec.kind) == SeriesKind::Bar)
+        .count();
+    let slot_w = ctx.plot.width / ctx.visible_count().max(1) as f32;
+    let group_w = (slot_w * 0.72).max(4.0);
+    let stacked_bar_w = group_w.clamp(4.0, 48.0);
+    let bar_s_count = bar_count.max(1) as f32;
+    let bar_gap = if bar_count > 1 { 3.0 } else { 0.0 };
+    let grouped_bar_w = ((group_w - bar_gap * (bar_s_count - 1.0)) / bar_s_count).max(3.0);
+    let grouped_total_w = grouped_bar_w * bar_s_count + bar_gap * (bar_s_count - 1.0);
+    let mut bar_order_idx = 0usize;
 
     let pct_total: f32 = if ctx.percent_mode {
         ctx.visible_indices
             .iter()
+            .filter(|&&si| {
+                if ctx.spec.kind == ChartKind::Bar {
+                    ctx.spec.series[si].resolved_kind(ctx.spec.kind) == SeriesKind::Bar
+                } else {
+                    true
+                }
+            })
             .filter_map(|&si| ctx.values[si].get(hi).copied())
             .filter(|v| v.is_finite())
             .map(f32::abs)
@@ -1232,6 +1339,15 @@ fn draw_cartesian_hover(
 
     for &si in &ctx.visible_indices {
         let s = &ctx.spec.series[si];
+        let resolved_kind = s.resolved_kind(ctx.spec.kind);
+        let cur_bar_bi = if resolved_kind == SeriesKind::Bar {
+            let bi = bar_order_idx;
+            bar_order_idx += 1;
+            bi
+        } else {
+            0
+        };
+
         let Some(&val) = ctx.values[si].get(hi) else {
             continue;
         };
@@ -1239,32 +1355,67 @@ fn draw_cartesian_hover(
             continue;
         }
         let col = s.resolved_color(ctx.is_dark);
-        let resolved_kind = s.resolved_kind(ctx.spec.kind);
-        let plot_val = if stacked_area {
-            let v = if ctx.percent_mode {
-                (val / pct_total) * 100.0
+
+        let dist_sq = if resolved_kind == SeriesKind::Bar {
+            let rect = if stacked {
+                let scaled_val = if ctx.percent_mode {
+                    (val / pct_total) * 100.0
+                } else {
+                    val
+                };
+                let (v0, v1) = if scaled_val >= 0.0 {
+                    let s0 = bar_pos_acc;
+                    bar_pos_acc += scaled_val;
+                    (s0, bar_pos_acc)
+                } else {
+                    let s0 = bar_neg_acc;
+                    bar_neg_acc += scaled_val;
+                    (bar_neg_acc, s0)
+                };
+                let y_top = ctx.y_for_animated(v1, AxisSide::Left);
+                let y_bot = ctx.y_for_animated(v0, AxisSide::Left);
+                let h = (y_bot - y_top).abs().max(1.0);
+                Rect::new(hx - stacked_bar_w * 0.5, y_top.min(y_bot), stacked_bar_w, h)
+            } else {
+                let zero_y = ctx.baseline_y(s.y_axis);
+                let gx = hx - grouped_total_w * 0.5 + cur_bar_bi as f32 * (grouped_bar_w + bar_gap);
+                let val_y = ctx.y_for_animated(val, s.y_axis);
+                let top_y = val_y.min(zero_y);
+                let h = (val_y - zero_y).abs().max(1.0);
+                Rect::new(gx, top_y, grouped_bar_w, h)
+            };
+            rect_distance_sq(rect, cursor_pos)
+        } else {
+            let plot_val = if stacked_area {
+                let v = if ctx.percent_mode {
+                    (val / pct_total) * 100.0
+                } else {
+                    val
+                };
+                area_stack_acc += v;
+                area_stack_acc
             } else {
                 val
             };
-            stack_acc += v;
-            stack_acc
-        } else {
-            val
-        };
-        let py = ctx.y_for_animated(plot_val, s.y_axis);
+            let py = ctx.y_for_animated(plot_val, s.y_axis);
 
-        if ctx.spec.show_tooltip && resolved_kind != SeriesKind::Bar {
-            scene.push(DrawCommand::FillCircle {
-                center: Point::new(hx, py),
-                radius: 5.4,
-                color: ctx.palette.point_ring_bg,
-            });
-            scene.push(DrawCommand::FillCircle {
-                center: Point::new(hx, py),
-                radius: 3.5,
-                color: col,
-            });
-        }
+            if ctx.spec.show_tooltip {
+                scene.push(DrawCommand::FillCircle {
+                    center: Point::new(hx, py),
+                    radius: 5.4,
+                    color: ctx.palette.point_ring_bg,
+                });
+                scene.push(DrawCommand::FillCircle {
+                    center: Point::new(hx, py),
+                    radius: 3.5,
+                    color: col,
+                });
+            }
+
+            let dy = cursor_pos.y - py;
+            let dx = cursor_pos.x - hx;
+            dx * dx + dy * dy
+        };
 
         let fmt = if s.y_axis == AxisSide::Right {
             right_fmt
@@ -1284,10 +1435,9 @@ fn draw_cartesian_hover(
         };
         rows.push((col, s.label.clone(), formatted));
 
-        let dist = (cursor_pos.y - py).abs();
-        if best_click.as_ref().is_none_or(|(d, _)| dist < *d) {
+        if dist_sq.is_finite() && best_click.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
             best_click = Some((
-                dist,
+                dist_sq,
                 ChartClickEvent {
                     series_index: si,
                     series_label: s.label.clone(),
@@ -1326,6 +1476,11 @@ fn render_horizontal_bar(
         return;
     }
 
+    let bar_radius = if spec.bar_radius.is_finite() {
+        spec.bar_radius.max(0.0)
+    } else {
+        0.0
+    };
     let percent_mode = spec.stacking == StackingMode::Percent;
     let stacked = spec.stacking != StackingMode::None;
     let (raw_min, raw_max) = compute_axis_bounds(
@@ -1451,6 +1606,7 @@ fn render_horizontal_bar(
             }
         });
     let highlight_row = spec.show_tooltip.then_some(hover_row).flatten();
+    let mut best_click: Option<(f32, ChartClickEvent)> = None;
 
     for row in 0..n_rows {
         let cy = plot.y + (row as f32 + 0.5) * row_h;
@@ -1468,6 +1624,18 @@ fn render_horizontal_bar(
             }));
         }
 
+        let is_hovered_row = hover_row.is_some_and(|(hr, _)| hr == row);
+        let row_label = if is_hovered_row {
+            Some(
+                spec.labels
+                    .get(row)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{}", row + 1)),
+            )
+        } else {
+            None
+        };
+
         let group_h = (row_h * 0.72).max(6.0);
         if stacked {
             let bh = group_h.min(34.0);
@@ -1483,9 +1651,11 @@ fn render_horizontal_bar(
             } else {
                 1.0
             };
+            let (last_pos_si, last_neg_si) =
+                find_outer_stacked_series(values, visible_indices, row);
             let mut pos_acc = 0.0_f32;
             let mut neg_acc = 0.0_f32;
-            for (pos_i, &si) in visible_indices.iter().enumerate() {
+            for &si in visible_indices {
                 let raw = values[si].get(row).copied().unwrap_or(f32::NAN);
                 if !raw.is_finite() {
                     continue;
@@ -1513,17 +1683,36 @@ fn render_horizontal_bar(
                 } else {
                     base_col.scale_alpha(0.88)
                 };
-                let radius = if pos_i == visible_indices.len() - 1 {
-                    spec.bar_radius
+                let is_outer = if val >= 0.0 {
+                    last_pos_si == Some(si)
                 } else {
-                    0.0
+                    last_neg_si == Some(si)
                 };
+                let radius = if is_outer { bar_radius } else { 0.0 };
                 let cap = if val >= 0.0 {
                     BarCapSide::Right
                 } else {
                     BarCapSide::Left
                 };
                 push_bar_rect(scene, rect, radius, cap, col);
+
+                if let (Some((_, cursor_pos)), Some(lbl)) = (hover_row, row_label.as_ref())
+                    && is_hovered_row
+                {
+                    let d_sq = rect_distance_sq(rect, cursor_pos);
+                    if d_sq.is_finite() && best_click.as_ref().is_none_or(|(d, _)| d_sq < *d) {
+                        best_click = Some((
+                            d_sq,
+                            ChartClickEvent {
+                                series_index: si,
+                                series_label: spec.series[si].label.clone(),
+                                point_index: row,
+                                label: lbl.clone(),
+                                value: raw,
+                            },
+                        ));
+                    }
+                }
             }
         } else {
             let s_count = visible_indices.len() as f32;
@@ -1550,7 +1739,7 @@ fn render_horizontal_bar(
                 } else {
                     BarCapSide::Left
                 };
-                push_bar_rect(scene, rect, spec.bar_radius, cap, col);
+                push_bar_rect(scene, rect, bar_radius, cap, col);
                 if spec.show_values {
                     let tx = if raw >= 0.0 {
                         (rect.right() + 5.0).min(plot.right() - 4.0)
@@ -1571,8 +1760,30 @@ fn render_horizontal_bar(
                         bold: false,
                     }));
                 }
+
+                if let (Some((_, cursor_pos)), Some(lbl)) = (hover_row, row_label.as_ref())
+                    && is_hovered_row
+                {
+                    let d_sq = rect_distance_sq(rect, cursor_pos);
+                    if d_sq.is_finite() && best_click.as_ref().is_none_or(|(d, _)| d_sq < *d) {
+                        best_click = Some((
+                            d_sq,
+                            ChartClickEvent {
+                                series_index: si,
+                                series_label: spec.series[si].label.clone(),
+                                point_index: row,
+                                label: lbl.clone(),
+                                value: raw,
+                            },
+                        ));
+                    }
+                }
             }
         }
+    }
+
+    if let Some((_, ev)) = best_click {
+        scene.hovered_click = Some(ev);
     }
 
     if let Some((hr, cursor_pos)) = hover_row {
@@ -1581,29 +1792,36 @@ fn render_horizontal_bar(
             .get(hr)
             .cloned()
             .unwrap_or_else(|| format!("#{}", hr + 1));
+        let pct_total: f32 = if percent_mode {
+            visible_indices
+                .iter()
+                .filter_map(|&si| values[si].get(hr).copied())
+                .filter(|v| v.is_finite())
+                .map(f32::abs)
+                .sum::<f32>()
+                .max(1e-6)
+        } else {
+            1.0
+        };
         let mut rows = Vec::new();
         for &si in visible_indices {
             if let Some(&val) = values[si].get(hr)
                 && val.is_finite()
             {
                 let col = spec.series[si].resolved_color(is_dark);
-                rows.push((
-                    col,
-                    spec.series[si].label.clone(),
-                    spec.y_axis.format.format(val),
-                ));
-                if scene.hovered_click.is_none() {
-                    scene.hovered_click = Some(ChartClickEvent {
-                        series_index: si,
-                        series_label: spec.series[si].label.clone(),
-                        point_index: hr,
-                        label: title.clone(),
-                        value: val,
-                    });
-                }
+                let formatted = if percent_mode {
+                    format!(
+                        "{} ({:.1}%)",
+                        spec.y_axis.format.format(val),
+                        (val.abs() / pct_total) * 100.0
+                    )
+                } else {
+                    spec.y_axis.format.format(val)
+                };
+                rows.push((col, spec.series[si].label.clone(), formatted));
             }
         }
-        if spec.show_tooltip {
+        if spec.show_tooltip && !rows.is_empty() {
             draw_tooltip(scene, cursor_pos, &title, &rows, palette);
         }
     }

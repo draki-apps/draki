@@ -27,6 +27,11 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         default_light_palette()
     };
 
+    if spec.series.is_empty() || values.is_empty() {
+        draw_empty_state(scene, palette, spec.empty_text.as_deref());
+        return;
+    }
+
     // Single-series donut splits points into slices; multi-series sums each series into a slice.
     let single_series = spec.series.len() == 1;
     let raw_slices: Vec<(usize, usize, String, f32, ChartColor)> = if single_series {
@@ -48,11 +53,23 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             .iter()
             .enumerate()
             .map(|(si, s)| {
-                let sum: f32 = values[si]
-                    .iter()
-                    .copied()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .sum();
+                let sum_f64: f64 = values
+                    .get(si)
+                    .map(|vals| {
+                        vals.iter()
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(f64::from)
+                            .sum()
+                    })
+                    .unwrap_or(0.0);
+                let sum = if sum_f64 >= f64::from(f32::MAX) {
+                    f32::MAX
+                } else if sum_f64.is_finite() && sum_f64 > 0.0 {
+                    sum_f64 as f32
+                } else {
+                    0.0
+                };
                 (si, si, s.label.clone(), sum, s.resolved_color(is_dark))
             })
             .collect()
@@ -101,14 +118,22 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         keep
     });
 
-    let total: f32 = active_slices.iter().map(|(_, _, _, v, _)| *v).sum();
-    if total <= 0.0 {
+    let total_f64: f64 = active_slices
+        .iter()
+        .map(|(_, _, _, v, _)| f64::from(*v))
+        .sum();
+    if !total_f64.is_finite() || total_f64 <= 0.0 {
         if spec.show_legend {
             draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
         }
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
     }
+    let total_display = if total_f64 >= f64::from(f32::MAX) {
+        f32::MAX
+    } else {
+        total_f64 as f32
+    };
 
     scene
         .commands
@@ -119,7 +144,12 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let cx = legend_insets.left + avail_w * 0.5;
     let cy = legend_insets.top + avail_h * 0.5;
     let outer_r = (avail_w.min(avail_h) * (if spec.show_values { 0.37 } else { 0.44 })).max(16.0);
-    let inner_r = outer_r * spec.donut_ratio.clamp(0.0, 0.9);
+    let donut_ratio = if spec.donut_ratio.is_finite() {
+        spec.donut_ratio.clamp(0.0, 0.9)
+    } else {
+        0.62
+    };
+    let inner_r = outer_r * donut_ratio;
 
     let full_start = normalize_start_rad(spec.start_angle_deg);
     let full_sweep = finite_sweep(spec.start_angle_deg, spec.end_angle_deg);
@@ -143,9 +173,9 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let mut hovered: Option<(usize, usize, String, f32, f32, ChartColor, Point)> = None;
 
     for (si, pi, lbl, val, col) in &active_slices {
-        let frac = val / total;
+        let frac = ((f64::from(*val) / total_f64) as f32).clamp(0.0, 1.0);
         let sweep = frac * full_sweep * progress;
-        if sweep <= 0.001 {
+        if !sweep.is_finite() || sweep <= 0.001 {
             continue;
         }
         let end_angle = cur_angle + sweep;
@@ -199,7 +229,10 @@ pub(crate) fn render_donut(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         let (big_text, sub_text) = if let Some((_, _, ref lbl, val, pct, _, _)) = hovered {
             (spec.y_axis.format.format(val), format!("{lbl} · {pct:.0}%"))
         } else {
-            (spec.y_axis.format.format(total), "Total".to_string())
+            (
+                spec.y_axis.format.format(total_display),
+                "Total".to_string(),
+            )
         };
         scene.push(DrawCommand::Text(TextCmd {
             content: big_text,
@@ -264,7 +297,7 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         .labels
         .len()
         .max(values.iter().map(|v| v.len()).max().unwrap_or(0));
-    if n_axes < 3 {
+    if spec.series.is_empty() || n_axes < 3 {
         draw_empty_state(scene, palette, spec.empty_text.as_deref());
         return;
     }
@@ -308,6 +341,7 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let max_val = spec
         .y_axis
         .max
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| nice_max(raw_max))
         .max(1e-4);
 
@@ -403,6 +437,11 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     for &si in &visible_indices {
         let ser = &spec.series[si];
         let col = ser.resolved_color(is_dark);
+        let stroke_w = if ser.stroke_width.is_finite() && ser.stroke_width >= 0.0 {
+            ser.stroke_width
+        } else {
+            2.0
+        };
         let mut pts = Vec::with_capacity(n_axes);
         let mut cmds = Vec::with_capacity(n_axes + 2);
         for i in 0..n_axes {
@@ -429,7 +468,7 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         });
         scene.push(DrawCommand::StrokePath {
             commands: cmds,
-            stroke: StrokeStyle::solid(col, ser.stroke_width),
+            stroke: StrokeStyle::solid(col, stroke_w),
         });
         for (i, &pt) in pts.iter().enumerate() {
             let active = spec.show_tooltip && hovered_axis.is_some_and(|(hi, _)| hi == i);
@@ -458,23 +497,42 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             .get(hi)
             .cloned()
             .unwrap_or_else(|| format!("Axis {}", hi + 1));
+        let spoke_angle = angle_for(hi);
         let mut rows = Vec::new();
+        let mut best_click: Option<(f32, ChartClickEvent)> = None;
         for &si in &visible_indices {
             let ser = &spec.series[si];
-            let v = values[si].get(hi).copied().unwrap_or(0.0);
+            let Some(&v) = values[si].get(hi) else {
+                continue;
+            };
+            if !v.is_finite() {
+                continue;
+            }
             let col = ser.resolved_color(is_dark);
             rows.push((col, ser.label.clone(), spec.y_axis.format.format(v)));
-            if scene.hovered_click.is_none() {
-                scene.hovered_click = Some(ChartClickEvent {
-                    series_index: si,
-                    series_label: ser.label.clone(),
-                    point_index: hi,
-                    label: title.clone(),
-                    value: v,
-                });
+            let frac = (v.max(0.0) / max_val).clamp(0.0, 1.0) * progress;
+            let vx = cx + spoke_angle.cos() * radius * frac;
+            let vy = cy + spoke_angle.sin() * radius * frac;
+            let dx = pos.x - vx;
+            let dy = pos.y - vy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq.is_finite() && best_click.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
+                best_click = Some((
+                    dist_sq,
+                    ChartClickEvent {
+                        series_index: si,
+                        series_label: ser.label.clone(),
+                        point_index: hi,
+                        label: title.clone(),
+                        value: v,
+                    },
+                ));
             }
         }
-        if spec.show_tooltip {
+        if let Some((_, ev)) = best_click {
+            scene.hovered_click = Some(ev);
+        }
+        if spec.show_tooltip && !rows.is_empty() {
             draw_tooltip(scene, pos, &title, &rows, palette);
         }
     }
@@ -493,9 +551,14 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         default_light_palette()
     };
 
+    if spec.series.is_empty() || values.is_empty() {
+        draw_empty_state(scene, palette, spec.empty_text.as_deref());
+        return;
+    }
+
     // Each series (or each point of a single series) becomes a concentric progress ring.
     let single = spec.series.len() == 1;
-    let items: Vec<(usize, usize, String, f32, ChartColor)> = if single {
+    let items: Vec<(usize, usize, String, f32, ChartColor, bool)> = if single {
         values
             .first()
             .map(|series| {
@@ -513,8 +576,9 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                         } else {
                             default_pal[i % default_pal.len()]
                         };
-                        let val = if v.is_finite() { v.max(0.0) } else { 0.0 };
-                        (0, i, lbl, val, col)
+                        let is_finite = v.is_finite();
+                        let val = if is_finite { v.max(0.0) } else { 0.0 };
+                        (0, i, lbl, val, col, is_finite)
                     })
                     .collect()
             })
@@ -524,13 +588,19 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             .iter()
             .enumerate()
             .map(|(si, s)| {
-                let raw = values
-                    .get(si)
-                    .and_then(|v| v.first())
-                    .copied()
-                    .unwrap_or(0.0);
-                let val = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
-                (si, 0, s.label.clone(), val, s.resolved_color(is_dark))
+                let raw_opt = values.get(si).and_then(|v| v.first()).copied();
+                let is_finite = raw_opt.is_some_and(f32::is_finite);
+                let val = raw_opt
+                    .filter(|v| v.is_finite())
+                    .map_or(0.0, |v| v.max(0.0));
+                (
+                    si,
+                    0,
+                    s.label.clone(),
+                    val,
+                    s.resolved_color(is_dark),
+                    is_finite,
+                )
             })
             .collect()
     };
@@ -545,7 +615,7 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         items
             .iter()
             .enumerate()
-            .map(|(idx, (si, _, lbl, val, col))| {
+            .map(|(idx, (si, _, lbl, val, col, _))| {
                 let series_index = if single { idx } else { *si };
                 let mut label = String::with_capacity(lbl.len() + 16);
                 label.push_str(lbl);
@@ -565,7 +635,7 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     };
     let mut visible = items;
     let mut item_idx = 0usize;
-    visible.retain(|(si, _, _, _, _)| {
+    visible.retain(|(si, _, _, _, _, _)| {
         let keep = if single {
             !state.is_series_hidden(item_idx)
         } else {
@@ -585,7 +655,7 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         Default::default()
     };
 
-    if visible.is_empty() {
+    if visible.is_empty() || !visible.iter().any(|item| item.5) {
         if show_radial_legend {
             draw_legend(scene, legend_entries, legend_pos, palette, 12.0);
         }
@@ -593,12 +663,12 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         return;
     }
 
-    let max_val = if spec.y_axis.max.is_some_and(|v| v.is_finite() && v > 0.0) {
-        spec.y_axis.max.unwrap()
-    } else {
-        100.0
-    };
-    let max_val = max_val.max(1e-4);
+    let max_val = spec
+        .y_axis
+        .max
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(100.0)
+        .max(1e-4);
     let avail_w = (scene.size.width - legend_insets.left - legend_insets.right).max(36.0);
     let avail_h = (scene.size.height - legend_insets.top - legend_insets.bottom).max(36.0);
     let cx = legend_insets.left + avail_w * 0.5;
@@ -610,7 +680,12 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         legend_insets.top + avail_h * 0.5
     };
     let max_r = (avail_w.min(avail_h) * (if is_semi { 0.54 } else { 0.44 })).max(20.0);
-    let min_r = max_r * spec.donut_ratio.clamp(0.25, 0.82);
+    let donut_ratio = if spec.donut_ratio.is_finite() {
+        spec.donut_ratio.clamp(0.25, 0.82)
+    } else {
+        0.62
+    };
+    let min_r = max_r * donut_ratio;
     let count = visible.len() as f32;
     let gap = if visible.len() > 1 { 5.0 } else { 0.0 };
     let ring_w = (((max_r - min_r) - gap * (count - 1.0)) / count).clamp(6.0, 18.0);
@@ -618,16 +693,26 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
     let start_rad = normalize_start_rad(spec.start_angle_deg);
     let full_sweep = finite_sweep(spec.start_angle_deg, spec.end_angle_deg);
 
-    let cursor_r_sq = finite_cursor(rctx.cursor).and_then(|pos| {
+    // Check both radial distance and polar angle so partial-arc / semi-circle gauges
+    // never falsely hit-test in their open sector.
+    let cursor_polar = finite_cursor(rctx.cursor).and_then(|pos| {
         let dx = pos.x - cx;
         let dy = pos.y - cy;
         let r_sq = dx * dx + dy * dy;
-        r_sq.is_finite().then_some((pos, r_sq))
+        if !r_sq.is_finite() {
+            return None;
+        }
+        let ang = wrap_angle_from(dy.atan2(dx), start_rad)?;
+        if ang <= start_rad + full_sweep {
+            Some((pos, r_sq))
+        } else {
+            None
+        }
     });
 
     let mut hovered: Option<(usize, usize, String, f32, ChartColor, Point)> = None;
 
-    for (idx, (si, pi, lbl, val, col)) in visible.iter().enumerate() {
+    for (idx, (si, pi, lbl, val, col, is_finite)) in visible.iter().enumerate() {
         let r_outer = max_r - idx as f32 * (ring_w + gap);
         let r_inner = (r_outer - ring_w).max(6.0);
 
@@ -638,7 +723,7 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             color: palette.track_bg,
         });
 
-        let frac = if val.is_finite() && max_val.is_finite() {
+        let frac = if *is_finite && val.is_finite() && max_val.is_finite() {
             (val / max_val).clamp(0.0, 1.0)
         } else {
             0.0
@@ -652,8 +737,9 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             });
         }
 
-        if hovered.is_none()
-            && let Some((pos, r_sq)) = cursor_r_sq
+        if *is_finite
+            && hovered.is_none()
+            && let Some((pos, r_sq)) = cursor_polar
             && r_sq >= r_inner * r_inner
             && r_sq <= r_outer * r_outer
         {
@@ -661,11 +747,12 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         }
     }
 
-    // Center KPI text (first/hovered ring value).
+    // Center KPI text (first finite/hovered ring value).
     let (center_val, center_lbl) = if let Some((_, _, ref lbl, val, _, _)) = hovered {
         (val, lbl.as_str())
     } else {
-        (visible[0].3, visible[0].2.as_str())
+        let first_finite = visible.iter().find(|item| item.5).unwrap_or(&visible[0]);
+        (first_finite.3, first_finite.2.as_str())
     };
     scene.push(DrawCommand::Text(TextCmd {
         content: spec.y_axis.format.format(center_val),
