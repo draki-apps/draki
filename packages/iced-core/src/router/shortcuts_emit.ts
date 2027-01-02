@@ -533,7 +533,7 @@ export function emitIcedShortcutHelpers(allShortcuts: readonly IrShortcutDecl[])
     "                renderer,",
     "                &mut iced::advanced::widget::operation::black_box(&mut count_op),",
     "            );",
-    "            let input_focused = match iced::advanced::widget::Operation::finish(&mut count_op) {",
+    "            let input_focused = match iced::advanced::widget::Operation::finish(&count_op) {",
     "                iced::advanced::widget::operation::Outcome::Some(c) => c.focused.is_some(),",
     "                _ => false,",
     "            };",
