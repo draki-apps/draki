@@ -47,6 +47,7 @@ export {
   VirtualListPrimitive,
   VirtualTablePrimitive,
   type VirtualHostPrimitiveProps,
+  type VirtualListHostPrimitiveProps,
   type VirtualSpecData,
   type VirtualSpecType,
   type VirtualTableHostPrimitiveProps,

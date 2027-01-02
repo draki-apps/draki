@@ -11,12 +11,15 @@ import {
   type NumInput,
   type PrimitiveLowerContext,
 } from "@draki/core";
+import type { ScrollAlignment } from "./virtualizer.ts";
 
 export const VIRTUAL_PLUGIN_NAME = "@draki/virtual";
 export const VIRTUAL_SPEC_PLUGIN = "virtual";
 export const DRAKI_BINDING_SYMBOL = Symbol.for("draki.binding");
 
 export type VirtualSpecType = "virtual_list" | "virtual_grid" | "virtual_table";
+
+const VALID_SCROLL_ALIGNMENTS = new Set<ScrollAlignment>(["auto", "start", "center", "end"]);
 
 export interface VirtualSpecData {
   readonly id: string;
@@ -33,6 +36,8 @@ export interface VirtualSpecData {
   readonly measuredSizes?: Readonly<Record<string, number>>;
   readonly throttleScroll?: boolean;
   readonly measureItems?: boolean;
+  readonly scrollToAlign?: ScrollAlignment;
+  readonly endReachedThreshold?: number;
 }
 
 const CANONICAL_NON_NEG_INT_KEY = /^(0|[1-9]\d*)$/;
@@ -122,31 +127,33 @@ const VIRTUAL_BOX_STYLE_PROPS = [
 
 export type VirtualBoxStyleIrProp = AllowedStyleIrProps<typeof VIRTUAL_BOX_STYLE_PROPS>;
 
-const VIRTUAL_LIST_ALLOWED_PROPS = new Set<string>([
+const VIRTUAL_SHARED_HOST_PROPS = [
   "id",
   "virtual_spec",
   "items",
   "scroll_offset",
   "on_scroll",
+  "scroll_to_index",
+  "on_end_reached",
   "viewport_size",
   "on_viewport_resize",
   "measured_sizes",
   "on_measure_item",
+  "empty",
   ...VIRTUAL_BOX_STYLE_PROPS,
+] as const;
+
+const VIRTUAL_LIST_ALLOWED_PROPS = new Set<string>([
+  ...VIRTUAL_SHARED_HOST_PROPS,
+  "header",
+  "footer",
 ]);
 
+const VIRTUAL_GRID_ALLOWED_PROPS = new Set<string>([...VIRTUAL_SHARED_HOST_PROPS]);
+
 const VIRTUAL_TABLE_ALLOWED_PROPS = new Set<string>([
-  "id",
-  "virtual_spec",
-  "items",
-  "scroll_offset",
-  "on_scroll",
-  "viewport_size",
-  "on_viewport_resize",
-  "measured_sizes",
-  "on_measure_item",
+  ...VIRTUAL_SHARED_HOST_PROPS,
   "header",
-  ...VIRTUAL_BOX_STYLE_PROPS,
 ]);
 
 function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
@@ -221,6 +228,27 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
       prop: "virtualSpec",
     });
   }
+  if (
+    obj.scrollToAlign !== undefined &&
+    (typeof obj.scrollToAlign !== "string" ||
+      !VALID_SCROLL_ALIGNMENTS.has(obj.scrollToAlign as ScrollAlignment))
+  ) {
+    throw new StaticEvalError(
+      `<${tag}> virtualSpec.scrollToAlign must be "auto" | "start" | "center" | "end".`,
+      { tag, prop: "virtualSpec" },
+    );
+  }
+  if (
+    obj.endReachedThreshold !== undefined &&
+    (typeof obj.endReachedThreshold !== "number" ||
+      !Number.isInteger(obj.endReachedThreshold) ||
+      obj.endReachedThreshold < 0)
+  ) {
+    throw new StaticEvalError(
+      `<${tag}> virtualSpec.endReachedThreshold must be a non-negative integer.`,
+      { tag, prop: "virtualSpec" },
+    );
+  }
   const measuredSizes =
     obj.measuredSizes !== undefined
       ? normalizeStaticMeasuredSizes(tag, obj.measuredSizes, "virtualSpec.measuredSizes")
@@ -240,12 +268,18 @@ function validateVirtualSpec(tag: string, raw: unknown): VirtualSpecData {
     ...(measuredSizes !== undefined ? { measuredSizes } : {}),
     ...(obj.throttleScroll !== undefined ? { throttleScroll: obj.throttleScroll as boolean } : {}),
     ...(obj.measureItems !== undefined ? { measureItems: obj.measureItems as boolean } : {}),
+    ...(obj.scrollToAlign !== undefined
+      ? { scrollToAlign: obj.scrollToAlign as ScrollAlignment }
+      : {}),
+    ...(obj.endReachedThreshold !== undefined
+      ? { endReachedThreshold: obj.endReachedThreshold as number }
+      : {}),
   };
 }
 
 function lowerVirtualHostProps(
   specType: VirtualSpecType,
-  allowHeader: boolean,
+  options: { allowHeader: boolean; allowFooter: boolean },
   rawProps: Record<string, unknown>,
   props: Record<string, IrValue>,
   ctx: PrimitiveLowerContext,
@@ -256,6 +290,10 @@ function lowerVirtualHostProps(
     "items",
     "scrollOffset",
     "onScroll",
+    "scrollToIndex",
+    "scroll_to_index",
+    "onEndReached",
+    "on_end_reached",
     "viewportSize",
     "viewport_size",
     "onViewportResize",
@@ -264,9 +302,13 @@ function lowerVirtualHostProps(
     "measured_sizes",
     "onMeasureItem",
     "on_measure_item",
+    "empty",
   ]);
-  if (allowHeader) {
+  if (options.allowHeader) {
     consumed.add("header");
+  }
+  if (options.allowFooter) {
+    consumed.add("footer");
   }
 
   let spec = validateVirtualSpec(ctx.tag, rawProps.virtualSpec);
@@ -305,6 +347,18 @@ function lowerVirtualHostProps(
 
   if (rawProps.onScroll !== undefined) {
     props.on_scroll = ctx.lowerEventHandler("onScroll", rawProps.onScroll);
+  }
+
+  const rawScrollToIndex =
+    rawProps.scroll_to_index !== undefined ? rawProps.scroll_to_index : rawProps.scrollToIndex;
+  if (rawScrollToIndex !== undefined) {
+    props.scroll_to_index = ctx.lowerValue("scrollToIndex", rawScrollToIndex);
+  }
+
+  const rawOnEndReached =
+    rawProps.on_end_reached !== undefined ? rawProps.on_end_reached : rawProps.onEndReached;
+  if (rawOnEndReached !== undefined) {
+    props.on_end_reached = ctx.lowerEventHandler("onEndReached", rawOnEndReached);
   }
 
   const rawViewportSize =
@@ -364,8 +418,14 @@ function lowerVirtualHostProps(
     data: spec,
   };
 
-  if (allowHeader && rawProps.header !== undefined && rawProps.header !== null) {
+  if (options.allowHeader && rawProps.header !== undefined && rawProps.header !== null) {
     props.header = { kind: "node", node: ctx.lowerChildNode(rawProps.header) };
+  }
+  if (options.allowFooter && rawProps.footer !== undefined && rawProps.footer !== null) {
+    props.footer = { kind: "node", node: ctx.lowerChildNode(rawProps.footer) };
+  }
+  if (rawProps.empty !== undefined && rawProps.empty !== null) {
+    props.empty = { kind: "node", node: ctx.lowerChildNode(rawProps.empty) };
   }
 
   return consumed;
@@ -378,6 +438,10 @@ export interface VirtualHostPrimitiveProps<T = unknown>
   items: ListInput<T>;
   scrollOffset?: NumInput;
   onScroll?: EventHandler;
+  scrollToIndex?: NumInput;
+  scroll_to_index?: NumInput;
+  onEndReached?: EventHandler;
+  on_end_reached?: EventHandler;
   viewportSize?: NumInput;
   viewport_size?: NumInput;
   onViewportResize?: EventHandler;
@@ -386,7 +450,13 @@ export interface VirtualHostPrimitiveProps<T = unknown>
   measured_sizes?: Readonly<Record<number, number>> | unknown;
   onMeasureItem?: EventHandler;
   on_measure_item?: EventHandler;
+  empty?: DrakiElement;
   children?: DrakiChild;
+}
+
+export interface VirtualListHostPrimitiveProps<T = unknown> extends VirtualHostPrimitiveProps<T> {
+  header?: DrakiElement;
+  footer?: DrakiElement;
 }
 
 export interface VirtualTableHostPrimitiveProps<T = unknown> extends VirtualHostPrimitiveProps<T> {
@@ -394,20 +464,32 @@ export interface VirtualTableHostPrimitiveProps<T = unknown> extends VirtualHost
 }
 
 /** Compiler-plugin primitive lowering dynamic `<VirtualList>` into windowed runtime codegen. */
-export const VirtualListPrimitive = definePrimitive<VirtualHostPrimitiveProps<any>>({
+export const VirtualListPrimitive = definePrimitive<VirtualListHostPrimitiveProps<any>>({
   tag: "VirtualList",
   allowedProps: VIRTUAL_LIST_ALLOWED_PROPS,
   lowerProps(rawProps, props, ctx) {
-    return lowerVirtualHostProps("virtual_list", false, rawProps, props, ctx);
+    return lowerVirtualHostProps(
+      "virtual_list",
+      { allowHeader: true, allowFooter: true },
+      rawProps,
+      props,
+      ctx,
+    );
   },
 });
 
 /** Compiler-plugin primitive lowering dynamic `<VirtualGrid>` into windowed runtime codegen. */
 export const VirtualGridPrimitive = definePrimitive<VirtualHostPrimitiveProps<any>>({
   tag: "VirtualGrid",
-  allowedProps: VIRTUAL_LIST_ALLOWED_PROPS,
+  allowedProps: VIRTUAL_GRID_ALLOWED_PROPS,
   lowerProps(rawProps, props, ctx) {
-    return lowerVirtualHostProps("virtual_grid", false, rawProps, props, ctx);
+    return lowerVirtualHostProps(
+      "virtual_grid",
+      { allowHeader: false, allowFooter: false },
+      rawProps,
+      props,
+      ctx,
+    );
   },
 });
 
@@ -416,6 +498,12 @@ export const VirtualTablePrimitive = definePrimitive<VirtualTableHostPrimitivePr
   tag: "VirtualTable",
   allowedProps: VIRTUAL_TABLE_ALLOWED_PROPS,
   lowerProps(rawProps, props, ctx) {
-    return lowerVirtualHostProps("virtual_table", true, rawProps, props, ctx);
+    return lowerVirtualHostProps(
+      "virtual_table",
+      { allowHeader: true, allowFooter: false },
+      rawProps,
+      props,
+      ctx,
+    );
   },
 });

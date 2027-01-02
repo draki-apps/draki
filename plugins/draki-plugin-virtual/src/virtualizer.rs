@@ -173,7 +173,9 @@ impl FixedDeltaStorage {
             *self = Self::Empty;
             return;
         }
-        measured_sizes.retain(|&idx, _| idx < count);
+        if !measured_sizes.is_empty() {
+            measured_sizes.retain(|&idx, _| idx < count);
+        }
         if measured_sizes.is_empty() {
             *self = Self::Empty;
             return;
@@ -340,7 +342,9 @@ impl FixedDeltaStorage {
                     }
                 }
                 Self::Fenwick { bit, total_delta } => {
-                    measured_sizes.retain(|&idx, _| idx < new_count);
+                    if !measured_sizes.is_empty() {
+                        measured_sizes.retain(|&idx, _| idx < new_count);
+                    }
                     if measured_sizes.len() <= SPARSE_DELTA_THRESHOLD {
                         self.rebuild_from_map(new_count, est, measured_sizes);
                     } else {
@@ -355,7 +359,7 @@ impl FixedDeltaStorage {
     }
 }
 
-fn calculate_fixed_range(
+pub(crate) fn calculate_fixed_range(
     count: usize,
     base: f64,
     stride: f64,
@@ -703,7 +707,9 @@ impl Virtualizer {
                 self.fixed_deltas.flush_into(&mut self.measured_sizes);
             }
             if new_count < prev_count {
-                self.measured_sizes.retain(|&idx, _| idx < new_count);
+                if !self.measured_sizes.is_empty() {
+                    self.measured_sizes.retain(|&idx, _| idx < new_count);
+                }
                 self.measurements.truncate(new_count);
                 self.dirty_from = self.dirty_from.min(new_count);
             }
@@ -734,7 +740,9 @@ impl Virtualizer {
             return;
         }
         if count < prev {
-            self.measured_sizes.retain(|&idx, _| idx < count);
+            if !self.measured_sizes.is_empty() {
+                self.measured_sizes.retain(|&idx, _| idx < count);
+            }
             self.measurements.truncate(count);
             self.dirty_from = self.dirty_from.min(count);
             self.clamp_scroll_offset();
@@ -1473,7 +1481,14 @@ impl Virtualizer {
         self.dirty_from = count;
     }
 
-    fn item_geometry_at(&self, index: usize) -> (f32, f32, f32, usize) {
+    pub(crate) fn item_geometry_at(&mut self, index: usize) -> (f32, f32, f32, usize) {
+        if self.fixed_estimator().is_none() {
+            self.ensure_measurements();
+        }
+        self.item_geometry_ready(index)
+    }
+
+    fn item_geometry_ready(&self, index: usize) -> (f32, f32, f32, usize) {
         if let Some(est) = self.fixed_estimator() {
             let base =
                 f64::from(self.options.padding_start) + f64::from(self.options.scroll_margin);
@@ -1490,7 +1505,7 @@ impl Virtualizer {
 
     fn item_at_unchecked(&self, index: usize) -> VirtualItem {
         let key = self.options.key_extractor.key_for(index);
-        let (start, end, size, lane) = self.item_geometry_at(index);
+        let (start, end, size, lane) = self.item_geometry_ready(index);
         VirtualItem {
             index,
             key,

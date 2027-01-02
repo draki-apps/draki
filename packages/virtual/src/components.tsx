@@ -16,6 +16,7 @@ import {
   type DrakiElement,
   type EventHandler,
   type ListInput,
+  type NumInput,
   type RowProps,
   type ScrollAreaProps,
 } from "@draki/core";
@@ -33,12 +34,14 @@ import {
   createVirtualizer,
   defaultRangeExtractor,
   stickyRangeExtractor,
+  type ScrollAlignment,
   type VirtualItem,
 } from "./virtualizer.ts";
 
 const DRAKI_HNODE_SYMBOL = Symbol.for("draki.hnode");
 const DRAKI_FRAGMENT_SYMBOL = Symbol.for("draki.fragment");
 const VALID_VIRTUAL_ID = /^[a-zA-Z0-9_-]+$/;
+const VALID_SCROLL_ALIGNMENTS = new Set<ScrollAlignment>(["auto", "start", "center", "end"]);
 
 function sanitizeVirtualId(id: string): string {
   return id.replace(/-/g, "_h_");
@@ -58,6 +61,37 @@ function assertOptionalEventHandler(tag: string, prop: string, value: unknown): 
     throw new StaticEvalError(
       `<${tag} ${prop}={...}> must be a declarative Draki action or event handler.`,
       { tag, prop },
+    );
+  }
+}
+
+function assertOptionalScrollToIndex(tag: string, value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isFinite(value)) {
+      throw new StaticEvalError(
+        `<${tag} scrollToIndex={...}> requires a finite integer index or symbolic numeric binding.`,
+        { tag, prop: "scrollToIndex" },
+      );
+    }
+    return;
+  }
+  if (!isDrakiBinding(value)) {
+    throw new StaticEvalError(
+      `<${tag} scrollToIndex={...}> requires a finite integer index or symbolic numeric binding.`,
+      { tag, prop: "scrollToIndex" },
+    );
+  }
+}
+
+function assertOptionalScrollAlignment(
+  tag: string,
+  value: ScrollAlignment | undefined,
+): void {
+  if (value !== undefined && !VALID_SCROLL_ALIGNMENTS.has(value)) {
+    throw new StaticEvalError(
+      `<${tag} scrollToAlign={...}> must be "auto" | "start" | "center" | "end".`,
+      { tag, prop: "scrollToAlign" },
     );
   }
 }
@@ -189,6 +223,13 @@ export interface VirtualListProps<T> {
   scrollMargin?: number;
   viewportSize?: number;
   initialOffset?: number;
+  scrollToIndex?: NumInput;
+  scrollToAlign?: ScrollAlignment;
+  onEndReached?: EventHandler;
+  endReachedThreshold?: number;
+  empty?: DrakiElement;
+  header?: DrakiElement;
+  footer?: DrakiElement;
   stickyIndices?: readonly number[];
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
@@ -236,6 +277,12 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
     props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
   const onMeasureItem =
     props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
+  const onEndReached =
+    props.onEndReached !== undefined ? props.onEndReached : cfg?.onEndReached;
+  const endReachedThreshold =
+    props.endReachedThreshold !== undefined
+      ? props.endReachedThreshold
+      : cfg?.endReachedThreshold;
 
   const nominalSize =
     typeof props.estimateSize === "number" ? props.estimateSize : (cfg?.estimateSize ?? 40);
@@ -252,6 +299,12 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
   assertOptionalBool("VirtualList", "throttleScroll", throttleScroll);
   assertOptionalBool("VirtualList", "measureItems", measureItems);
   assertOptionalEventHandler("VirtualList", "onMeasureItem", onMeasureItem);
+  assertOptionalEventHandler("VirtualList", "onEndReached", onEndReached);
+  assertOptionalScrollToIndex("VirtualList", props.scrollToIndex);
+  assertOptionalScrollAlignment("VirtualList", props.scrollToAlign);
+  if (endReachedThreshold !== undefined) {
+    assertNonNegativeInt("VirtualList", "endReachedThreshold", endReachedThreshold);
+  }
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualList", "viewportSize", props.viewportSize);
   }
@@ -295,10 +348,14 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
           stickyIndices: [...stickyIndices],
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
           ...(measureItems !== undefined ? { measureItems } : {}),
+          ...(props.scrollToAlign !== undefined ? { scrollToAlign: props.scrollToAlign } : {}),
+          ...(endReachedThreshold !== undefined ? { endReachedThreshold } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(props.scrollToIndex !== undefined ? { scrollToIndex: props.scrollToIndex } : {})}
+        {...(onEndReached !== undefined ? { onEndReached } : {})}
         {...(responsiveViewport
           ? {
               viewport_size: responsiveViewport[0],
@@ -307,6 +364,9 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
+        {...(props.header !== undefined ? { header: props.header } : {})}
+        {...(props.footer !== undefined ? { footer: props.footer } : {})}
+        {...(props.empty !== undefined ? { empty: props.empty } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -363,22 +423,30 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
     rangeExtractor:
       stickyIndices.length > 0 ? stickyRangeExtractor(stickyIndices) : defaultRangeExtractor,
   });
+  if (typeof props.scrollToIndex === "number" && props.scrollToIndex >= 0 && arr.length > 0) {
+    engine.scrollToIndex(Math.min(props.scrollToIndex, arr.length - 1), {
+      align: props.scrollToAlign ?? "auto",
+    });
+  }
   const staticTotalSize = engine.getTotalSize();
 
   const visibleItems: VirtualItem[] = engine.getVirtualItems();
 
-  const content: DrakiChild = visibleItems.map((vi) => (
-    <Container
-      style={horizontal ? { width: vi.size } : { width: "100%" }}
-      data-virtual-item={id}
-      data-virtual-index={vi.index}
-      data-virtual-start={vi.start}
-      data-virtual-size={vi.size}
-      data-virtual-lane={vi.lane}
-    >
-      {renderFn(arr[vi.index]!, vi.index, vi)}
-    </Container>
-  ));
+  const itemsContent: DrakiChild =
+    arr.length === 0 && props.empty !== undefined
+      ? props.empty
+      : visibleItems.map((vi) => (
+          <Container
+            style={horizontal ? { width: vi.size } : { width: "100%" }}
+            data-virtual-item={id}
+            data-virtual-index={vi.index}
+            data-virtual-start={vi.start}
+            data-virtual-size={vi.size}
+            data-virtual-lane={vi.lane}
+          >
+            {renderFn(arr[vi.index]!, vi.index, vi)}
+          </Container>
+        ));
 
   return (
     <ScrollArea
@@ -402,11 +470,15 @@ export function VirtualList<T>(props: VirtualListProps<T>): DrakiElement {
       <Container style={viewportStyle} data-virtual-viewport={id}>
         {horizontal ? (
           <Row style={trackStyle} data-virtual-track={id}>
-            {content}
+            {props.header}
+            {itemsContent}
+            {props.footer}
           </Row>
         ) : (
           <Column style={trackStyle} data-virtual-track={id}>
-            {content}
+            {props.header}
+            {itemsContent}
+            {props.footer}
           </Column>
         )}
       </Container>
@@ -429,6 +501,11 @@ export interface VirtualGridProps<T> {
   scrollMargin?: number;
   viewportSize?: number;
   initialOffset?: number;
+  scrollToIndex?: NumInput;
+  scrollToAlign?: ScrollAlignment;
+  onEndReached?: EventHandler;
+  endReachedThreshold?: number;
+  empty?: DrakiElement;
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
   /** Auto-measure rendered variable-height items at runtime. */
@@ -482,6 +559,12 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
     props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
   const onMeasureItem =
     props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
+  const onEndReached =
+    props.onEndReached !== undefined ? props.onEndReached : cfg?.onEndReached;
+  const endReachedThreshold =
+    props.endReachedThreshold !== undefined
+      ? props.endReachedThreshold
+      : cfg?.endReachedThreshold;
   const nominalSize =
     typeof props.estimateSize === "number" ? props.estimateSize : (cfg?.estimateSize ?? 120);
   const estimateFn: (index: number) => number =
@@ -498,6 +581,12 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
   assertOptionalBool("VirtualGrid", "throttleScroll", throttleScroll);
   assertOptionalBool("VirtualGrid", "measureItems", measureItems);
   assertOptionalEventHandler("VirtualGrid", "onMeasureItem", onMeasureItem);
+  assertOptionalEventHandler("VirtualGrid", "onEndReached", onEndReached);
+  assertOptionalScrollToIndex("VirtualGrid", props.scrollToIndex);
+  assertOptionalScrollAlignment("VirtualGrid", props.scrollToAlign);
+  if (endReachedThreshold !== undefined) {
+    assertNonNegativeInt("VirtualGrid", "endReachedThreshold", endReachedThreshold);
+  }
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualGrid", "viewportSize", props.viewportSize);
   }
@@ -538,10 +627,14 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
           stickyIndices: cfg?.stickyIndices ? [...cfg.stickyIndices] : [],
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
           ...(measureItems !== undefined ? { measureItems } : {}),
+          ...(props.scrollToAlign !== undefined ? { scrollToAlign: props.scrollToAlign } : {}),
+          ...(endReachedThreshold !== undefined ? { endReachedThreshold } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(props.scrollToIndex !== undefined ? { scrollToIndex: props.scrollToIndex } : {})}
+        {...(onEndReached !== undefined ? { onEndReached } : {})}
         {...(responsiveViewport
           ? {
               viewport_size: responsiveViewport[0],
@@ -550,6 +643,7 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
+        {...(props.empty !== undefined ? { empty: props.empty } : {})}
         class={props.class}
         className={props.className}
         style={scrollStyle}
@@ -597,6 +691,11 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
     enabled: cfg?.enabled ?? true,
     viewportSize: effectiveViewport > 0 ? effectiveViewport : Number.MAX_SAFE_INTEGER / 4,
   });
+  if (typeof props.scrollToIndex === "number" && props.scrollToIndex >= 0 && arr.length > 0) {
+    engine.scrollToIndex(Math.min(props.scrollToIndex, arr.length - 1), {
+      align: props.scrollToAlign ?? "auto",
+    });
+  }
   const staticTotalSize = engine.getTotalSize();
 
   const visibleItems = engine.getVirtualItems();
@@ -605,33 +704,36 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): DrakiElement {
     byLane[vi.lane]!.push(vi);
   }
 
-  const track: DrakiElement = (
-    <Row
-      style={{ width: "100%", ...(columnGap > 0 ? { gap: columnGap } : {}) }}
-      data-virtual-track={id}
-      data-virtual-lanes={lanes}
-    >
-      {byLane.map((laneItems, laneIndex) => (
-        <Column
-          style={{ flex: 1, ...(gap > 0 ? { gap } : {}) }}
-          data-virtual-lane={laneIndex}
-        >
-          {laneItems.map((vi) => (
-            <Container
-              style={{ width: "100%" }}
-              data-virtual-item={id}
-              data-virtual-index={vi.index}
-              data-virtual-lane={vi.lane}
-              data-virtual-start={vi.start}
-              data-virtual-size={vi.size}
-            >
-              {renderFn(arr[vi.index]!, vi.index, vi)}
-            </Container>
-          ))}
-        </Column>
-      ))}
-    </Row>
-  );
+  const track: DrakiElement =
+    arr.length === 0 && props.empty !== undefined ? (
+      props.empty
+    ) : (
+      <Row
+        style={{ width: "100%", ...(columnGap > 0 ? { gap: columnGap } : {}) }}
+        data-virtual-track={id}
+        data-virtual-lanes={lanes}
+      >
+        {byLane.map((laneItems, laneIndex) => (
+          <Column
+            style={{ flex: 1, ...(gap > 0 ? { gap } : {}) }}
+            data-virtual-lane={laneIndex}
+          >
+            {laneItems.map((vi) => (
+              <Container
+                style={{ width: "100%" }}
+                data-virtual-item={id}
+                data-virtual-index={vi.index}
+                data-virtual-lane={vi.lane}
+                data-virtual-start={vi.start}
+                data-virtual-size={vi.size}
+              >
+                {renderFn(arr[vi.index]!, vi.index, vi)}
+              </Container>
+            ))}
+          </Column>
+        ))}
+      </Row>
+    );
 
   return (
     <ScrollArea
@@ -677,6 +779,11 @@ export interface VirtualTableProps<T> {
   paddingEnd?: number;
   viewportSize?: number;
   initialOffset?: number;
+  scrollToIndex?: NumInput;
+  scrollToAlign?: ScrollAlignment;
+  onEndReached?: EventHandler;
+  endReachedThreshold?: number;
+  empty?: DrakiElement;
   measuredSizes?: Readonly<Record<number, number>> | unknown;
   throttleScroll?: boolean;
   /** Auto-measure rendered variable-height items at runtime. */
@@ -738,6 +845,12 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
     props.measureItems !== undefined ? props.measureItems : cfg?.measureItems;
   const onMeasureItem =
     props.onMeasureItem !== undefined ? props.onMeasureItem : cfg?.onMeasureItem;
+  const onEndReached =
+    props.onEndReached !== undefined ? props.onEndReached : cfg?.onEndReached;
+  const endReachedThreshold =
+    props.endReachedThreshold !== undefined
+      ? props.endReachedThreshold
+      : cfg?.endReachedThreshold;
 
   assertNonNegativeFinite("VirtualTable", "estimateRowHeight", rowHeight);
   assertNonNegativeFinite("VirtualTable", "headerHeight", headerHeight);
@@ -749,6 +862,12 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
   assertOptionalBool("VirtualTable", "throttleScroll", throttleScroll);
   assertOptionalBool("VirtualTable", "measureItems", measureItems);
   assertOptionalEventHandler("VirtualTable", "onMeasureItem", onMeasureItem);
+  assertOptionalEventHandler("VirtualTable", "onEndReached", onEndReached);
+  assertOptionalScrollToIndex("VirtualTable", props.scrollToIndex);
+  assertOptionalScrollAlignment("VirtualTable", props.scrollToAlign);
+  if (endReachedThreshold !== undefined) {
+    assertNonNegativeInt("VirtualTable", "endReachedThreshold", endReachedThreshold);
+  }
   if (props.viewportSize !== undefined) {
     assertNonNegativeFinite("VirtualTable", "viewportSize", props.viewportSize);
   }
@@ -824,10 +943,14 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
           stickyHeader,
           ...(throttleScroll !== undefined ? { throttleScroll } : {}),
           ...(measureItems !== undefined ? { measureItems } : {}),
+          ...(props.scrollToAlign !== undefined ? { scrollToAlign: props.scrollToAlign } : {}),
+          ...(endReachedThreshold !== undefined ? { endReachedThreshold } : {}),
         }}
         items={props.items as ListInput<T>}
         scrollOffset={scrollOffset}
         onScroll={onScroll}
+        {...(props.scrollToIndex !== undefined ? { scrollToIndex: props.scrollToIndex } : {})}
+        {...(onEndReached !== undefined ? { onEndReached } : {})}
         {...(responsiveViewport
           ? {
               viewport_size: responsiveViewport[0],
@@ -836,6 +959,7 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
           : {})}
         {...(measuredSizes !== undefined ? { measuredSizes } : {})}
         {...(onMeasureItem !== undefined ? { onMeasureItem } : {})}
+        {...(props.empty !== undefined ? { empty: props.empty } : {})}
         header={headerRow}
         class={props.class}
         className={props.className}
@@ -888,21 +1012,29 @@ export function VirtualTable<T>(props: VirtualTableProps<T>): DrakiElement {
     enabled: cfg?.enabled ?? true,
     viewportSize: bodyViewport,
   });
+  if (typeof props.scrollToIndex === "number" && props.scrollToIndex >= 0 && arr.length > 0) {
+    engine.scrollToIndex(Math.min(props.scrollToIndex, arr.length - 1), {
+      align: props.scrollToAlign ?? "auto",
+    });
+  }
   const staticTotalSize = engine.getTotalSize();
 
   const visibleRows: VirtualItem[] = engine.getVirtualItems();
 
-  const rowsContent: DrakiChild = visibleRows.map((vi) => (
-    <Row
-      style={{ width: "100%", height: vi.size }}
-      data-virtual-row={id}
-      data-virtual-index={vi.index}
-      data-virtual-start={vi.start}
-      data-virtual-size={vi.size}
-    >
-      {renderCells(arr[vi.index]!, vi.index, vi)}
-    </Row>
-  ));
+  const rowsContent: DrakiChild =
+    arr.length === 0 && props.empty !== undefined
+      ? props.empty
+      : visibleRows.map((vi) => (
+          <Row
+            style={{ width: "100%", height: vi.size }}
+            data-virtual-row={id}
+            data-virtual-index={vi.index}
+            data-virtual-start={vi.start}
+            data-virtual-size={vi.size}
+          >
+            {renderCells(arr[vi.index]!, vi.index, vi)}
+          </Row>
+        ));
 
   return (
     <Container

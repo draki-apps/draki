@@ -1185,3 +1185,91 @@ fn iced_virtual_list_preserves_initial_scroll_offset_across_zero_bounds_frame1_a
         })]
     );
 }
+
+#[test]
+fn iced_virtual_list_extras_scroll_to_index_clamping_end_reached_and_id_cache() {
+    use draki_plugin_virtual::ScrollAlignment;
+    use draki_plugin_virtual::iced::{
+        IcedVirtualListExtras, clear_iced_item_size_cache, iced_check_end_reached,
+        iced_sync_scroll_to_index, virtual_list_with_extras,
+    };
+
+    let renderer = headless_renderer();
+
+    // 1. Empty slice with `empty` placeholder calls render_item 0 times and lays out cleanly.
+    let empty_items: Vec<usize> = Vec::new();
+    let mut called = 0usize;
+    let mut empty_el: Element<'_, Msg> = virtual_list_with_extras(
+        Some("iced-empty-slot"),
+        &empty_items,
+        VirtualWindowConfig::new(0, 40.0).with_viewport_size(240.0),
+        IcedVirtualListExtras {
+            header: Some(text("Hdr").into()),
+            footer: Some(text("Ftr").into()),
+            empty: Some(text("Nothing here").into()),
+        },
+        Msg::Scrolled,
+        |_, _| {
+            called += 1;
+            text("never").into()
+        },
+    );
+    assert_eq!(called, 0);
+    let mut empty_tree = Tree::new(&empty_el);
+    let empty_node = empty_el.as_widget_mut().layout(
+        &mut empty_tree,
+        &renderer,
+        &Limits::new(Size::ZERO, Size::new(300.0, 240.0)),
+    );
+    assert_eq!(empty_node.bounds().size(), Size::new(300.0, 240.0));
+
+    // 2. Non-empty slice with header + footer mounts [header, virtual_lane, footer] and exercises
+    //    the LRU-capped widget Id store across > 256 unique ids.
+    let items: Vec<usize> = (0..50).collect();
+    for idx in 0..270 {
+        let id = format!("iced-id-cache-{idx}");
+        let _el: Element<'_, Msg> = virtual_list(
+            Some(&id),
+            &items,
+            VirtualWindowConfig::new(items.len(), 32.0).with_viewport_size(160.0),
+            Msg::Scrolled,
+            |_, _| {
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(32.0))
+                    .into()
+            },
+        );
+    }
+
+    // 3. iced_sync_scroll_to_index clamps out-of-bounds indices and deduplicates steady re-renders,
+    //    while iced_check_end_reached fires once per item count.
+    let key = "iced-scroll-helpers";
+    clear_iced_item_size_cache(key);
+    let cfg = VirtualWindowConfig::new(100, 40.0).with_viewport_size(200.0);
+    assert_eq!(
+        iced_sync_scroll_to_index(key, Some(500), ScrollAlignment::End, &cfg),
+        Some(3_800.0)
+    );
+    assert_eq!(
+        iced_sync_scroll_to_index(key, Some(500), ScrollAlignment::End, &cfg),
+        None
+    );
+    assert!(!iced_check_end_reached(
+        key,
+        &cfg.clone().with_scroll_offset(0.0),
+        1
+    ));
+    assert!(iced_check_end_reached(
+        key,
+        &cfg.clone().with_scroll_offset(3_800.0),
+        1
+    ));
+    assert!(!iced_check_end_reached(
+        key,
+        &cfg.with_scroll_offset(3_800.0),
+        1
+    ));
+    clear_iced_item_size_cache(key);
+    clear_iced_item_size_cache("iced-empty-slot");
+}

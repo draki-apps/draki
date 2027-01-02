@@ -691,3 +691,154 @@ fn fenwick_sparse_transitions_preserve_measurements_and_skip_redundant_rebuilds(
     oracle.clamp_scroll();
     assert_matches_oracle(&mut v, &oracle, "roundtrip_multilane_to_fixed");
 }
+
+#[test]
+fn uniform_window_and_steady_state_helpers_are_strictly_zero_alloc() {
+    use draki_plugin_virtual::{
+        VirtualItemSizeCache, compute_scroll_offset_for_index, compute_uniform_window,
+        is_virtual_end_reached, visible_index_bounds,
+    };
+
+    let cfg = VirtualWindowConfig::new(100_000, 40.0)
+        .with_viewport_size(600.0)
+        .with_scroll_offset(200_000.0)
+        .with_overscan(2);
+
+    // Warm up statics.
+    let _ = black_box(compute_uniform_window(&cfg));
+    let _ = black_box(visible_index_bounds(&cfg));
+    let _ = black_box(should_update_virtual_window(
+        &cfg, 200_000.0, 600.0, 200_010.0, 600.0,
+    ));
+
+    let (u_allocs, u_bytes, u_slice) =
+        measure_allocs(|| compute_uniform_window(black_box(&cfg)).expect("uniform slice"));
+    assert_eq!(u_slice.range(), 4_998..5_017);
+    assert_eq!(u_slice.visible_range(), 5_000..5_015);
+    assert_eq!(u_allocs, 0, "compute_uniform_window allocated {u_allocs}");
+    assert_eq!(u_bytes, 0, "compute_uniform_window allocated {u_bytes} B");
+
+    let (b_allocs, b_bytes, bounds) = measure_allocs(|| visible_index_bounds(black_box(&cfg)));
+    assert_eq!(bounds, Some((4_998, 5_016)));
+    assert_eq!(b_allocs, 0, "visible_index_bounds allocated {b_allocs}");
+    assert_eq!(b_bytes, 0, "visible_index_bounds allocated {b_bytes} B");
+
+    let (su_allocs, su_bytes, same_win) = measure_allocs(|| {
+        should_update_virtual_window(
+            black_box(&cfg),
+            black_box(200_001.0),
+            black_box(600.0),
+            black_box(200_015.0),
+            black_box(600.0),
+        )
+    });
+    assert!(!same_win);
+    assert_eq!(
+        su_allocs, 0,
+        "uniform should_update_virtual_window allocated {su_allocs}"
+    );
+    assert_eq!(
+        su_bytes, 0,
+        "uniform should_update_virtual_window allocated {su_bytes} B"
+    );
+
+    let (sc_allocs, sc_bytes, crossed) = measure_allocs(|| {
+        should_update_virtual_window(
+            black_box(&cfg),
+            black_box(200_000.0),
+            black_box(600.0),
+            black_box(200_045.0),
+            black_box(600.0),
+        )
+    });
+    assert!(crossed);
+    assert_eq!(sc_allocs, 0, "uniform crossing check allocated {sc_allocs}");
+    assert_eq!(sc_bytes, 0, "uniform crossing check allocated {sc_bytes} B");
+
+    let (idx_allocs, idx_bytes, target_off) = measure_allocs(|| {
+        compute_scroll_offset_for_index(
+            black_box(&cfg),
+            black_box(999_999),
+            black_box(ScrollAlignment::End),
+        )
+    });
+    assert_eq!(target_off, Some(100_000.0 * 40.0 - 600.0));
+    assert_eq!(
+        idx_allocs, 0,
+        "compute_scroll_offset_for_index allocated {idx_allocs}"
+    );
+    assert_eq!(
+        idx_bytes, 0,
+        "compute_scroll_offset_for_index allocated {idx_bytes} B"
+    );
+
+    let (end_allocs, end_bytes, reached) =
+        measure_allocs(|| is_virtual_end_reached(black_box(&cfg), black_box(1)));
+    assert!(!reached);
+    assert_eq!(
+        end_allocs, 0,
+        "is_virtual_end_reached allocated {end_allocs}"
+    );
+    assert_eq!(
+        end_bytes, 0,
+        "is_virtual_end_reached allocated {end_bytes} B"
+    );
+
+    // Steady-state VirtualItemSizeCache::retain_in_bounds is O(1) and zero-alloc.
+    let mut cache = VirtualItemSizeCache::new();
+    for idx in 0..64 {
+        cache.record(idx * 3, 48.0);
+    }
+    let (ret_allocs, ret_bytes, ()) = measure_allocs(|| cache.retain_in_bounds(black_box(1_000)));
+    assert_eq!(cache.len(), 64);
+    assert_eq!(ret_allocs, 0);
+    assert_eq!(ret_bytes, 0);
+}
+
+#[test]
+fn virtual_controller_recovers_cleanly_from_poisoned_mutex() {
+    use draki_plugin_virtual::VirtualController;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let controller = VirtualController::new();
+    controller
+        .register(
+            "feed",
+            VirtualizerOptions::new(100, SizeEstimator::fixed(40.0)).with_viewport_size(200.0),
+        )
+        .expect("register feed");
+
+    // Poison internal mutex by panicking inside a custom RangeExtractor while holding with_instance_mut!
+    struct PanickingExtractor;
+    impl draki_plugin_virtual::RangeExtractor for PanickingExtractor {
+        fn extract(&self, _range: VirtualRange) -> Vec<usize> {
+            panic!("intentional poison inside VirtualController lock");
+        }
+    }
+
+    // Register an instance with PanickingExtractor and trigger virtual_items() under catch_unwind.
+    controller
+        .register(
+            "poisoner",
+            VirtualizerOptions::new(10, SizeEstimator::fixed(40.0))
+                .with_viewport_size(120.0)
+                .with_range_extractor(std::sync::Arc::new(PanickingExtractor)),
+        )
+        .expect("register poisoner");
+    let poisoned = catch_unwind(AssertUnwindSafe(|| {
+        let _ = controller.virtual_items("poisoner");
+    }));
+    assert!(poisoned.is_err());
+
+    // Subsequent calls on VirtualController must recover via lock_or_recover instead of panicking!
+    assert!(controller.contains("feed"));
+    assert_eq!(
+        controller.ids(),
+        vec!["feed".to_string(), "poisoner".to_string()]
+    );
+    assert_eq!(controller.total_size("feed").expect("total_size"), 4_000.0);
+    controller
+        .unregister("poisoner")
+        .expect("unregister poisoner");
+    assert!(!controller.contains("poisoner"));
+}

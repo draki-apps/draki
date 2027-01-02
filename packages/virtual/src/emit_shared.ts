@@ -14,6 +14,7 @@ import {
   type VirtualSpecData,
   type VirtualSpecType,
 } from "./primitives.ts";
+import type { ScrollAlignment } from "./virtualizer.ts";
 
 const MAX_WASM32_USIZE = 0xffff_ffff;
 
@@ -22,6 +23,19 @@ export function formatRustUsize(n: number): string {
   const rounded = Math.round(n);
   if (rounded >= MAX_WASM32_USIZE) return `${MAX_WASM32_USIZE}`;
   return `${rounded}`;
+}
+
+export function emitRustScrollAlignment(align: ScrollAlignment | undefined): string {
+  switch (align) {
+    case "start":
+      return "draki_plugin_virtual::ScrollAlignment::Start";
+    case "center":
+      return "draki_plugin_virtual::ScrollAlignment::Center";
+    case "end":
+      return "draki_plugin_virtual::ScrollAlignment::End";
+    default:
+      return "draki_plugin_virtual::ScrollAlignment::Auto";
+  }
 }
 
 export function readVirtualSpec(
@@ -94,6 +108,14 @@ export function emitVirtualLoopBodyExpr(
   return helpers.emitChild(body.bodyNode);
 }
 
+function borrowIfNeeded(expr: string, wrapParens = false): string {
+  const trimmed = expr.trimStart();
+  if (trimmed.startsWith("&")) {
+    return expr;
+  }
+  return wrapParens ? `&(${expr})` : `&${expr}`;
+}
+
 export function emitVirtualItemsSlice(
   node: IrNode,
   helpers: EngineEmitHelpers,
@@ -115,7 +137,7 @@ export function emitVirtualItemsSlice(
       ...(val.source ? { source: val.source } : {}),
       ...(val.index_var ? { index_var: val.index_var } : {}),
     });
-    return `&${expr}`;
+    return borrowIfNeeded(expr);
   }
   if (val.kind === "loop_item") {
     const expr = helpers.emitExpr({
@@ -123,11 +145,11 @@ export function emitVirtualItemsSlice(
       var_name: val.var_name,
       path: val.path,
     });
-    return `&${expr}`;
+    return borrowIfNeeded(expr);
   }
   if (val.kind === "expr") {
     const expr = helpers.emitExpr(val.expr);
-    return `&(${expr})`;
+    return borrowIfNeeded(expr, true);
   }
   if (val.kind === "string_list") {
     const items = val.values.map((s) => escapeRustString(s)).join(", ");
@@ -176,6 +198,43 @@ export function emitScrollOffsetExpr(
     return `(${assertIdent(val.var_name, "loop index")}) as f32`;
   }
   return "0.0_f32";
+}
+
+export function emitScrollToIndexIsizeExpr(
+  val: IrValue | undefined,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  if (!val) return undefined;
+  if (val.kind === "number") {
+    if (!Number.isFinite(val.value)) return undefined;
+    return `${Math.trunc(val.value)}_isize`;
+  }
+  if (val.kind === "state") {
+    const raw = helpers.emitExpr({
+      kind: "state",
+      path: val.path,
+      ...(val.source ? { source: val.source } : {}),
+      ...(val.index_var ? { index_var: val.index_var } : {}),
+    });
+    return `(${raw}) as isize`;
+  }
+  if (val.kind === "expr") {
+    return `(${helpers.emitExpr(val.expr)}) as isize`;
+  }
+  if (val.kind === "loop_item") {
+    const raw = helpers.emitExpr({
+      kind: "loop_item",
+      var_name: val.var_name,
+      path: val.path,
+    });
+    return `(${raw}) as isize`;
+  }
+  if (val.kind === "loop_index") {
+    return `(${assertIdent(val.var_name, "loop index")}) as isize`;
+  }
+  throw new StaticEvalError(
+    `<Virtual*> scrollToIndex expected number, state, loop item, or numeric expression, got "${val.kind}".`,
+  );
 }
 
 export function emitMeasuredSizesCloneExpr(
@@ -298,6 +357,31 @@ export function emitOnViewportResizeCallback(
     "__viewport_size",
     helpers,
   );
+}
+
+export function emitOnEndReachedCallback(
+  node: IrNode,
+  helpers: EngineEmitHelpers,
+): string | undefined {
+  const val = node.props.on_end_reached;
+  if (!val) return undefined;
+  const eventParam = "__end_count";
+  let payloadExpr = eventParam;
+  if (val.kind === "local_setter") {
+    const decl = helpers.getLocalSetterDecl(val.field);
+    if (decl?.kind === "bool") payloadExpr = "true";
+    else if (decl?.kind === "int") payloadExpr = `${eventParam} as i32`;
+    else if (decl?.kind === "float") payloadExpr = `${eventParam} as f32`;
+    else if (decl?.kind === "string") payloadExpr = `${eventParam}.to_string()`;
+  }
+  return helpers.emitEventCallback({
+    val,
+    tag: node.tag,
+    propName: "onEndReached",
+    eventParam,
+    eventType: "usize",
+    payloadExpr,
+  });
 }
 
 export function emitOnMeasureItemCallback(

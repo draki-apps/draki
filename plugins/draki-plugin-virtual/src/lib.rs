@@ -1,6 +1,6 @@
 //! Headless TanStack-style virtualizer engine, windowed layout helpers, and Draki runtime plugin.
 //!
-//! Enable the optional `iced`, `gpui`, or `web` feature to access thin native rendering adapters
+//! Enable the optional `iced` or `gpui` feature to access thin native rendering adapters
 //! backed by the same deterministic pure-Rust [`Virtualizer`] and [`compute_virtual_window`].
 
 mod commands;
@@ -29,9 +29,10 @@ pub use plugin::{
 pub use range::{DefaultRangeExtractor, RangeExtractor, StickyRangeExtractor, VirtualRange};
 pub use virtualizer::Virtualizer;
 pub use window::{
-    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, ITEM_MEASURE_EPSILON, VirtualItemMeasurement,
-    VirtualItemSizeCache, VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig,
-    VirtualWindowSlice, apply_item_measurement, compute_virtual_window,
-    should_update_virtual_window, should_update_virtual_window_with_extra_sizes,
-    visible_index_bounds,
+    DEFAULT_ESTIMATE_SIZE, DEFAULT_VIEWPORT_SIZE, ITEM_MEASURE_EPSILON, UniformWindowSlice,
+    VirtualItemMeasurement, VirtualItemSizeCache, VirtualLaneSlice, VirtualScrollMetrics,
+    VirtualWindowConfig, VirtualWindowSlice, apply_item_measurement,
+    compute_scroll_offset_for_index, compute_uniform_window, compute_virtual_window,
+    is_virtual_end_reached, should_update_virtual_window,
+    should_update_virtual_window_with_extra_sizes, visible_index_bounds,
 };

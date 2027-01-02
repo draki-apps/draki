@@ -1,34 +1,48 @@
 //! Thin GPUI 0.3 windowed virtual list, grid, and table adapters backed by [`crate::Virtualizer`].
 //!
-//! Because GPUI's `div().track_scroll(handle).overflow_*_scroll()` automatically notifies the
-//! owning view whenever scroll wheel events update `handle.offset()`, these helpers accept
-//! borrowed slices `&[T]` and non-`'static` item renderers without cloning the full dataset.
-//! [`virtual_list_auto_measured`], [`virtual_grid_auto_measured`], and
-//! [`virtual_table_auto_measured`] additionally hook GPUI's `on_children_prepainted` bounds
-//! callback into a [`VirtualItemSizeCache`] so variable-height/width items are measured
-//! automatically without user bookkeeping.
+//! Eligible fixed-height vertical single-lane lists automatically dispatch through a 120Hz
+//! O(visible) [`gpui::uniform_list`] fast path that bypasses Taffy flexbox container and spacer
+//! layout while preserving borrowed `&[T]` item slices, non-`'static` render closures, `overscan`
+//! pre-staging, `pending_initial_offset` Frame-1-to-Frame-2 restoration, `scroll_to_index`,
+//! `on_scroll` / `on_end_reached`, `empty` states, and keyboard/wheel scrolling. Variable-height,
+//! gapped, padded, horizontal, sticky-item, and custom header/footer configurations fall back
+//! seamlessly to the general spacer virtualizer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use draki_gpui_core::gpui::{ScrollHandle, UniformListScrollHandle};
+use draki_gpui_core::gpui::{ScrollHandle, UniformListScrollHandle, UniformListScrollState};
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px, uniform_list,
 };
 
-use crate::options::VirtualItem;
+#[doc(hidden)]
+pub use gpui as __reexport_gpui;
+
+use crate::options::ScrollAlignment;
 use crate::window::{
-    ITEM_MEASURE_EPSILON, VirtualLaneSlice, VirtualWindowConfig, VirtualWindowSlice,
-    compute_virtual_window, compute_virtual_window_with_extra_sizes, sanitize_non_negative,
-    should_update_virtual_window, should_update_virtual_window_with_extra_sizes,
+    AdapterLaneSlice, ITEM_MEASURE_EPSILON, VirtualWindowConfig, compute_adapter_window,
+    compute_scroll_offset_for_index_with_extra_sizes, compute_uniform_window,
+    is_virtual_end_reached_with_extra_sizes, sanitize_non_negative, should_update_virtual_window,
+    should_update_virtual_window_with_extra_sizes,
 };
 pub use crate::window::{VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement};
 
 const GPUI_ITEM_SIZE_CACHE_CAP: usize = 256;
 const GPUI_SCROLL_SYNC_EPSILON: f32 = 0.01;
+
+/// Optional in-flow header, in-flow footer, and empty-state elements for
+/// [`virtual_list_with_extras`] and [`virtual_list_auto_measured_with_extras`].
+#[derive(Default)]
+pub struct GpuiVirtualListExtras {
+    pub header: Option<AnyElement>,
+    pub footer: Option<AnyElement>,
+    pub empty: Option<AnyElement>,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct GpuiScrollSyncEntry {
@@ -88,6 +102,58 @@ impl GpuiScrollSyncStore {
             },
         );
         self.touch(id);
+    }
+
+    fn remove(&mut self, id: &ElementId) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+}
+
+#[derive(Default)]
+struct GpuiUniformHandleStore {
+    map: HashMap<ElementId, UniformListScrollHandle>,
+    order: VecDeque<ElementId>,
+}
+
+impl GpuiUniformHandleStore {
+    fn touch(&mut self, id: &ElementId) {
+        if self.order.back() == Some(id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self.order.remove(pos).expect("indexed uniform handle id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.clone());
+        }
+        while self.order.len() > GPUI_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if &evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn ensure(&mut self, id: &ElementId, scroll_handle: &ScrollHandle) -> UniformListScrollHandle {
+        if let Some(existing) = self.map.get(id).cloned() {
+            existing.0.borrow_mut().base_handle = scroll_handle.clone();
+            self.touch(id);
+            return existing;
+        }
+        let created = UniformListScrollHandle(Rc::new(RefCell::new(UniformListScrollState {
+            base_handle: scroll_handle.clone(),
+            deferred_scroll_to_item: None,
+            last_item_size: None,
+            y_flipped: false,
+        })));
+        self.map.insert(id.clone(), created.clone());
+        self.touch(id);
+        created
     }
 
     fn remove(&mut self, id: &ElementId) {
@@ -183,12 +249,12 @@ impl GpuiSizeCacheStore {
 }
 
 #[derive(Default)]
-struct GpuiScrollLastStore {
-    map: HashMap<String, (f32, f32)>,
+struct GpuiKeyedValueStore<V: Copy> {
+    map: HashMap<String, V>,
     order: VecDeque<String>,
 }
 
-impl GpuiScrollLastStore {
+impl<V: Copy> GpuiKeyedValueStore<V> {
     fn touch(&mut self, vkey: &str) {
         if self.order.back().is_some_and(|existing| existing == vkey) {
             return;
@@ -197,7 +263,7 @@ impl GpuiScrollLastStore {
             let existing = self
                 .order
                 .remove(pos)
-                .expect("indexed gpui scroll last key");
+                .expect("indexed gpui keyed store entry");
             self.order.push_back(existing);
         } else {
             self.order.push_back(vkey.to_owned());
@@ -214,17 +280,17 @@ impl GpuiScrollLastStore {
         }
     }
 
-    fn get(&mut self, vkey: &str) -> Option<(f32, f32)> {
+    fn get(&mut self, vkey: &str) -> Option<V> {
         let val = self.map.get(vkey).copied()?;
         self.touch(vkey);
         Some(val)
     }
 
-    fn set(&mut self, vkey: &str, offset: f32, viewport: f32) {
+    fn set(&mut self, vkey: &str, value: V) {
         if let Some(existing) = self.map.get_mut(vkey) {
-            *existing = (offset, viewport);
+            *existing = value;
         } else {
-            self.map.insert(vkey.to_owned(), (offset, viewport));
+            self.map.insert(vkey.to_owned(), value);
         }
         self.touch(vkey);
     }
@@ -305,8 +371,14 @@ thread_local! {
         RefCell::new(GpuiSizeCacheStore::default());
     static GPUI_SCROLL_SYNC_STATE: RefCell<GpuiScrollSyncStore> =
         RefCell::new(GpuiScrollSyncStore::default());
-    static GPUI_SCROLL_LAST_STATE: RefCell<GpuiScrollLastStore> =
-        RefCell::new(GpuiScrollLastStore::default());
+    static GPUI_UNIFORM_HANDLES: RefCell<GpuiUniformHandleStore> =
+        RefCell::new(GpuiUniformHandleStore::default());
+    static GPUI_SCROLL_LAST_STATE: RefCell<GpuiKeyedValueStore<(f32, f32)>> =
+        RefCell::new(GpuiKeyedValueStore::default());
+    static GPUI_SCROLL_INDEX_LAST_STATE: RefCell<GpuiKeyedValueStore<Option<usize>>> =
+        RefCell::new(GpuiKeyedValueStore::default());
+    static GPUI_END_REACHED_STATE: RefCell<GpuiKeyedValueStore<Option<usize>>> =
+        RefCell::new(GpuiKeyedValueStore::default());
     static GPUI_MEASURE_SENT_STATE: RefCell<GpuiMeasureSentStore> =
         RefCell::new(GpuiMeasureSentStore::default());
 }
@@ -319,34 +391,34 @@ enum GpuiMeasureSink {
 }
 
 impl GpuiMeasureSink {
-    fn compute_window(
+    fn compute_adapter_slice(
         &self,
         resolved: &VirtualWindowConfig,
         item_count: usize,
-    ) -> VirtualWindowSlice {
+    ) -> crate::window::AdapterWindowSlice {
         match self {
-            Self::None => compute_virtual_window(resolved),
+            Self::None => compute_adapter_window(resolved, None),
             Self::ThreadLocal(id) => GPUI_ITEM_SIZE_CACHES.with(|slot| {
                 let Ok(mut store) = slot.try_borrow_mut() else {
-                    return compute_virtual_window(resolved);
+                    return compute_adapter_window(resolved, None);
                 };
                 let Some(entry) = store.get_mut(id) else {
-                    return compute_virtual_window(resolved);
+                    return compute_adapter_window(resolved, None);
                 };
                 if entry.cache.is_empty() {
-                    return compute_virtual_window(resolved);
+                    return compute_adapter_window(resolved, None);
                 }
                 entry.retain_in_bounds(item_count);
-                compute_virtual_window_with_extra_sizes(resolved, Some(entry.cache.as_map()))
+                compute_adapter_window(resolved, Some(entry.cache.as_map()))
             }),
             Self::Shared(cache) => {
-                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
+                let mut guard = draki_runtime::sync::lock_or_recover(cache);
                 if guard.is_empty() {
                     drop(guard);
-                    compute_virtual_window(resolved)
+                    compute_adapter_window(resolved, None)
                 } else {
                     guard.retain_in_bounds(item_count);
-                    compute_virtual_window_with_extra_sizes(resolved, Some(guard.as_map()))
+                    compute_adapter_window(resolved, Some(guard.as_map()))
                 }
             }
         }
@@ -369,7 +441,7 @@ impl GpuiMeasureSink {
                 changed
             }),
             Self::Shared(cache) => {
-                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
+                let mut guard = draki_runtime::sync::lock_or_recover(cache);
                 let mut changed = false;
                 for &(idx, size) in measurements {
                     if guard.record(idx, size) {
@@ -384,6 +456,44 @@ impl GpuiMeasureSink {
     fn is_enabled(&self) -> bool {
         !matches!(self, Self::None)
     }
+}
+
+/// Returns `true` when `cfg` can be rendered via GPUI's native 120Hz O(visible)
+/// [`gpui::uniform_list`] fast path without altering layout geometry or scroll semantics.
+///
+/// Eligibility requires:
+/// - Vertical single-lane layout (`!cfg.horizontal && cfg.lanes <= 1`)
+/// - Strictly positive finite fixed `estimate_size > 0.0`
+/// - Zero inter-item `gap` (`cfg.gap.is_finite() && cfg.gap <= 0.0`)
+/// - Zero scrollable start/end content padding (`cfg.padding_start <= 0.0 && cfg.padding_end <= 0.0`, finite)
+/// - No pinned in-list sticky headers (`cfg.sticky_indices.is_empty()`)
+/// - No variable-height overrides (`cfg.measured_sizes.is_empty()`)
+#[inline]
+pub fn is_gpui_uniform_list_eligible(cfg: &VirtualWindowConfig) -> bool {
+    !cfg.horizontal
+        && cfg.lanes <= 1
+        && cfg.estimate_size.is_finite()
+        && cfg.estimate_size > 0.0
+        && cfg.gap.is_finite()
+        && cfg.gap <= 0.0
+        && cfg.padding_start.is_finite()
+        && cfg.padding_start <= 0.0
+        && cfg.padding_end.is_finite()
+        && cfg.padding_end <= 0.0
+        && cfg.sticky_indices.is_empty()
+        && cfg.measured_sizes.is_empty()
+}
+
+fn ensure_uniform_handle(id: &ElementId, scroll_handle: &ScrollHandle) -> UniformListScrollHandle {
+    GPUI_UNIFORM_HANDLES.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut store) => store.ensure(id, scroll_handle),
+        Err(_) => UniformListScrollHandle(Rc::new(RefCell::new(UniformListScrollState {
+            base_handle: scroll_handle.clone(),
+            deferred_scroll_to_item: None,
+            last_item_size: None,
+            y_flipped: false,
+        }))),
+    })
 }
 
 /// Records item measurements into the thread-local GPUI [`VirtualItemSizeCache`] keyed by `id`.
@@ -469,18 +579,212 @@ pub fn gpui_get_last_scroll(vkey: &str) -> Option<(f32, f32)> {
 pub fn gpui_set_last_scroll(vkey: &str, offset: f32, viewport: f32) {
     GPUI_SCROLL_LAST_STATE.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
-            store.set(vkey, offset, viewport);
+            store.set(vkey, (offset, viewport));
         }
     });
 }
 
-/// Clears the last emitted `(scroll_offset, viewport)` pair for `vkey`.
+/// Clears the last emitted `(scroll_offset, viewport)`, `scroll_to_index`, and `end_reached`
+/// tracking entries for `vkey`.
 pub fn clear_gpui_last_scroll(vkey: &str) {
     GPUI_SCROLL_LAST_STATE.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
             store.remove(vkey);
         }
     });
+    GPUI_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(vkey);
+        }
+    });
+    GPUI_END_REACHED_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(vkey);
+        }
+    });
+}
+
+/// Synchronizes `scroll_handle` with `cfg_offset` (including `pending_initial_offset` restoration
+/// across pre-layout `0x0` bounds → live bounds) and returns `(effective_offset, raw_measured_viewport)`.
+pub fn gpui_sync_scroll_offset(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    cfg_offset: f32,
+    horizontal: bool,
+) -> (f32, f32) {
+    let key = id.into();
+    let bounds = scroll_handle.bounds().size;
+    let effective = sync_gpui_scroll_offset(&key, scroll_handle, bounds, cfg_offset, horizontal);
+    let measured_vp = if horizontal {
+        f32::from(bounds.width)
+    } else {
+        f32::from(bounds.height)
+    };
+    (effective, measured_vp)
+}
+
+/// Programmatically scrolls `scroll_handle` to `index` (clamped to `0..cfg.count - 1`; no-op
+/// returning `None` when `cfg.count == 0`), preserving `pending_initial_offset` when invoked
+/// before live layout bounds exist.
+pub fn gpui_scroll_to_index(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    index: usize,
+    align: ScrollAlignment,
+    cfg: &VirtualWindowConfig,
+) -> Option<f32> {
+    if cfg.count == 0 {
+        return None;
+    }
+    let key = id.into();
+    let bounds = scroll_handle.bounds().size;
+    let has_live_bounds = f32::from(bounds.width) > 0.0 || f32::from(bounds.height) > 0.0;
+    let measured_vp = if cfg.horizontal {
+        f32::from(bounds.width)
+    } else {
+        f32::from(bounds.height)
+    };
+
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.scroll_offset = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+    if has_live_bounds {
+        effective_cfg.viewport_size = resolve_gpui_viewport(cfg.viewport_size, measured_vp);
+    }
+
+    let target_offset = GPUI_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return compute_scroll_offset_for_index_with_extra_sizes(
+                &effective_cfg,
+                index,
+                align,
+                None,
+            );
+        };
+        let Some(entry) = store.get_mut(&key) else {
+            return compute_scroll_offset_for_index_with_extra_sizes(
+                &effective_cfg,
+                index,
+                align,
+                None,
+            );
+        };
+        if entry.cache.is_empty() {
+            return compute_scroll_offset_for_index_with_extra_sizes(
+                &effective_cfg,
+                index,
+                align,
+                None,
+            );
+        }
+        entry.retain_in_bounds(effective_cfg.count);
+        compute_scroll_offset_for_index_with_extra_sizes(
+            &effective_cfg,
+            index,
+            align,
+            Some(entry.cache.as_map()),
+        )
+    })?;
+
+    set_scroll_handle_offset(scroll_handle, target_offset, cfg.horizontal);
+    let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+    let pending = (!has_live_bounds && target_offset > 0.0).then_some(target_offset);
+    let sanitized_cfg = sanitize_non_negative(cfg.scroll_offset);
+    GPUI_SCROLL_SYNC_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.set(
+                &key,
+                sanitized_cfg,
+                if has_live_bounds {
+                    target_offset
+                } else {
+                    post_handle
+                },
+                pending,
+            );
+        }
+    });
+    Some(target_offset)
+}
+
+/// Declaratively applies `target_index` once whenever it changes for `vkey` (clamping out-of-bounds
+/// positive indices to `cfg.count - 1`, and treating `None` or negative indices as inactive).
+pub fn gpui_sync_scroll_to_index(
+    vkey: &str,
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    target_index: Option<isize>,
+    align: ScrollAlignment,
+    cfg: &VirtualWindowConfig,
+) -> Option<f32> {
+    let normalized = target_index.and_then(|raw| (raw >= 0).then_some(raw as usize));
+    let prev = GPUI_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut store| store.get(vkey))
+            .flatten()
+    });
+    if normalized == prev {
+        return None;
+    }
+    GPUI_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.set(vkey, normalized);
+        }
+    });
+    let idx = normalized?;
+    gpui_scroll_to_index(id, scroll_handle, idx, align, cfg)
+}
+
+/// Edge-triggered end-of-list detector for `vkey`: returns `true` once when the visible window
+/// reaches within `threshold_items` of `cfg.count`, re-arming automatically when `cfg.count`
+/// grows (infinite-scroll pagination) or when the user scrolls back away from the end.
+pub fn gpui_check_end_reached(
+    vkey: &str,
+    id: impl Into<ElementId>,
+    cfg: &VirtualWindowConfig,
+    threshold_items: usize,
+) -> bool {
+    if cfg.count == 0 {
+        GPUI_END_REACHED_STATE.with(|slot| {
+            if let Ok(mut store) = slot.try_borrow_mut() {
+                store.set(vkey, None);
+            }
+        });
+        return false;
+    }
+    let key = id.into();
+    let reached = GPUI_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        };
+        let Some(entry) = store.get_mut(&key) else {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        };
+        if entry.cache.is_empty() {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        }
+        is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, Some(entry.cache.as_map()))
+    });
+
+    GPUI_END_REACHED_STATE.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return reached;
+        };
+        let last_fired = store.get(vkey).flatten();
+        if reached {
+            if last_fired == Some(cfg.count) {
+                false
+            } else {
+                store.set(vkey, Some(cfg.count));
+                true
+            }
+        } else {
+            if last_fired == Some(cfg.count) {
+                store.set(vkey, None);
+            }
+            false
+        }
+    })
 }
 
 /// Evaluates [`should_update_virtual_window_with_extra_sizes`] with cached GPUI item sizes for
@@ -515,8 +819,8 @@ pub fn gpui_should_update_cached_window(
     })
 }
 
-/// Clears the thread-local GPUI [`VirtualItemSizeCache`], measurement tracking, and scroll sync
-/// state for `id`.
+/// Clears the thread-local GPUI [`VirtualItemSizeCache`], measurement tracking, uniform handle,
+/// and scroll sync state for `id`.
 pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
     let key = id.into();
     GPUI_ITEM_SIZE_CACHES.with(|slot| {
@@ -525,6 +829,11 @@ pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
         }
     });
     GPUI_SCROLL_SYNC_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(&key);
+        }
+    });
+    GPUI_UNIFORM_HANDLES.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
             store.remove(&key);
         }
@@ -577,32 +886,16 @@ pub fn set_scroll_handle_offset(scroll_handle: &ScrollHandle, offset: f32, horiz
     }
 }
 
-fn resolve_gpui_config(
-    id: &ElementId,
-    scroll_handle: &ScrollHandle,
-    cfg: VirtualWindowConfig,
-    item_count: usize,
-) -> VirtualWindowConfig {
-    resolve_gpui_config_with_bounds(
-        id,
-        scroll_handle,
-        scroll_handle.bounds().size,
-        cfg,
-        item_count,
-    )
-}
-
-fn resolve_gpui_config_with_bounds(
+fn sync_gpui_scroll_offset(
     id: &ElementId,
     scroll_handle: &ScrollHandle,
     bounds: gpui::Size<gpui::Pixels>,
-    mut cfg: VirtualWindowConfig,
-    item_count: usize,
-) -> VirtualWindowConfig {
-    cfg.count = item_count;
+    raw_cfg_offset: f32,
+    horizontal: bool,
+) -> f32 {
     let has_live_bounds = f32::from(bounds.width) > 0.0 || f32::from(bounds.height) > 0.0;
-    let handle_offset = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
-    let sanitized_cfg = sanitize_non_negative(cfg.scroll_offset);
+    let handle_offset = scroll_offset_from_handle(scroll_handle, horizontal);
+    let sanitized_cfg = sanitize_non_negative(raw_cfg_offset);
 
     let prev = GPUI_SCROLL_SYNC_STATE.with(|slot| {
         slot.try_borrow_mut()
@@ -610,16 +903,14 @@ fn resolve_gpui_config_with_bounds(
             .and_then(|mut store| store.get(id))
     });
 
-    let effective_offset = match prev {
+    match prev {
         Some(entry) => {
             let cfg_changed = (sanitized_cfg - entry.last_cfg).abs() >= GPUI_SCROLL_SYNC_EPSILON;
             let handle_changed =
                 (handle_offset - entry.last_handle).abs() >= GPUI_SCROLL_SYNC_EPSILON;
             if cfg_changed && !handle_changed {
-                // Caller updated scrollOffset programmatically without user scrolling:
-                // push the new offset into ScrollHandle so the rendered viewport stays in sync.
-                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
-                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, horizontal);
                 let pending = if !has_live_bounds && sanitized_cfg > 0.0 {
                     Some(sanitized_cfg)
                 } else {
@@ -641,10 +932,8 @@ fn resolve_gpui_config_with_bounds(
                 });
                 sanitized_cfg
             } else if !has_live_bounds && handle_offset == 0.0 && sanitized_cfg > 0.0 {
-                // Pre-layout frame: push initial offset into ScrollHandle and preserve pending
-                // target so it survives the first layout pass if GPUI ignores/clamps pre-layout offset.
-                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
-                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, horizontal);
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
                         store.set(id, sanitized_cfg, post_handle, Some(sanitized_cfg));
@@ -652,15 +941,13 @@ fn resolve_gpui_config_with_bounds(
                 });
                 sanitized_cfg
             } else if has_live_bounds && let Some(pending) = entry.pending_initial_offset {
-                // First frame after live bounds arrive: if GPUI ignored or clamped the pre-layout
-                // `set_offset` back to 0.0, re-apply `pending` once instead of snapping to 0.0.
                 let resolved = if handle_offset == 0.0 {
-                    set_scroll_handle_offset(scroll_handle, pending, cfg.horizontal);
+                    set_scroll_handle_offset(scroll_handle, pending, horizontal);
                     pending
                 } else {
                     handle_offset
                 };
-                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, horizontal);
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
                         store.set(
@@ -677,7 +964,6 @@ fn resolve_gpui_config_with_bounds(
                 });
                 resolved
             } else {
-                // Live ScrollHandle movement takes precedence (including scrolling back to 0.0).
                 let resolved = if handle_offset > 0.0 || has_live_bounds {
                     handle_offset
                 } else {
@@ -698,8 +984,8 @@ fn resolve_gpui_config_with_bounds(
         }
         None => {
             if handle_offset == 0.0 && sanitized_cfg > 0.0 {
-                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
-                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, horizontal);
                 let pending = (!has_live_bounds).then_some(sanitized_cfg);
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
@@ -730,11 +1016,36 @@ fn resolve_gpui_config_with_bounds(
                 resolved
             }
         }
-    };
-    cfg.scroll_offset = effective_offset;
+    }
+}
 
-    // Whenever live bounds are available, always update viewport_size from the real laid-out
-    // scroll container instead of freezing on the initial estimate.
+fn resolve_gpui_config(
+    id: &ElementId,
+    scroll_handle: &ScrollHandle,
+    cfg: VirtualWindowConfig,
+    item_count: usize,
+) -> VirtualWindowConfig {
+    resolve_gpui_config_with_bounds(
+        id,
+        scroll_handle,
+        scroll_handle.bounds().size,
+        cfg,
+        item_count,
+    )
+}
+
+fn resolve_gpui_config_with_bounds(
+    id: &ElementId,
+    scroll_handle: &ScrollHandle,
+    bounds: gpui::Size<gpui::Pixels>,
+    mut cfg: VirtualWindowConfig,
+    item_count: usize,
+) -> VirtualWindowConfig {
+    cfg.count = item_count;
+    let has_live_bounds = f32::from(bounds.width) > 0.0 || f32::from(bounds.height) > 0.0;
+    cfg.scroll_offset =
+        sync_gpui_scroll_offset(id, scroll_handle, bounds, cfg.scroll_offset, cfg.horizontal);
+
     if has_live_bounds {
         let measured = if cfg.horizontal {
             f32::from(bounds.width)
@@ -744,6 +1055,73 @@ fn resolve_gpui_config_with_bounds(
         cfg.viewport_size = resolve_gpui_viewport(cfg.viewport_size, measured);
     }
     cfg
+}
+
+fn attach_gpui_keyboard_scroll<E>(
+    element: E,
+    scroll_handle: &ScrollHandle,
+    estimate_size: f32,
+    horizontal: bool,
+) -> E
+where
+    E: gpui::InteractiveElement,
+{
+    let step_px = if estimate_size.is_finite() && estimate_size > 0.0 {
+        estimate_size
+    } else {
+        crate::window::DEFAULT_ESTIMATE_SIZE
+    };
+    let handle = scroll_handle.clone();
+    element
+        .tab_index(0)
+        .tab_stop(false)
+        .on_key_down(move |event, window, _cx| {
+            if window.default_prevented() || event.keystroke.modifiers.modified() {
+                return;
+            }
+            let max_off = if horizontal {
+                f32::from(handle.max_offset().x)
+            } else {
+                f32::from(handle.max_offset().y)
+            };
+            if !max_off.is_finite() || max_off <= 0.0 {
+                return;
+            }
+            let bounds = handle.bounds().size;
+            let viewport = if horizontal {
+                f32::from(bounds.width)
+            } else {
+                f32::from(bounds.height)
+            };
+            let page_step = (viewport.max(step_px) - step_px).max(step_px);
+            let cur = scroll_offset_from_handle(&handle, horizontal);
+            let key = event.keystroke.key.as_str();
+            let target = if horizontal {
+                match key {
+                    "left" => (cur - step_px).max(0.0),
+                    "right" => (cur + step_px).min(max_off),
+                    "pageup" => (cur - page_step).max(0.0),
+                    "pagedown" => (cur + page_step).min(max_off),
+                    "home" => 0.0,
+                    "end" => max_off,
+                    _ => return,
+                }
+            } else {
+                match key {
+                    "up" => (cur - step_px).max(0.0),
+                    "down" => (cur + step_px).min(max_off),
+                    "pageup" => (cur - page_step).max(0.0),
+                    "pagedown" => (cur + page_step).min(max_off),
+                    "home" => 0.0,
+                    "end" => max_off,
+                    _ => return,
+                }
+            };
+            if (target - cur).abs() > GPUI_SCROLL_SYNC_EPSILON {
+                set_scroll_handle_offset(&handle, target, horizontal);
+                window.refresh();
+            }
+        })
 }
 
 fn attach_prepaint_measurement(
@@ -779,17 +1157,15 @@ fn attach_prepaint_measurement(
                 });
             }
             GpuiMeasureSink::Shared(cache) => {
-                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
-                {
-                    for (&index, bounds) in item_indices.iter().zip(child_bounds.iter()) {
-                        let measured = if horizontal {
-                            f32::from(bounds.size.width)
-                        } else {
-                            f32::from(bounds.size.height)
-                        };
-                        if guard.record(index, measured) {
-                            changed = true;
-                        }
+                let mut guard = draki_runtime::sync::lock_or_recover(cache);
+                for (&index, bounds) in item_indices.iter().zip(child_bounds.iter()) {
+                    let measured = if horizontal {
+                        f32::from(bounds.size.width)
+                    } else {
+                        f32::from(bounds.size.height)
+                    };
+                    if guard.record(index, measured) {
+                        changed = true;
                     }
                 }
             }
@@ -803,7 +1179,7 @@ fn attach_prepaint_measurement(
 }
 
 fn build_lane_column<T, F>(
-    lane_slice: &VirtualLaneSlice,
+    lane_slice: &AdapterLaneSlice,
     items: &[T],
     gap: f32,
     flex_grow: bool,
@@ -829,24 +1205,24 @@ where
         );
     }
 
-    if !lane_slice.items.is_empty() {
+    if !lane_slice.indices.is_empty() {
         let mut items_box = div().w_full().flex().flex_col().flex_shrink_0();
         if gap > 0.0 {
             items_box = items_box.gap(px(gap));
         }
         let mut rendered_indices = if sink.is_enabled() {
-            Vec::with_capacity(lane_slice.items.len())
+            Vec::with_capacity(lane_slice.indices.len())
         } else {
             Vec::new()
         };
-        for vi in &lane_slice.items {
-            if let Some(item) = items.get(vi.index) {
+        lane_slice.indices.for_each(|index| {
+            if let Some(item) = items.get(index) {
                 if sink.is_enabled() {
-                    rendered_indices.push(vi.index);
+                    rendered_indices.push(index);
                 }
-                items_box = items_box.child(render_item(item, vi.index));
+                items_box.extend(std::iter::once(render_item(item, index)));
             }
-        }
+        });
         items_box = attach_prepaint_measurement(items_box, rendered_indices, false, sink);
         lane_col = lane_col.child(items_box);
     }
@@ -864,7 +1240,7 @@ where
 }
 
 fn wrap_with_sticky<T, F>(
-    sticky_items: &[VirtualItem],
+    sticky_indices: &[usize],
     items: &[T],
     horizontal: bool,
     gap: f32,
@@ -875,7 +1251,7 @@ fn wrap_with_sticky<T, F>(
 where
     F: FnMut(&T, usize) -> AnyElement,
 {
-    if sticky_items.is_empty() {
+    if sticky_indices.is_empty() {
         return scroll_el;
     }
 
@@ -888,16 +1264,16 @@ where
         sticky_box = sticky_box.gap(px(gap));
     }
     let mut rendered_indices = if sink.is_enabled() {
-        Vec::with_capacity(sticky_items.len())
+        Vec::with_capacity(sticky_indices.len())
     } else {
         Vec::new()
     };
-    for vi in sticky_items {
-        if let Some(item) = items.get(vi.index) {
+    for &index in sticky_indices {
+        if let Some(item) = items.get(index) {
             if sink.is_enabled() {
-                rendered_indices.push(vi.index);
+                rendered_indices.push(index);
             }
-            sticky_box = sticky_box.child(render_item(item, vi.index));
+            sticky_box = sticky_box.child(render_item(item, index));
         }
     }
     sticky_box = attach_prepaint_measurement(sticky_box, rendered_indices, horizontal, sink);
@@ -921,12 +1297,100 @@ where
     }
 }
 
-fn virtual_list_inner<T, F>(
+fn build_gpui_uniform_list<T, F>(
+    id: ElementId,
+    scroll_handle: &ScrollHandle,
+    items: &[T],
+    resolved: &VirtualWindowConfig,
+    mut render_item: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    let slice = compute_uniform_window(resolved)
+        .expect("is_gpui_uniform_list_eligible guarantees uniform single-lane config");
+    let item_count = items.len();
+    let item_height = slice.item_size;
+    let window_start = slice.start_index;
+    let window_end = slice.end_exclusive;
+
+    // Guard GPUI UniformList against negative scroll offsets on short non-scrollable lists when
+    // live viewport bounds exceed total content height.
+    let live_height = f32::from(scroll_handle.bounds().size.height);
+    if live_height > 0.0
+        && slice.total_size <= live_height
+        && scroll_offset_from_handle(scroll_handle, false) > 0.0
+    {
+        set_scroll_handle_offset(scroll_handle, 0.0, false);
+    }
+
+    let mut slots: Vec<Option<AnyElement>> =
+        Vec::with_capacity(window_end.saturating_sub(window_start));
+    for ix in window_start..window_end {
+        let slot = items.get(ix).map(|item| {
+            div()
+                .w_full()
+                .h(px(item_height))
+                .flex_shrink_0()
+                .child(render_item(item, ix))
+                .into_any_element()
+        });
+        slots.push(slot);
+    }
+
+    let slots_cell = RefCell::new(slots);
+    let probe_calls = Cell::new(0u8);
+    let scheduled_miss_refresh = Cell::new(false);
+    let uniform_handle = ensure_uniform_handle(&id, scroll_handle);
+
+    let list = uniform_list(id, item_count, move |range, window, _cx| {
+        let call_no = probe_calls.get();
+        probe_calls.set(call_no.saturating_add(1));
+        if call_no < 2 && range.len() == 1 {
+            return vec![div().w_full().h(px(item_height)).into_any_element()];
+        }
+
+        let mut out = Vec::with_capacity(range.len());
+        let mut missed = false;
+        if let Ok(mut guard) = slots_cell.try_borrow_mut() {
+            for ix in range {
+                let taken = if ix >= window_start && ix < window_end {
+                    guard.get_mut(ix - window_start).and_then(Option::take)
+                } else {
+                    None
+                };
+                if let Some(el) = taken {
+                    out.push(el);
+                } else {
+                    missed = true;
+                    out.push(div().w_full().h(px(item_height)).into_any_element());
+                }
+            }
+        } else {
+            for _ in range {
+                out.push(div().w_full().h(px(item_height)).into_any_element());
+            }
+        }
+        if missed && !scheduled_miss_refresh.replace(true) {
+            window.on_next_frame(|window, _cx| {
+                window.refresh();
+            });
+        }
+        out
+    })
+    .size_full()
+    .track_scroll(&uniform_handle);
+
+    attach_gpui_keyboard_scroll(list, scroll_handle, item_height, false).into_any_element()
+}
+
+fn virtual_list_inner_with_extras<T, F>(
     id: ElementId,
     scroll_handle: &ScrollHandle,
     items: &[T],
     mut cfg: VirtualWindowConfig,
     sink: GpuiMeasureSink,
+    extras: GpuiVirtualListExtras,
     mut render_item: F,
 ) -> AnyElement
 where
@@ -936,63 +1400,110 @@ where
     let resolved = resolve_gpui_config(&id, scroll_handle, cfg, items.len());
     let horizontal = resolved.horizontal;
     let gap = sanitize_non_negative(resolved.gap);
-    let slice = sink.compute_window(&resolved, items.len());
 
-    let flow_lane = &slice.lanes[0];
+    if items.is_empty() && extras.empty.is_some() {
+        let mut container = div().id(id).track_scroll(scroll_handle).size_full().flex();
+        container = if horizontal {
+            container.overflow_x_scroll().flex_row()
+        } else {
+            container.overflow_y_scroll().flex_col()
+        };
+        if let Some(hdr) = extras.header {
+            container = container.child(hdr);
+        }
+        if let Some(empty_el) = extras.empty {
+            container = container.child(empty_el);
+        }
+        if let Some(ftr) = extras.footer {
+            container = container.child(ftr);
+        }
+        return attach_gpui_keyboard_scroll(
+            container,
+            scroll_handle,
+            resolved.estimate_size,
+            horizontal,
+        )
+        .into_any_element();
+    }
+
+    if !sink.is_enabled()
+        && extras.header.is_none()
+        && extras.footer.is_none()
+        && is_gpui_uniform_list_eligible(&resolved)
+    {
+        return build_gpui_uniform_list(id, scroll_handle, items, &resolved, render_item);
+    }
+
+    let slice = sink.compute_adapter_slice(&resolved, items.len());
+    let flow_lane = slice.lanes.first();
     let scroll_el: AnyElement = if horizontal {
         let mut track = div().h_full().flex().flex_row().flex_shrink_0();
+        if let Some(hdr) = extras.header {
+            track = track.child(div().h_full().flex_shrink_0().child(hdr));
+        }
         if slice.leading_spacer > 0.0 {
             track = track.child(div().h_full().w(px(slice.leading_spacer)).flex_shrink_0());
         }
-        if !flow_lane.items.is_empty() {
+        if !flow_lane.indices.is_empty() {
             let mut items_box = div().h_full().flex().flex_row().flex_shrink_0();
             if gap > 0.0 {
                 items_box = items_box.gap(px(gap));
             }
             let mut rendered_indices = if sink.is_enabled() {
-                Vec::with_capacity(flow_lane.items.len())
+                Vec::with_capacity(flow_lane.indices.len())
             } else {
                 Vec::new()
             };
-            for vi in &flow_lane.items {
-                if let Some(item) = items.get(vi.index) {
+            flow_lane.indices.for_each(|index| {
+                if let Some(item) = items.get(index) {
                     if sink.is_enabled() {
-                        rendered_indices.push(vi.index);
+                        rendered_indices.push(index);
                     }
-                    items_box = items_box.child(render_item(item, vi.index));
+                    items_box.extend(std::iter::once(render_item(item, index)));
                 }
-            }
+            });
             items_box = attach_prepaint_measurement(items_box, rendered_indices, true, &sink);
             track = track.child(items_box);
         }
         if slice.trailing_spacer > 0.0 {
             track = track.child(div().h_full().w(px(slice.trailing_spacer)).flex_shrink_0());
         }
+        if let Some(ftr) = extras.footer {
+            track = track.child(div().h_full().flex_shrink_0().child(ftr));
+        }
 
-        div()
+        let scroll = div()
             .id(id)
             .track_scroll(scroll_handle)
             .overflow_x_scroll()
             .size_full()
             .flex()
             .flex_row()
-            .child(track)
+            .child(track);
+        attach_gpui_keyboard_scroll(scroll, scroll_handle, resolved.estimate_size, true)
             .into_any_element()
     } else {
         let lane_content = build_lane_column(flow_lane, items, gap, false, &sink, &mut render_item);
-        div()
+        let mut scroll = div()
             .id(id)
             .track_scroll(scroll_handle)
             .overflow_y_scroll()
             .size_full()
             .flex()
-            .flex_col()
-            .child(lane_content)
+            .flex_col();
+        if let Some(hdr) = extras.header {
+            scroll = scroll.child(div().w_full().flex_shrink_0().child(hdr));
+        }
+        scroll = scroll.child(lane_content);
+        if let Some(ftr) = extras.footer {
+            scroll = scroll.child(div().w_full().flex_shrink_0().child(ftr));
+        }
+        attach_gpui_keyboard_scroll(scroll, scroll_handle, resolved.estimate_size, false)
             .into_any_element()
     };
 
     wrap_with_sticky(
-        &slice.sticky_items,
+        &slice.sticky_indices,
         items,
         horizontal,
         gap,
@@ -1002,11 +1513,11 @@ where
     )
 }
 
-/// Renders a windowed virtual list in GPUI 0.3 backed by [`compute_virtual_window`].
+/// Renders a windowed virtual list in GPUI 0.3.
 ///
-/// Reads live scroll offset and live viewport bounds from `scroll_handle`, attaches
-/// `.track_scroll(scroll_handle)`, and renders only visible + overscan (+ pinned sticky) items
-/// with non-shrinking leading and trailing spacers.
+/// Automatically dispatches to the 120Hz O(visible) [`gpui::uniform_list`] fast path whenever
+/// [`is_gpui_uniform_list_eligible`] holds, falling back cleanly to the general spacer virtualizer
+/// for gapped, padded, horizontal, sticky, or variable-height lists.
 pub fn virtual_list<T, F>(
     id: impl Into<ElementId>,
     scroll_handle: &ScrollHandle,
@@ -1017,12 +1528,38 @@ pub fn virtual_list<T, F>(
 where
     F: FnMut(&T, usize) -> AnyElement,
 {
-    virtual_list_inner(
+    virtual_list_inner_with_extras(
         id.into(),
         scroll_handle,
         items,
         cfg,
         GpuiMeasureSink::None,
+        GpuiVirtualListExtras::default(),
+        render_item,
+    )
+}
+
+/// Renders a windowed virtual list in GPUI 0.3 with optional header, footer, and empty-state
+/// elements. Custom in-flow `header` / `footer` elements automatically select the general spacer
+/// virtualizer fallback, while `empty` renders when `items.is_empty()`.
+pub fn virtual_list_with_extras<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    extras: GpuiVirtualListExtras,
+    render_item: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    virtual_list_inner_with_extras(
+        id.into(),
+        scroll_handle,
+        items,
+        cfg,
+        GpuiMeasureSink::None,
+        extras,
         render_item,
     )
 }
@@ -1041,7 +1578,41 @@ where
 {
     let element_id = id.into();
     let sink = GpuiMeasureSink::ThreadLocal(element_id.clone());
-    virtual_list_inner(element_id, scroll_handle, items, cfg, sink, render_item)
+    virtual_list_inner_with_extras(
+        element_id,
+        scroll_handle,
+        items,
+        cfg,
+        sink,
+        GpuiVirtualListExtras::default(),
+        render_item,
+    )
+}
+
+/// Renders an auto-measured virtual list in GPUI 0.3 with optional header, footer, and empty-state
+/// elements.
+pub fn virtual_list_auto_measured_with_extras<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    extras: GpuiVirtualListExtras,
+    render_item: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    let element_id = id.into();
+    let sink = GpuiMeasureSink::ThreadLocal(element_id.clone());
+    virtual_list_inner_with_extras(
+        element_id,
+        scroll_handle,
+        items,
+        cfg,
+        sink,
+        extras,
+        render_item,
+    )
 }
 
 /// Renders a windowed virtual list in GPUI 0.3 with automatic per-item size measurement stored in
@@ -1057,12 +1628,13 @@ pub fn virtual_list_with_cache<T, F>(
 where
     F: FnMut(&T, usize) -> AnyElement,
 {
-    virtual_list_inner(
+    virtual_list_inner_with_extras(
         id.into(),
         scroll_handle,
         items,
         cfg,
         GpuiMeasureSink::Shared(cache),
+        GpuiVirtualListExtras::default(),
         render_item,
     )
 }
@@ -1073,6 +1645,7 @@ fn virtual_grid_inner<T, F>(
     items: &[T],
     mut cfg: VirtualWindowConfig,
     sink: GpuiMeasureSink,
+    empty: Option<AnyElement>,
     mut render_item: F,
 ) -> AnyElement
 where
@@ -1082,13 +1655,29 @@ where
     cfg.horizontal = false;
     let resolved = resolve_gpui_config(&id, scroll_handle, cfg, items.len());
     let gap = sanitize_non_negative(resolved.gap);
-    let slice = sink.compute_window(&resolved, items.len());
+
+    if items.is_empty()
+        && let Some(empty_el) = empty
+    {
+        let scroll = div()
+            .id(id)
+            .track_scroll(scroll_handle)
+            .overflow_y_scroll()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(empty_el);
+        return attach_gpui_keyboard_scroll(scroll, scroll_handle, resolved.estimate_size, false)
+            .into_any_element();
+    }
+
+    let slice = sink.compute_adapter_slice(&resolved, items.len());
 
     let mut lanes_row = div().w_full().flex().flex_row().flex_shrink_0();
     if gap > 0.0 {
         lanes_row = lanes_row.gap(px(gap));
     }
-    for lane_slice in &slice.lanes {
+    for lane_slice in slice.lanes.as_slice() {
         lanes_row = lanes_row.child(build_lane_column(
             lane_slice,
             items,
@@ -1099,18 +1688,20 @@ where
         ));
     }
 
-    let scroll_el = div()
+    let scroll = div()
         .id(id)
         .track_scroll(scroll_handle)
         .overflow_y_scroll()
         .size_full()
         .flex()
         .flex_col()
-        .child(lanes_row)
-        .into_any_element();
+        .child(lanes_row);
+    let scroll_el =
+        attach_gpui_keyboard_scroll(scroll, scroll_handle, resolved.estimate_size, false)
+            .into_any_element();
 
     wrap_with_sticky(
-        &slice.sticky_items,
+        &slice.sticky_indices,
         items,
         false,
         gap,
@@ -1137,6 +1728,30 @@ where
         items,
         cfg,
         GpuiMeasureSink::None,
+        None,
+        render_item,
+    )
+}
+
+/// Renders a windowed multi-lane virtual grid in GPUI 0.3 with an optional empty-state element.
+pub fn virtual_grid_with_empty<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    empty: Option<AnyElement>,
+    render_item: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    virtual_grid_inner(
+        id.into(),
+        scroll_handle,
+        items,
+        cfg,
+        GpuiMeasureSink::None,
+        empty,
         render_item,
     )
 }
@@ -1155,7 +1770,41 @@ where
 {
     let element_id = id.into();
     let sink = GpuiMeasureSink::ThreadLocal(element_id.clone());
-    virtual_grid_inner(element_id, scroll_handle, items, cfg, sink, render_item)
+    virtual_grid_inner(
+        element_id,
+        scroll_handle,
+        items,
+        cfg,
+        sink,
+        None,
+        render_item,
+    )
+}
+
+/// Renders an auto-measured multi-lane virtual grid in GPUI 0.3 with an optional empty-state
+/// element.
+pub fn virtual_grid_auto_measured_with_empty<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    items: &[T],
+    cfg: VirtualWindowConfig,
+    empty: Option<AnyElement>,
+    render_item: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    let element_id = id.into();
+    let sink = GpuiMeasureSink::ThreadLocal(element_id.clone());
+    virtual_grid_inner(
+        element_id,
+        scroll_handle,
+        items,
+        cfg,
+        sink,
+        empty,
+        render_item,
+    )
 }
 
 /// Renders a windowed multi-lane virtual grid in GPUI 0.3 with automatic per-item measurement
@@ -1177,6 +1826,7 @@ where
         items,
         cfg,
         GpuiMeasureSink::Shared(cache),
+        None,
         render_item,
     )
 }
@@ -1212,6 +1862,36 @@ where
     wrap_table_header(header, body)
 }
 
+/// Renders a virtualized table in GPUI 0.3 with an optional sticky header and empty-state element.
+pub fn virtual_table_with_empty<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    header: Option<AnyElement>,
+    empty: Option<AnyElement>,
+    items: &[T],
+    mut cfg: VirtualWindowConfig,
+    render_row: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    cfg.horizontal = false;
+    cfg.lanes = 1;
+    let body = virtual_list_with_extras(
+        id,
+        scroll_handle,
+        items,
+        cfg,
+        GpuiVirtualListExtras {
+            header: None,
+            footer: None,
+            empty,
+        },
+        render_row,
+    );
+    wrap_table_header(header, body)
+}
+
 /// Renders a virtualized table in GPUI 0.3 with automatic per-row height measurement keyed by `id`.
 pub fn virtual_table_auto_measured<T, F>(
     id: impl Into<ElementId>,
@@ -1227,6 +1907,36 @@ where
     cfg.horizontal = false;
     cfg.lanes = 1;
     let body = virtual_list_auto_measured(id, scroll_handle, items, cfg, render_row);
+    wrap_table_header(header, body)
+}
+
+/// Renders an auto-measured virtualized table in GPUI 0.3 with an optional empty-state element.
+pub fn virtual_table_auto_measured_with_empty<T, F>(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    header: Option<AnyElement>,
+    empty: Option<AnyElement>,
+    items: &[T],
+    mut cfg: VirtualWindowConfig,
+    render_row: F,
+) -> AnyElement
+where
+    F: FnMut(&T, usize) -> AnyElement,
+{
+    cfg.horizontal = false;
+    cfg.lanes = 1;
+    let body = virtual_list_auto_measured_with_extras(
+        id,
+        scroll_handle,
+        items,
+        cfg,
+        GpuiVirtualListExtras {
+            header: None,
+            footer: None,
+            empty,
+        },
+        render_row,
+    );
     wrap_table_header(header, body)
 }
 
@@ -1274,10 +1984,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window::AdapterFlowIndices;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
-    fn gpui_item_size_cache_is_lru_capped_and_poison_panics() {
+    fn gpui_item_size_cache_is_lru_capped_and_recovers_from_poison() {
         let mut store = GpuiSizeCacheStore::default();
         for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
             let id = ElementId::Integer(idx as u64);
@@ -1302,14 +2013,71 @@ mod tests {
         let cache = Arc::new(Mutex::new(VirtualItemSizeCache::default()));
         let poisoned = Arc::clone(&cache);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = poisoned.lock().expect("lock");
+            let mut guard = poisoned.lock().expect("lock");
+            guard.record(0, 120.0);
             panic!("poison gpui cache");
         }));
-        let sink = GpuiMeasureSink::Shared(cache);
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            sink.record_batch(&[(0, 1.0)]);
-        }));
-        assert!(panicked.is_err(), "poisoned size cache must panic");
+        assert!(cache.is_poisoned());
+
+        let sink = GpuiMeasureSink::Shared(Arc::clone(&cache));
+        assert!(sink.record_batch(&[(1, 80.0)]));
+        let cfg = VirtualWindowConfig::new(10, 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0);
+        let slice = sink.compute_adapter_slice(&cfg, 10);
+        assert_eq!(
+            match &slice.lanes.first().indices {
+                AdapterFlowIndices::Range(r) => r.clone().collect::<Vec<_>>(),
+                AdapterFlowIndices::Vec(v) => v.clone(),
+            },
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn gpui_uniform_list_eligibility_predicate_covers_all_fast_path_and_fallback_rules() {
+        let base = VirtualWindowConfig::new(1_000, 40.0)
+            .with_viewport_size(600.0)
+            .with_overscan(2);
+        assert!(is_gpui_uniform_list_eligible(&base));
+        assert!(is_gpui_uniform_list_eligible(
+            &VirtualWindowConfig::new(0, 32.0).with_lanes(0)
+        ));
+
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_horizontal(true)
+        ));
+        assert!(!is_gpui_uniform_list_eligible(&base.clone().with_lanes(2)));
+        assert!(!is_gpui_uniform_list_eligible(&base.clone().with_gap(4.0)));
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_gap(f32::NAN)
+        ));
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_padding_start(8.0)
+        ));
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_padding_end(8.0)
+        ));
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_sticky_indices(vec![0])
+        ));
+        assert!(!is_gpui_uniform_list_eligible(
+            &base.clone().with_measured_size(3, 96.0)
+        ));
+        assert!(!is_gpui_uniform_list_eligible(&VirtualWindowConfig::new(
+            100, 0.0
+        )));
+        assert!(!is_gpui_uniform_list_eligible(&VirtualWindowConfig::new(
+            100, -10.0
+        )));
+        assert!(!is_gpui_uniform_list_eligible(&VirtualWindowConfig::new(
+            100,
+            f32::NAN
+        )));
+        assert!(!is_gpui_uniform_list_eligible(&VirtualWindowConfig::new(
+            100,
+            f32::INFINITY
+        )));
     }
 
     #[test]
@@ -1365,8 +2133,107 @@ mod tests {
     }
 
     #[test]
+    fn gpui_scroll_to_index_clamping_and_end_reached_deduplication() {
+        let id = ElementId::Name("scroll-to-index-list".into());
+        let vkey = "scroll-to-index-vkey";
+        clear_gpui_item_size_cache(id.clone());
+        clear_gpui_last_scroll(vkey);
+
+        let handle = ScrollHandle::new();
+        let cfg = VirtualWindowConfig::new(100, 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(1);
+
+        // Empty list returns None and leaves handle at 0.
+        assert_eq!(
+            gpui_scroll_to_index(
+                id.clone(),
+                &handle,
+                10,
+                ScrollAlignment::Start,
+                &VirtualWindowConfig::new(0, 40.0),
+            ),
+            None
+        );
+        assert_eq!(scroll_offset_from_handle(&handle, false), 0.0);
+
+        // Clamps out-of-bounds index 999_999 to count - 1 (99) -> max_offset = 100*40 - 200 = 3800.
+        assert_eq!(
+            gpui_scroll_to_index(id.clone(), &handle, 999_999, ScrollAlignment::Start, &cfg),
+            Some(3_800.0)
+        );
+        assert_eq!(scroll_offset_from_handle(&handle, false), 3_800.0);
+
+        // Declarative gpui_sync_scroll_to_index deduplicates repeated renders of the same target.
+        assert_eq!(
+            gpui_sync_scroll_to_index(
+                vkey,
+                id.clone(),
+                &handle,
+                Some(10),
+                ScrollAlignment::Start,
+                &cfg,
+            ),
+            Some(400.0)
+        );
+        set_scroll_handle_offset(&handle, 520.0, false);
+        assert_eq!(
+            gpui_sync_scroll_to_index(
+                vkey,
+                id.clone(),
+                &handle,
+                Some(10),
+                ScrollAlignment::Start,
+                &cfg,
+            ),
+            None
+        );
+        assert_eq!(scroll_offset_from_handle(&handle, false), 520.0);
+
+        // Negative index resets declarative tracking so re-selecting 10 scrolls again.
+        assert_eq!(
+            gpui_sync_scroll_to_index(
+                vkey,
+                id.clone(),
+                &handle,
+                Some(-1),
+                ScrollAlignment::Start,
+                &cfg,
+            ),
+            None
+        );
+        assert_eq!(
+            gpui_sync_scroll_to_index(
+                vkey,
+                id.clone(),
+                &handle,
+                Some(10),
+                ScrollAlignment::Start,
+                &cfg,
+            ),
+            Some(400.0)
+        );
+
+        // Edge-triggered end-reached fires once at bottom, resets on scroll away or count growth.
+        let near_top = cfg.clone().with_scroll_offset(400.0);
+        assert!(!gpui_check_end_reached(vkey, id.clone(), &near_top, 1));
+        let at_end = cfg.clone().with_scroll_offset(3_800.0);
+        assert!(gpui_check_end_reached(vkey, id.clone(), &at_end, 1));
+        assert!(!gpui_check_end_reached(vkey, id.clone(), &at_end, 1));
+
+        // Infinite-scroll page append (100 -> 150 items): reaching the new end fires once more.
+        let grown_end = VirtualWindowConfig::new(150, 40.0)
+            .with_viewport_size(200.0)
+            .with_scroll_offset(5_800.0);
+        assert!(gpui_check_end_reached(vkey, id.clone(), &grown_end, 1));
+        assert!(!gpui_check_end_reached(vkey, id.clone(), &grown_end, 1));
+
+        clear_gpui_item_size_cache(id);
+        clear_gpui_last_scroll(vkey);
+    }
+
+    #[test]
     fn gpui_scroll_last_dirty_measurements_and_cached_window_helpers_are_bounded_and_exact() {
-        // 1. LRU cap on GPUI_SCROLL_LAST_STATE (256 entries) + in-place update without eviction loss.
         for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
             let key = format!("vscroll-{idx}");
             gpui_set_last_scroll(&key, idx as f32 * 10.0, 400.0);
@@ -1379,8 +2246,6 @@ mod tests {
         clear_gpui_last_scroll("vscroll-extra");
         assert_eq!(gpui_get_last_scroll("vscroll-extra"), None);
 
-        // 2. Generation-gated gpui_drain_dirty_item_measurements avoids steady-state clones
-        //    and emits only >= 0.5px deltas, while capping GPUI_MEASURE_SENT_STATE at 256.
         let list_id = ElementId::Name("dirty-measure-list".into());
         clear_gpui_item_size_cache(list_id.clone());
         assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
@@ -1406,15 +2271,12 @@ mod tests {
                 },
             ]
         );
-        // Steady-state frame with no new measurements performs zero clone and returns empty.
         assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
-        // Sub-epsilon (< 0.5px) jitter does not advance generation.
         assert!(!gpui_record_item_measurements(
             list_id.clone(),
             &[(1, 80.2)]
         ));
         assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
-        // Real resize on item 1 emits only item 1.
         assert!(gpui_record_item_measurements(
             list_id.clone(),
             &[(1, 140.0)]
@@ -1427,11 +2289,6 @@ mod tests {
             }]
         );
 
-        // 3. gpui_should_update_cached_window uses cached variable sizes without cloning cfg.
-        //    With item 0 = 120px [0..120), item 1 = 140px [120..260), item 2 = 200px [260..460),
-        //    overscan = 0, viewport = 200px:
-        //    At offset 10 [10..210) -> visible [0, 1]; at offset 55 [55..255) -> visible is STILL [0, 1]
-        //    (whereas uniform 40px estimate would have crossed the 40px boundary 10 -> 55!).
         let cfg = VirtualWindowConfig::new(20, 40.0)
             .with_viewport_size(200.0)
             .with_overscan(0);
@@ -1444,7 +2301,6 @@ mod tests {
             "crossing 120px boundary of cached item 0 shifts startIndex 0 -> 1"
         );
 
-        // Verify GPUI_MEASURE_SENT_STATE LRU cap at 256.
         for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
             let id = ElementId::Integer(50_000 + idx as u64);
             gpui_record_item_measurements(id.clone(), &[(0, 64.0)]);

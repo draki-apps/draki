@@ -1,7 +1,7 @@
 {
   "name": "@draki/virtual",
   "version": "0.3.0",
-  "description": "Virtualized list and windowing TSX primitives for Draki",
+  "description": "Headless 100k+ item O(1)/O(log N) virtual list, grid, masonry, and table engine for Draki (Iced + GPUI)",
   "type": "module",
   "license": "MIT",
   "homepage": "https://draki-apps.github.io/draki/",
@@ -35,6 +35,11 @@
   },
   "exports": {
     ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-packages.mjs",
+    "test": "node --import tsx --test test/virtual.test.tsx test/virtual.bdd.test.tsx test/perf_p2_codegen.test.tsx",
+    "typecheck": "tsc -p ../../tsconfig.typecheck.json --noEmit"
   },
   "draki": {
     "engines": [

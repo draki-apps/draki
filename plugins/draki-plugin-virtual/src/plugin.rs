@@ -86,7 +86,7 @@ impl VirtualController {
         let id = validate_id(id.into())?;
         let virtualizer = Virtualizer::new(options)?;
         {
-            let mut guard = self.instances.lock().expect("virtualizers mutex poisoned");
+            let mut guard = draki_runtime::sync::lock_or_recover(&self.instances);
             if guard.contains_key(&id) {
                 return Err(VirtualError::DuplicateId { id });
             }
@@ -97,7 +97,7 @@ impl VirtualController {
 
     pub fn unregister(&self, id: &str) -> Result<(), VirtualError> {
         let removed = {
-            let mut guard = self.instances.lock().expect("virtualizers mutex poisoned");
+            let mut guard = draki_runtime::sync::lock_or_recover(&self.instances);
             guard.remove(id)
         };
         if removed.is_none() {
@@ -107,13 +107,13 @@ impl VirtualController {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        let guard = self.instances.lock().expect("virtualizers mutex poisoned");
+        let guard = draki_runtime::sync::lock_or_recover(&self.instances);
         guard.contains_key(id)
     }
 
     pub fn ids(&self) -> Vec<String> {
         let mut keys: Vec<String> = {
-            let guard = self.instances.lock().expect("virtualizers mutex poisoned");
+            let guard = draki_runtime::sync::lock_or_recover(&self.instances);
             guard.keys().cloned().collect()
         };
         keys.sort();
@@ -204,7 +204,7 @@ impl VirtualController {
         id: &str,
         f: impl FnOnce(&mut Virtualizer) -> Result<T, VirtualError>,
     ) -> Result<T, VirtualError> {
-        let mut guard = self.instances.lock().expect("virtualizers mutex poisoned");
+        let mut guard = draki_runtime::sync::lock_or_recover(&self.instances);
         let virtualizer = guard
             .get_mut(id)
             .ok_or_else(|| VirtualError::UnknownId { id: id.to_string() })?;

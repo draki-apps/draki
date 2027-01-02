@@ -32,17 +32,13 @@ fn gpui_virtual_list_windows_10k_items_verifies_scroll_handle_precedence_and_ele
     );
     assert_eq!(top_indices, (0..=16).collect::<Vec<_>>());
 
-    // Downcast returned AnyElement to verify ID, vertical scroll overflow, and column flex direction.
-    let top_stateful = top_el
-        .downcast_mut::<Stateful<Div>>()
-        .expect("non-sticky virtual_list returns Stateful<Div>");
-    assert_eq!(top_stateful.id(), Some(ElementId::from("orders-list")));
-    assert_eq!(top_stateful.style().overflow.y, Some(Overflow::Scroll));
-    assert_eq!(top_stateful.style().overflow.x, None);
-    assert_eq!(
-        top_stateful.style().flex_direction,
-        Some(FlexDirection::Column)
-    );
+    // Fixed-height vertical list without gap/padding/sticky takes the 120Hz gpui::uniform_list fast path.
+    let top_uniform = top_el
+        .downcast_mut::<UniformList>()
+        .expect("eligible fixed-height virtual_list returns gpui::UniformList");
+    assert_eq!(top_uniform.id(), Some(ElementId::from("orders-list")));
+    assert_eq!(top_uniform.style().overflow.y, Some(Overflow::Scroll));
+    assert_eq!(top_uniform.style().overflow.x, None);
 
     // Live ScrollHandle offset overrides cfg.scroll_offset (even when cfg.scroll_offset != 0).
     set_scroll_handle_offset(&scroll_handle, 200_000.0, false);
@@ -233,13 +229,11 @@ fn gpui_virtual_list_horizontal_sticky_grid_table_and_uniform_list_structure() {
         },
     );
     assert_eq!(no_hdr_indices, vec![0, 1, 2, 3, 4]);
-    let no_hdr_stateful = no_hdr_el
-        .downcast_mut::<Stateful<Div>>()
-        .expect("headless table returns Stateful<Div>");
-    assert_eq!(
-        no_hdr_stateful.id(),
-        Some(ElementId::from("headless-table"))
-    );
+    let no_hdr_uniform = no_hdr_el
+        .downcast_mut::<UniformList>()
+        .expect("eligible fixed-height headless table returns gpui::UniformList");
+    assert_eq!(no_hdr_uniform.id(), Some(ElementId::from("headless-table")));
+    assert_eq!(no_hdr_uniform.style().overflow.y, Some(Overflow::Scroll));
 
     // Native uniform_list wrapper downcasts to gpui::UniformList with expected ID & scroll overflow.
     let uniform_handle = UniformListScrollHandle::new();
@@ -981,4 +975,179 @@ fn gpui_sticky_items_include_measurement_sink_in_auto_measured_list() {
         .downcast_mut::<Div>()
         .expect("sticky auto-measured list returns outer flex-col Div");
     assert_eq!(root.style().flex_direction, Some(FlexDirection::Column));
+}
+
+#[test]
+fn gpui_uniform_list_fast_path_vs_fallback_extras_overscan_and_scroll_sync() {
+    use draki_plugin_virtual::ScrollAlignment;
+    use draki_plugin_virtual::gpui::{
+        GpuiVirtualListExtras, clear_gpui_item_size_cache, clear_gpui_last_scroll,
+        gpui_check_end_reached, gpui_scroll_to_index, gpui_sync_scroll_offset,
+        is_gpui_uniform_list_eligible, virtual_grid_with_empty, virtual_list_auto_measured,
+        virtual_list_with_extras, virtual_table_with_empty,
+    };
+
+    let items: Vec<usize> = (0..500).collect();
+
+    // 1. Eligible fixed-height vertical list (even with overscan 3) returns gpui::UniformList
+    //    and pre-stages exact [visible - overscan ..= visible + overscan] indices.
+    let fast_id = "fast-uniform-120hz";
+    clear_gpui_item_size_cache(fast_id);
+    let _fast_cleanup = CacheCleanup(fast_id);
+    let fast_handle = ScrollHandle::new();
+    let fast_cfg = VirtualWindowConfig::new(items.len(), 40.0)
+        .with_viewport_size(200.0)
+        .with_overscan(3);
+    assert!(is_gpui_uniform_list_eligible(&fast_cfg));
+
+    let mut staged = Vec::new();
+    let mut fast_el = virtual_list(fast_id, &fast_handle, &items, fast_cfg.clone(), |_, idx| {
+        staged.push(idx);
+        div().into_any_element()
+    });
+    assert_eq!(staged, (0..=7).collect::<Vec<_>>());
+    assert!(fast_el.downcast_mut::<UniformList>().is_some());
+
+    // 2. Fallback matrix: gap > 0, padding > 0, horizontal, variable heights, auto-measured,
+    //    and custom in-flow header/footer all cleanly fall back to Stateful<Div> (or sticky Div).
+    let fallback_configs = [
+        ("fb-gap", fast_cfg.clone().with_gap(6.0)),
+        ("fb-pad-s", fast_cfg.clone().with_padding_start(12.0)),
+        ("fb-pad-e", fast_cfg.clone().with_padding_end(12.0)),
+        ("fb-horiz", fast_cfg.clone().with_horizontal(true)),
+        ("fb-var", fast_cfg.clone().with_measured_size(2, 96.0)),
+    ];
+    for (fb_id, fb_cfg) in fallback_configs {
+        assert!(!is_gpui_uniform_list_eligible(&fb_cfg), "{fb_id}");
+        let h = ScrollHandle::new();
+        let mut el = virtual_list(fb_id, &h, &items, fb_cfg, |_, _| div().into_any_element());
+        assert!(
+            el.downcast_mut::<Stateful<Div>>().is_some(),
+            "expected Stateful<Div> fallback for {fb_id}"
+        );
+        clear_gpui_item_size_cache(fb_id);
+    }
+
+    let auto_h = ScrollHandle::new();
+    let mut auto_el =
+        virtual_list_auto_measured("fb-auto", &auto_h, &items, fast_cfg.clone(), |_, _| {
+            div().into_any_element()
+        });
+    assert!(auto_el.downcast_mut::<Stateful<Div>>().is_some());
+    clear_gpui_item_size_cache("fb-auto");
+
+    // Custom in-flow header or footer cleanly falls back to Stateful<Div>, while empty-only on
+    // non-empty items stays on the gpui::UniformList fast path!
+    let hdr_h = ScrollHandle::new();
+    let mut hdr_el = virtual_list_with_extras(
+        "fb-header",
+        &hdr_h,
+        &items,
+        fast_cfg.clone(),
+        GpuiVirtualListExtras {
+            header: Some(div().child("Header").into_any_element()),
+            footer: None,
+            empty: None,
+        },
+        |_, _| div().into_any_element(),
+    );
+    assert!(hdr_el.downcast_mut::<Stateful<Div>>().is_some());
+    clear_gpui_item_size_cache("fb-header");
+
+    let empty_ready_h = ScrollHandle::new();
+    let mut non_empty_with_placeholder = virtual_list_with_extras(
+        "fast-with-empty-slot",
+        &empty_ready_h,
+        &items,
+        fast_cfg.clone(),
+        GpuiVirtualListExtras {
+            header: None,
+            footer: None,
+            empty: Some(div().child("No rows").into_any_element()),
+        },
+        |_, _| div().into_any_element(),
+    );
+    assert!(
+        non_empty_with_placeholder
+            .downcast_mut::<UniformList>()
+            .is_some()
+    );
+    clear_gpui_item_size_cache("fast-with-empty-slot");
+
+    // 3. Empty collection with `empty` slot mounts placeholder and calls render_item 0 times.
+    let empty_items: Vec<usize> = Vec::new();
+    let mut empty_calls = 0usize;
+    let empty_h = ScrollHandle::new();
+    let mut empty_list_el = virtual_list_with_extras(
+        "empty-slot-list",
+        &empty_h,
+        &empty_items,
+        fast_cfg.clone(),
+        GpuiVirtualListExtras {
+            header: None,
+            footer: None,
+            empty: Some(div().child("Empty List").into_any_element()),
+        },
+        |_, _| {
+            empty_calls += 1;
+            div().into_any_element()
+        },
+    );
+    let mut empty_grid_el = virtual_grid_with_empty(
+        "empty-slot-grid",
+        &empty_h,
+        &empty_items,
+        fast_cfg.clone().with_lanes(3),
+        Some(div().child("Empty Grid").into_any_element()),
+        |_, _| {
+            empty_calls += 1;
+            div().into_any_element()
+        },
+    );
+    let mut empty_table_el = virtual_table_with_empty(
+        "empty-slot-table",
+        &empty_h,
+        Some(div().child("Cols").into_any_element()),
+        Some(div().child("Empty Table").into_any_element()),
+        &empty_items,
+        fast_cfg.clone(),
+        |_, _| {
+            empty_calls += 1;
+            div().into_any_element()
+        },
+    );
+    assert_eq!(empty_calls, 0);
+    assert!(empty_list_el.downcast_mut::<Stateful<Div>>().is_some());
+    assert!(empty_grid_el.downcast_mut::<Stateful<Div>>().is_some());
+    assert!(empty_table_el.downcast_mut::<Div>().is_some());
+    clear_gpui_item_size_cache("empty-slot-list");
+    clear_gpui_item_size_cache("empty-slot-grid");
+    clear_gpui_item_size_cache("empty-slot-table");
+
+    // 4. gpui_sync_scroll_offset + gpui_scroll_to_index + gpui_check_end_reached parity.
+    let sync_id = "sync-fast-list";
+    let sync_vkey = "sync-fast-vkey";
+    clear_gpui_item_size_cache(sync_id);
+    clear_gpui_last_scroll(sync_vkey);
+    let sync_h = ScrollHandle::new();
+    let (off_f1, vp_f1) = gpui_sync_scroll_offset(sync_id, &sync_h, 320.0, false);
+    assert_eq!((off_f1, vp_f1), (320.0, 0.0));
+    assert_eq!(scroll_offset_from_handle(&sync_h, false), 320.0);
+
+    let clamped = gpui_scroll_to_index(
+        sync_id,
+        &sync_h,
+        usize::MAX,
+        ScrollAlignment::End,
+        &fast_cfg,
+    );
+    assert_eq!(clamped, Some(500.0 * 40.0 - 200.0));
+    assert!(gpui_check_end_reached(
+        sync_vkey,
+        sync_id,
+        &fast_cfg.with_scroll_offset(19_800.0),
+        1
+    ));
+    clear_gpui_item_size_cache(sync_id);
+    clear_gpui_last_scroll(sync_vkey);
 }

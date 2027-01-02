@@ -11,16 +11,38 @@ use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{Column, Id, Row, Space, scrollable};
 use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, window};
 
-use crate::options::VirtualItem;
+#[doc(hidden)]
+pub use iced as __reexport_iced;
+
+use crate::options::ScrollAlignment;
+use crate::window::{
+    AdapterLaneSlice, AdapterWindowSlice, VirtualScrollMetrics, VirtualWindowConfig,
+    compute_adapter_window, compute_scroll_offset_for_index_with_extra_sizes,
+    is_virtual_end_reached_with_extra_sizes, sanitize_non_negative,
+};
 pub use crate::window::{
     ITEM_MEASURE_EPSILON, VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement,
 };
-use crate::window::{
-    VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, VirtualWindowSlice,
-    compute_virtual_window, compute_virtual_window_with_extra_sizes, sanitize_non_negative,
-};
 
 const ICED_ITEM_SIZE_CACHE_CAP: usize = 256;
+
+/// Optional in-flow header, in-flow footer, and empty-state elements for
+/// [`virtual_list_with_extras`] and [`virtual_list_measured_with_extras`].
+pub struct IcedVirtualListExtras<'a, M> {
+    pub header: Option<Element<'a, M>>,
+    pub footer: Option<Element<'a, M>>,
+    pub empty: Option<Element<'a, M>>,
+}
+
+impl<M> Default for IcedVirtualListExtras<'_, M> {
+    fn default() -> Self {
+        Self {
+            header: None,
+            footer: None,
+            empty: None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct IcedSizeCacheStore {
@@ -84,9 +106,118 @@ impl IcedSizeCacheStore {
     }
 }
 
+#[derive(Default)]
+struct IcedWidgetIdStore {
+    map: HashMap<String, Id>,
+    order: VecDeque<String>,
+}
+
+impl IcedWidgetIdStore {
+    fn touch(&mut self, raw_id: &str) {
+        if self.order.back().is_some_and(|existing| existing == raw_id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == raw_id) {
+            let existing = self.order.remove(pos).expect("indexed iced widget id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(raw_id.to_owned());
+        }
+        while self.order.len() > ICED_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if evicted == raw_id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get_or_insert(&mut self, raw_id: &str) -> Id {
+        if let Some(existing) = self.map.get(raw_id).cloned() {
+            self.touch(raw_id);
+            return existing;
+        }
+        let created = Id::from(raw_id.to_owned());
+        self.map.insert(raw_id.to_owned(), created.clone());
+        self.touch(raw_id);
+        created
+    }
+
+    fn remove(&mut self, raw_id: &str) {
+        self.map.remove(raw_id);
+        self.order.retain(|existing| existing != raw_id);
+    }
+}
+
+#[derive(Default)]
+struct IcedKeyedValueStore<V: Copy> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V: Copy> IcedKeyedValueStore<V> {
+    fn touch(&mut self, id: &str) {
+        if self.order.back().is_some_and(|existing| existing == id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self.order.remove(pos).expect("indexed iced keyed entry");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.to_owned());
+        }
+        while self.order.len() > ICED_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Option<V> {
+        let val = self.map.get(id).copied()?;
+        self.touch(id);
+        Some(val)
+    }
+
+    fn set(&mut self, id: &str, value: V) {
+        if let Some(existing) = self.map.get_mut(id) {
+            *existing = value;
+        } else {
+            self.map.insert(id.to_owned(), value);
+        }
+        self.touch(id);
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+}
+
 thread_local! {
     static ICED_ITEM_SIZE_CACHES: RefCell<IcedSizeCacheStore> =
         RefCell::new(IcedSizeCacheStore::default());
+    static ICED_WIDGET_IDS: RefCell<IcedWidgetIdStore> =
+        RefCell::new(IcedWidgetIdStore::default());
+    static ICED_SCROLL_INDEX_LAST_STATE: RefCell<IcedKeyedValueStore<Option<usize>>> =
+        RefCell::new(IcedKeyedValueStore::default());
+    static ICED_END_REACHED_STATE: RefCell<IcedKeyedValueStore<Option<usize>>> =
+        RefCell::new(IcedKeyedValueStore::default());
+}
+
+fn iced_cached_widget_id(raw_id: &str) -> Id {
+    ICED_WIDGET_IDS.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut store) => store.get_or_insert(raw_id),
+        Err(_) => Id::from(raw_id.to_owned()),
+    })
 }
 
 /// Records an item measurement into the thread-local Iced [`VirtualItemSizeCache`] keyed by `id`.
@@ -185,9 +316,107 @@ pub fn iced_cached_item_sizes(id: &str) -> BTreeMap<usize, f32> {
     })
 }
 
-/// Clears the thread-local Iced [`VirtualItemSizeCache`] for `id`.
+/// Declaratively resolves a `scroll_to_index` offset for `id` whenever `target_index` changes,
+/// clamping out-of-bounds indices to `cfg.count - 1`.
+pub fn iced_sync_scroll_to_index(
+    id: &str,
+    target_index: Option<isize>,
+    align: ScrollAlignment,
+    cfg: &VirtualWindowConfig,
+) -> Option<f32> {
+    let normalized = target_index.and_then(|raw| (raw >= 0).then_some(raw as usize));
+    let prev = ICED_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut store| store.get(id))
+            .flatten()
+    });
+    if normalized == prev {
+        return None;
+    }
+    ICED_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.set(id, normalized);
+        }
+    });
+    let idx = normalized?;
+    ICED_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return compute_scroll_offset_for_index_with_extra_sizes(cfg, idx, align, None);
+        };
+        let Some(cache) = store.get_mut(id) else {
+            return compute_scroll_offset_for_index_with_extra_sizes(cfg, idx, align, None);
+        };
+        if cache.is_empty() {
+            return compute_scroll_offset_for_index_with_extra_sizes(cfg, idx, align, None);
+        }
+        compute_scroll_offset_for_index_with_extra_sizes(cfg, idx, align, Some(cache.as_map()))
+    })
+}
+
+/// Edge-triggered end-of-list detector for Iced virtual scroll containers keyed by `id`.
+pub fn iced_check_end_reached(id: &str, cfg: &VirtualWindowConfig, threshold_items: usize) -> bool {
+    if cfg.count == 0 {
+        ICED_END_REACHED_STATE.with(|slot| {
+            if let Ok(mut store) = slot.try_borrow_mut() {
+                store.set(id, None);
+            }
+        });
+        return false;
+    }
+    let reached = ICED_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        };
+        let Some(cache) = store.get_mut(id) else {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        };
+        if cache.is_empty() {
+            return is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, None);
+        }
+        is_virtual_end_reached_with_extra_sizes(cfg, threshold_items, Some(cache.as_map()))
+    });
+
+    ICED_END_REACHED_STATE.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return reached;
+        };
+        let last_fired = store.get(id).flatten();
+        if reached {
+            if last_fired == Some(cfg.count) {
+                false
+            } else {
+                store.set(id, Some(cfg.count));
+                true
+            }
+        } else {
+            if last_fired == Some(cfg.count) {
+                store.set(id, None);
+            }
+            false
+        }
+    })
+}
+
+/// Clears the thread-local Iced [`VirtualItemSizeCache`], cached widget [`Id`], and scroll
+/// tracking state for `id`.
 pub fn clear_iced_item_size_cache(id: &str) {
     ICED_ITEM_SIZE_CACHES.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(id);
+        }
+    });
+    ICED_WIDGET_IDS.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(id);
+        }
+    });
+    ICED_SCROLL_INDEX_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(id);
+        }
+    });
+    ICED_END_REACHED_STATE.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
             store.remove(id);
         }
@@ -584,7 +813,7 @@ fn with_iced_cached_window<R>(
     id: Option<&str>,
     auto_measured: bool,
     cfg: &VirtualWindowConfig,
-    f: impl FnOnce(VirtualWindowSlice, Option<&BTreeMap<usize, f32>>) -> R,
+    f: impl FnOnce(AdapterWindowSlice, Option<&BTreeMap<usize, f32>>) -> R,
 ) -> R {
     if auto_measured
         && let Some(raw_id) = id
@@ -592,26 +821,26 @@ fn with_iced_cached_window<R>(
     {
         return ICED_ITEM_SIZE_CACHES.with(|slot| {
             let Ok(mut store) = slot.try_borrow_mut() else {
-                let slice = compute_virtual_window(cfg);
+                let slice = compute_adapter_window(cfg, None);
                 return f(slice, None);
             };
             let Some(cache) = store.get_mut(raw_id) else {
                 drop(store);
-                let slice = compute_virtual_window(cfg);
+                let slice = compute_adapter_window(cfg, None);
                 return f(slice, None);
             };
             cache.retain_in_bounds(cfg.count);
             if cache.is_empty() {
                 drop(store);
-                let slice = compute_virtual_window(cfg);
+                let slice = compute_adapter_window(cfg, None);
                 return f(slice, None);
             }
-            let slice = compute_virtual_window_with_extra_sizes(cfg, Some(cache.as_map()));
+            let slice = compute_adapter_window(cfg, Some(cache.as_map()));
             let extra = store.map.get(raw_id).map(VirtualItemSizeCache::as_map);
             f(slice, extra)
         });
     }
-    let slice = compute_virtual_window(cfg);
+    let slice = compute_adapter_window(cfg, None);
     f(slice, None)
 }
 
@@ -922,7 +1151,7 @@ fn wrap_scrollable<'a, M: 'a>(
     if let Some(raw_id) = id
         && !raw_id.is_empty()
     {
-        scroll = scroll.id(Id::from(raw_id.to_owned()));
+        scroll = scroll.id(iced_cached_widget_id(raw_id));
     }
     Element::new(SyncedScrollable {
         cfg_offset: initial_target,
@@ -934,7 +1163,7 @@ fn wrap_scrollable<'a, M: 'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_lane_column<'a, T, M: 'a, F>(
-    lane_slice: &VirtualLaneSlice,
+    lane_slice: &AdapterLaneSlice,
     items: &'a [T],
     gap: f32,
     width: Length,
@@ -950,20 +1179,20 @@ where
     if lane_slice.leading_spacer > 0.0 {
         track = track.push(build_vertical_spacer(lane_slice.leading_spacer));
     }
-    if !lane_slice.items.is_empty() {
-        let mut rendered = Vec::with_capacity(lane_slice.items.len());
-        for vi in &lane_slice.items {
-            if let Some(item) = items.get(vi.index) {
+    if !lane_slice.indices.is_empty() {
+        let mut rendered = Vec::with_capacity(lane_slice.indices.len());
+        lane_slice.indices.for_each(|index| {
+            if let Some(item) = items.get(index) {
                 rendered.push(wrap_maybe_measured(
-                    vi.index,
+                    index,
                     false,
                     measured_sizes,
                     extra_sizes,
                     on_measure,
-                    render_item(item, vi.index),
+                    render_item(item, index),
                 ));
             }
-        }
+        });
         track = track.push(
             Column::with_children(rendered)
                 .spacing(gap)
@@ -978,7 +1207,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn wrap_with_sticky<'a, T, M: 'a, F>(
-    sticky_items: &[VirtualItem],
+    sticky_indices: &[usize],
     items: &'a [T],
     horizontal: bool,
     gap: f32,
@@ -991,20 +1220,20 @@ fn wrap_with_sticky<'a, T, M: 'a, F>(
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
-    if sticky_items.is_empty() {
+    if sticky_indices.is_empty() {
         return scroll;
     }
 
-    let mut sticky_elements = Vec::with_capacity(sticky_items.len());
-    for vi in sticky_items {
-        if let Some(item) = items.get(vi.index) {
+    let mut sticky_elements = Vec::with_capacity(sticky_indices.len());
+    for &index in sticky_indices {
+        if let Some(item) = items.get(index) {
             sticky_elements.push(wrap_maybe_measured(
-                vi.index,
+                index,
                 horizontal,
                 measured_sizes,
                 extra_sizes,
                 on_measure,
-                render_item(item, vi.index),
+                render_item(item, index),
             ));
         }
     }
@@ -1030,10 +1259,11 @@ where
     }
 }
 
-fn virtual_list_inner<'a, T, M: 'a, F>(
+fn virtual_list_inner_with_extras<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
     mut cfg: VirtualWindowConfig,
+    extras: IcedVirtualListExtras<'a, M>,
     on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
     on_measure: Option<ItemMeasureCallback<'a, M>>,
     mut render_item: F,
@@ -1047,35 +1277,70 @@ where
     let gap = sanitize_non_negative(cfg.gap);
     let has_measure = on_measure.is_some();
 
+    if items.is_empty() && extras.empty.is_some() {
+        let content: Element<'a, M> = if horizontal {
+            let mut row = Row::new().height(Length::Fill);
+            if let Some(hdr) = extras.header {
+                row = row.push(hdr);
+            }
+            if let Some(empty_el) = extras.empty {
+                row = row.push(empty_el);
+            }
+            if let Some(ftr) = extras.footer {
+                row = row.push(ftr);
+            }
+            row.into()
+        } else {
+            let mut col = Column::new().width(Length::Fill);
+            if let Some(hdr) = extras.header {
+                col = col.push(hdr);
+            }
+            if let Some(empty_el) = extras.empty {
+                col = col.push(empty_el);
+            }
+            if let Some(ftr) = extras.footer {
+                col = col.push(ftr);
+            }
+            col.into()
+        };
+        return wrap_scrollable(id, horizontal, cfg.scroll_offset, content, on_scroll);
+    }
+
     with_iced_cached_window(id, has_measure, &cfg, |slice, extra_sizes| {
-        let flow_lane = &slice.lanes[0];
+        let flow_lane = slice.lanes.first();
         let content: Element<'a, M> = if horizontal {
             let mut track = Row::new().height(Length::Fill);
+            if let Some(hdr) = extras.header {
+                track = track.push(hdr);
+            }
             if slice.leading_spacer > 0.0 {
                 track = track.push(build_horizontal_spacer(slice.leading_spacer));
             }
-            if !flow_lane.items.is_empty() {
-                let mut rendered = Vec::with_capacity(flow_lane.items.len());
-                for vi in &flow_lane.items {
-                    if let Some(item) = items.get(vi.index) {
+            if !flow_lane.indices.is_empty() {
+                let mut rendered = Vec::with_capacity(flow_lane.indices.len());
+                flow_lane.indices.for_each(|index| {
+                    if let Some(item) = items.get(index) {
                         rendered.push(wrap_maybe_measured(
-                            vi.index,
+                            index,
                             true,
                             &cfg.measured_sizes,
                             extra_sizes,
                             on_measure.as_ref(),
-                            render_item(item, vi.index),
+                            render_item(item, index),
                         ));
                     }
-                }
+                });
                 track = track.push(Row::with_children(rendered).spacing(gap));
             }
             if slice.trailing_spacer > 0.0 {
                 track = track.push(build_horizontal_spacer(slice.trailing_spacer));
             }
+            if let Some(ftr) = extras.footer {
+                track = track.push(ftr);
+            }
             track.into()
         } else {
-            build_lane_column(
+            let lane_el = build_lane_column(
                 flow_lane,
                 items,
                 gap,
@@ -1084,12 +1349,25 @@ where
                 extra_sizes,
                 on_measure.as_ref(),
                 &mut render_item,
-            )
+            );
+            if extras.header.is_some() || extras.footer.is_some() {
+                let mut outer = Column::new().width(Length::Fill);
+                if let Some(hdr) = extras.header {
+                    outer = outer.push(hdr);
+                }
+                outer = outer.push(lane_el);
+                if let Some(ftr) = extras.footer {
+                    outer = outer.push(ftr);
+                }
+                outer.into()
+            } else {
+                lane_el
+            }
         };
 
         let scroll = wrap_scrollable(id, horizontal, cfg.scroll_offset, content, on_scroll);
         wrap_with_sticky(
-            &slice.sticky_items,
+            &slice.sticky_indices,
             items,
             horizontal,
             gap,
@@ -1126,6 +1404,30 @@ where
     )
 }
 
+/// Renders a windowed virtual list in Iced 0.14 with optional header, footer, and empty-state
+/// elements.
+pub fn virtual_list_with_extras<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    extras: IcedVirtualListExtras<'a, M>,
+    on_scroll: impl Fn(f32) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_inner_with_extras(
+        id,
+        items,
+        cfg,
+        extras,
+        move |metrics| on_scroll(metrics.offset),
+        None,
+        render_item,
+    )
+}
+
 /// Renders a windowed virtual list in Iced 0.14 while reporting both live scroll offset and
 /// measured viewport extent via [`VirtualScrollMetrics`].
 pub fn virtual_list_measured<'a, T, M: 'a, F>(
@@ -1138,7 +1440,31 @@ pub fn virtual_list_measured<'a, T, M: 'a, F>(
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
-    virtual_list_inner(id, items, cfg, on_scroll, None, render_item)
+    virtual_list_inner_with_extras(
+        id,
+        items,
+        cfg,
+        IcedVirtualListExtras::default(),
+        on_scroll,
+        None,
+        render_item,
+    )
+}
+
+/// Renders a windowed virtual list in Iced 0.14 with live [`VirtualScrollMetrics`] and optional
+/// header, footer, and empty-state elements.
+pub fn virtual_list_measured_with_extras<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    extras: IcedVirtualListExtras<'a, M>,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_inner_with_extras(id, items, cfg, extras, on_scroll, None, render_item)
 }
 
 /// Renders a windowed virtual list in Iced 0.14 with live viewport/scroll metrics AND automatic
@@ -1154,10 +1480,36 @@ pub fn virtual_list_auto_measured<'a, T, M: 'a, F>(
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
-    virtual_list_inner(
+    virtual_list_inner_with_extras(
         id,
         items,
         cfg,
+        IcedVirtualListExtras::default(),
+        on_scroll,
+        Some(Rc::new(on_item_measure)),
+        render_item,
+    )
+}
+
+/// Renders an auto-measured virtual list in Iced 0.14 with optional header, footer, and empty-state
+/// elements.
+pub fn virtual_list_auto_measured_with_extras<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    extras: IcedVirtualListExtras<'a, M>,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_list_inner_with_extras(
+        id,
+        items,
+        cfg,
+        extras,
         on_scroll,
         Some(Rc::new(on_item_measure)),
         render_item,
@@ -1168,6 +1520,7 @@ fn virtual_grid_inner<'a, T, M: 'a, F>(
     id: Option<&str>,
     items: &'a [T],
     mut cfg: VirtualWindowConfig,
+    empty: Option<Element<'a, M>>,
     on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
     on_measure: Option<ItemMeasureCallback<'a, M>>,
     mut render_item: F,
@@ -1181,9 +1534,16 @@ where
     let gap = sanitize_non_negative(cfg.gap);
     let has_measure = on_measure.is_some();
 
+    if items.is_empty()
+        && let Some(empty_el) = empty
+    {
+        return wrap_scrollable(id, false, cfg.scroll_offset, empty_el, on_scroll);
+    }
+
     with_iced_cached_window(id, has_measure, &cfg, |slice, extra_sizes| {
-        let mut lane_columns = Vec::with_capacity(slice.lanes.len());
-        for lane_slice in &slice.lanes {
+        let lanes = slice.lanes.as_slice();
+        let mut lane_columns = Vec::with_capacity(lanes.len());
+        for lane_slice in lanes {
             lane_columns.push(build_lane_column(
                 lane_slice,
                 items,
@@ -1203,7 +1563,7 @@ where
 
         let scroll = wrap_scrollable(id, false, cfg.scroll_offset, content, on_scroll);
         wrap_with_sticky(
-            &slice.sticky_items,
+            &slice.sticky_indices,
             items,
             false,
             gap,
@@ -1239,6 +1599,29 @@ where
     )
 }
 
+/// Renders a windowed multi-lane virtual grid in Iced 0.14 with an optional empty-state element.
+pub fn virtual_grid_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    empty: Option<Element<'a, M>>,
+    on_scroll: impl Fn(f32) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        empty,
+        move |metrics| on_scroll(metrics.offset),
+        None,
+        render_item,
+    )
+}
+
 /// Renders a windowed multi-lane virtual grid in Iced 0.14 while reporting both live scroll offset
 /// and measured viewport height via [`VirtualScrollMetrics`].
 pub fn virtual_grid_measured<'a, T, M: 'a, F>(
@@ -1251,7 +1634,23 @@ pub fn virtual_grid_measured<'a, T, M: 'a, F>(
 where
     F: FnMut(&'a T, usize) -> Element<'a, M>,
 {
-    virtual_grid_inner(id, items, cfg, on_scroll, None, render_item)
+    virtual_grid_inner(id, items, cfg, None, on_scroll, None, render_item)
+}
+
+/// Renders a windowed multi-lane virtual grid in Iced 0.14 with live [`VirtualScrollMetrics`] and
+/// an optional empty-state element.
+pub fn virtual_grid_measured_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    empty: Option<Element<'a, M>>,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_grid_inner(id, items, cfg, empty, on_scroll, None, render_item)
 }
 
 /// Renders a windowed multi-lane virtual grid in Iced 0.14 with automatic per-item layout size
@@ -1271,6 +1670,32 @@ where
         id,
         items,
         cfg,
+        None,
+        on_scroll,
+        Some(Rc::new(on_item_measure)),
+        render_item,
+    )
+}
+
+/// Renders an auto-measured multi-lane virtual grid in Iced 0.14 with an optional empty-state
+/// element.
+pub fn virtual_grid_auto_measured_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    empty: Option<Element<'a, M>>,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_item: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_grid_inner(
+        id,
+        items,
+        cfg,
+        empty,
         on_scroll,
         Some(Rc::new(on_item_measure)),
         render_item,
@@ -1314,6 +1739,30 @@ where
     )
 }
 
+/// Renders a virtualized table in Iced 0.14 with an optional sticky header and empty-state element.
+pub fn virtual_table_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    header: Option<Element<'a, M>>,
+    empty: Option<Element<'a, M>>,
+    items: &'a [T],
+    cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(f32) -> M + 'a,
+    render_row: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    virtual_table_measured_with_empty(
+        id,
+        header,
+        empty,
+        items,
+        cfg,
+        move |metrics| on_scroll(metrics.offset),
+        render_row,
+    )
+}
+
 /// Renders a virtualized table in Iced 0.14 with an optional sticky header while reporting both
 /// live scroll offset and measured body viewport height via [`VirtualScrollMetrics`].
 pub fn virtual_table_measured<'a, T, M: 'a, F>(
@@ -1330,6 +1779,37 @@ where
     cfg.horizontal = false;
     cfg.lanes = 1;
     let body = virtual_list_measured(id, items, cfg, on_scroll, render_row);
+    wrap_table_header(header, body)
+}
+
+/// Renders a virtualized table in Iced 0.14 with live [`VirtualScrollMetrics`] and an optional
+/// empty-state element.
+pub fn virtual_table_measured_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    header: Option<Element<'a, M>>,
+    empty: Option<Element<'a, M>>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    render_row: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    cfg.horizontal = false;
+    cfg.lanes = 1;
+    let body = virtual_list_measured_with_extras(
+        id,
+        items,
+        cfg,
+        IcedVirtualListExtras {
+            header: None,
+            footer: None,
+            empty,
+        },
+        on_scroll,
+        render_row,
+    );
     wrap_table_header(header, body)
 }
 
@@ -1350,5 +1830,38 @@ where
     cfg.horizontal = false;
     cfg.lanes = 1;
     let body = virtual_list_auto_measured(id, items, cfg, on_scroll, on_item_measure, render_row);
+    wrap_table_header(header, body)
+}
+
+/// Renders an auto-measured virtualized table in Iced 0.14 with an optional empty-state element.
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_table_auto_measured_with_empty<'a, T, M: 'a, F>(
+    id: Option<&str>,
+    header: Option<Element<'a, M>>,
+    empty: Option<Element<'a, M>>,
+    items: &'a [T],
+    mut cfg: VirtualWindowConfig,
+    on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
+    on_item_measure: impl Fn(VirtualItemMeasurement) -> M + 'a,
+    render_row: F,
+) -> Element<'a, M>
+where
+    F: FnMut(&'a T, usize) -> Element<'a, M>,
+{
+    cfg.horizontal = false;
+    cfg.lanes = 1;
+    let body = virtual_list_auto_measured_with_extras(
+        id,
+        items,
+        cfg,
+        IcedVirtualListExtras {
+            header: None,
+            footer: None,
+            empty,
+        },
+        on_scroll,
+        on_item_measure,
+        render_row,
+    );
     wrap_table_header(header, body)
 }

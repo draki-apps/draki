@@ -1,14 +1,19 @@
 import type { EngineEmitHelpers, IrNode, IrValue } from "@draki/core";
 import {
+  emitOnEndReachedCallback,
   emitOnMeasureItemCallback,
   emitOnScrollCallback,
   emitOnViewportResizeCallback,
+  emitRustScrollAlignment,
+  emitScrollOffsetExpr,
+  emitScrollToIndexIsizeExpr,
   emitVirtualItemsSlice,
   emitVirtualLoopBodyExpr,
   emitVirtualWindowConfig,
   escapeRustString,
   extractVirtualLoopBody,
   formatRustFloat,
+  formatRustUsize,
   hasOuterBoxStyle,
   readVirtualSpec,
 } from "./emit_shared.ts";
@@ -136,6 +141,15 @@ function emitGpuiMeasurePayload(node: IrNode, helpers: EngineEmitHelpers): strin
   return "__measurement";
 }
 
+function emitLazyEmptyExpr(
+  emptyNode: IrNode | undefined,
+  itemsSlice: string,
+  helpers: EngineEmitHelpers,
+): string {
+  if (!emptyNode) return "None";
+  return `if <[_]>::is_empty(${itemsSlice}) { Some(${helpers.emitChild(emptyNode)}) } else { None }`;
+}
+
 function emitGpuiVirtualBlock(
   callExpr: string,
   node: IrNode,
@@ -150,55 +164,93 @@ function emitGpuiVirtualBlock(
   const hasScroll = node.props.on_scroll !== undefined;
   const hasViewport = node.props.on_viewport_resize !== undefined;
   const hasMeasure = spec.measureItems !== false && node.props.on_measure_item !== undefined;
+  const scrollToIndexExpr = emitScrollToIndexIsizeExpr(node.props.scroll_to_index, helpers);
+  const hasScrollToIndex = scrollToIndexExpr !== undefined;
+  const onEndReachedCb = emitOnEndReachedCallback(node, helpers);
+  const hasEndReached = onEndReachedCb !== undefined;
   const horizontal = spec.horizontal === true;
   const stmts = [
     `let __draki_vscroll = inputs.ensure_scroll_handle(${scrollKey}, Some(${rawIdLit}));`,
   ];
-  if (!hasScroll && !hasViewport && !hasMeasure) {
+  if (!hasScroll && !hasViewport && !hasMeasure && !hasScrollToIndex && !hasEndReached) {
     stmts.push(callExpr);
     return `{ ${stmts.join(" ")} }`;
   }
 
   const hasScrollOrViewport = hasScroll || hasViewport;
+  const needsVkey = hasScrollOrViewport || hasScrollToIndex || hasEndReached;
+  const needsSyncOffset = hasScrollOrViewport || hasEndReached;
+  const needsVcfg =
+    (hasScrollOrViewport && spec.throttleScroll !== false) ||
+    hasScrollToIndex ||
+    hasEndReached;
   const autoMeasure =
     spec.measureItems === true ||
     (spec.measureItems !== false && node.props.on_measure_item !== undefined);
-  let renderedCall = callExpr;
-  if (hasScrollOrViewport) {
-    const horizLit = horizontal ? "true" : "false";
-    stmts.push(
-      `let __draki_vkey: &str = ${scrollKey};`,
-      `let __draki_off = draki_plugin_virtual::gpui::scroll_offset_from_handle(&__draki_vscroll, ${horizLit});`,
-      "let __draki_vp_bounds = __draki_vscroll.bounds().size;",
-      `let __draki_vp = if ${horizLit} { f32::from(__draki_vp_bounds.width) } else { f32::from(__draki_vp_bounds.height) };`,
-      "let __draki_prev = draki_plugin_virtual::gpui::gpui_get_last_scroll(__draki_vkey);",
-    );
+  const horizLit = horizontal ? "true" : "false";
 
+  if (needsVkey) {
+    stmts.push(`let __draki_vkey: &str = ${scrollKey};`);
+  }
+  if (needsSyncOffset) {
+    const scrollOffsetExpr = emitScrollOffsetExpr(node.props.scroll_offset, helpers);
+    const offPat = hasScrollToIndex ? "mut __draki_off" : "__draki_off";
+    stmts.push(
+      `let (${offPat}, __draki_vp) = ${NS}::gpui_sync_scroll_offset(${elId}, &__draki_vscroll, ${scrollOffsetExpr}, ${horizLit});`,
+    );
+  }
+
+  let renderedCall = callExpr;
+  if (needsVcfg) {
+    stmts.push(
+      `let mut __draki_vcfg = ${cfgExpr};`,
+      `__draki_vcfg.count = <[_]>::len(${itemsSlice});`,
+    );
+    renderedCall = callExpr.split(cfgExpr).join("__draki_vcfg");
+  }
+
+  if (hasScrollToIndex) {
+    const alignExpr = emitRustScrollAlignment(spec.scrollToAlign);
+    const syncOffAssign = needsSyncOffset ? "__draki_off = __draki_idx_off; " : "";
+    stmts.push(
+      `if let Some(__draki_idx_off) = ${NS}::gpui_sync_scroll_to_index(__draki_vkey, ${elId}, &__draki_vscroll, Some(${scrollToIndexExpr}), ${alignExpr}, &__draki_vcfg) { ${syncOffAssign}__draki_vcfg.scroll_offset = __draki_idx_off; }`,
+    );
+  }
+
+  if (hasScrollOrViewport) {
+    stmts.push(`let __draki_prev = ${NS}::gpui_get_last_scroll(__draki_vkey);`);
     if (spec.throttleScroll === false) {
       stmts.push(
-        "let __draki_scroll_changed = __draki_prev.map(|(prev_off, _)| (prev_off - __draki_off).abs() > 0.0_f32).unwrap_or(false);",
-        "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() > 0.0_f32).unwrap_or(false);",
+        "let __draki_scroll_changed = __draki_prev.is_some_and(|(prev_off, _)| (prev_off - __draki_off).abs() > 0.0_f32);",
+        "let __draki_vp_changed = __draki_prev.is_some_and(|(_, prev_vp)| (prev_vp - __draki_vp).abs() > 0.0_f32);",
       );
     } else {
-      stmts.push(`let mut __draki_vcfg = ${cfgExpr};`);
-      renderedCall = callExpr.split(cfgExpr).join("__draki_vcfg");
       const shouldUpdateExpr = autoMeasure
-        ? `draki_plugin_virtual::gpui::gpui_should_update_cached_window(${elId}, &__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)`
+        ? `${NS}::gpui_should_update_cached_window(${elId}, &__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)`
         : "draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)";
       stmts.push(
-        `__draki_vcfg.count = <[_]>::len(${itemsSlice});`,
-        `let __draki_scroll_changed = __draki_prev.map(|(prev_off, prev_vp)| ${shouldUpdateExpr}).unwrap_or(false);`,
-        "let __draki_vp_changed = __draki_prev.map(|(_, prev_vp)| (prev_vp - __draki_vp).abs() >= 0.5_f32).unwrap_or(false);",
+        `let __draki_scroll_changed = __draki_prev.is_some_and(|(prev_off, prev_vp)| ${shouldUpdateExpr});`,
+        "let __draki_vp_changed = __draki_prev.is_some_and(|(_, prev_vp)| (prev_vp - __draki_vp).abs() >= 0.5_f32);",
       );
     }
     stmts.push(
-      "if __draki_prev.is_none() || __draki_scroll_changed || __draki_vp_changed { draki_plugin_virtual::gpui::gpui_set_last_scroll(__draki_vkey, __draki_off, __draki_vp); }",
+      `if __draki_prev.is_none() || __draki_scroll_changed || __draki_vp_changed { ${NS}::gpui_set_last_scroll(__draki_vkey, __draki_off, __draki_vp); }`,
+    );
+  }
+
+  if (hasEndReached) {
+    const thresholdLit = formatRustUsize(spec.endReachedThreshold ?? 1);
+    stmts.push(
+      "__draki_vcfg.scroll_offset = __draki_off;",
+      "if __draki_vp > 0.0_f32 { __draki_vcfg.viewport_size = __draki_vp; }",
+      "let __draki_end_count = __draki_vcfg.count;",
+      `let __draki_end_reached = ${NS}::gpui_check_end_reached(__draki_vkey, ${elId}, &__draki_vcfg, ${thresholdLit});`,
     );
   }
 
   if (hasMeasure) {
     stmts.push(
-      `let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement> = draki_plugin_virtual::gpui::gpui_drain_dirty_item_measurements(${elId});`,
+      `let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement> = ${NS}::gpui_drain_dirty_item_measurements(${elId});`,
     );
   }
 
@@ -213,6 +265,10 @@ function emitGpuiVirtualBlock(
       condParts.push("__draki_vp_changed");
       calls.push("if __draki_vp_changed { (__draki_on_vp)(__draki_vp, window, cx); }");
     }
+  }
+  if (hasEndReached) {
+    condParts.push("__draki_end_reached");
+    calls.push("if __draki_end_reached { (__draki_on_end)(__draki_end_count, window, cx); }");
   }
   if (hasMeasure) {
     condParts.push("!__draki_measure_pairs.is_empty()");
@@ -229,6 +285,9 @@ function emitGpuiVirtualBlock(
       cbDecls.push(
         `let __draki_on_vp = __draki_hrtb(${emitOnViewportResizeCallback(node, helpers)});`,
       );
+    }
+    if (hasEndReached) {
+      cbDecls.push(`let __draki_on_end = __draki_hrtb(${onEndReachedCb});`);
     }
     if (hasMeasure) {
       const measureCb = emitOnMeasureItemCallback(node, helpers, {
@@ -267,7 +326,20 @@ export function emitGpuiVirtualNode(
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const fnPath = gpuiVirtualFn("list", node, spec);
-      const callExpr = `${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;
+      const footerNode = node.props.footer?.kind === "node" ? node.props.footer.node : undefined;
+      const emptyNode = node.props.empty?.kind === "node" ? node.props.empty.node : undefined;
+      const hasExtras = Boolean(headerNode || footerNode || emptyNode);
+      let callExpr: string;
+      if (hasExtras) {
+        const headerArg = headerNode ? `Some(${helpers.emitChild(headerNode)})` : "None";
+        const footerArg = footerNode ? `Some(${helpers.emitChild(footerNode)})` : "None";
+        const emptyArg = emitLazyEmptyExpr(emptyNode, itemsSlice, helpers);
+        const extrasExpr = `${NS}::GpuiVirtualListExtras { header: ${headerArg}, footer: ${footerArg}, empty: ${emptyArg} }`;
+        callExpr = `${fnPath}_with_extras(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, ${extrasExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      } else {
+        callExpr = `${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      }
       const innerExpr = emitGpuiVirtualBlock(callExpr, node, spec, helpers, scrollKey, rawIdLit, elId, itemsSlice, cfgExpr);
       return wrapGpuiBoxStyle(innerExpr, node);
     }
@@ -288,7 +360,10 @@ export function emitGpuiVirtualNode(
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const fnPath = gpuiVirtualFn("grid", node, spec);
-      const callExpr = `${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+      const emptyNode = node.props.empty?.kind === "node" ? node.props.empty.node : undefined;
+      const callExpr = emptyNode
+        ? `${fnPath}_with_empty(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, ${emitLazyEmptyExpr(emptyNode, itemsSlice, helpers)}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`
+        : `${fnPath}(${elId}, &__draki_vscroll, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
       const innerExpr = emitGpuiVirtualBlock(callExpr, node, spec, helpers, scrollKey, rawIdLit, elId, itemsSlice, cfgExpr);
       return wrapGpuiBoxStyle(innerExpr, node);
     }
@@ -309,16 +384,21 @@ export function emitGpuiVirtualNode(
       const loopBody = extractVirtualLoopBody(node);
       const bodyExpr = emitVirtualLoopBodyExpr(loopBody, helpers);
       const headerNode = node.props.header?.kind === "node" ? node.props.header.node : undefined;
+      const emptyNode = node.props.empty?.kind === "node" ? node.props.empty.node : undefined;
       const fnPath = gpuiVirtualFn("table", node, spec);
 
       let callExpr: string;
       if (headerNode && spec.stickyHeader === false) {
         const headerExpr = helpers.emitChild(headerNode);
-        const bodyCall = `${fnPath}(${elId}, &__draki_vscroll, None, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+        const bodyCall = emptyNode
+          ? `${fnPath}_with_empty(${elId}, &__draki_vscroll, None, ${emitLazyEmptyExpr(emptyNode, itemsSlice, helpers)}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`
+          : `${fnPath}(${elId}, &__draki_vscroll, None, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
         callExpr = `gpui::div().size_full().flex().flex_col().child(gpui::div().w_full().flex_shrink_0().child(${headerExpr})).child(gpui::div().w_full().flex_1().min_h_0().child(${bodyCall})).into_any_element()`;
       } else {
         const headerArg = headerNode ? `Some(${helpers.emitChild(headerNode)})` : "None";
-        callExpr = `${fnPath}(${elId}, &__draki_vscroll, ${headerArg}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
+        callExpr = emptyNode
+          ? `${fnPath}_with_empty(${elId}, &__draki_vscroll, ${headerArg}, ${emitLazyEmptyExpr(emptyNode, itemsSlice, helpers)}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`
+          : `${fnPath}(${elId}, &__draki_vscroll, ${headerArg}, ${itemsSlice}, ${cfgExpr}, |${loopBody.itemVar}, ${loopBody.indexVar}| ${bodyExpr})`;
       }
       const innerExpr = emitGpuiVirtualBlock(callExpr, node, spec, helpers, scrollKey, rawIdLit, elId, itemsSlice, cfgExpr);
       return wrapGpuiBoxStyle(innerExpr, node);
