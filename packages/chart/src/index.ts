@@ -21,7 +21,11 @@ export {
 export {
   chartFormats,
   chartPalettes,
+  resolveChartPalette,
+  resolvePaletteColor,
   type ChartPaletteEntry,
+  type ChartPaletteInput,
+  type ChartPaletteName,
 } from "./palettes.ts";
 export {
   type ChartAxisDef,

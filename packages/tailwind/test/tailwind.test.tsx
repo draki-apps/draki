@@ -30,6 +30,7 @@ import {
   DEFAULT_RESOLVE_CACHE_MAX_ENTRIES,
   createStylePlugin,
   registerTailwindStylePlugin,
+  tokenizeClassList,
 } from "../src/index.ts";
 
 const panelStyle = cva("p-4 rounded-md border", {
@@ -1228,5 +1229,77 @@ describe("@draki/tailwind official Tailwind CSS v4 style plugin", () => {
     }
     assert.equal(getStats().resolveCacheSize, 4);
     assert.ok(getStats().resolveCacheEvictions >= 30);
+  });
+
+  test("tokenizeClassList, space-delimited resolveTokens slots, CSS hex escapes, inline comments, and capacity-1 LRU", async () => {
+    // 1. Zero-regex class-list tokenizer handles multi-whitespace, tabs/newlines, duplicates, and >16 token Set promotion.
+    assert.deepEqual(tokenizeClassList(""), []);
+    assert.deepEqual(tokenizeClassList("   \t\n  "), []);
+    assert.deepEqual(
+      tokenizeClassList("  w-full\tp-4\nrounded-lg   p-4  w-full  bg-neutral-900 "),
+      ["w-full", "p-4", "rounded-lg", "bg-neutral-900"],
+    );
+    const twentyDistinct = Array.from({ length: 20 }, (_, i) => `p-[${i}px]`);
+    assert.deepEqual(
+      tokenizeClassList(`${twentyDistinct.join("  ")}  p-[0px]  p-[19px]`),
+      twentyDistinct,
+    );
+
+    // 2. Space-containing token slots in resolveTokens normalize identically to pre-split tokens.
+    const projectDir = resolve(import.meta.dirname, "../../..");
+    const plugin = await createStylePlugin({ projectDir });
+    const fromSplit = plugin.resolveTokens(["w-full", "p-4", "rounded-lg", "bg-neutral-900"]);
+    const fromCombined = plugin.resolveTokens(["  w-full   p-4 ", "\trounded-lg\nbg-neutral-900  "]);
+    assert.deepEqual(fromCombined.rules, fromSplit.rules);
+    assert.deepEqual(fromCombined.unknownTokens, []);
+
+    // 3. CSS hex code-point escapes (`\32 `), case-insensitive attribute selectors (`[data-theme="dark" i]`),
+    //    and inline comments inside selectors, `@property`, and declarations parse cleanly.
+    const parsedHexAndComments = parseCompiledTailwindCss(`
+      /* leading comment */
+      @property --tw-demo {
+        syntax: "*";
+        /* comment inside @property */
+        initial-value: 12px;
+      }
+      :root /* light root */ {
+        --surface: #fafafa;
+      }
+      [data-theme="dark" i] {
+        --surface: #09090b;
+      }
+      .\\32 xl\\:p-4 {
+        /* comment inside rule */
+        padding: /* inline */ 16px !important;
+      }
+    `);
+    assert.equal(parsedHexAndComments.themeVars.get("--tw-demo"), "12px");
+    assert.equal(parsedHexAndComments.themeVars.get("--surface"), "#fafafa");
+    assert.equal(parsedHexAndComments.darkThemeVars.get("--surface"), "#09090b");
+    const hexDecls = parsedHexAndComments.rulesByToken.get("2xl:p-4")?.[0]?.rule.declarations;
+    assert.deepEqual(hexDecls, [{ property: "padding", value: "16px" }]);
+
+    // 4. Capacity-1 LRU boundary (`maxResolveCacheEntries: 1`) evicts and refreshes cleanly without stale pointers.
+    const cap1 = await createStylePlugin({ projectDir, maxResolveCacheEntries: 1 });
+    const statsSym = Symbol.for("draki.tailwind.debugStats");
+    const getCap1Stats = () =>
+      (cap1 as unknown as Record<
+        symbol,
+        {
+          resolveCacheHits: number;
+          resolveCacheMisses: number;
+          resolveCacheEvictions: number;
+          resolveCacheSize: number;
+        }
+      >)[statsSym]!;
+    cap1.resolveTokens(["p-2"]);
+    cap1.resolveTokens(["p-2"]);
+    assert.equal(getCap1Stats().resolveCacheHits, 1);
+    assert.equal(getCap1Stats().resolveCacheSize, 1);
+    cap1.resolveTokens(["p-4"]);
+    assert.equal(getCap1Stats().resolveCacheSize, 1);
+    assert.equal(getCap1Stats().resolveCacheEvictions, 1);
+    cap1.resolveTokens(["p-4"]);
+    assert.equal(getCap1Stats().resolveCacheHits, 2);
   });
 });

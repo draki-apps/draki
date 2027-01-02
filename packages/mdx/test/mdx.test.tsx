@@ -959,4 +959,180 @@ export const Hello = () => <Text>Hi</Text>;
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("hardens nested code fences (~~~~ / 4-backticks), deeply nested blockquotes/lists, Unicode frontmatter keys, and malformed table fallback across Iced & GPUI", async () => {
+    // 1. Language modifier normalization & backtick-quoted parseCodeMeta
+    assert.equal(normalizeShikiLang("rust,no_run"), "rust");
+    assert.equal(normalizeShikiLang("ts{1,3-5}"), "typescript");
+    assert.equal(normalizeShikiLang("c++"), "cpp");
+    assert.equal(normalizeShikiLang("c#"), "csharp");
+    assert.deepEqual(parseCodeMeta("title=`nested guide.mdx` showLineNumbers"), {
+      title: "nested guide.mdx",
+      showLineNumbers: true,
+    });
+
+    // 2. Unicode YAML & TOML frontmatter keys (CJK, Kana/Kanji, Hangul, Emoji, accented Latin,
+    //    escaped Unicode TOML keys/tables, trailing fence spaces, CRLF, and recursive __proto__ stripping).
+    const unicodeYaml = await compileMdxSource(
+      `---   \r\n标题: 欢迎使用 Draki\r\n日本語キー: 高速コンパイラ\r\n한국어_키: 성공\r\ncafé: true\r\n🚀_launch: 42\r\n__proto__:\r\n  polluted: true\r\nnested:\r\n  子键: "值"\r\n  constructor: "ignored"\r\n---   \r\n\r\n# {frontmatter.标题}\r\n`,
+    );
+    assert.deepEqual(unicodeYaml.frontmatter, {
+      标题: "欢迎使用 Draki",
+      日本語キー: "高速コンパイラ",
+      한국어_키: "성공",
+      café: true,
+      "🚀_launch": 42,
+      nested: { 子键: "值" },
+    });
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+    const unicodeToml = await compileMdxSource(
+      `+++   \r\n标题 = "TOML 指南"\r\n"日本語.キー" = 99\r\n"\\u6807\\u7b7e" = ["一", "二"]\r\ncafé = { 子键 = "ok", __proto__ = "bad" }\r\n\r\n["\\u4f5c\\u8005".信息]\r\n名字 = "Draki Team"\r\n+++   \r\n\r\n# {frontmatter.标题}\r\n`,
+    );
+    assert.deepEqual(unicodeToml.frontmatter, {
+      标题: "TOML 指南",
+      "日本語.キー": 99,
+      标签: ["一", "二"],
+      café: { 子键: "ok" },
+      作者: { 信息: { 名字: "Draki Team" } },
+    });
+
+    // Malformed YAML colon fallback never crashes frontmatter parsing.
+    const fallbackYaml = await compileMdxSource(
+      `---\n标题: Welcome: Getting Started: Now\n\tbad_indent: [unclosed\n---\n\n# Safe\n`,
+    );
+    assert.equal(fallbackYaml.frontmatter?.["标题"], "Welcome: Getting Started: Now");
+
+    // 3. Full end-to-end App Router build with nested 4-backtick & ~~~~ fences, 7-level nested
+    //    blockquotes/lists (tight inline spacing + ordered task checkboxes + empty quote),
+    //    Unicode frontmatter, and malformed pipe + HTML tables into rustfmt-verified Iced & GPUI Rust.
+    const testRoot = dirname(fileURLToPath(import.meta.url));
+    const dir = await mkdtemp(join(testRoot, "tmp-mdx-hardening-"));
+    try {
+      await mkdir(join(dir, "app"), { recursive: true });
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({
+          name: "mdx-hardening",
+          private: true,
+          type: "module",
+          dependencies: { "@draki/tailwind": "workspace:*" },
+        }),
+        "utf8",
+      );
+
+      const stressMdx = [
+        "---",
+        "标题: 编译器边界测试",
+        "副标题: Nested Fences & Malformed Tables",
+        "---",
+        "",
+        "# {frontmatter.标题}",
+        "",
+        "````mdx title=`docs/example.mdx` showLineNumbers",
+        "---",
+        "inner_frontmatter: preserved_verbatim",
+        "---",
+        "| Inner | <10ms | {unclosed_inner",
+        "```rust,no_run",
+        "fn nested_backticks() { let m = { a: 1 }; }",
+        "```",
+        "<UnclosedInnerTag",
+        "````",
+        "",
+        "~~~~markdown title=\"tilde-guide.md\"",
+        "~~~ts{1,2}",
+        "export const tildeNested = true;",
+        "~~~",
+        "~~~~",
+        "",
+        "```tsx:src/Widget.tsx",
+        "export const ShorthandTitle = () => null;",
+        "```",
+        "",
+        "> Level 1 quote",
+        "> > Level 2 quote",
+        "> > > - **BoldLead** *ItalicTail* with preserved space",
+        "> > >   - Nested unordered level 2",
+        "> > >     1. [x] Ordered completed task",
+        "> > >     2. [ ] Ordered pending task",
+        "> > >        > > Deep level 6 quote inside list",
+        "> > >        > > ````ts",
+        "> > >        > > ```",
+        "> > >        > > const deepFence = 1;",
+        "> > >        > > ```",
+        "> > >        > > ````",
+        "",
+        ">",
+        "",
+        "## Malformed Pipe & HTML Tables",
+        "",
+        "| Metric | Budget | Notes |",
+        "| :--- |",
+        "| Frame time | <8ms | {unbalanced_cell | extra_ragged_col |",
+        "| Short row |",
+        "",
+        "| Delimiterless broken pipe | <= 2ms | {still_safe",
+        "",
+        "<table>",
+        "  <thead><tr><th>Header 1</th><th>Header 2</th></tr></thead>",
+        "  <tbody><tr><td>Only 1 cell</td></tr><tr>stray row text<td>Cell B</td></tr></tbody>",
+        "  <tfoot><tr><td>Footer 1</td><td>Footer 2</td></tr></tfoot>",
+        "</table>",
+        "",
+        "<table>orphan table text<td>orphan cell</td></table>",
+        "",
+        "<table></table>",
+        "",
+      ].join("\n");
+
+      await writeFile(join(dir, "app", "page.mdx"), stressMdx, "utf8");
+
+      // Also verify an unclosed raw `<table><tr><td>...` HTML fallback document compiles cleanly.
+      await mkdir(join(dir, "app", "fallback"), { recursive: true });
+      await writeFile(
+        join(dir, "app", "fallback", "page.mdx"),
+        "# Fallback Route\n\n<table><tr><td>Unclosed HTML table {broken\n\nSafe trailing paragraph.\n",
+        "utf8",
+      );
+
+      const icedOut = join(dir, "out-iced");
+      const gpuiOut = join(dir, "out-gpui");
+      await buildProject(
+        {
+          appDir: "./app",
+          plugins: ["mdx"],
+          target: [
+            iced({ outDir: icedOut, format: false }),
+            gpui({ outDir: gpuiOut, format: false }),
+          ],
+        },
+        dir,
+      );
+
+      const icedRs = await readFile(join(icedOut, "mod.rs"), "utf8");
+      const gpuiRs = await readFile(join(gpuiOut, "mod.rs"), "utf8");
+      assertValidRustSyntax(icedRs);
+      assertValidRustSyntax(gpuiRs);
+
+      for (const [engine, rs] of [
+        ["Iced", icedRs],
+        ["GPUI", gpuiRs],
+      ] as const) {
+        assert.ok(rs.includes("编译器边界测试"), `${engine} renders Unicode frontmatter heading`);
+        assert.ok(rs.includes("docs/example.mdx"), `${engine} renders 4-backtick code block title`);
+        assert.ok(rs.includes("nested_backticks"), `${engine} preserves inner 3-backtick code verbatim`);
+        assert.ok(rs.includes("tilde-guide.md"), `${engine} renders 4-tilde code block title`);
+        assert.ok(rs.includes("src/Widget.tsx"), `${engine} extracts lang:title shorthand`);
+        assert.ok(rs.includes("BoldLead") && rs.includes("ItalicTail"), `${engine} renders tight list spans`);
+        assert.ok(!rs.includes("BoldLeadItalicTail"), `${engine} preserves space between tight-list spans`);
+        assert.ok(rs.includes("Ordered completed task"), `${engine} renders ordered task list item`);
+        assert.ok(rs.includes("<8ms"), `${engine} preserves <8ms comparison inside pipe table`);
+        assert.ok(rs.includes("Footer 2"), `${engine} renders HTML <tfoot> table cells`);
+        assert.ok(rs.includes("Safe trailing paragraph."), `${engine} renders unclosed table fallback route`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

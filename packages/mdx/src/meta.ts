@@ -25,8 +25,12 @@ export interface MdxCheckboxPayload {
   checked: boolean;
 }
 
+export interface MdxTableRowPayload {
+  cells: unknown[];
+}
+
 export interface MdxTableSectionPayload {
-  kind: "thead" | "tbody";
+  kind: "thead" | "tbody" | "tfoot";
   rows: unknown[];
 }
 
@@ -39,11 +43,11 @@ export interface ParsedCodeMeta {
 export function parseCodeMeta(meta?: string): ParsedCodeMeta {
   if (!meta) return {};
   const result: ParsedCodeMeta = {};
-  const quoted = /\b(?:title|filename)=["']([^"']+)["']/.exec(meta);
-  if (quoted?.[1]) {
-    result.title = quoted[1];
+  const quoted = /\b(?:title|filename)=(["'`])((?:\\.|(?!\1)[^\\])+)\1/.exec(meta);
+  if (quoted?.[2]) {
+    result.title = quoted[2].replace(/\\(["'`\\])/g, "$1");
   } else {
-    const bare = /\b(?:title|filename)=([^\s]+)/.exec(meta);
+    const bare = /\b(?:title|filename)=([^\s{]+)/.exec(meta);
     if (bare?.[1]) result.title = bare[1];
   }
   if (/\bshowLineNumbers\b/.test(meta)) {
@@ -56,7 +60,9 @@ export function extractLanguageFromClassName(className?: string): string | undef
   if (!className) return undefined;
   for (const token of className.split(/\s+/)) {
     if (token.startsWith("language-") && token.length > 9) {
-      return token.slice(9).trim().toLowerCase();
+      const raw = token.slice(9).trim().toLowerCase();
+      const base = /^[a-z0-9_+#.-]+/.exec(raw)?.[0];
+      return base && base.length > 0 ? base : undefined;
     }
   }
   return undefined;

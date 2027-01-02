@@ -36,6 +36,11 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "typecheck": "node ../core/node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.tsx"
+  },
   "draki": {
     "engines": [
       "iced",

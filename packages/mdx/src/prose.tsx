@@ -23,6 +23,7 @@ import {
   DRAKI_MDX_CHECKBOX_SYMBOL,
   DRAKI_MDX_CODE_SYMBOL,
   DRAKI_MDX_LI_SYMBOL,
+  DRAKI_MDX_TABLE_CELL_SYMBOL,
   DRAKI_MDX_TABLE_ROW_SYMBOL,
   DRAKI_MDX_TABLE_SECTION_SYMBOL,
   extractLanguageFromClassName,
@@ -31,6 +32,7 @@ import {
   type MdxCheckboxPayload,
   type MdxCodePayload,
   type MdxListItemPayload,
+  type MdxTableRowPayload,
   type MdxTableSectionPayload,
 } from "./meta.ts";
 import {
@@ -212,9 +214,22 @@ function isWhitespaceOnly(item: unknown): boolean {
 }
 
 /**
+ * Trims only leading/trailing pure-whitespace strings around an item list while
+ * keeping interior spaces (such as `" "` between `**Bold**` and `*Italic*` in tight lists).
+ */
+function trimBoundaryWhitespaceItems(items: readonly unknown[]): unknown[] {
+  let start = 0;
+  let end = items.length;
+  while (start < end && isWhitespaceOnly(items[start])) start++;
+  while (end > start && isWhitespaceOnly(items[end - 1])) end--;
+  return start === 0 && end === items.length ? (items as unknown[]) : items.slice(start, end);
+}
+
+/**
  * Renders mixed inline (`string` / binding / `<Span>`) and block widget children safely.
- * Pure inline runs become a single `<RichText>`, while block widgets (e.g. `<Image>`, `<Button>`)
- * render directly inside a `<Column>` without violating `<RichText>` child invariants.
+ * Pure inline runs become a single `<RichText>`, while block widgets (e.g. `<Image>`, `<Button>`,
+ * nested `<ul>`/`<ol>`/`<blockquote>`/`<CodeBlock>`) render directly inside a `<Column>` without
+ * violating `<RichText>` child invariants.
  */
 function renderMixedInlineOrBlock(
   rawChildren: unknown,
@@ -222,7 +237,9 @@ function renderMixedInlineOrBlock(
   extraRichProps?: { alignX?: "start" | "center" | "end" },
 ): DrakiElement {
   const alignStyle = extraRichProps?.alignX ? { textAlign: extraRichProps.alignX } : undefined;
-  const flat = normalizeHardBreakNeighbors(flattenRawChildren(rawChildren));
+  const flat = trimBoundaryWhitespaceItems(
+    normalizeHardBreakNeighbors(flattenRawChildren(rawChildren)),
+  );
   if (flat.length === 0) {
     return (
       <RichText class={`w-full ${textClass}`.trim()} style={alignStyle}>
@@ -244,16 +261,14 @@ function renderMixedInlineOrBlock(
   let inlineBuf: unknown[] = [];
 
   const flushInline = () => {
-    if (inlineBuf.length === 0 || inlineBuf.every(isWhitespaceOnly)) {
-      inlineBuf = [];
-      return;
-    }
+    const trimmedInline = trimBoundaryWhitespaceItems(inlineBuf);
+    inlineBuf = [];
+    if (trimmedInline.length === 0) return;
     blocks.push(
       <RichText class={`w-full ${textClass}`.trim()} style={alignStyle}>
-        {inlineBuf as DrakiChild}
+        {trimmedInline as DrakiChild}
       </RichText>,
     );
-    inlineBuf = [];
   };
 
   for (const item of flat) {
@@ -290,16 +305,14 @@ function normalizeBlockContainerChildren(
   let inlineBuf: unknown[] = [];
 
   const flushInline = () => {
-    if (inlineBuf.length === 0 || inlineBuf.every(isWhitespaceOnly)) {
-      inlineBuf = [];
-      return;
-    }
+    const trimmedInline = trimBoundaryWhitespaceItems(inlineBuf);
+    inlineBuf = [];
+    if (trimmedInline.length === 0) return;
     blocks.push(
       <RichText class={`w-full ${inlineTextClass}`.trim()}>
-        {inlineBuf as DrakiChild}
+        {trimmedInline as DrakiChild}
       </RichText>,
     );
-    inlineBuf = [];
   };
 
   for (const item of flat) {
@@ -340,8 +353,8 @@ function renderListItemRow(
   t: ResolvedProseTokens,
   key?: number,
 ): DrakiElement {
-  const nonEmpty = contentChildren.filter((c) => !isWhitespaceOnly(c));
-  const body = renderMixedInlineOrBlock(nonEmpty, t.bodyText);
+  const trimmed = trimBoundaryWhitespaceItems(contentChildren);
+  const body = renderMixedInlineOrBlock(trimmed, t.bodyText);
   return (
     <Row key={key} class="w-full gap-2.5 items-start">
       {marker}
@@ -358,10 +371,116 @@ function buildTaskMarker(checked: boolean, palette: ProseColor): DrakiElement {
           <Text class="text-xs font-bold text-white">✓</Text>
         </Container>
       ) : (
-        <Container class={`w-4 h-4 rounded border border-${palette}-300 dark:border-${palette}-600 bg-white dark:bg-${palette}-900`} />
+        <Container
+          class={`w-4 h-4 rounded border border-${palette}-300 dark:border-${palette}-600 bg-white dark:bg-${palette}-900`}
+        />
       )}
     </Container>
   );
+}
+
+function buildFallbackTableCell(
+  content: unknown,
+  textClass: string,
+  key?: number,
+): DrakiElement {
+  return tagObject(
+    <Container key={key} class="flex-1 px-3 py-2.5">
+      {renderMixedInlineOrBlock(content, textClass)}
+    </Container>,
+    DRAKI_MDX_TABLE_CELL_SYMBOL,
+    true,
+  );
+}
+
+function buildTableRowFromCells(cells: unknown[], t: ResolvedProseTokens, key?: number): DrakiElement {
+  const safeCells =
+    cells.length > 0 ? cells : [buildFallbackTableCell(" ", t.bodyText)];
+  return tagObject(
+    <Row key={key} class="w-full items-center">
+      {safeCells as DrakiChild}
+    </Row>,
+    DRAKI_MDX_TABLE_ROW_SYMBOL,
+    { cells: safeCells } satisfies MdxTableRowPayload,
+  );
+}
+
+/**
+ * Normalizes arbitrary/malformed children inside `<tr>`: keeps `<Th>`/`<Td>` cells as-is
+ * and wraps any stray text or non-cell nodes into fallback cells so `<Row>` never crashes.
+ */
+function normalizeRowCells(rawChildren: unknown, t: ResolvedProseTokens): unknown[] {
+  const flat = flattenRawChildren(rawChildren);
+  const cells: unknown[] = [];
+  let strayBuf: unknown[] = [];
+
+  const flushStray = () => {
+    const trimmed = trimBoundaryWhitespaceItems(strayBuf);
+    strayBuf = [];
+    if (trimmed.length === 0) return;
+    cells.push(buildFallbackTableCell(trimmed, t.bodyText));
+  };
+
+  for (const item of flat) {
+    if (readTag<boolean>(item, DRAKI_MDX_TABLE_CELL_SYMBOL) === true) {
+      flushStray();
+      cells.push(item);
+    } else if (isInlineRichChild(item)) {
+      if (strayBuf.length === 0 && isWhitespaceOnly(item)) continue;
+      strayBuf.push(item);
+    } else {
+      flushStray();
+      cells.push(buildFallbackTableCell(item, t.bodyText));
+    }
+  }
+  flushStray();
+  return cells;
+}
+
+/**
+ * Normalizes arbitrary/malformed children inside `<thead>`, `<tbody>`, or `<tfoot>`:
+ * keeps `<tr>` rows and wraps any orphan `<td>`/`<th>` cells or stray text into a fallback `<tr>`.
+ */
+function normalizeSectionRows(rawChildren: unknown, t: ResolvedProseTokens): unknown[] {
+  const flat = flattenRawChildren(rawChildren);
+  const rows: unknown[] = [];
+  let orphanItems: unknown[] = [];
+
+  const flushOrphans = () => {
+    const orphanCells = normalizeRowCells(orphanItems, t);
+    orphanItems = [];
+    if (orphanCells.length === 0) return;
+    rows.push(buildTableRowFromCells(orphanCells, t));
+  };
+
+  for (const item of flat) {
+    if (readTag<MdxTableRowPayload>(item, DRAKI_MDX_TABLE_ROW_SYMBOL) !== undefined) {
+      flushOrphans();
+      rows.push(item);
+    } else if (isWhitespaceOnly(item) && orphanItems.length === 0) {
+      continue;
+    } else {
+      orphanItems.push(item);
+    }
+  }
+  flushOrphans();
+  return rows;
+}
+
+function padRowToColumnCount(
+  rowNode: unknown,
+  targetCols: number,
+  t: ResolvedProseTokens,
+  rowKey?: number,
+): unknown {
+  const payload = readTag<MdxTableRowPayload>(rowNode, DRAKI_MDX_TABLE_ROW_SYMBOL);
+  if (!payload) return rowNode;
+  if (payload.cells.length >= targetCols && rowKey === undefined) return rowNode;
+  const padded = payload.cells.slice();
+  while (padded.length < targetCols) {
+    padded.push(buildFallbackTableCell(" ", t.bodyText, padded.length));
+  }
+  return buildTableRowFromCells(padded, t, rowKey);
 }
 
 /**
@@ -380,13 +499,38 @@ export function createProseComponents(
       const inner = renderMixedInlineOrBlock(children, cls);
       if (bottomDivider) {
         return (
-          <Container class={`w-full ${ptClass} pb-2 border-b border-${t.palette}-200 dark:border-${t.palette}-800`}>
+          <Container
+            class={`w-full ${ptClass} pb-2 border-b border-${t.palette}-200 dark:border-${t.palette}-800`}
+          >
             {inner}
           </Container>
         );
       }
       return <Container class={`w-full ${ptClass}`}>{inner}</Container>;
     };
+
+  const renderBodyLikeSection = (
+    kind: "tbody" | "tfoot",
+    rawChildren: unknown,
+  ): DrakiElement => {
+    const rows = normalizeSectionRows(rawChildren, t);
+    const wrappedRows = rows.map((row, idx) =>
+      idx < rows.length - 1 ? (
+        <Container key={idx} class={`w-full ${t.tableRowBorder}`}>
+          {row as DrakiChild}
+        </Container>
+      ) : (
+        <Container key={idx} class="w-full">
+          {row as DrakiChild}
+        </Container>
+      ),
+    );
+    const node = <Column class="w-full">{wrappedRows}</Column>;
+    return tagObject(node, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
+      kind,
+      rows,
+    } satisfies MdxTableSectionPayload);
+  };
 
   const components: MdxComponents = {
     wrapper: ({ children }: { children?: DrakiChild }) => {
@@ -493,9 +637,17 @@ export function createProseComponents(
 
     blockquote: ({ children }: { children?: DrakiChild }) => {
       const blocks = normalizeBlockContainerChildren(children, t.blockquoteText);
+      const safeBlocks =
+        blocks.length > 0
+          ? blocks
+          : [
+              <RichText class={`w-full ${t.blockquoteText}`.trim()}>
+                {" "}
+              </RichText>,
+            ];
       return (
         <Container class={t.blockquote}>
-          <Column class="w-full gap-2">{blocks as DrakiChild}</Column>
+          <Column class="w-full gap-2">{safeBlocks as DrakiChild}</Column>
         </Container>
       );
     },
@@ -550,9 +702,19 @@ export function createProseComponents(
 
     ul: ({ children }: { children?: DrakiChild }) => {
       const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
+      const normalized = flat.map((child, idx) => {
+        if (readTag<MdxListItemPayload>(child, DRAKI_MDX_LI_SYMBOL) !== undefined) {
+          return child;
+        }
+        if (isInlineRichChild(child)) {
+          const marker = <Text class={`${t.bodyText} ${t.bulletColor} font-bold`}>•</Text>;
+          return renderListItemRow(marker, [child], t, idx);
+        }
+        return child;
+      });
       return (
         <Column class={`w-full ${t.listIndent} ${t.listGap}`}>
-          {flat as DrakiChild}
+          {normalized as DrakiChild}
         </Column>
       );
     },
@@ -562,11 +724,29 @@ export function createProseComponents(
       let index = typeof start === "number" && Number.isFinite(start) ? start : 1;
       const items = flat.map((child, idx) => {
         const meta = readTag<MdxListItemPayload>(child, DRAKI_MDX_LI_SYMBOL);
-        if (!meta) return child;
+        if (!meta) {
+          if (isInlineRichChild(child)) {
+            const num = index++;
+            const numMarker = (
+              <Text class={`${t.bodyText} ${t.mutedText} font-medium`}>{`${num}.`}</Text>
+            );
+            return renderListItemRow(numMarker, [child], t, idx);
+          }
+          return child;
+        }
         const num = index++;
-        const marker = (
+        const numText = (
           <Text class={`${t.bodyText} ${t.mutedText} font-medium`}>{`${num}.`}</Text>
         );
+        const marker =
+          meta.checked !== undefined ? (
+            <Row class="gap-1.5 items-start">
+              {numText}
+              {buildTaskMarker(meta.checked, t.palette)}
+            </Row>
+          ) : (
+            numText
+          );
         return renderListItemRow(marker, meta.children, t, idx);
       });
       return (
@@ -592,101 +772,169 @@ export function createProseComponents(
       );
     },
 
-    th: (props: { children?: DrakiChild; style?: { textAlign?: string } | string; align?: string }) => {
+    th: (props: {
+      children?: DrakiChild;
+      style?: { textAlign?: string } | string;
+      align?: string;
+    }) => {
       const align = parseCellAlign(props as Record<string, unknown>);
       const alignItems =
         align === "center" ? "items-center" : align === "end" ? "items-end" : "";
-      return (
+      const node = (
         <Container class={`flex-1 px-3 py-2.5 ${alignItems}`.trim()}>
-          {renderMixedInlineOrBlock(props.children, `${t.codeTextSize} font-semibold ${t.headingColor}`, {
-            alignX: align,
-          })}
+          {renderMixedInlineOrBlock(
+            props.children,
+            `${t.codeTextSize} font-semibold ${t.headingColor}`,
+            { alignX: align },
+          )}
         </Container>
       );
+      return tagObject(node, DRAKI_MDX_TABLE_CELL_SYMBOL, true);
     },
 
-    td: (props: { children?: DrakiChild; style?: { textAlign?: string } | string; align?: string }) => {
+    td: (props: {
+      children?: DrakiChild;
+      style?: { textAlign?: string } | string;
+      align?: string;
+    }) => {
       const align = parseCellAlign(props as Record<string, unknown>);
       const alignItems =
         align === "center" ? "items-center" : align === "end" ? "items-end" : "";
-      return (
+      const node = (
         <Container class={`flex-1 px-3 py-2.5 ${alignItems}`.trim()}>
           {renderMixedInlineOrBlock(props.children, t.bodyText, { alignX: align })}
         </Container>
       );
+      return tagObject(node, DRAKI_MDX_TABLE_CELL_SYMBOL, true);
     },
 
     tr: ({ children }: { children?: DrakiChild }) => {
-      const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      return tagObject(
-        <Row class="w-full items-center">{flat as DrakiChild}</Row>,
-        DRAKI_MDX_TABLE_ROW_SYMBOL,
-        true,
-      );
+      const cells = normalizeRowCells(children, t);
+      return buildTableRowFromCells(cells, t);
     },
 
     thead: ({ children }: { children?: DrakiChild }) => {
-      const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
+      const rows = normalizeSectionRows(children, t);
       const node = (
         <Container class={`w-full ${t.tableHeaderBg} ${t.tableRowBorder}`}>
-          <Column class="w-full">{flat as DrakiChild}</Column>
+          <Column class="w-full">{rows as DrakiChild}</Column>
         </Container>
       );
       return tagObject(node, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
         kind: "thead",
-        rows: flat,
+        rows,
       } satisfies MdxTableSectionPayload);
     },
 
-    tbody: ({ children }: { children?: DrakiChild }) => {
-      const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      const wrappedRows = flat.map((row, idx) =>
-        idx < flat.length - 1 ? (
-          <Container key={idx} class={`w-full ${t.tableRowBorder}`}>
-            {row as DrakiChild}
-          </Container>
-        ) : (
-          <Container key={idx} class="w-full">
-            {row as DrakiChild}
-          </Container>
-        ),
-      );
-      const node = <Column class="w-full">{wrappedRows}</Column>;
-      return tagObject(node, DRAKI_MDX_TABLE_SECTION_SYMBOL, {
-        kind: "tbody",
-        rows: flat,
-      } satisfies MdxTableSectionPayload);
-    },
+    tbody: ({ children }: { children?: DrakiChild }) =>
+      renderBodyLikeSection("tbody", children),
+
+    tfoot: ({ children }: { children?: DrakiChild }) =>
+      renderBodyLikeSection("tfoot", children),
 
     table: ({ children }: { children?: DrakiChild }) => {
-      const flat = flattenRawChildren(children).filter((c) => !isWhitespaceOnly(c));
-      const nonEmptySections = flat.filter((child) => {
+      const flat = flattenRawChildren(children);
+      const normalizedEntries: Array<
+        | { kind: "section"; payload: MdxTableSectionPayload }
+        | { kind: "row"; row: unknown }
+      > = [];
+      let orphanBuf: unknown[] = [];
+
+      const flushTableOrphans = () => {
+        const orphanRows = normalizeSectionRows(orphanBuf, t);
+        orphanBuf = [];
+        for (const r of orphanRows) {
+          normalizedEntries.push({ kind: "row", row: r });
+        }
+      };
+
+      for (const child of flat) {
         const sec = readTag<MdxTableSectionPayload>(child, DRAKI_MDX_TABLE_SECTION_SYMBOL);
-        return sec === undefined || sec.rows.length > 0;
-      });
-      const renderedSections = nonEmptySections.map((child, idx) => {
-        const isLast = idx === nonEmptySections.length - 1;
-        const sec = readTag<MdxTableSectionPayload>(child, DRAKI_MDX_TABLE_SECTION_SYMBOL);
-        if (sec?.kind === "thead" && isLast) {
+        if (sec !== undefined) {
+          flushTableOrphans();
+          if (sec.rows.length > 0) {
+            normalizedEntries.push({ kind: "section", payload: sec });
+          }
+          continue;
+        }
+        if (readTag<MdxTableRowPayload>(child, DRAKI_MDX_TABLE_ROW_SYMBOL) !== undefined) {
+          flushTableOrphans();
+          normalizedEntries.push({ kind: "row", row: child });
+          continue;
+        }
+        if (isWhitespaceOnly(child) && orphanBuf.length === 0) {
+          continue;
+        }
+        orphanBuf.push(child);
+      }
+      flushTableOrphans();
+
+      // Determine uniform column width count so ragged malformed rows align cleanly.
+      let maxCols = 1;
+      for (const entry of normalizedEntries) {
+        if (entry.kind === "section") {
+          for (const r of entry.payload.rows) {
+            const rp = readTag<MdxTableRowPayload>(r, DRAKI_MDX_TABLE_ROW_SYMBOL);
+            if (rp && rp.cells.length > maxCols) maxCols = rp.cells.length;
+          }
+        } else {
+          const rp = readTag<MdxTableRowPayload>(entry.row, DRAKI_MDX_TABLE_ROW_SYMBOL);
+          if (rp && rp.cells.length > maxCols) maxCols = rp.cells.length;
+        }
+      }
+
+      if (normalizedEntries.length === 0) {
+        return (
+          <Container class={`w-full rounded-xl overflow-hidden ${t.tableBorder}`}>
+            <Column class="w-full">
+              {buildTableRowFromCells([buildFallbackTableCell(" ", t.bodyText)], t)}
+            </Column>
+          </Container>
+        );
+      }
+
+      const renderedSections = normalizedEntries.map((entry, idx) => {
+        const isLast = idx === normalizedEntries.length - 1;
+        if (entry.kind === "section") {
+          const paddedRows = entry.payload.rows.map((r, rIdx) =>
+            padRowToColumnCount(r, maxCols, t, rIdx),
+          );
+          if (entry.payload.kind === "thead") {
+            return (
+              <Container
+                key={idx}
+                class={`w-full ${t.tableHeaderBg} ${isLast ? "" : t.tableRowBorder}`.trim()}
+              >
+                <Column class="w-full">{paddedRows as DrakiChild}</Column>
+              </Container>
+            );
+          }
+          const wrappedRows = paddedRows.map((row, rIdx) => {
+            const needsBorder = rIdx < paddedRows.length - 1 || !isLast;
+            return (
+              <Container
+                key={rIdx}
+                class={needsBorder ? `w-full ${t.tableRowBorder}` : "w-full"}
+              >
+                {row as DrakiChild}
+              </Container>
+            );
+          });
           return (
-            <Container key={idx} class={`w-full ${t.tableHeaderBg}`}>
-              <Column class="w-full">{sec.rows as DrakiChild}</Column>
-            </Container>
+            <Column key={idx} class="w-full">
+              {wrappedRows}
+            </Column>
           );
         }
-        if (readTag<boolean>(child, DRAKI_MDX_TABLE_ROW_SYMBOL) === true) {
-          return isLast ? (
-            <Container key={idx} class="w-full">
-              {child as DrakiChild}
-            </Container>
-          ) : (
-            <Container key={idx} class={`w-full ${t.tableRowBorder}`}>
-              {child as DrakiChild}
-            </Container>
-          );
-        }
-        return child;
+
+        const paddedRow = padRowToColumnCount(entry.row, maxCols, t);
+        return (
+          <Container key={idx} class={isLast ? "w-full" : `w-full ${t.tableRowBorder}`}>
+            {paddedRow as DrakiChild}
+          </Container>
+        );
       });
+
       return (
         <Container class={`w-full rounded-xl overflow-hidden ${t.tableBorder}`}>
           <Column class="w-full">{renderedSections as DrakiChild}</Column>

@@ -81,6 +81,14 @@ const EXTRA_LANG_ALIASES: Record<string, string> = {
   md: "markdown",
   py: "python",
   rb: "ruby",
+  "c++": "cpp",
+  "c#": "csharp",
+  cs: "csharp",
+  objc: "objective-c",
+  golang: "go",
+  kt: "kotlin",
+  tf: "hcl",
+  htm: "html",
   dockerfile: "docker",
   plaintext: "text",
   txt: "text",
@@ -90,11 +98,14 @@ const EXTRA_LANG_ALIASES: Record<string, string> = {
 /** Normalizes a fenced code language tag to a valid Shiki bundled language id (or `undefined` for plain text). */
 export function normalizeShikiLang(raw?: string): BundledLanguage | undefined {
   if (!raw) return undefined;
-  const lower = raw.trim().toLowerCase();
-  if (!lower || lower === "text" || lower === "plaintext" || lower === "txt" || lower === "plain") {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  // Strip attached fence modifiers such as `rust,no_run`, `ts{1,3}`, or `tsx:App.tsx`.
+  const base = /^[a-z0-9_+#.-]+/.exec(trimmed)?.[0] ?? trimmed;
+  if (!base || base === "text" || base === "plaintext" || base === "txt" || base === "plain") {
     return undefined;
   }
-  const mapped = EXTRA_LANG_ALIASES[lower] ?? lower;
+  const mapped = EXTRA_LANG_ALIASES[base] ?? base;
   if (mapped in bundledLanguages) return mapped as BundledLanguage;
   if (mapped in bundledLanguagesAlias) return mapped as BundledLanguage;
   return undefined;

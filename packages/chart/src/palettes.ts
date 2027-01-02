@@ -1,23 +1,49 @@
-import { StaticEvalError, type ChartValueFormat } from "@draki/core";
+import {
+  StaticEvalError,
+  parseCssColor,
+  type ChartValueFormat,
+  type ChartValueNotation,
+} from "@draki/core";
 
 export interface ChartPaletteEntry {
   color: string;
   darkColor: string;
 }
 
+const VALID_NOTATIONS = new Set<ChartValueNotation>([
+  "auto",
+  "compact",
+  "fixed",
+  "percent",
+]);
+
 function assertValidDecimals(decimals: number, helper: string): number {
   if (
     typeof decimals !== "number" ||
     !Number.isInteger(decimals) ||
     decimals < 0 ||
-    decimals > 12
+    decimals > 6
   ) {
     throw new StaticEvalError(
-      `Invalid decimals "${String(decimals)}" in chartFormats.${helper}(); expected integer in 0..12.`,
+      `Invalid decimals "${String(decimals)}" in chartFormats.${helper}(); expected integer in 0..6.`,
       { prop: "decimals" },
     );
   }
   return decimals;
+}
+
+function assertNonEmptyFormatAffix(
+  val: unknown,
+  helper: string,
+  prop: "symbol" | "suffix",
+): string {
+  if (typeof val !== "string" || val.length === 0) {
+    throw new StaticEvalError(
+      `Invalid ${prop} "${String(val)}" in chartFormats.${helper}(); expected non-empty string.`,
+      { prop },
+    );
+  }
+  return val;
 }
 
 /** Curated light/dark accessible chart color palettes. */
@@ -62,6 +88,86 @@ export const chartPalettes = {
   ],
 } as const satisfies Record<string, readonly ChartPaletteEntry[]>;
 
+export type ChartPaletteName = keyof typeof chartPalettes;
+export type ChartPaletteInput = ChartPaletteName | readonly ChartPaletteEntry[];
+
+/**
+ * Validates and resolves a named palette (`"ocean"`, `"emerald"`, etc.) or custom
+ * `ChartPaletteEntry[]` list into verified light/dark CSS color pairs.
+ */
+export function resolveChartPalette(
+  palette: ChartPaletteInput,
+  tag = "Chart",
+): readonly ChartPaletteEntry[] {
+  if (typeof palette === "string") {
+    if (Object.prototype.hasOwnProperty.call(chartPalettes, palette)) {
+      return chartPalettes[palette as ChartPaletteName];
+    }
+    throw new StaticEvalError(
+      `Unknown chart palette "${palette}" on <${tag}>. Expected one of: ${Object.keys(chartPalettes).join(", ")}.`,
+      { tag, prop: "palette" },
+    );
+  }
+
+  if (!Array.isArray(palette) || palette.length === 0) {
+    throw new StaticEvalError(
+      `<${tag} palette={...}> must be a palette name or non-empty ChartPaletteEntry[] array.`,
+      { tag, prop: "palette" },
+    );
+  }
+
+  for (let i = 0; i < palette.length; i++) {
+    const entry = palette[i] as ChartPaletteEntry | undefined;
+    if (!entry || typeof entry !== "object") {
+      throw new StaticEvalError(
+        `<${tag} palette[${i}]> must be a { color, darkColor } object.`,
+        { tag, prop: "palette" },
+      );
+    }
+    if (
+      typeof entry.color !== "string" ||
+      entry.color.trim().length === 0 ||
+      parseCssColor(entry.color.trim()) === null
+    ) {
+      throw new StaticEvalError(
+        `Invalid CSS color "${String(entry.color)}" in <${tag} palette[${i}].color>.`,
+        { tag, prop: "palette" },
+      );
+    }
+    if (
+      typeof entry.darkColor !== "string" ||
+      entry.darkColor.trim().length === 0 ||
+      parseCssColor(entry.darkColor.trim()) === null
+    ) {
+      throw new StaticEvalError(
+        `Invalid CSS color "${String(entry.darkColor)}" in <${tag} palette[${i}].darkColor>.`,
+        { tag, prop: "palette" },
+      );
+    }
+  }
+
+  return palette;
+}
+
+/**
+ * Deterministically picks the `(color, darkColor)` pair for `seriesIndex`, wrapping cleanly
+ * around the palette length when rendering multi-series charts with more series than swatches.
+ */
+export function resolvePaletteColor(
+  palette: ChartPaletteInput,
+  seriesIndex: number,
+  tag = "Chart",
+): ChartPaletteEntry {
+  if (typeof seriesIndex !== "number" || !Number.isInteger(seriesIndex) || seriesIndex < 0) {
+    throw new StaticEvalError(
+      `Invalid seriesIndex "${String(seriesIndex)}" in resolvePaletteColor(); expected non-negative integer.`,
+      { tag, prop: "seriesIndex" },
+    );
+  }
+  const entries = resolveChartPalette(palette, tag);
+  return entries[seriesIndex % entries.length]!;
+}
+
 /** Declarative zero-JS value formatter presets for axes, data labels, and tooltips. */
 export const chartFormats = {
   compact(decimals = 1): ChartValueFormat {
@@ -80,14 +186,54 @@ export const chartFormats = {
     return {
       notation: "compact",
       decimals: assertValidDecimals(decimals, "currency"),
-      prefix: symbol,
+      prefix: assertNonEmptyFormatAffix(symbol, "currency", "symbol"),
     };
   },
   unit(suffix: string, decimals = 1): ChartValueFormat {
     return {
       notation: "compact",
       decimals: assertValidDecimals(decimals, "unit"),
-      suffix,
+      suffix: assertNonEmptyFormatAffix(suffix, "unit", "suffix"),
     };
+  },
+  custom(format: ChartValueFormat): ChartValueFormat {
+    if (!format || typeof format !== "object" || Array.isArray(format)) {
+      throw new StaticEvalError(
+        `Invalid format in chartFormats.custom(); expected ChartValueFormat object.`,
+        { prop: "format" },
+      );
+    }
+    const out: ChartValueFormat = {};
+    if (format.notation !== undefined) {
+      if (typeof format.notation !== "string" || !VALID_NOTATIONS.has(format.notation)) {
+        throw new StaticEvalError(
+          `Invalid notation "${String(format.notation)}" in chartFormats.custom(); expected "auto", "compact", "fixed", or "percent".`,
+          { prop: "notation" },
+        );
+      }
+      out.notation = format.notation;
+    }
+    if (format.decimals !== undefined) {
+      out.decimals = assertValidDecimals(format.decimals, "custom");
+    }
+    if (format.prefix !== undefined) {
+      if (typeof format.prefix !== "string") {
+        throw new StaticEvalError(
+          `Invalid prefix "${String(format.prefix)}" in chartFormats.custom(); expected string.`,
+          { prop: "prefix" },
+        );
+      }
+      if (format.prefix.length > 0) out.prefix = format.prefix;
+    }
+    if (format.suffix !== undefined) {
+      if (typeof format.suffix !== "string") {
+        throw new StaticEvalError(
+          `Invalid suffix "${String(format.suffix)}" in chartFormats.custom(); expected string.`,
+          { prop: "suffix" },
+        );
+      }
+      if (format.suffix.length > 0) out.suffix = format.suffix;
+    }
+    return out;
   },
 } as const;
