@@ -13,6 +13,7 @@ import {
 import { cn } from "./utils.ts";
 
 export interface CardProps {
+  role?: StrInput;
   className?: string;
   class?: string;
   children?: DrakiChild;
@@ -20,10 +21,11 @@ export interface CardProps {
   [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
-export function Card({ className, class: klass, children, ...rest }: CardProps) {
+export function Card({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
     <Container
       {...rest}
+      {...(role !== undefined ? { role } : {})}
       class={cn(
         "rounded-xl bg-white border border-zinc-200 shadow-sm dark:bg-zinc-900 dark:border-zinc-800 transition-colors duration-200",
         className,
@@ -35,18 +37,23 @@ export function Card({ className, class: klass, children, ...rest }: CardProps) 
   );
 }
 
-export function CardHeader({ className, class: klass, children, ...rest }: CardProps) {
+export function CardHeader({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
-    <Column {...rest} class={cn("w-full p-5 gap-1", className, klass)}>
+    <Column
+      {...rest}
+      {...(role !== undefined ? { role } : {})}
+      class={cn("w-full p-5 gap-1", className, klass)}
+    >
       {children}
     </Column>
   );
 }
 
-export function CardTitle({ className, class: klass, children, ...rest }: CardProps) {
+export function CardTitle({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
     <Text
       {...rest}
+      {...(role !== undefined ? { role } : {})}
       class={cn(
         "text-base font-semibold text-zinc-950 dark:text-zinc-50",
         className,
@@ -58,28 +65,37 @@ export function CardTitle({ className, class: klass, children, ...rest }: CardPr
   );
 }
 
-export function CardDescription({ className, class: klass, children, ...rest }: CardProps) {
+export function CardDescription({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
     <Text
       {...rest}
-      class={cn("text-xs text-zinc-500 dark:text-zinc-400", className, klass)}
+      {...(role !== undefined ? { role } : {})}
+      class={cn("text-xs text-zinc-600 dark:text-zinc-400", className, klass)}
     >
       {children}
     </Text>
   );
 }
 
-export function CardContent({ className, class: klass, children, ...rest }: CardProps) {
+export function CardContent({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
-    <Column {...rest} class={cn("w-full px-5 pb-5 gap-3", className, klass)}>
+    <Column
+      {...rest}
+      {...(role !== undefined ? { role } : {})}
+      class={cn("w-full px-5 pb-5 gap-3", className, klass)}
+    >
       {children}
     </Column>
   );
 }
 
-export function CardFooter({ className, class: klass, children, ...rest }: CardProps) {
+export function CardFooter({ role, className, class: klass, children, ...rest }: CardProps) {
   return (
-    <Row {...rest} class={cn("w-full px-5 pb-5 gap-2 items-center", className, klass)}>
+    <Row
+      {...rest}
+      {...(role !== undefined ? { role } : {})}
+      class={cn("w-full px-5 pb-5 gap-2 items-center", className, klass)}
+    >
       {children}
     </Row>
   );

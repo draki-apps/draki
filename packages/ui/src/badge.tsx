@@ -12,7 +12,7 @@ import {
   type NumInput,
   type StrInput,
 } from "@draki/core";
-import { cn } from "./utils.ts";
+import { cn, hasCallerTextColorClass } from "./utils.ts";
 
 export const badgeBoxVariants = cva(
   "px-2 py-0.5 rounded-full border transition-colors duration-200",
@@ -22,17 +22,17 @@ export const badgeBoxVariants = cva(
         default:
           "bg-zinc-900 border-zinc-900 text-zinc-50 dark:bg-zinc-100 dark:border-zinc-100 dark:text-zinc-900",
         secondary:
-          "bg-zinc-100 border-zinc-200 text-zinc-800 dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-200",
+          "bg-zinc-100 border-zinc-200 text-zinc-800 dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-100",
         destructive:
-          "bg-red-500/15 border-red-500/30 text-red-700 dark:bg-red-500/20 dark:border-red-500/40 dark:text-red-300",
+          "bg-red-500/15 border-red-500/30 text-red-800 dark:bg-red-500/20 dark:border-red-500/40 dark:text-red-200",
         outline:
-          "bg-transparent border-zinc-300 text-zinc-700 dark:border-zinc-700 dark:text-zinc-300",
+          "bg-transparent border-zinc-300 text-zinc-700 dark:border-zinc-700 dark:text-zinc-200",
         success:
-          "bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300",
+          "bg-emerald-500/15 border-emerald-500/30 text-emerald-800 dark:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-200",
         warning:
-          "bg-amber-500/15 border-amber-500/30 text-amber-700 dark:bg-amber-500/20 dark:border-amber-500/40 dark:text-amber-300",
+          "bg-amber-500/15 border-amber-500/30 text-amber-800 dark:bg-amber-500/20 dark:border-amber-500/40 dark:text-amber-200",
         info:
-          "bg-blue-500/15 border-blue-500/30 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300",
+          "bg-blue-500/15 border-blue-500/30 text-blue-800 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-200",
       },
     },
     defaultVariants: {
@@ -42,6 +42,7 @@ export const badgeBoxVariants = cva(
 );
 
 export interface BadgeProps extends VariantProps<typeof badgeBoxVariants> {
+  role?: StrInput;
   className?: string;
   class?: string;
   textClassName?: string;
@@ -52,6 +53,7 @@ export interface BadgeProps extends VariantProps<typeof badgeBoxVariants> {
 
 export function Badge({
   variant = "default",
+  role,
   className,
   class: klass,
   textClassName,
@@ -78,6 +80,7 @@ export function Badge({
     <Container
       {...outerDataProps}
       {...ariaProps}
+      {...(role !== undefined ? { role } : {})}
       class={cn(badgeBoxVariants({ variant }), className, klass)}
     >
       <Text {...innerDataProps} class={cn("text-xs font-medium", textClassName)}>
@@ -88,6 +91,7 @@ export function Badge({
 }
 
 export interface KbdProps {
+  role?: StrInput;
   className?: string;
   class?: string;
   textClassName?: string;
@@ -97,36 +101,67 @@ export interface KbdProps {
 }
 
 export function Kbd({
+  role,
   className,
   class: klass,
   textClassName,
   children,
   ...rest
 }: KbdProps) {
+  const callerText = hasCallerTextColorClass(className, klass);
+  const innerColorDefaults = cn(
+    !callerText.light && "text-zinc-700",
+    !callerText.dark && "dark:text-zinc-200",
+  );
   return (
     <Container
       {...rest}
+      {...(role !== undefined ? { role } : {})}
       class={cn(
-        "px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 dark:bg-zinc-800 dark:border-zinc-700",
+        "px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-700 dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-200",
         className,
         klass,
       )}
     >
-      <Text class={cn("text-xs font-medium text-zinc-600 dark:text-zinc-300", textClassName)}>
+      <Text class={cn("text-xs font-medium", innerColorDefaults, textClassName)}>
         {children}
       </Text>
     </Container>
   );
 }
 
+export interface SeparatorProps {
+  orientation?: "horizontal" | "vertical";
+  thickness?: number;
+  decorative?: boolean;
+  role?: StrInput;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
+}
+
 export function Separator({
   orientation = "horizontal",
   thickness = 1,
-}: {
-  orientation?: "horizontal" | "vertical";
-  thickness?: number;
-}) {
-  return <Divider orientation={orientation} thickness={thickness} />;
+  decorative = false,
+  role,
+  ...rest
+}: SeparatorProps) {
+  const resolvedRole = role ?? (decorative ? "none" : "separator");
+  const ariaOrientation =
+    rest["aria-orientation"] !== undefined
+      ? rest["aria-orientation"]
+      : resolvedRole === "separator"
+        ? orientation
+        : undefined;
+  return (
+    <Divider
+      {...rest}
+      role={resolvedRole}
+      {...(ariaOrientation !== undefined ? { "aria-orientation": ariaOrientation } : {})}
+      orientation={orientation}
+      thickness={thickness}
+    />
+  );
 }
 
 export const alertVariants = cva(
@@ -154,6 +189,7 @@ export const alertVariants = cva(
 
 export interface AlertProps extends VariantProps<typeof alertVariants> {
   title?: DrakiChild;
+  titleClassName?: string;
   icon?: DrakiChild;
   role?: "alert" | "status";
   className?: string;
@@ -166,6 +202,7 @@ export interface AlertProps extends VariantProps<typeof alertVariants> {
 export function Alert({
   variant = "default",
   title,
+  titleClassName,
   icon,
   role = "alert",
   className,
@@ -173,6 +210,11 @@ export function Alert({
   children,
   ...rest
 }: AlertProps) {
+  const callerText = hasCallerTextColorClass(className, klass);
+  const defaultTitleColor = cn(
+    !callerText.light && "text-zinc-900",
+    !callerText.dark && "dark:text-zinc-100",
+  );
   return (
     <Container
       {...rest}
@@ -183,7 +225,7 @@ export function Alert({
         {icon ? icon : null}
         <Column class="gap-1 w-full">
           {title ? (
-            <Text class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            <Text class={cn("text-sm font-semibold", defaultTitleColor, titleClassName)}>
               {title}
             </Text>
           ) : null}

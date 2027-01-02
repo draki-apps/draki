@@ -1,27 +1,37 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
+import { cva, type VariantProps } from "class-variance-authority";
 import {
   Column,
   Container,
   Modal,
   Row,
   ScrollArea,
+  Show,
+  Spacer,
   StaticEvalError,
   Text,
   Tooltip,
-  useShortcut,
+  type BatchableAction,
   type BoolInput,
+  type BoolSetter,
   type DrakiChild,
   type EventHandler,
   type ModalProps,
   type NumInput,
-  type ShortcutAction,
   type StrInput,
   type TooltipProps,
 } from "@draki/core";
 import { Motion, springs } from "@draki/motion";
 import { Button } from "./button.tsx";
-import { cn } from "./utils.ts";
+import {
+  batchUnitActions,
+  cn,
+  hasCallerTextColorClass,
+  tryUseBoolState,
+  tryUseShortcut,
+  type ExtraHtmlAttrs,
+} from "./utils.ts";
 
 const DEFAULT_BACKDROP_CLASS =
   "w-full h-full bg-black/60 dark:bg-black/75 justify-center content-center p-6";
@@ -46,6 +56,55 @@ function extractOverlaySizingClasses(
   return matched.join(" ");
 }
 
+function resolveOpenState(
+  open: BoolInput | undefined,
+  defaultOpen: boolean,
+  onClose: EventHandler | undefined,
+  onOpenChange: BoolSetter | ((next: boolean) => BatchableAction) | undefined,
+  stateName: string,
+): {
+  resolvedOpen: BoolInput;
+  resolvedClose: EventHandler | undefined;
+  resolvedToggle: EventHandler | undefined;
+} {
+  const externalClose = onOpenChange
+    ? batchUnitActions((onOpenChange as (next: boolean) => EventHandler)(false), onClose)
+    : onClose;
+  if (open !== undefined) {
+    const externalOpen = onOpenChange
+      ? (onOpenChange as (next: boolean) => EventHandler)(true)
+      : undefined;
+    const toggle =
+      typeof open === "boolean"
+        ? open
+          ? externalClose
+          : externalOpen
+        : onOpenChange && "toggle" in onOpenChange
+          ? (onOpenChange as BoolSetter).toggle
+          : externalClose;
+    return {
+      resolvedOpen: open,
+      resolvedClose: externalClose,
+      resolvedToggle: toggle,
+    };
+  }
+  const [innerOpen, setInnerOpen] = tryUseBoolState(defaultOpen, stateName);
+  const closeAction = batchUnitActions(
+    setInnerOpen ? setInnerOpen(false) : undefined,
+    externalClose,
+  );
+  const toggleAction = setInnerOpen
+    ? onOpenChange && "toggle" in onOpenChange
+      ? batchUnitActions(setInnerOpen.toggle, (onOpenChange as BoolSetter).toggle)
+      : setInnerOpen.toggle
+    : undefined;
+  return {
+    resolvedOpen: innerOpen,
+    resolvedClose: closeAction,
+    resolvedToggle: toggleAction,
+  };
+}
+
 function registerOverlayEscapeShortcut(
   open: BoolInput,
   onClose: EventHandler | undefined,
@@ -55,80 +114,93 @@ function registerOverlayEscapeShortcut(
   if (!closeOnEscape || onClose === undefined || open === false) {
     return;
   }
-  try {
-    useShortcut("Escape", onClose as ShortcutAction, {
-      when: open,
-      allowInInput: true,
-      description,
-    });
-  } catch (err) {
-    if (
-      err instanceof StaticEvalError &&
-      err.message.includes("compile-time component evaluation")
-    ) {
-      return;
-    }
-    throw err;
-  }
+  tryUseShortcut("Escape", onClose, {
+    when: open,
+    allowInInput: true,
+    description,
+  });
 }
 
-export interface UiModalProps extends ModalProps {
+export interface UiModalProps extends Omit<ModalProps, "open">, ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
   /** Dismiss modal when pressing `Escape` while `open` is true (default: `true`). */
   closeOnEscape?: boolean;
+  role?: StrInput;
 }
 
-/** Shadcn-styled `<Modal>` wrapper with automatic `Escape` key dismissal and dark backdrop support. */
+/** Shadcn-styled `<Modal>` wrapper with automatic `Escape` key dismissal, ARIA dialog semantics, and dark backdrop support. */
 export function UiModal({
   open,
+  defaultOpen = false,
   onClose,
+  onOpenChange,
   closeOnEscape = true,
+  role = "dialog",
   backdropClass,
   cardClass,
+  backdropStyle,
+  cardStyle,
   children,
   ...rest
 }: UiModalProps) {
-  registerOverlayEscapeShortcut(open, onClose, closeOnEscape, "Dismiss modal");
+  const { resolvedOpen, resolvedClose } = resolveOpenState(
+    open,
+    defaultOpen,
+    onClose,
+    onOpenChange,
+    "modal_open",
+  );
+  registerOverlayEscapeShortcut(resolvedOpen, resolvedClose, closeOnEscape, "Dismiss modal");
   return (
     <Modal
-      open={open}
-      onClose={onClose}
+      open={resolvedOpen}
+      onClose={resolvedClose}
       backdropClass={cn(DEFAULT_BACKDROP_CLASS, backdropClass)}
       cardClass={cn(
         "w-full max-w-md p-6 rounded-xl bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 shadow-2xl",
         cardClass,
       )}
-      {...rest}
+      backdropStyle={backdropStyle}
+      cardStyle={cardStyle}
     >
-      {children}
+      <Column role={role} aria-modal={rest["aria-modal"] ?? true} {...rest} class="w-full">
+        {children}
+      </Column>
     </Modal>
   );
 }
 
-export interface DialogProps {
-  open: BoolInput;
+export interface DialogProps extends ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
   onClose?: EventHandler;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
   /** Dismiss dialog when pressing `Escape` while `open` is true (default: `true`). */
   closeOnEscape?: boolean;
   title: StrInput;
   description?: StrInput;
   footer?: DrakiChild;
+  role?: StrInput;
   className?: string;
   class?: string;
   cardClassName?: string;
   backdropClassName?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Shadcn-style native Modal Dialog with smooth entrance Motion animation and Escape key dismissal. */
 export function Dialog({
   open,
+  defaultOpen = false,
   onClose,
+  onOpenChange,
   closeOnEscape = true,
   title,
   description,
   footer,
+  role = "dialog",
   className,
   class: klass,
   cardClassName,
@@ -136,13 +208,27 @@ export function Dialog({
   children,
   ...rest
 }: DialogProps) {
-  registerOverlayEscapeShortcut(open, onClose, closeOnEscape, "Dismiss dialog");
+  const { resolvedOpen, resolvedClose } = resolveOpenState(
+    open,
+    defaultOpen,
+    onClose,
+    onOpenChange,
+    "dialog_open",
+  );
+  registerOverlayEscapeShortcut(resolvedOpen, resolvedClose, closeOnEscape, "Dismiss dialog");
   const outerSizing = extractOverlaySizingClasses(false, className, klass);
+  const ariaLabel =
+    rest["aria-label"] !== undefined
+      ? rest["aria-label"]
+      : rest["aria-labelledby"] === undefined
+        ? title
+        : undefined;
+  const callerText = hasCallerTextColorClass(className, klass);
 
   return (
     <Modal
-      open={open}
-      onClose={onClose}
+      open={resolvedOpen}
+      onClose={resolvedClose}
       backdropClass={cn(DEFAULT_BACKDROP_CLASS, backdropClassName)}
       cardClass={cn("w-full max-w-md", outerSizing, cardClassName)}
     >
@@ -158,13 +244,25 @@ export function Dialog({
             klass,
           )}
         >
-          <Column role="dialog" aria-modal="true" {...rest} class="w-full gap-4">
+          <Column
+            role={role}
+            aria-modal={rest["aria-modal"] ?? true}
+            {...(ariaLabel !== undefined ? { "aria-label": ariaLabel } : {})}
+            {...rest}
+            class="w-full gap-4"
+          >
             <Column class="w-full gap-1">
-              <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
+              <Text
+                class={cn(
+                  "text-base font-semibold",
+                  !callerText.light && "text-zinc-950",
+                  !callerText.dark && "dark:text-zinc-50",
+                )}
+              >
                 {title}
               </Text>
               {description ? (
-                <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+                <Text class="text-xs text-zinc-600 dark:text-zinc-400">
                   {description}
                 </Text>
               ) : null}
@@ -180,9 +278,11 @@ export function Dialog({
   );
 }
 
-export interface AlertDialogProps {
-  open: BoolInput;
+export interface AlertDialogProps extends ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
   onClose?: EventHandler;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
   onCancel?: EventHandler;
   onConfirm?: EventHandler;
   /** Dismiss alert dialog when pressing `Escape` while `open` is true (default: `true`). */
@@ -193,21 +293,23 @@ export interface AlertDialogProps {
   description?: StrInput;
   confirmLabel?: StrInput;
   cancelLabel?: StrInput;
+  confirmDisabled?: BoolInput;
   destructive?: boolean;
   footer?: DrakiChild;
+  role?: StrInput;
   className?: string;
   class?: string;
   cardClassName?: string;
   backdropClassName?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Shadcn-style confirmation AlertDialog with `role="alertdialog"`, Escape dismissal, and semantic actions. */
 export function AlertDialog({
   open,
+  defaultOpen = false,
   onClose,
+  onOpenChange,
   onCancel,
   onConfirm,
   closeOnEscape = true,
@@ -216,8 +318,10 @@ export function AlertDialog({
   description,
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
+  confirmDisabled,
   destructive = false,
   footer,
+  role = "alertdialog",
   className,
   class: klass,
   cardClassName,
@@ -225,17 +329,34 @@ export function AlertDialog({
   children,
   ...rest
 }: AlertDialogProps) {
-  const dismissHandler = onCancel ?? onClose;
-  registerOverlayEscapeShortcut(open, dismissHandler, closeOnEscape, "Dismiss alert dialog");
+  const { resolvedOpen, resolvedClose } = resolveOpenState(
+    open,
+    defaultOpen,
+    onCancel ?? onClose,
+    onOpenChange,
+    "alert_dialog_open",
+  );
+  registerOverlayEscapeShortcut(
+    resolvedOpen,
+    resolvedClose,
+    closeOnEscape,
+    "Dismiss alert dialog",
+  );
   const outerSizing = extractOverlaySizingClasses(false, className, klass);
+  const ariaLabel =
+    rest["aria-label"] !== undefined
+      ? rest["aria-label"]
+      : rest["aria-labelledby"] === undefined
+        ? title
+        : undefined;
 
   const resolvedFooter =
     footer !== undefined ? (
       footer
-    ) : dismissHandler || onConfirm ? (
+    ) : resolvedClose || onConfirm ? (
       <>
-        {dismissHandler ? (
-          <Button variant="outline" size="sm" onClick={dismissHandler}>
+        {resolvedClose ? (
+          <Button variant="outline" size="sm" onClick={resolvedClose}>
             {cancelLabel}
           </Button>
         ) : null}
@@ -243,6 +364,7 @@ export function AlertDialog({
           <Button
             variant={destructive ? "destructive" : "default"}
             size="sm"
+            disabled={confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}
@@ -253,8 +375,8 @@ export function AlertDialog({
 
   return (
     <Modal
-      open={open}
-      onClose={closeOnBackdropClick ? dismissHandler : undefined}
+      open={resolvedOpen}
+      onClose={closeOnBackdropClick ? resolvedClose : undefined}
       backdropClass={cn(DEFAULT_BACKDROP_CLASS, backdropClassName)}
       cardClass={cn("w-full max-w-md", outerSizing, cardClassName)}
     >
@@ -270,13 +392,19 @@ export function AlertDialog({
             klass,
           )}
         >
-          <Column role="alertdialog" aria-modal="true" {...rest} class="w-full gap-4">
+          <Column
+            role={role}
+            aria-modal={rest["aria-modal"] ?? true}
+            {...(ariaLabel !== undefined ? { "aria-label": ariaLabel } : {})}
+            {...rest}
+            class="w-full gap-4"
+          >
             <Column class="w-full gap-1">
               <Text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">
                 {title}
               </Text>
               {description ? (
-                <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+                <Text class="text-xs text-zinc-600 dark:text-zinc-400">
                   {description}
                 </Text>
               ) : null}
@@ -296,9 +424,11 @@ export type SheetSide = "right" | "left" | "top" | "bottom";
 
 const VALID_SHEET_SIDES = new Set<string>(["right", "left", "top", "bottom"]);
 
-export interface SheetProps {
-  open: BoolInput;
+export interface SheetProps extends ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
   onClose?: EventHandler;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
   /** Dismiss sheet when pressing `Escape` while `open` is true (default: `true`). */
   closeOnEscape?: boolean;
   /** Viewport edge from which the sheet slides in (default: `"right"`). */
@@ -306,24 +436,26 @@ export interface SheetProps {
   title?: StrInput;
   description?: StrInput;
   footer?: DrakiChild;
+  role?: StrInput;
   className?: string;
   class?: string;
   cardClassName?: string;
   backdropClassName?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Shadcn-style edge-docked Sheet drawer overlay with spring motion and Escape dismissal. */
 export function Sheet({
   open,
+  defaultOpen = false,
   onClose,
+  onOpenChange,
   closeOnEscape = true,
   side = "right",
   title,
   description,
   footer,
+  role = "dialog",
   className,
   class: klass,
   cardClassName,
@@ -337,7 +469,14 @@ export function Sheet({
       { tag: "Sheet", prop: "side" },
     );
   }
-  registerOverlayEscapeShortcut(open, onClose, closeOnEscape, "Dismiss sheet");
+  const { resolvedOpen, resolvedClose } = resolveOpenState(
+    open,
+    defaultOpen,
+    onClose,
+    onOpenChange,
+    "sheet_open",
+  );
+  registerOverlayEscapeShortcut(resolvedOpen, resolvedClose, closeOnEscape, "Dismiss sheet");
 
   const outerSizing = extractOverlaySizingClasses(true, className, klass);
   const backdropAlign =
@@ -370,11 +509,17 @@ export function Sheet({
     side === "right" || side === "left"
       ? { x: 0, opacity: 1 }
       : { y: 0, opacity: 1 };
+  const ariaLabel =
+    rest["aria-label"] !== undefined
+      ? rest["aria-label"]
+      : rest["aria-labelledby"] === undefined && title !== undefined
+        ? title
+        : undefined;
 
   return (
     <Modal
-      open={open}
-      onClose={onClose}
+      open={resolvedOpen}
+      onClose={resolvedClose}
       backdropClass={cn(
         "w-full h-full bg-black/60 dark:bg-black/75",
         backdropAlign,
@@ -388,7 +533,13 @@ export function Sheet({
         transition={springs.modal}
       >
         <Container class={cn(defaultInnerSurface, className, klass)}>
-          <Column role="dialog" aria-modal="true" {...rest} class="w-full h-full gap-4">
+          <Column
+            role={role}
+            aria-modal={rest["aria-modal"] ?? true}
+            {...(ariaLabel !== undefined ? { "aria-label": ariaLabel } : {})}
+            {...rest}
+            class="w-full h-full gap-4"
+          >
             {title || description ? (
               <Column class="w-full gap-1">
                 {title ? (
@@ -397,7 +548,7 @@ export function Sheet({
                   </Text>
                 ) : null}
                 {description ? (
-                  <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+                  <Text class="text-xs text-zinc-600 dark:text-zinc-400">
                     {description}
                   </Text>
                 ) : null}
@@ -414,6 +565,312 @@ export function Sheet({
   );
 }
 
+export type PopoverSide = "bottom" | "top" | "left" | "right";
+
+const VALID_POPOVER_SIDES = new Set<string>(["bottom", "top", "left", "right"]);
+
+export interface PopoverProps extends ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
+  onClose?: EventHandler;
+  closeOnEscape?: boolean;
+  side?: PopoverSide;
+  trigger?: DrakiChild;
+  triggerLabel?: StrInput;
+  disabled?: BoolInput;
+  focused?: BoolInput;
+  title?: StrInput;
+  description?: StrInput;
+  role?: StrInput;
+  className?: string;
+  class?: string;
+  contentClassName?: string;
+  children?: DrakiChild;
+}
+
+/** Accessible Popover with controlled/uncontrolled open state, Escape dismissal, and dark-mode contrast tokens. */
+export function Popover({
+  open,
+  defaultOpen = false,
+  onOpenChange,
+  onClose,
+  closeOnEscape = true,
+  side = "bottom",
+  trigger,
+  triggerLabel,
+  disabled,
+  focused,
+  title,
+  description,
+  role = "dialog",
+  className,
+  class: klass,
+  contentClassName,
+  children,
+  ...rest
+}: PopoverProps) {
+  if (!VALID_POPOVER_SIDES.has(side)) {
+    throw new StaticEvalError(
+      `<Popover side="${String(side)}"> must be "bottom", "top", "left", or "right".`,
+      { tag: "Popover", prop: "side" },
+    );
+  }
+  const isStaticDisabled = disabled === true;
+  const { resolvedOpen, resolvedClose, resolvedToggle } = resolveOpenState(
+    open,
+    defaultOpen,
+    onClose,
+    onOpenChange,
+    "popover_open",
+  );
+  const effectiveOpen: BoolInput = isStaticDisabled ? false : resolvedOpen;
+  registerOverlayEscapeShortcut(effectiveOpen, resolvedClose, closeOnEscape, "Dismiss popover");
+
+  const ariaLabel =
+    rest["aria-label"] !== undefined
+      ? rest["aria-label"]
+      : title ?? triggerLabel;
+  const motionInitial =
+    side === "top"
+      ? { y: -6, opacity: 0.01 }
+      : side === "bottom"
+        ? { y: 6, opacity: 0.01 }
+        : side === "left"
+          ? { x: -6, opacity: 0.01 }
+          : { x: 6, opacity: 0.01 };
+
+  const panelNode = (
+    <Show when={effectiveOpen}>
+      <Motion
+        initial={motionInitial}
+        animate={{ x: 0, y: 0, opacity: 1 }}
+        transition={springs.modal}
+      >
+        <Container
+          {...rest}
+          role={role}
+          data-side={side}
+          {...(ariaLabel !== undefined ? { "aria-label": ariaLabel } : {})}
+          class={cn(
+            "w-full max-w-sm p-4 rounded-xl bg-white border border-zinc-200 text-zinc-950 shadow-lg dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-50",
+            contentClassName,
+            className,
+            klass,
+          )}
+        >
+          <Column class="w-full gap-2">
+            {title || description ? (
+              <Column class="w-full gap-1">
+                {title ? (
+                  <Text class="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+                    {title}
+                  </Text>
+                ) : null}
+                {description ? (
+                  <Text class="text-xs text-zinc-600 dark:text-zinc-400">
+                    {description}
+                  </Text>
+                ) : null}
+              </Column>
+            ) : null}
+            {children}
+          </Column>
+        </Container>
+      </Motion>
+    </Show>
+  );
+
+  const triggerNode =
+    trigger !== undefined ? (
+      trigger
+    ) : triggerLabel !== undefined ? (
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={disabled}
+        focused={focused}
+        aria-haspopup="dialog"
+        aria-expanded={effectiveOpen}
+        onClick={isStaticDisabled ? undefined : resolvedToggle}
+      >
+        {triggerLabel}
+      </Button>
+    ) : null;
+
+  if (!triggerNode) {
+    return panelNode;
+  }
+
+  return (
+    <Column class="gap-1.5 items-start">
+      {side === "top" ? panelNode : null}
+      {triggerNode}
+      {side !== "top" ? panelNode : null}
+    </Column>
+  );
+}
+
+export const toastVariants = cva(
+  "w-full max-w-sm p-4 rounded-xl border shadow-lg transition-colors duration-200",
+  {
+    variants: {
+      variant: {
+        default:
+          "bg-white border-zinc-200 text-zinc-950 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-50",
+        success:
+          "bg-emerald-50 border-emerald-200 text-emerald-950 dark:bg-emerald-950 dark:border-emerald-800 dark:text-emerald-50",
+        warning:
+          "bg-amber-50 border-amber-200 text-amber-950 dark:bg-amber-950 dark:border-amber-800 dark:text-amber-50",
+        destructive:
+          "bg-red-50 border-red-200 text-red-950 dark:bg-red-950 dark:border-red-800 dark:text-red-50",
+        info:
+          "bg-blue-50 border-blue-200 text-blue-950 dark:bg-blue-950 dark:border-blue-800 dark:text-blue-50",
+      },
+    },
+    defaultVariants: {
+      variant: "default",
+    },
+  },
+);
+
+export interface ToastProps
+  extends VariantProps<typeof toastVariants>,
+    ExtraHtmlAttrs {
+  open?: BoolInput;
+  defaultOpen?: boolean;
+  onClose?: EventHandler;
+  onOpenChange?: BoolSetter | ((open: boolean) => BatchableAction);
+  closeOnEscape?: boolean;
+  title?: StrInput;
+  description?: StrInput;
+  action?: DrakiChild;
+  dismissLabel?: StrInput;
+  role?: "status" | "alert";
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
+/** Accessible Toast notification surface with semantic `status`/`alert` live region roles and Escape dismissal. */
+export function Toast({
+  variant = "default",
+  open,
+  defaultOpen = true,
+  onClose,
+  onOpenChange,
+  closeOnEscape = true,
+  title,
+  description,
+  action,
+  dismissLabel = "Dismiss",
+  role,
+  className,
+  class: klass,
+  children,
+  ...rest
+}: ToastProps) {
+  const { resolvedOpen, resolvedClose } = resolveOpenState(
+    open,
+    defaultOpen,
+    onClose,
+    onOpenChange,
+    "toast_open",
+  );
+  registerOverlayEscapeShortcut(resolvedOpen, resolvedClose, closeOnEscape, "Dismiss toast");
+
+  const resolvedRole = role ?? (variant === "destructive" ? "alert" : "status");
+  const ariaLive =
+    rest["aria-live"] !== undefined
+      ? rest["aria-live"]
+      : resolvedRole === "alert"
+        ? "assertive"
+        : "polite";
+  const callerText = hasCallerTextColorClass(className, klass);
+
+  return (
+    <Show when={resolvedOpen}>
+      <Motion
+        initial={{ y: 8, opacity: 0.01 }}
+        animate={{ y: 0, opacity: 1 }}
+        transition={springs.modal}
+      >
+        <Container
+          {...rest}
+          role={resolvedRole}
+          aria-live={ariaLive}
+          aria-atomic={rest["aria-atomic"] ?? true}
+          class={cn(toastVariants({ variant }), className, klass)}
+        >
+          <Row class="w-full gap-3 items-start">
+            <Column class="w-full gap-1">
+              {title ? (
+                <Text
+                  class={cn(
+                    "text-sm font-semibold",
+                    !callerText.light && "text-zinc-950",
+                    !callerText.dark && "dark:text-zinc-50",
+                  )}
+                >
+                  {title}
+                </Text>
+              ) : null}
+              {description ? (
+                <Text class="text-xs text-zinc-700 dark:text-zinc-300">
+                  {description}
+                </Text>
+              ) : null}
+              {children}
+            </Column>
+            {action ? action : null}
+            {resolvedClose ? (
+              <Spacer />
+            ) : null}
+            {resolvedClose ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={typeof dismissLabel === "string" ? dismissLabel : "Dismiss notification"}
+                onClick={resolvedClose}
+              >
+                {dismissLabel}
+              </Button>
+            ) : null}
+          </Row>
+        </Container>
+      </Motion>
+    </Show>
+  );
+}
+
+export interface ToastViewportProps extends ExtraHtmlAttrs {
+  role?: StrInput;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
+/** Accessible live notification region for stacking Toast notifications. */
+export function ToastViewport({
+  role = "region",
+  className,
+  class: klass,
+  children,
+  ...rest
+}: ToastViewportProps) {
+  return (
+    <Column
+      {...rest}
+      role={role}
+      aria-label={rest["aria-label"] ?? "Notifications"}
+      aria-live={rest["aria-live"] ?? "polite"}
+      class={cn("w-full max-w-sm gap-2 p-4", className, klass)}
+    >
+      {children}
+    </Column>
+  );
+}
+
 export function UiTooltip({
   position = "top",
   gap = 6,
@@ -422,15 +879,14 @@ export function UiTooltip({
   return <Tooltip position={position} gap={gap} {...rest} />;
 }
 
-export interface EmptyStateProps {
+export interface EmptyStateProps extends ExtraHtmlAttrs {
   icon?: DrakiChild;
   title: StrInput;
   description?: StrInput;
   action?: DrakiChild;
+  role?: StrInput;
   className?: string;
   class?: string;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export function EmptyState({
@@ -438,6 +894,7 @@ export function EmptyState({
   title,
   description,
   action,
+  role = "status",
   className,
   class: klass,
   ...rest
@@ -445,6 +902,7 @@ export function EmptyState({
   return (
     <Container
       {...rest}
+      role={role}
       class={cn(
         "w-full p-8 rounded-xl border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/50",
         className,
@@ -457,7 +915,7 @@ export function EmptyState({
           {title}
         </Text>
         {description ? (
-          <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+          <Text class="text-xs text-zinc-600 dark:text-zinc-400">
             {description}
           </Text>
         ) : null}
@@ -467,24 +925,32 @@ export function EmptyState({
   );
 }
 
-export interface ScrollPanelProps {
+export interface ScrollPanelProps extends ExtraHtmlAttrs {
   id?: string;
+  disabled?: BoolInput;
+  role?: StrInput;
   className?: string;
   class?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export function ScrollPanel({
   id,
+  disabled,
+  role,
   className,
   class: klass,
   children,
   ...rest
 }: ScrollPanelProps) {
   return (
-    <ScrollArea {...rest} id={id} class={cn("w-full h-full", className, klass)}>
+    <ScrollArea
+      {...rest}
+      {...(role !== undefined ? { role } : {})}
+      id={id}
+      disabled={disabled}
+      class={cn("w-full h-full", className, klass)}
+    >
       {children}
     </ScrollArea>
   );
