@@ -6,8 +6,8 @@ description: Official Draki plugins for window management, multi-window orchestr
 | Plugin Crate | Purpose | Primary Engines |
 | :--- | :--- | :--- |
 | `draki-plugin-window` | Programmatic title, size, position, minimize/maximize, focus, visibility, and close | `gpui`, `iced` |
-| `draki-plugin-multi-window` | Named secondary windows with independent routes, focus tracking, and close events | `gpui`, `iced` |
-| `draki-plugin-tray` | System tray icon management and dynamic tray context menus | `gpui`, `iced` |
+| `draki-plugin-multi-window` | Named secondary windows with independent routes, focus tracking, and `ClosePolicy` (`ExitOnPrimaryClose`, `ExitWhenAllClosed`, `KeepAlive`) | `gpui`, `iced` |
+| `draki-plugin-tray` | System tray icon management and dynamic tray context menus (pairs with `draki_runtime::ClosePolicy::KeepRunningOnLastWindow`) | `gpui`, `iced` |
 | `draki-plugin-menu` | Native OS menu bar and popup context menus (`@draki/menu`) | `gpui`, `iced` |
 | `draki-plugin-global-hotkey` | System-wide keyboard hotkey registration (auto-merges macOS `Info.plist` metadata) | `gpui`, `iced` |
 | `draki-plugin-single-instance` | Enforces one running app instance and forwards CLI arguments to the active instance | `gpui`, `iced` |
@@ -30,6 +30,11 @@ fn main() {
         .expect("tray plugin")
         .plugin_if_supported(SingleInstancePlugin::new("dev.draki.studio"))
         .expect("single-instance plugin")
+        .on_boot(|ctx| {
+            // Keep tray-resident desktop apps running after the last window closes
+            ctx.set_close_policy(draki_runtime::ClosePolicy::KeepRunningOnLastWindow);
+            Ok(())
+        })
         .run();
 }
 ```

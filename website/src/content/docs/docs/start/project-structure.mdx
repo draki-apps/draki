@@ -9,10 +9,13 @@ Draki intentionally keeps projects **flat**—there is no nested `src-tauri/` sp
 
 <FileTree>
 - my-app/
-  - draki.json Declarative engine, theme, window, plugin & bundle config
+  - draki.json Declarative engine, theme, window, i18n, plugin & bundle config
   - Cargo.toml Rust crate manifest (auto-synced by `draki add` / `draki sync`)
   - package.json Compile-time TSX packages (`@draki/core`, engine target, icons, fonts)
   - tsconfig.json TypeScript config with `"jsxImportSource": "@draki/core"`
+  - locales/ Optional standalone external i18n catalogs (`.json`, `.yml`, `.yaml`, `.toml`)
+    - en.json
+    - zh-CN.yml
   - app/
     - fonts.ts Optional compile-time Fontsource definitions
     - layout.rs Root layout Rust contract (`#[draki_model]` / `#[draki_actions]`)
@@ -31,6 +34,7 @@ Draki intentionally keeps projects **flat**—there is no nested `src-tauri/` sp
     - generated/ Compiler output directory (gitignored)
       - mod.rs Emitted pure-Rust router, combined state, and views
       - fonts/ Embedded TTF assets copied from `@fontsource/*`
+      - draki-assets/ Optional externalized desktop assets when `bundle.inlineAssetMaxBytes` is set
 </FileTree>
 
 ## Key Files Explained

@@ -9,21 +9,29 @@ See the complete working references in the monorepo:
 - `examples/multi-window-gpui`
 - `examples/multi-window-iced`
 
-## Registering the Plugin
+## Registering the Plugin & `ClosePolicy`
 
-Attach `MultiWindowPlugin` through `App::builder()` in `src/main.rs`:
+Attach `MultiWindowPlugin` through `App::builder()` in `src/main.rs` and choose how window closures govern process exit via `draki_plugin_multi_window::ClosePolicy`:
 
 ```rust
-use draki_plugin_multi_window::MultiWindowPlugin;
+use draki_plugin_multi_window::{ClosePolicy, MultiWindowConfig, MultiWindowPlugin};
 
 fn main() {
+    let config = MultiWindowConfig::new()
+        .with_max_windows(16)
+        .with_close_policy(ClosePolicy::ExitWhenAllClosed);
+
     generated::App::builder()
         .app_name("Draki Multi-Window")
-        .plugin(MultiWindowPlugin::new())
+        .plugin(MultiWindowPlugin::with_config(config).expect("valid multi-window config"))
         .expect("register multi-window plugin")
         .run();
 }
 ```
+
+- `ClosePolicy::ExitOnPrimaryClose` *(default)*: Closing `"main"` closes all secondary windows and exits the application.
+- `ClosePolicy::ExitWhenAllClosed`: Keeps the app alive while any primary or secondary window remains open, exiting when the final window closes.
+- `ClosePolicy::KeepAlive`: Keeps the host event loop running even after all windows close (e.g. tray/menubar apps), paired with host `draki_runtime::ClosePolicy::KeepRunningOnLastWindow` on `AppHandle::set_close_policy(...)`.
 
 ## Opening & Navigating Named Windows
 

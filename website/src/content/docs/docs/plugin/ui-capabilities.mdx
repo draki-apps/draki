@@ -8,7 +8,7 @@ description: Cross-engine UI capability packages for virtualization, drag-and-dr
 | `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced` | Runtime-windowed `VirtualList`, `VirtualGrid`, `VirtualTable`, `useVirtualizer`, auto-measurement (`measureItems`), dynamic viewport tracking, sticky headers |
 | `@draki/dnd` | `draki-plugin-dnd` | `gpui`, `iced` | Compiler plugin + cross-engine drag sources, drop zones, sortable lists |
 | `@draki/a11y` | `draki-plugin-a11y` | `gpui`, `iced` | AccessKit accessibility tree, focus traps, WCAG contrast auditor |
-| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced` | Compile-time message folding + dynamic runtime locale switching |
+| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced` | External `locales/*.json`/`.yml`/`.toml` catalogs (`defineI18n`, `loadLocalesDir`, `include_locales!`), Rust-bound `useI18n`, BCP-47 locale negotiation |
 | `@draki/mdx` | *(compile-time)* | `gpui`, `iced` | Lower `.mdx` pages into native widgets with Shiki themes & Prose typography |
 
 ## Runtime Virtualization & Auto-Measurement (`@draki/virtual`)
@@ -75,3 +75,7 @@ Enable MDX pages directly inside `app/` by installing `@draki/mdx` and adding `"
 ```
 
 All Markdown AST parsing and Shiki syntax tokenizing runs strictly at compile time, emitting static native text runs with zero runtime highlighting cost.
+
+## External Locale-File Internationalization (`@draki/i18n`)
+
+`@draki/i18n` and `draki-plugin-i18n` load standalone external catalog files (`locales/*.json`, `locales/*.yml` / `.yaml`, `locales/*.toml`, namespaced `locales/<locale>/<ns>.*`, and `rust-i18n` `_version: 2` files) via `defineI18n` / `loadLocalesDir` in TSX and `include_locales!` / `I18nPlugin::from_locales_dir` in Rust—validating cross-locale key parity and ICU placeholders at compile time while sharing active locale state with `#[draki_model]` (`useI18n(APP_I18N, { locale: model.effective_locale })`). See [Shortcuts, A11y, DnD & i18n](../../develop/shortcuts-and-a11y/) for the complete guide.

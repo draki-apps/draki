@@ -50,7 +50,7 @@ draki run [--config draki.json] [--engine iced|gpui] [--release] [--debug] [--de
 
 ## `draki dev`
 
-Watch TSX and Rust sources, auto-regenerate on changes, and keep DevTools live over local JSON-RPC 2.0 IPC.
+Watch TSX, external `locales/` catalogs, and Rust sources via a persistent warm TypeScript runner daemon (`WarmRunner`), auto-regenerate on changes (emitting diagnostics if an icon barrel import pulls in `>= 80` modules), and keep DevTools live over local JSON-RPC 2.0 IPC.
 
 ```bash
 draki dev [--config draki.json] [--engine iced|gpui] [--devtools-endpoint <URI>] \
@@ -72,12 +72,14 @@ Compile and package native desktop installers or static WebAssembly web bundles.
 
 ```bash
 draki bundle [--config draki.json] [--engine iced|gpui] [--target <TRIPLE_OR_PLATFORM>] \
-             [--bundles app,dmg|deb,rpm,appimage|zip,nsis,msi|wasm] \
+             [--bundles app,app-tar-gz,dmg|deb,rpm,appimage|zip,nsis,msi|wasm] \
              [--runner auto|cargo|cross|cargo-xwin] [--out-dir <DIR>] \
              [--binary <PATH>] [--skip-codegen] [--debug] \
              [--devtools] [--codemap <PATH>] [--no-sign] \
              [--updater] [--dry-run]
 ```
+
+> `app-tar-gz` also accepts `app.tar.gz`, `apptargz`, and `app_tar_gz`, and is included in the default macOS bundle list (`app,app-tar-gz,dmg`) as the primary signed-app updater archive.
 
 ## `draki inspect`
 

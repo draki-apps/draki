@@ -1,11 +1,11 @@
 ---
 title: Desktop Installers & Updater
-description: Package Draki apps into macOS .app/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, archive sidecar CodeMaps, and generate SHA-256 updater manifests.
+description: Package Draki apps into macOS .app/.app.tar.gz/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, externalize large assets with bundle.inlineAssetMaxBytes, and deliver streaming FastCDC differential updates.
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-Configure packaging metadata under `"bundle"` in `draki.json`:
+Configure packaging metadata, externalized desktop asset thresholds, and differential updater settings under `"bundle"` in `draki.json`:
 
 ```json
 {
@@ -14,6 +14,8 @@ Configure packaging metadata under `"bundle"` in `draki.json`:
     "identifier": "dev.draki.drakimark.gpui",
     "description": "Zero-JS native Markdown studio built with Draki and GPUI",
     "category": "Office",
+    "inlineAssetMaxBytes": 16384,
+    "targets": ["app", "app-tar-gz", "dmg"],
     "fileAssociations": [
       {
         "ext": ["md", "markdown"],
@@ -23,7 +25,8 @@ Configure packaging metadata under `"bundle"` in `draki.json`:
     ],
     "updater": {
       "enabled": true,
-      "channel": "stable"
+      "channel": "stable",
+      "endpoints": ["https://updates.example.com/{{target}}/latest.json"]
     }
   }
 }
@@ -33,34 +36,86 @@ Configure packaging metadata under `"bundle"` in `draki.json`:
 
 <Tabs>
   <TabItem label="macOS">
-    - Formats: `app`, `dmg`
-    - Generates `.app` bundle with `Info.plist`, generated `.icns` app icon, URL schemes, file associations, inside-out Mach-O codesigning, AppleDouble hygiene, and DMG disk image layout.
+    - Formats: `app`, `app-tar-gz` *(aliases: `app.tar.gz`, `apptargz`, `app_tar_gz`)*, `dmg` (all three produced by default on macOS).
+    - **`app`**: Generates `<Product>.app` with `Info.plist`, generated `.icns` app icon, URL schemes, file associations, inside-out Mach-O codesigning, and AppleDouble hygiene.
+    - **`app-tar-gz` (`BundleFormat::AppTarGz`)**: Packs `<Product>.app` via `pack_app_tarball` into a deterministic, rsyncable `<Product>_<version>_<arch>.app.tar.gz` updater archive. Preserves bundle-internal relative symlinks (`Frameworks/*.framework/Versions/Current`) and executable modes while omitting `.DS_Store`, AppleDouble `._*` sidecars, and extended attributes so extracted signed bundles pass `codesign --verify --deep --strict`. Selected automatically as the primary (`rank 0`) macOS download in `update-manifest.json` ahead of `.dmg`.
+    - **`dmg`**: Compressed UDIF disk image (native `hdiutil` on macOS hosts with a pure-Rust `fstool` + `udif` cross-compile fallback).
     - Pass `--no-sign` to skip local `codesign` when testing unsigned builds.
 
     ```bash
-    draki bundle --bundles app,dmg
+    draki bundle --bundles app,app-tar-gz,dmg --updater
     ```
   </TabItem>
   <TabItem label="Linux">
-    - Formats: `deb`, `rpm`, `appimage`
-    - Generates `.desktop` entries, icon sets, MIME associations, and distributable packages.
+    - Formats: `deb`, `rpm`, `appimage` (defaults: `deb,appimage`).
+    - Generates `.desktop` entries, icon sets, MIME associations, and static-first rsyncable `.deb`, `.rpm`, and `.AppImage` / `.AppDir.tar.gz` packages.
 
     ```bash
-    draki bundle --bundles deb,rpm,appimage
+    draki bundle --bundles deb,rpm,appimage --updater
     ```
   </TabItem>
   <TabItem label="Windows">
-    - Formats: `zip`, `nsis`, `msi`
-    - Generates portable `.zip` archives and NSIS (`-setup.exe`) installers when `makensis` is on `PATH`.
+    - Formats: `zip`, `nsis`, `msi` (defaults: `zip,nsis`).
+    - Generates static-first rsyncable portable `.zip` archives alongside NSIS (`-setup.exe`) and WiX v4 MSI installers when `makensis` / `wix` are on `PATH`.
 
     ```bash
-    draki bundle --bundles zip,nsis
+    draki bundle --bundles zip,nsis --updater
     ```
   </TabItem>
 </Tabs>
 
-## Differential Updates & `update-manifest.json`
+## Externalizing Large Assets (`bundle.inlineAssetMaxBytes`)
 
-Pass `--updater` (or set `"bundle.updater.enabled": true`) to generate `update-manifest.json` alongside `.blockmap` rsyncable delta indexes and SHA-256 digests compatible with `draki-plugin-updater`.
+By default (`inlineAssetMaxBytes` omitted), Draki inlines referenced images and fonts into `.rodata` via `include_bytes!` for single-file portability, while sorting inline SVG constants deterministically via a content-hashed SVG pool so adding or removing an icon never shifts unrelated `.rodata` offsets.
 
-When combined with `--devtools` (`draki bundle --bundles app,dmg --devtools --updater`), sanitized `.draki-codemap.json` symbol files are emitted under `<out_dir>/symbols/` for archiving in your CI symbol store and are automatically excluded from `update-manifest.json`.
+Setting `"bundle.inlineAssetMaxBytes"` (or per-engine `"targets.<engine>.bundle.inlineAssetMaxBytes"`) externalizes any binary image or font larger than that byte threshold on **desktop targets**:
+
+- Codegen emits oversized assets into `<outDir>/draki-assets/**` (automatically pruning stale files on rebuild) and loads them via `draki_runtime::resource_path("draki-assets/...")`.
+- `draki bundle` stages `draki-assets/**` into the platform resource directory (`Contents/Resources/` on macOS, `/usr/share/<bin>/` on Linux, `<install_dir>/` on Windows), keeping the compiled executable compact so unchanged assets stay in the static archive prefix across releases.
+- `draki_runtime::resource_path` resolves `DRAKI_RESOURCE_DIR` first, then packaged bundle directories adjacent to `current_exe()`, then local `draki dev` / `cargo run` workspace `outDir` paths.
+- **WebAssembly targets remain 100% inlined** automatically even when `bundle.inlineAssetMaxBytes` is configured.
+
+## Static-First (`--changing-last`) Rsyncable Archives
+
+Continuous DEFLATE compression cascades a single early-byte edit across the entire remainder of an archive. `crates/draki-bundler` eliminates that cascade in two layers:
+
+1. **Content-Defined Rsyncable Compression (`RsyncableDeflateWriter` & `RsyncableGzipWriter`)**: Uses a 64-byte Gear rolling hash (`4 KiB` min, `8 KiB` target avg, `32 KiB` max window) to reset DEFLATE state and emit `FlushCompress::Sync` byte boundaries with deterministic RFC 1952 headers (`MTIME = 0`), keeping size overhead under 10% while localizing byte edits to their surrounding chunks.
+2. **Static-First, Changing-Last Entry Ordering (`--changing-last` layout)**: Every archive places immutable static resources at the front and frequently recompiled binaries/signatures at the tail so unchanged asset chunks keep stable offsets:
+   - **macOS `.app.tar.gz`**: `Contents/Resources/**` → `Frameworks/**` → `Info.plist` → `Contents/MacOS/<bin>` → `Contents/_CodeSignature/**`
+   - **Linux `.deb`, `.rpm` (reordered CPIO payload) & `.AppDir.tar.gz`**: `/usr/share/**` static resources before `/usr/bin/<bin>`
+   - **Windows `.zip`**: bundled resources before `<Product>/<bin>.exe` (with per-entry `RsyncableDeflateWriter` enabling intra-executable chunk resynchronization)
+
+## Streaming Baseline Differential Updates (`updater-plus`)
+
+Pass `--updater` (or `"bundle.updater.enabled": true`) to emit `update-manifest.json` alongside compressed `updater-plus` FastCDC `<artifact>.blockmap` files, `aws-lc-rs` SHA-256 digests, and optional Ed25519 signatures (`DRAKI_SIGNING_PRIVATE_KEY` or `bundle.updater.signing.privateKey`) signing both the artifact (`signature`) and the canonical `draki-update-manifest-v1` platform entry (`manifest_signature`).
+
+At runtime, `draki-plugin-updater` performs **streaming file-backed differential reconstruction** without `2×` full-artifact RAM spikes:
+
+```rust
+use std::sync::Arc;
+use draki_plugin_updater::{DummyUpdateListener, UpdateCheckResult, UpdaterConfig, UpdaterEngine};
+
+let config = UpdaterConfig::new("0.3.0", "https://updates.example.com/aarch64-apple-darwin/latest.json")?
+    .with_verifying_key(ed25519_pubkey_bytes)
+    .with_baseline_cache_dir(app_cache_dir.join("updater-baselines"))
+    .with_max_range_gap(64 * 1024)          // coalesce adjacent HTTP ranges within 64 KiB
+    .with_full_download_threshold(0.85);    // fall back to full download if delta >= 85%
+
+let updater = UpdaterEngine::new(config, transport, installer, Arc::new(DummyUpdateListener));
+if let UpdateCheckResult::Available(update) = updater.check_for_update()? {
+    // Reuses cached baseline in baseline_cache_dir via streaming 64 KiB file I/O
+    let summary = updater.download_and_install_differential_file(&update, None)?;
+    println!(
+        "differential={} downloaded={} reused={}",
+        summary.used_differential, summary.downloaded_bytes, summary.reused_bytes
+    );
+}
+```
+
+- **Streaming 64 KiB File I/O (`reconstruct_artifact_limited`)**: Copies unchanged FastCDC spans from the local baseline `File` and merges coalesced HTTP `ByteRange` slices straight into an unlinked temporary `File`, enforcing `max_artifact_bytes` (default `512 MiB`) before writing.
+- **Hardened Baseline Cache (`store_baseline_package` / `load_baseline_package`)**: Stores verified packages atomically (`0700` dir / `0600` files on Unix, symlink-rejected) alongside a `.meta.json` SHA-256 sidecar, re-verifies streaming SHA-256 on load, and prunes older baselines for the same target platform.
+- **Transparent Full-Download Fallback**: If no baseline is cached, the transport lacks byte-range support, the delta ratio reaches `full_download_threshold` (`0.85`), or blockmap verification fails, `UpdaterEngine` transparently falls back to a cryptographically verified full artifact download.
+
+<Aside type="note">
+  When `--devtools` and `--updater` are combined (`draki bundle --bundles app,app-tar-gz,dmg --devtools --updater`), sanitized `.draki-codemap.json` symbol files are written to `<out_dir>/symbols/` for your CI symbol archive and are never listed in `update-manifest.json`.
+</Aside>

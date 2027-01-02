@@ -1,7 +1,9 @@
 ---
 title: Shortcuts, A11y, DnD & i18n
-description: Wire cross-engine keyboard shortcuts, AccessKit accessibility trees, drag-and-drop, TanStack-style virtualized lists, and compile-time i18n.
+description: Wire cross-engine keyboard shortcuts, AccessKit accessibility trees, drag-and-drop, TanStack-style virtualized lists, and external locale-file internationalization (@draki/i18n & draki-plugin-i18n).
 ---
+
+import { Aside } from '@astrojs/starlight/components';
 
 Draki provides first-party TSX + Rust packages for production desktop and web ergonomics.
 
@@ -37,6 +39,126 @@ Exposes `useVirtualizer`, `VirtualList`, `VirtualGrid`, and `VirtualTable` backe
 
 Backed by `draki-plugin-a11y`, providing AccessKit accessibility tree mapping, keyboard focus traps for dialogs/menus, ARIA attribute lowering, and an automated WCAG contrast auditor.
 
-## Internationalization (`@draki/i18n`)
+## Internationalization (`@draki/i18n` & `draki-plugin-i18n`)
 
-Supports both compile-time zero-overhead message folding and dynamic runtime locale switching via `draki-plugin-i18n`.
+Install `@draki/i18n` with `draki add @draki/i18n` (automatically syncing `draki-plugin-i18n` into `Cargo.toml`). Draki separates **translation keys in source code** (`.tsx` and `.rs`) from **standalone external locale catalog files** under `locales/` across both GPUI and Iced.
+
+<Aside type="tip" title="External Locale Files Are the Primary Workflow">
+  Keep all translations in standalone files under `locales/` (`locales/*.json`, `locales/*.yml` / `*.yaml`, `locales/*.toml`, namespaced `locales/<locale>/<namespace>.*` directories, or `rust-i18n` `_version: 2` shared files) loaded via `defineI18n` or `loadLocalesDir`. Inline `defineCatalog({ ... })` object literals mixed into `.ts`/`.tsx` source code are deprecated.
+</Aside>
+
+### 1. Project Configuration (`draki.json` `"i18n"`)
+
+Configure external locale discovery, compile-time cross-locale validation, and optional TypeScript `.d.ts` / Rust `include_str!` bootstrap generation in `draki.json`:
+
+```json
+{
+  "engine": "gpui",
+  "appDir": "./app",
+  "outDir": "./src/generated",
+  "i18n": {
+    "localesDir": "locales",
+    "defaultLocale": "en",
+    "allowPartialLocales": false,
+    "validate": true,
+    "typesOutFile": "src/generated/i18n.gen.d.ts",
+    "rustOutFile": "src/generated/i18n_catalogs.rs"
+  }
+}
+```
+
+During `draki build`, `draki dev` (with warm-daemon `mtime` live reloading), and `draki eval`, `@draki/i18n`'s compiler plugin validates every file in `locales/` for canonical BCP-47 tags (`zh_CN.yml` → `zh-CN`), missing keys, ICU syntax, and cross-locale placeholder parity (`{name}`, `{count}`).
+
+### 2. Loading External Catalogs (`defineI18n` & `loadLocalesDir`)
+
+Create standalone locale files (nested objects flatten automatically to dot-separated keys like `"settings.title"` and support ICU `{var}`, `plural`, and `select` blocks):
+
+```yaml
+# locales/zh-CN.yml
+settings:
+  title: 偏好设置
+items:
+  count: "{count, plural, other {共 # 项}}"
+```
+
+Load `locales/` in `app/i18n.ts` with `defineI18n` (merges `draki.json` `"i18n"` defaults) or `loadLocalesDir`:
+
+```ts
+import { defineI18n, loadLocalesDir } from "@draki/i18n";
+import type en from "../locales/en.json";
+
+export const APP_I18N = defineI18n<typeof en>({
+  localesDir: "locales",
+  defaultLocale: "en",
+});
+
+// Explicit directory loader (equivalent mtime-tracked catalog handle)
+export const EXTRA_I18N = loadLocalesDir("locales", { defaultLocale: "en" });
+```
+
+When `"i18n.typesOutFile"` generates `DrakiI18nRegistry` module augmentation, you can also call zero-argument `useI18n()` or `<I18nProvider>` directly—Draki auto-discovers `<projectDir>/locales` with full translation-key and locale union autocomplete.
+
+### 3. Rust-Bound `useI18n` Sharing Active Locale with `#[draki_model]`
+
+Bind `useI18n` directly to a Rust `#[draki_model]` locale field (`locale: model.effective_locale` + `onSetLocale`) so TSX views, persisted preferences, OS menus/trays, and secondary windows share a single source of truth—or omit `locale` to use page-local `useUiState`:
+
+```tsx
+import { Button, Column, Container, Row, Text } from "@draki/core";
+import { I18nProvider, Trans, useI18n } from "@draki/i18n";
+import { APP_I18N } from "../i18n";
+import { actions, model } from "./.draki/page.gen";
+
+export default function SettingsPage() {
+  const i18n = useI18n(APP_I18N, {
+    locale: model.effective_locale,
+    onSetLocale: (loc) => actions.setLanguage(loc),
+  });
+
+  return (
+    <I18nProvider i18n={i18n}>
+      <Container data-dir={i18n.dir} class="p-6">
+        <Column class="gap-4">
+          <Text>{i18n.t("settings.title")}</Text>
+          <Trans id="items.count" values={{ count: model.item_count }} />
+          <Row class="gap-2">
+            <Button onClick={i18n.setLocale("en")}>English</Button>
+            <Button onClick={i18n.setLocale("zh-CN")}>简体中文</Button>
+          </Row>
+        </Column>
+      </Container>
+    </I18nProvider>
+  );
+}
+```
+
+- **Compile-time lowering (`i18n.t` & `<Trans>`)**: Compiles static and symbolic ICU parameters into zero-JS `draki_ops` (`select_str`, `str_concat`) plus reactive `i18n.dir` (`"ltr" | "rtl"`) and `i18n.isRtl`.
+- **Dynamic runtime catalogs & overrides**: Use `i18n.tDynamic(key, setter, params)`, `i18n.loadCatalogJson` / `loadCatalogYaml` / `loadCatalogToml`, `i18n.loadCatalogFile`, `i18n.loadLocalesDir`, and `i18n.setOverride` / `removeOverride` / `clearOverrides` for runtime-loaded translations.
+
+### 4. Rust `include_locales!` & BCP-47 / POSIX Locale Negotiation
+
+Embed the same external `.json`, `.yml`, `.yaml`, or `.toml` files into Rust at compile time via `include_locales!` (or load from disk / `MockIoHub` at runtime via `I18nPlugin::from_locales_dir`), and negotiate raw OS/POSIX or browser tags (`"zh_CN.UTF-8"`, `"zh-Hans-CN"`, `"en-US"`) against available catalog locales:
+
+```rust
+use draki_plugin_i18n::{I18nPlugin, i18n_args, include_locales, negotiate_locale};
+
+// Compile-time include_str!(...) embedding + cross-locale parity validation
+let i18n_plugin = include_locales!(
+    default = "en",
+    "en" => "../locales/en.json",
+    "zh-CN" => "../locales/zh-CN.yml",
+)?;
+
+let engine = i18n_plugin.engine();
+// Negotiates POSIX/BCP-47 tags ("zh_CN.UTF-8" -> "zh-CN") along fallback & language siblings
+engine.set_negotiated_locale("zh_CN.UTF-8")?;
+let resolved = negotiate_locale("en-GB", &engine.available_locales(), &engine.default_locale());
+assert_eq!(resolved.as_str(), "en");
+
+let tray_label = engine.t("tray.show");
+let summary = engine.format("items.count", &i18n_args!("count" => 3))?;
+
+// Alternative: runtime directory discovery (routed through MockIoHub in tests)
+let runtime_plugin = I18nPlugin::from_locales_dir("locales", "en")?;
+```
+
+`@draki/i18n` exports matching `negotiateLocale(preferred, availableLocales, fallbackLocale)` and `normalizePosixLocaleTag(raw)` helpers on the TypeScript side.

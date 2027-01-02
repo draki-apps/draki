@@ -11,8 +11,8 @@ description: Official plugins for clipboard, native dialogs, URL/file opener, de
 | `draki-plugin-deep-link` | Custom URL schemes (`myscheme://`) auto-merged into macOS/Linux/Windows bundles | Desktop |
 | `draki-plugin-notification` | OS desktop notifications & web notification bridge | Yes |
 | `draki-plugin-screenshot` | Native desktop capture (`xcap`) + browser canvas capture (`WebCanvasCaptureBackend`) | Yes |
-| `draki-plugin-secret-store` | OS keychain integration with `zeroize` memory protection | Desktop |
-| `draki-plugin-updater` | Differential & signed application updates (`updater-plus`, `.blockmap`, SHA-256 manifests) | Desktop |
+| `draki-plugin-secret-store` | OS keychain integration with `zeroize` memory protection (off-thread `PluginTaskWorker`) | Desktop |
+| `draki-plugin-updater` | Streaming FastCDC differential & Ed25519-signed updates (`updater-plus`, `.blockmap`, baseline cache, SHA-256 manifests) | Desktop |
 
 ## Declaring Bundle Permissions in `draki.json`
 
@@ -36,6 +36,11 @@ Listing plugins in `draki.json` enables automatic OS permission, entitlement, an
 - `global-hotkey` and `notification` add `NSAppleEventsUsageDescription` and `NSUserNotificationAlertStyle` to macOS `Info.plist`.
 - `secret-store` registers `keychain-access-groups` in bundle entitlements.
 
+## Off-Thread Desktop Execution & Streaming Differential Updater
+
+- **Non-blocking UI lifecycle**: `clipboard`, `dialog`, `opener`, `notification`, `screenshot`, `autostart`, and `secret-store` dispatch blocking OS/keychain/portal calls onto lazy, bounded `draki_runtime::PluginTaskWorker` background threads and emit structured `<command>_result` / `StructuredPluginError` events back through `AppHandle` without stalling frame rendering.
+- **Streaming `updater-plus` differential updates**: `draki-plugin-updater` pairs with `draki bundle --updater` (`app-tar-gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, NSIS/MSI, `.zip`) to verify Ed25519 `manifest_signature` (`draki-update-manifest-v1`) and artifact `signature` digests, stream 64 KiB FastCDC reconstruction (`download_and_install_differential_file` / `reconstruct_artifact_limited`) against a hardened `0700`/`0600` baseline cache (`UpdaterConfig::with_baseline_cache_dir`), and fall back transparently to verified full downloads. See [Desktop Installers & Updater](../../distribute/desktop-bundles/) for full configuration.
+
 ## Deterministic `MockIoHub` Support
 
-Every plugin above routes cleanly through `draki_runtime::mock_io::MockIoHub` during unit and BDD tests (`DRAKI_MOCK_IO=1` / `DRAKI_MOCK_IO_SEED`), including FIFO dialog cancel queues (`null`), one-shot notification error injection (`fail_next`), synthetic RGBA screenshot captures, and secret-redacted JSONL audit journals for `draki-plugin-secret-store`.
+Every plugin above routes cleanly through `draki_runtime::mock_io::MockIoHub` during unit and BDD tests (`DRAKI_MOCK_IO=1` / `DRAKI_MOCK_IO_SEED` — automatically propagated across `PluginTaskWorker` threads), including FIFO dialog cancel queues (`null`), one-shot notification error injection (`fail_next`), synthetic RGBA screenshot captures, and secret-redacted JSONL audit journals for `draki-plugin-secret-store`.

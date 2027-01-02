@@ -35,6 +35,12 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
     "excludeFromSwitcher": false
   },
   "plugins": ["screenshot", "deep-link:drakistudio", "notification"],
+  "i18n": {
+    "localesDir": "locales",
+    "defaultLocale": "en",
+    "allowPartialLocales": false,
+    "typesOutFile": "src/generated/i18n.gen.d.ts"
+  },
   "mdx": {
     "prose": {
       "size": "base",
@@ -52,7 +58,8 @@ Every Draki app is driven by a declarative `draki.json` file at the project root
     "identifier": "dev.draki.studio",
     "description": "Zero-JS native workspace",
     "category": "DeveloperTool",
-    "targets": ["app", "dmg"],
+    "inlineAssetMaxBytes": 16384,
+    "targets": ["app", "app-tar-gz", "dmg"],
     "urlSchemes": ["drakistudio"],
     "updater": {
       "enabled": true,

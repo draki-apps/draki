@@ -5,6 +5,7 @@ Compile-time partial evaluation **TSX-to-Native** declarative routing & view fra
 Write UI components in TSX using standard styling libraries (`class-variance-authority`, `tailwind-merge`, Tailwind `data-[...]:` variants), keep business data & actions in pure GUI-free Rust (`#[draki_model]` / `#[draki_actions]`), derive view values via zero-copy 1-to-1 `draki_ops` expressions, and compile ahead-of-time via the native Rust CLI (`draki` / `cargo draki`) into **100% pure Rust native apps** with **zero JS runtime** and **no `build.rs` npm hooks**.
 
 - Architecture & Orthogonal Dual-State Design: [docs/frontend-backend-separation.md](./docs/frontend-backend-separation.md)
+- First-Class External Locale-File i18n Guide: [docs/i18n.md](./docs/i18n.md)
 - Production Release DevTools & Sidecar CodeMap Guide: [docs/devtools-release.md](./docs/devtools-release.md)
 
 ## Declarative Project Config (`draki.json`)
@@ -46,12 +47,12 @@ draki sync            # alias: draki update
 draki build           # or: cargo draki build --codegen-only
 draki build --release --devtools
 draki run
-draki dev             # watch app/, src/, components/, and draki.json css
+draki dev             # persistent warm TS runner daemon watching app/, src/, components/, locales/, and css
 draki eval --entry app/page.tsx --xml
 
-# List engine targets and package native/WASM bundles (+ sanitized sidecar symbols/)
+# List engine targets and package native/WASM bundles (+ rsyncable updater blockmaps & sidecar symbols/)
 draki targets
-draki bundle --bundles app,dmg
+draki bundle --bundles app,app-tar-gz,dmg --updater
 draki bundle --devtools --codemap .draki/gpui/my-app.draki-codemap.json
 
 # Inspect live running Draki apps over local JSON-RPC 2.0 IPC & verify sidecar CodeMaps
@@ -99,16 +100,19 @@ app/** + components/**   ──▶  [@draki/core Partial Eval]     ──▶  Ca
 - **Zero-Copy `draki_ops` & Stack-Only Unicode Case Folding**: `draki_ops::filter_ref` borrows matching slice items (`Vec<&'a T>`) without requiring `T: Clone`. Both `@draki/gpui-core` and `@draki/iced-core` automatically emit and CSE-hoist `filter_ref` across read-only chains (`<For each={list.filter(...)}>`, `.filter(...).len()`, `.isEmpty()`, `.any()`, `.all()`, `.count()`), paired with zero-heap-allocation ASCII/Unicode case-folding (`str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`).
 - **Production Release DevTools (`xidl` + JSON-RPC 2.0 + OpenRPC)**: Dormant zero-manifest IPC bridge gated by a single relaxed atomic load (`DevToolsHub::is_active()`), `ReadOnly` capability fences & automatic PII redaction in Release, external `.draki-codemap.json` sidecar symbolization, and 13 `draki inspect` CLI subcommands (`ps`, `health`, `tree`, `anomalies`, `diagnostics`, `windows`, `nodes`, `snapshot`, `screenshot`, `watch`, `trace`, `call`, `openrpc`) plus `draki codemap verify`.
 - **Debug Stack Outlining & Allocation Budgets**: Both code generators automatically outline heavy subtrees (`<Show>`, `<For>`, overlays, long MDX pages, deep wrapper chains, and `match_shortcut` chunks) into `#[inline(never)]` helpers, emit compact `#[inline(never)]` zero-copy SVG/image builders (`render_svg_icon` / `render_img_compact`), and heap-box large route `State` structs and oversized futures (`BOX_FUTURE_THRESHOLD`) so unoptimized Debug builds stay within ~30–80 KiB per stack frame on 1 MiB Windows and 8 MiB macOS stacks.
-- **Deterministic `MockIoHub` & 3-OS Dual-Engine BDD**: `draki_runtime::mock_io::MockIoHub` provides seeded, monotonic-journaled, zero-OS-side-effect testing across all 19 official `draki-plugin-*` crates, verified in CI across a 6-job matrix (`Linux`, `macOS`, `Windows` × `Iced`, `GPUI`) with verified `.mp4` scenario recordings.
+- **First-Class External Locale-File i18n (`@draki/i18n` & `draki-plugin-i18n`)**: Keeps translations in standalone `locales/*.json`, `locales/*.yml` / `.yaml`, `locales/*.toml`, or namespaced `locales/<locale>/<ns>.*` files loaded via `defineI18n` / `loadLocalesDir` (or convention-based zero-arg `useI18n()`), configured via `draki.json`'s `"i18n"` block with optional `typesOutFile` / `rustOutFile` codegen, Rust-bound `useI18n(..., { locale: model.effective_locale })` sharing active locale with `#[draki_model]`, compile-time `include_locales!` embedding, and BCP-47 / POSIX locale negotiation (`negotiateLocale` / `negotiate_locale`).
+- **Rsyncable `updater-plus` Differential Updates & `bundle.inlineAssetMaxBytes`**: `draki-bundler` emits macOS `.app.tar.gz` (`BundleFormat::AppTarGz`) as the primary signed-bundle updater artifact alongside `.dmg`, `.deb`, `.rpm`, `.AppImage`, NSIS/MSI, and `.zip`, ordering static resources first and changing binaries/signatures last inside content-defined Gear `RsyncableGzipWriter` / `RsyncableDeflateWriter` streams. `draki-plugin-updater` reconstructs updates via streaming 64 KiB file I/O (`download_and_install_differential_file`) against a verified baseline cache without `2×` RAM spikes, while optional `bundle.inlineAssetMaxBytes` externalizes large desktop assets into `draki-assets/**` resolved via `draki_runtime::resource_path`.
+- **Fault-Isolated Runtime, `ClosePolicy` & Off-Thread Plugin Workers**: `draki-runtime` hardens host execution with poison-recovering synchronization (`lock_or_recover`, `read_or_recover`, `write_or_recover`), `catch_unwind` plugin lifecycle isolation and FIFO re-entrant event dispatch, configurable `ClosePolicy` (`QuitOnLastWindow` vs `KeepRunningOnLastWindow`), and lazy bounded `PluginTaskWorker` threads offloading blocking OS I/O plugins off UI threads while preserving scoped `MockIoHub` context.
+- **Deterministic `MockIoHub`, 3-OS Dual-Engine BDD & Headless Stress Suites**: `draki_runtime::mock_io::MockIoHub` provides seeded, monotonic-journaled, zero-OS-side-effect testing across all 19 official `draki-plugin-*` crates, verified in CI across a 6-job matrix (`Linux`, `macOS`, `Windows` × `Iced`, `GPUI`) with `.mp4` scenario recordings plus dedicated release-mode `#[ignore]` stress suites (`stress_virtual`, `stress_rpc`, `stress_runtime`, `stress_warm_runner`).
 
 ## Workspace Structure
 
 - `crates/draki`: Top-level Rust facade re-exporting `draki-contract`, `draki-ops`, `draki-runtime`, and `draki::prelude`.
 - `crates/draki-cli`: Pure-Rust dual-binary CLI (`draki` & `cargo-draki`) providing `init`, `add`, `sync`/`update`, `build`, `run`, `dev`, `targets`, `bundle`, `inspect`, `codemap`, and `eval`.
-- `crates/draki-bundler`: Cross-platform packager for `.app`/`.dmg`, `.deb`/`.rpm`/AppImage, NSIS/MSI/zip, and WASM, fail-closed `.draki` resource denylist, sanitized `<out_dir>/symbols/` sidecar CodeMap packaging, and Ed25519/SHA-256 updater manifests.
+- `crates/draki-bundler`: Cross-platform packager for `.app`/`.app.tar.gz`/`.dmg`, `.deb`/`.rpm`/AppImage, NSIS/MSI/zip, and WASM, static-first / changing-last rsyncable archive writers (`RsyncableGzipWriter` / `RsyncableDeflateWriter`), fail-closed `.draki` resource denylist, sanitized `<out_dir>/symbols/` sidecar CodeMap packaging, and Ed25519/SHA-256 `updater-plus` `.blockmap` manifests.
 - `crates/draki-contract`: Zero-dependency proc-macros (`#[draki_model]`, `#[draki_actions]`, `#[draki_enum]`) stripping `#[draki(set|toggle|then|on_mount)]` helper attributes while keeping Rust business modules 100% GUI-free and unit-testable.
 - `crates/draki-ops`: Zero-dependency pure Rust view operator library (`filter`, `filter_ref`, `map`, `reduce`, `str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`, `select_str`, etc.) mapped 1-to-1 from TypeScript fluent `Expr<T>` handles with automatic CSE hoisting.
-- `crates/draki-runtime`: Target-agnostic Rust core runtime (`Location`, `Router`, `DrakiRoute`, `RouteEvent`, theme, lifecycle, plugins, shortcuts, `AnimClock`, `MockIoHub`, and `BOX_FUTURE_THRESHOLD` stack helpers) shared across Iced and GPUI (desktop & WebAssembly).
+- `crates/draki-runtime`: Target-agnostic Rust core runtime (`Location`, `Router`, `DrakiRoute`, `RouteEvent`, theme, panic-isolated `AppLifecycle`, `ClosePolicy`, off-thread `PluginTaskWorker`, poison-safe `sync` helpers, `resource_path`, shortcuts, `AnimClock`, `MockIoHub`, and `BOX_FUTURE_THRESHOLD` stack helpers) shared across Iced and GPUI (desktop & WebAssembly).
 - `crates/draki-devtools`: Embedded JSON-RPC 2.0 over IPC DevTools runtime (`xidl-jsonrpc` + OpenRPC 1.3.2), `ReadOnly`/`Control` capability isolation, live instance discovery registry, sidecar `CodeMap` loader, and frame/trace recorder.
 - `crates/draki-motion`: Engine-agnostic physics & animation kernel (analytical springs, decay, FLIP layout tracking, keyframe tracks) shared by Iced and GPUI.
 - `crates/draki-chart`: Engine-agnostic pure-Rust chart engine (DisplayList scene graph, scales with negative/log support, 12 chart types, interactive legend toggling, zoom/pan, click hit-testing, smooth data transitions, and SVG export).
@@ -139,7 +143,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 pnpm bench:rust
 pnpm bench:ts --quick
 
-# 6. Launch native desktop demos
+# 6. Run CI-only headless release stress suites (set DRAKI_STRESS_HEAVY=1 for extended load)
+cargo test --release -p draki-plugin-virtual --test stress_virtual -- --ignored --nocapture
+cargo test --release -p draki-devtools --test stress_rpc -- --ignored --nocapture
+cargo test --release -p draki-runtime --test stress_runtime -- --ignored --nocapture
+cargo test --release -p draki-cli --test stress_warm_runner -- --ignored --nocapture
+
+# 7. Launch native desktop demos
 cargo run -p draki-cli --bin draki -- run --config examples/markdown-editor/draki.json
 cargo run -p draki-cli --bin draki -- run --config examples/markdown-editor-gpui/draki.json
 cargo run -p draki-cli --bin draki -- run --config examples/showcase-gpui/draki.json

@@ -1,6 +1,6 @@
 ---
 title: Testing, MockIoHub & Benchmarks
-description: Verify Draki apps across GUI-free Rust contract tests, TypeScript lowering tests, deterministic MockIoHub plugin harnesses, 3-OS dual-engine BDD video suites, and zero-allocation performance gates.
+description: Verify Draki apps across GUI-free Rust contract tests, TypeScript lowering tests, deterministic MockIoHub plugin harnesses, 3-OS dual-engine BDD video suites, zero-allocation performance gates, and CI headless stress suites.
 ---
 
 Because Draki separates compile-time view lowering from GUI-free Rust contracts and routes OS side effects through a deterministic runtime mock layer, you can test both pure business logic and full cross-engine desktop interactions reproducibly.
@@ -124,3 +124,22 @@ pnpm exec tsx scripts/bench-compiler.mjs --quick --filter incremental --json
   - Runs TypeScript incremental mtime preservation (`incremental_write.test.ts`) and GPUI/Iced codegen outlining & zero-copy operator tests (`perf_codegen*.test.ts`).
 - **`pnpm bench:rust`**: Runs zero-dependency `cargo bench` suites (`ops_bench`, `runtime_bench`, `motion_bench`, `chart_bench`, `virtual_bench`).
 - **`pnpm bench:ts` (`scripts/bench-compiler.mjs`)**: Measures Tailwind v4 cold init & 500-node token resolution, 50 KiB static/dynamic source guards, 500-node style transforms, 12-file MDX/Shiki cold/warm prep & highlighting, GPUI/Iced showcase codegen, and `build.incrementalMtime` (verifying unchanged builds preserve `src/generated/mod.rs` `mtime` with `mtimeDeltaMs === 0`).
+
+## 6. Headless Release Stress Suites (`#[ignore]` CI Stress Matrix)
+
+Heavy concurrency, backpressure, 100k-item virtualization, and daemon lifecycle tests are marked `#[ignore]` so routine `cargo test --workspace` runs stay fast, and execute in `--release` mode inside `.github/workflows/stress.yml`. Run them locally with `-- --ignored --nocapture` (set `DRAKI_STRESS_HEAVY=1` for extended CI iteration counts; rebuild JS packages first with `pnpm build:packages` before running `stress_warm_runner`):
+
+```bash
+# 1. 100k-item virtual list & 100k-cell multi-lane grid (< 1ms p99 latency, Fenwick tree transitions)
+cargo test --release -p draki-plugin-virtual --test stress_virtual -- --ignored --nocapture
+
+# 2. Concurrent DevTools JSON-RPC 2.0 IPC clients, watch_inspect backpressure & malformed frame floods
+cargo test --release -p draki-devtools --test stress_rpc -- --ignored --nocapture
+
+# 3. 10,000+ Router push/replace/guard cycles & 16-thread concurrent MockIoHub scope/journal stress
+cargo test --release -p draki-runtime --test stress_runtime -- --ignored --nocapture
+
+# 4. Persistent WarmRunner daemon rapid TSX->Rust rebuilds, syntax recovery, crash-respawn & zero orphans
+pnpm build:packages
+DRAKI_STRESS_HEAVY=1 cargo test --release -p draki-cli --test stress_warm_runner -- --ignored --nocapture
+```

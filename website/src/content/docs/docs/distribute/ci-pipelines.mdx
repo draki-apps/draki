@@ -9,6 +9,7 @@ Draki ships automated GitHub Actions workflows under `.github/workflows/`:
 | :--- | :--- | :--- |
 | `ci.yml` | Push to `main`, PRs | Verifies `xidl` DevTools IDL/OpenRPC sync (`pnpm check:devtools-rpc`), runs `pnpm test:ts`, incremental `mtime` benchmark gate, 3-OS Rust tests & release counting-allocator perf gates (`zero_alloc_ci`, `perf_alloc_budget`), GPUI WASM lint/build, and Astro website check + build |
 | `bdd.yml` | Push to `main`/`feat/**`, PRs | Runs 23 executable Gherkin BDD scenarios across a **6-job matrix** (`Linux`, `macOS`, `Windows` × `iced`, `gpui`) with `MockIoHub` journals and enforces non-empty `.mp4` video artifacts for every scenario |
+| `stress.yml` | Push to `main`, daily cron, manual dispatch | Runs release-mode `#[ignore]` headless stress suites (`stress_virtual`, `stress_rpc`, `stress_runtime`, `stress_warm_runner`) with `DRAKI_STRESS_HEAVY=1` and uploads quantitative `[STRESS]` latency/memory reports |
 | `pages.yml` | Push to `main`, manual dispatch | Compiles all GPUI WASM examples, builds the Astro + Starlight + React website, and deploys to GitHub Pages |
 | `release-please.yml` & `release-artifacts.yml` | Push to `main` / release | Automates version bumps, builds 3-OS `draki`/`cargo-draki` CLI archives, and packages signed/updater desktop bundles |
 | `publish-crates.yml` & `publish-npm.yml` | Release tags | Publishes workspace crates to crates.io and `@draki/*` packages to npm |
@@ -29,6 +30,13 @@ pnpm test:perf
 
 # 4. Verify packaged sidecar CodeMaps contain zero host absFile paths
 draki codemap verify --require-stripped ./dist/symbols/my-app.draki-codemap.json
+
+# 5. Run CI-only #[ignore] headless stress suites in Release mode
+pnpm build:packages
+DRAKI_STRESS_HEAVY=1 cargo test --release -p draki-plugin-virtual --test stress_virtual -- --ignored --nocapture
+DRAKI_STRESS_HEAVY=1 cargo test --release -p draki-devtools --test stress_rpc -- --ignored --nocapture
+DRAKI_STRESS_HEAVY=1 cargo test --release -p draki-runtime --test stress_runtime -- --ignored --nocapture
+DRAKI_STRESS_HEAVY=1 cargo test --release -p draki-cli --test stress_warm_runner -- --ignored --nocapture
 ```
 
 ## GitHub Pages Workflow Highlights

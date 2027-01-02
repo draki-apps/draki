@@ -14,7 +14,7 @@ draki targets
 ```text
 Engine: gpui (@draki/gpui-core / draki-gpui-core)
   Capabilities: raw-window-handle=true, wasm-bundle=true
-  - macos    (aarch64-apple-darwin      ) bundles=[app, dmg] default=[app, dmg]
+  - macos    (aarch64-apple-darwin      ) bundles=[app, app-tar-gz, dmg] default=[app, app-tar-gz, dmg]
   - linux    (x86_64-unknown-linux-gnu  ) bundles=[deb, rpm, appimage] default=[deb, appimage]
   - windows  (x86_64-pc-windows-msvc    ) bundles=[zip, nsis, msi] default=[zip, nsis]
   - wasm     (wasm32-unknown-unknown    ) bundles=[wasm] default=[wasm]
@@ -29,8 +29,8 @@ draki bundle
 # Preview the exact compile & packaging plan without executing
 draki bundle --dry-run
 
-# Build specific formats and emit updater metadata
-draki bundle --bundles app,dmg --updater
+# Build specific formats and emit updater metadata + FastCDC .blockmap indexes
+draki bundle --bundles app,app-tar-gz,dmg --updater
 
 # Compile dormant Release DevTools + archive sanitized sidecar CodeMap under <out_dir>/symbols/
 draki bundle --devtools

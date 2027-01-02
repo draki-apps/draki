@@ -8,11 +8,11 @@ description: Complete index of Draki Rust workspace crates, 19 official plugin c
 | Crate | Purpose |
 | :--- | :--- |
 | `draki` | Top-level Rust facade re-exporting `draki-contract`, `draki-ops`, `draki-runtime`, and `draki::prelude` |
-| `draki-cli` | Pure-Rust dual CLI (`draki` & `cargo-draki`), including `draki inspect` and `draki codemap` |
-| `draki-bundler` | Native macOS/Linux/Windows & WASM packager, fail-closed `.draki` resource denylist, and `<out_dir>/symbols/` sidecar CodeMap archiver |
+| `draki-cli` | Pure-Rust dual CLI (`draki` & `cargo-draki`), persistent `WarmRunner` dev daemon, `draki inspect`, and `draki codemap` |
+| `draki-bundler` | Native macOS (`.app`, `.app.tar.gz`, `.dmg`), Linux (`.deb`, `.rpm`, `.AppImage`), Windows (`.zip`, NSIS, MSI) & WASM packager, static-first rsyncable archive writers, fail-closed `.draki` denylist, `<out_dir>/symbols/` CodeMap archiver, and `updater-plus` `.blockmap` generator |
 | `draki-contract` | Zero-dep proc macros: `#[draki_model]`, `#[draki_actions]`, `#[draki_enum]` |
 | `draki-ops` | Zero-dep view operators: zero-copy `filter_ref`, zero-allocation ASCII/Unicode case-folding (`str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`), `filter`, `map`, `reduce`, `select_str` |
-| `draki-runtime` | Engine-agnostic `Router`, `Location`, `ThemeContext`, `AppLifecycle`, `DrakiPlugin`, shortcuts, `MockIoHub`, and `BOX_FUTURE_THRESHOLD` stack helpers |
+| `draki-runtime` | Engine-agnostic `Router`, `Location`, `ThemeContext`, panic-isolated `AppLifecycle`, `ClosePolicy`, off-thread `PluginTaskWorker`, poison-safe `sync`, `resource_path`, shortcuts, `MockIoHub`, and `BOX_FUTURE_THRESHOLD` stack helpers |
 | `draki-motion` | Analytical spring physics, decay, FLIP layout tracking, keyframe curves |
 | `draki-chart` | Engine-agnostic scene-graph chart kernel (12 chart types + SVG export) |
 | `draki-devtools` | Dormant zero-manifest JSON-RPC 2.0 IPC DevTools runtime (`xidl-jsonrpc` + OpenRPC 1.3.2), `ReadOnly`/`Control` isolation, instance lease discovery, sidecar `CodeMap`, trace recorder |
@@ -35,7 +35,7 @@ All 19 official plugin crates integrate with `draki_runtime::mock_io::MockIoHub`
 | `draki-plugin-menu` | Native OS menu bar and popup context menus (`@draki/menu`) |
 | `draki-plugin-global-hotkey` | System-wide hotkey registration with conflict policies (`WarnAndContinue`, etc.) |
 | `draki-plugin-notification` | OS desktop notifications & web notification bridge |
-| `draki-plugin-updater` | Signed differential application updates (`.blockmap` + SHA-256 `update-manifest.json`) |
+| `draki-plugin-updater` | Streaming file-backed FastCDC differential & Ed25519-signed updates (`updater-plus` `.blockmap`, verified baseline cache, SHA-256 `update-manifest.json`) |
 | `draki-plugin-single-instance` | Single-process lock & CLI argument forwarding |
 | `draki-plugin-deep-link` | Custom URL scheme registration and startup/runtime deep-link routing |
 | `draki-plugin-autostart` | Launch-at-login integration across macOS, Linux, and Windows |
@@ -43,7 +43,7 @@ All 19 official plugin crates integrate with `draki_runtime::mock_io::MockIoHub`
 | `draki-plugin-dnd` | Cross-engine drag-and-drop runtime adapter (`@draki/dnd`) |
 | `draki-plugin-virtual` | Runtime-windowed virtual list/grid/table kernel with `MeasuredSizeCache` (`@draki/virtual`) |
 | `draki-plugin-a11y` | AccessKit accessibility tree, announcements, focus management, and WCAG auditor (`@draki/a11y`) |
-| `draki-plugin-i18n` | Compile-time message folding & dynamic runtime locale catalog engine (`@draki/i18n`) |
+| `draki-plugin-i18n` | External `.json`/`.yml`/`.toml` catalog engine, `include_locales!` macro, BCP-47/POSIX `negotiate_locale`, & dynamic runtime overrides (`@draki/i18n`) |
 
 ## Compile-Time npm Packages (`packages/`)
 
@@ -61,7 +61,7 @@ All 19 official plugin crates integrate with `draki_runtime::mock_io::MockIoHub`
 | `@draki/virtual` | Runtime-windowed `useVirtualizer`, `VirtualList`, `VirtualGrid`, `VirtualTable` with `measureItems` auto-measurement |
 | `@draki/dnd` | Cross-engine drag-and-drop compiler plugin |
 | `@draki/a11y` | AccessKit tree & WCAG accessibility helpers |
-| `@draki/i18n` | Compile-time & runtime internationalization |
+| `@draki/i18n` | External `locales/` catalog loader (`defineI18n`, `loadLocalesDir`), `.d.ts`/`include_str!` bootstrap codegen, Rust-bound `useI18n`, & BCP-47 locale negotiation |
 | `@draki/menu` | Declarative native & context menu definitions |
 | `@draki/mdx` | Compile-time MDX + Shiki + Prose lowering |
 

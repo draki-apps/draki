@@ -17,6 +17,7 @@ description: Complete field-by-field configuration reference for draki.json pars
 | `devtools` | `boolean \| DevToolsOptions` | `false` | Emit dormant zero-manifest DevTools instrumentation (`DRAKI_DEVTOOLS_BUILD_ID`) and external sidecar `.draki-codemap.json` |
 | `window` | `WindowConfig` | `null` | Declarative initial window size, title, and chrome |
 | `plugins` | `string[]` | `[]` | Enabled plugins (supports inline `"deep-link:scheme"` shorthand) |
+| `i18n` | `DrakiI18nProjectConfig` | `null` | External locale catalog discovery (`localesDir`), validation, and `.d.ts` / `.rs` bootstrap codegen consumed by `@draki/i18n` |
 | `mdx` | `MdxConfig` | `null` | Compile-time `@draki/mdx` prose and Shiki theme settings |
 | `css` | `string` | `null` | Optional custom CSS entrypoint for theme tokens |
 | `stylePlugin` | `string` | `null` | Optional custom style lowering plugin path |
@@ -52,6 +53,20 @@ description: Complete field-by-field configuration reference for draki.json pars
 
 Each key under `targets` (`"iced"` or `"gpui"`) may override any top-level project setting for that target engine: `enginePackage`, `appDir`, `outDir`, `defaultTheme`, `fileName`, `format`, `devtools`, `window`, `plugins`, `mdx`, `css`, `stylePlugin`, and `bundle`. Build one target with `draki build --engine <name>` or all configured targets with `draki build --all-engines`.
 
+## `i18n` (`DrakiI18nProjectConfig`)
+
+Consumed by `@draki/i18n` (`defineI18n`, `loadLocalesDir`, zero-arg `useI18n()`, and the `@draki/i18n` compiler plugin):
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `localesDir` | `string` | `"locales"` | Directory containing standalone `.json`, `.yml`, `.yaml`, or `.toml` locale files (or `<locale>/<namespace>.*` folders) |
+| `defaultLocale` | `string` | `"en"` *(or first locale)* | Canonical BCP-47 default/fallback locale tag (`fallbackLocale` alias also accepted) |
+| `allowPartialLocales` | `boolean` | `false` | Allow non-default locales to omit keys and fall back along the BCP-47 chain |
+| `validate` | `boolean` | `true` | Validate BCP-47 tags, key parity, ICU syntax, and placeholder sets at compile time |
+| `directionOverrides` | `Record<string, "ltr" \| "rtl">` | `{}` | Optional BCP-47 text direction overrides |
+| `typesOutFile` | `string` | `null` | Output `.d.ts` path emitting `AppLocale`, `AppTranslationKey`, and `DrakiI18nRegistry` module augmentation |
+| `rustOutFile` | `string` | `null` | Output `.rs` path emitting a `draki_plugin_i18n` `include_str!(...)` catalog bootstrap module |
+
 ## `mdx` (`MdxConfig`)
 
 - `mdx.prose`: `size`, `color`, `maxWidth`, `copyableCode`, `showLineNumbers`
@@ -59,9 +74,10 @@ Each key under `targets` (`"iced"` or `"gpui"`) may override any top-level proje
 
 ## `bundle` (`BundleConfig`)
 
-- `identifier`, `productName`, `version`, `description`, `homepage`, `category`, `icon`, `resources`
-- `targets`: array of `"app"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`, `"zip"`, `"nsis"`, `"msi"`, `"wasm"`
+- `identifier`, `productName`, `version`, `description`, `publisher`, `homepage`, `copyright`, `category`, `icon`, `resources`
+- `inlineAssetMaxBytes`: optional byte threshold (`number`) above which binary images/fonts on desktop targets are externalized into `<outDir>/draki-assets/**` (resolved via `draki_runtime::resource_path`) instead of `include_bytes!` `.rodata`; overridable per engine via `targets.<engine>.bundle.inlineAssetMaxBytes` (WASM targets always remain 100% inlined)
+- `targets`: array of `"app"`, `"app-tar-gz"` *(alias `"app.tar.gz"`)*, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`, `"zip"`, `"nsis"`, `"msi"`, `"wasm"`
 - `urlSchemes`: custom URL schemes registered across OS bundles
-- `fileAssociations`: array of `{ ext, name, mimeType }`
+- `fileAssociations`: array of `{ ext, name, description, mimeType, role }`
 - `updater`: `{ enabled, channel, pubDate, flatAssetUrls, endpoints, pubkey, signing }`
 - `wasm`: `{ title, themeColor, backgroundColor, canvasId, mountId, publicDir, optimize }`

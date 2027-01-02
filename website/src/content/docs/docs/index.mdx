@@ -34,10 +34,10 @@ Draki's documentation is organized into seven progressive sections:
 | :--- | :--- |
 | **Start** | Overview, toolchain setup, `draki init`, flat project layout, and engine selection |
 | **Core Concepts** | Partial evaluation, stack outlining, Rust contracts, zero-copy `draki_ops`, Tailwind `data-*`, App Router |
-| **Develop** | `draki.json`, async Rust actions, UI kits, physics motion, GPU charts, Release DevTools, `MockIoHub` & BDD |
-| **Distribute** | Desktop bundles (`.app`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), sidecar CodeMaps, WASM, CI |
-| **Learn** | End-to-end walkthroughs with interactive GPUI WebAssembly demos and multi-window guides |
-| **Plugins** | `DrakiPlugin` lifecycle, automatic crate manifest sync, `MockIoHub` determinism, and 19 official plugins |
+| **Develop** | `draki.json`, external `locales/` i18n, async Rust actions, UI kits, physics motion, GPU charts, Release DevTools, `MockIoHub` & stress suites |
+| **Distribute** | Desktop bundles (`.app`, `.app.tar.gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), rsyncable `.blockmap` differential updates, sidecar CodeMaps, WASM, CI |
+| **Learn** | End-to-end walkthroughs with interactive GPUI WebAssembly demos and multi-window `ClosePolicy` guides |
+| **Plugins** | Panic-isolated `DrakiPlugin` lifecycle, `ClosePolicy`, off-thread `PluginTaskWorker`, crate sync, `MockIoHub`, and 19 official plugins |
 | **Reference** | Complete `draki` CLI flags (`inspect`, `codemap`, `bundle`), `draki.json` schema, and workspace crates/packages |
 
 <LinkCard

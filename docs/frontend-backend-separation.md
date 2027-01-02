@@ -1,6 +1,6 @@
 # Draki 零 JS 前后端分离架构设计
 
-> 状态说明：核心架构、双原生引擎（Iced 0.14 & GPUI 0.3，覆盖桌面端与 `wasm32-unknown-unknown` WebAssembly）、零拷贝 `draki_ops` 推导、Debug 栈帧自动拆分（Outlining）、19 个插件 `MockIoHub` 确定性测试及生产级 JSON-RPC 2.0 IPC DevTools 已全部落地；文中标注 `[Phase 2]` 的条目为下一阶段演进设计。
+> 状态说明：核心架构、双原生引擎（Iced 0.14 & GPUI 0.3，覆盖桌面端与 `wasm32-unknown-unknown` WebAssembly）、零拷贝 `draki_ops` 推导、Debug 栈帧自动拆分（Outlining）、外置多格式语言包国际化（`@draki/i18n` & `draki-plugin-i18n`）、毒化自愈锁与插件线程隔离（`ClosePolicy` / `PluginTaskWorker`）、`updater-plus` 流式差分更新、19 个插件 `MockIoHub` 确定性测试及生产级 JSON-RPC 2.0 IPC DevTools 已全部落地；文中标注 `[Phase 2]` 的条目为下一阶段演进设计。
 
 ## 1. 问题定义
 
@@ -63,7 +63,7 @@ Draki 采用编译期部分求值（Partial Evaluation）将 TSX 视图编译为
 | 契约生成 | `packages/core/src/contract*.ts` | Rust 源码 AST 扫描 | 解析字段、枚举与方法签名，生成 `RustContractSpec` | `app/**/.draki/{page,layout}.gen.ts` | 已实现 |
 | 视图求值 | `packages/core/src/{ops,state,desugar,guard}.ts` | TSX 页面 + `.gen.ts` | 执行惰性自顶向下部分求值：收集 `useUiState`、`batch()`、`Expr<T>`、`data-[...]:` 并校验守卫 | Canonical H-Tree IR（`IrDocument`） | 已实现 |
 | 双引擎代码生成 | `packages/{gpui-core,iced-core}/src/**` | `IrDocument` + `RustContractSpec` | 发射 `*_msg`、`*_ui`、`*_combined`、只读 `filter_ref` CSE 提升、`#[inline(never)]` Outlining 及动态样式 | `src/generated/mod.rs`（经 `rustfmt`） | 已实现 |
-| 核心运行时 | `crates/draki-runtime` | 纯 Rust 核心库 | 提供目标无关 `Location` / `Router` / `ThemeContext` / `AnimClock` / `MockIoHub`（19 插件确定性测试）与栈安全原语 | 跨 Iced / GPUI（桌面端与 WASM）复用的共享运行时 | 已实现 |
+| 核心运行时 | `crates/draki-runtime` | 纯 Rust 核心库 | 提供目标无关 `Location` / `Router` / `ThemeContext` / `AnimClock` / `ClosePolicy` / `PluginTaskWorker` 异步卸载 / 毒化自愈锁（`lock_or_recover`）/ `resource_path` / `MockIoHub`（19 插件确定性测试）与栈安全原语 | 跨 Iced / GPUI（桌面端与 WASM）复用的共享运行时 | 已实现 |
 | 原生配套与诊断 | `crates/{draki-gpui-core,draki-iced-core,draki-devtools}` | 按需 Cargo feature | 提供 GPUI 0.3 / Iced 0.14 宿主、`motion` / `chart` / `lottie` 渲染适配及休眠零开销 JSON-RPC 2.0 IPC DevTools | 原生桌面与 `wasm32-unknown-unknown` 产物 | 已实现 |
 | 落地验证 | `examples/*`（11 个示例）+ `tests/bdd` | 全双引擎与 WASM 示例矩阵 | TS/Rust 套件、`pnpm test:perf` 零分配预算门禁、3 OS × 2 引擎 23 场景 BDD 视频录制验证 | 全矩阵测试 + Clippy 零警告 | 已实现 |
 

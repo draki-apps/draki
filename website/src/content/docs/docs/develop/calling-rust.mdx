@@ -34,7 +34,7 @@ Mark async operations with `#[draki(then = "callback_method")]` so the engine sp
 impl State {
     #[draki(then = "on_loaded")]
     pub async fn fetch_releases(&self) -> Result<Vec<String>, String> {
-        Ok(vec!["v0.1.0".to_string(), "v0.2.0".to_string()])
+        Ok(vec!["v0.3.0".to_string(), "v0.3.1".to_string()])
     }
 
     pub fn on_loaded(&mut self, result: Result<Vec<String>, String>) {

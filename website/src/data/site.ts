@@ -23,7 +23,7 @@ export const ENGINE_SPECS: EngineSpec[] = [
     summary:
       'GPU-accelerated retained/immediate hybrid engine powered by Zed GPUI 0.3 and gpui-component 1.1. Compiles to native Metal/Vulkan/DX11 desktop apps and single-threaded browser WebAssembly.',
     targets: ['macOS', 'Linux', 'Windows', 'WASM'],
-    bundles: ['app', 'dmg', 'deb', 'rpm', 'appimage', 'zip', 'nsis', 'msi', 'wasm'],
+    bundles: ['app', 'app.tar.gz', 'dmg', 'deb', 'rpm', 'appimage', 'zip', 'nsis', 'msi', 'wasm'],
     wasmSupport: true,
     rawWindowHandle: true,
     cfgFlag: '#[cfg(engine = "gpui")]',
@@ -44,7 +44,7 @@ gpui::div()
     summary:
       'Pure-Rust Elm-inspired GUI runtime with wgpu & tiny-skia rendering, built-in F12 Comet debugging, time-travel support, and full desktop + WASM packaging.',
     targets: ['macOS', 'Linux', 'Windows', 'WASM'],
-    bundles: ['app', 'dmg', 'deb', 'rpm', 'appimage', 'zip', 'nsis', 'msi', 'wasm'],
+    bundles: ['app', 'app.tar.gz', 'dmg', 'deb', 'rpm', 'appimage', 'zip', 'nsis', 'msi', 'wasm'],
     wasmSupport: true,
     rawWindowHandle: true,
     cfgFlag: '#[cfg(engine = "iced")]',
@@ -81,7 +81,7 @@ export const PLUGIN_GROUPS = [
       { name: 'draki-plugin-notification', desc: 'OS desktop & browser notifications' },
       { name: 'draki-plugin-screenshot', desc: 'Desktop xcap & browser canvas capture' },
       { name: 'draki-plugin-secret-store', desc: 'Zeroized OS keychain & credential vault' },
-      { name: 'draki-plugin-updater', desc: 'Signed differential update manifests' },
+      { name: 'draki-plugin-updater', desc: 'Streaming FastCDC differential updates & signed manifests' },
     ],
   },
   {
@@ -90,7 +90,7 @@ export const PLUGIN_GROUPS = [
       { name: '@draki/virtual', desc: 'TanStack-style virtual lists, grids & masonry' },
       { name: '@draki/dnd', desc: 'Cross-engine drag-and-drop compiler plugin' },
       { name: '@draki/a11y', desc: 'AccessKit tree, focus traps & WCAG auditor' },
-      { name: '@draki/i18n', desc: 'Compile-time & dynamic runtime localization' },
+      { name: '@draki/i18n', desc: 'External locale files (.json/.yml/.toml) & runtime i18n' },
       { name: '@draki/mdx', desc: 'Compile-time MDX with Shiki & Prose lowering' },
       { name: '@draki/chart', desc: '12 GPU/SVG chart types with interactive legends' },
       { name: '@draki/motion', desc: 'Analytical springs, decay, FLIP & Collapsible' },
