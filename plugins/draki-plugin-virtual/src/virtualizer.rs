@@ -130,7 +130,9 @@ impl FixedDeltaStorage {
         scroll_end: f32,
     ) -> Option<(usize, usize)> {
         match self {
-            Self::Empty => calculate_fixed_range(count, base, stride, est, scroll_start, scroll_end),
+            Self::Empty => {
+                calculate_fixed_range(count, base, stride, est, scroll_start, scroll_end)
+            }
             Self::Sparse {
                 entries,
                 total_delta,
@@ -686,8 +688,11 @@ impl Virtualizer {
                 );
                 if new_est != prev_est {
                     self.fixed_deltas.flush_into(&mut self.measured_sizes);
-                    self.fixed_deltas
-                        .rebuild_from_map(new_count, new_est, &mut self.measured_sizes);
+                    self.fixed_deltas.rebuild_from_map(
+                        new_count,
+                        new_est,
+                        &mut self.measured_sizes,
+                    );
                 }
             } else {
                 self.fixed_deltas
@@ -1064,13 +1069,8 @@ impl Virtualizer {
         if let Some(est) = self.fixed_estimator() {
             let (previous_start, _, previous_size, _) = self.item_geometry_at(index);
             let size_delta = size - previous_size;
-            self.fixed_deltas.record_measurement(
-                count,
-                est,
-                index,
-                size,
-                &mut self.measured_sizes,
-            );
+            self.fixed_deltas
+                .record_measurement(count, est, index, size, &mut self.measured_sizes);
             if size_delta == 0.0 {
                 return Ok(None);
             }

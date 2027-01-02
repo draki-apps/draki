@@ -22,3 +22,4 @@ draki-plugin-opener = { path = "../../plugins/draki-plugin-opener" }
 draki-plugin-screenshot = { path = "../../plugins/draki-plugin-screenshot" }
 draki-plugin-secret-store = { path = "../../plugins/draki-plugin-secret-store" }
 draki-plugin-tray = { path = "../../plugins/draki-plugin-tray" }
+draki-plugin-virtual = { path = "../../plugins/draki-plugin-virtual", features = ["gpui"] }

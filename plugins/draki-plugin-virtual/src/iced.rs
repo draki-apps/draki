@@ -1,6 +1,6 @@
 //! Thin Iced 0.14 windowed virtual list, grid, and table adapters backed by [`crate::Virtualizer`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -16,8 +16,8 @@ pub use crate::window::{
     ITEM_MEASURE_EPSILON, VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement,
 };
 use crate::window::{
-    VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, compute_virtual_window,
-    sanitize_non_negative,
+    VirtualLaneSlice, VirtualScrollMetrics, VirtualWindowConfig, VirtualWindowSlice,
+    compute_virtual_window, compute_virtual_window_with_extra_sizes, sanitize_non_negative,
 };
 
 const ICED_ITEM_SIZE_CACHE_CAP: usize = 256;
@@ -113,7 +113,8 @@ pub fn iced_has_cached_sizes(id: &str) -> bool {
     })
 }
 
-/// Evaluates [`crate::window::should_update_virtual_window`] with cached Iced item sizes for `id`.
+/// Evaluates [`crate::window::should_update_virtual_window_with_extra_sizes`] with cached Iced
+/// item sizes for `id` without cloning `cfg` or its `BTreeMap`.
 pub fn iced_should_update_cached_window(
     id: &str,
     cfg: &VirtualWindowConfig,
@@ -138,8 +139,14 @@ pub fn iced_should_update_cached_window(
                 cfg, prev_off, prev_vp, next_off, next_vp,
             );
         }
-        let live = cache.apply_to_config(cfg.clone());
-        crate::window::should_update_virtual_window(&live, prev_off, prev_vp, next_off, next_vp)
+        crate::window::should_update_virtual_window_with_extra_sizes(
+            cfg,
+            prev_off,
+            prev_vp,
+            next_off,
+            next_vp,
+            Some(cache.as_map()),
+        )
     })
 }
 
@@ -147,7 +154,7 @@ pub fn iced_should_update_cached_window(
 pub fn iced_apply_cached_sizes(
     id: &str,
     item_count: usize,
-    cfg: VirtualWindowConfig,
+    mut cfg: VirtualWindowConfig,
 ) -> VirtualWindowConfig {
     ICED_ITEM_SIZE_CACHES.with(|slot| {
         let Ok(mut store) = slot.try_borrow_mut() else {
@@ -157,7 +164,15 @@ pub fn iced_apply_cached_sizes(
             return cfg;
         };
         cache.retain_in_bounds(item_count);
-        cache.apply_to_config(cfg)
+        if cache.is_empty() {
+            return cfg;
+        }
+        if cfg.measured_sizes.is_empty() {
+            cfg.measured_sizes = cache.snapshot();
+            cfg
+        } else {
+            cache.apply_to_config(cfg)
+        }
     })
 }
 
@@ -270,9 +285,12 @@ impl<M> Widget<M, Theme, iced::Renderer> for MinSize<'_, M> {
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -532,10 +550,21 @@ impl<M> Widget<M, Theme, iced::Renderer> for MeasureItem<'_, M> {
     }
 }
 
+fn lookup_measured_size(
+    index: usize,
+    cfg_sizes: &BTreeMap<usize, f32>,
+    extra_sizes: Option<&BTreeMap<usize, f32>>,
+) -> Option<f32> {
+    extra_sizes
+        .and_then(|extra| extra.get(&index).copied())
+        .or_else(|| cfg_sizes.get(&index).copied())
+}
+
 fn wrap_maybe_measured<'a, M: 'a>(
     index: usize,
     horizontal: bool,
-    measured_sizes: &BTreeMap<usize, f32>,
+    cfg_sizes: &BTreeMap<usize, f32>,
+    extra_sizes: Option<&BTreeMap<usize, f32>>,
     on_measure: Option<&ItemMeasureCallback<'a, M>>,
     element: Element<'a, M>,
 ) -> Element<'a, M> {
@@ -543,12 +572,47 @@ fn wrap_maybe_measured<'a, M: 'a>(
         Some(cb) => MeasureItem::wrap(
             index,
             horizontal,
-            measured_sizes.get(&index).copied(),
+            lookup_measured_size(index, cfg_sizes, extra_sizes),
             element,
             Rc::clone(cb),
         ),
         None => element,
     }
+}
+
+fn with_iced_cached_window<R>(
+    id: Option<&str>,
+    auto_measured: bool,
+    cfg: &VirtualWindowConfig,
+    f: impl FnOnce(VirtualWindowSlice, Option<&BTreeMap<usize, f32>>) -> R,
+) -> R {
+    if auto_measured
+        && let Some(raw_id) = id
+        && !raw_id.is_empty()
+    {
+        return ICED_ITEM_SIZE_CACHES.with(|slot| {
+            let Ok(mut store) = slot.try_borrow_mut() else {
+                let slice = compute_virtual_window(cfg);
+                return f(slice, None);
+            };
+            let Some(cache) = store.get_mut(raw_id) else {
+                drop(store);
+                let slice = compute_virtual_window(cfg);
+                return f(slice, None);
+            };
+            cache.retain_in_bounds(cfg.count);
+            if cache.is_empty() {
+                drop(store);
+                let slice = compute_virtual_window(cfg);
+                return f(slice, None);
+            }
+            let slice = compute_virtual_window_with_extra_sizes(cfg, Some(cache.as_map()));
+            let extra = store.map.get(raw_id).map(VirtualItemSizeCache::as_map);
+            f(slice, extra)
+        });
+    }
+    let slice = compute_virtual_window(cfg);
+    f(slice, None)
 }
 
 fn build_vertical_spacer<'a, M: 'a>(height: f32) -> Element<'a, M> {
@@ -565,9 +629,263 @@ fn build_horizontal_spacer<'a, M: 'a>(width: f32) -> Element<'a, M> {
         .into()
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct IcedScrollSyncState {
+    pending_initial: Option<f32>,
+    last_cfg: Option<f32>,
+    last_reported: f32,
+}
+
+struct SetAbsoluteScrollOp {
+    target: f32,
+    horizontal: bool,
+}
+
+impl iced::advanced::widget::Operation for SetAbsoluteScrollOp {
+    fn traverse(&mut self, _operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _content_bounds: Rectangle,
+        _translation: Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        let offset = if self.horizontal {
+            iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                x: Some(self.target),
+                y: None,
+            }
+        } else {
+            iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.target),
+            }
+        };
+        state.scroll_to(offset);
+    }
+}
+
+struct SyncedScrollable<'a, M> {
+    cfg_offset: f32,
+    horizontal: bool,
+    reported: Rc<Cell<Option<f32>>>,
+    inner: Element<'a, M>,
+}
+
+impl<M> Widget<M, Theme, iced::Renderer> for SyncedScrollable<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<IcedScrollSyncState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(IcedScrollSyncState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.inner]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.inner.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let node = self
+            .inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        let sync = tree.state.downcast_mut::<IcedScrollSyncState>();
+        let target = sanitize_non_negative(self.cfg_offset);
+        let main_bounds = if self.horizontal {
+            node.size().width
+        } else {
+            node.size().height
+        };
+        let content_main = node
+            .children()
+            .first()
+            .map(|c| {
+                if self.horizontal {
+                    c.size().width
+                } else {
+                    c.size().height
+                }
+            })
+            .unwrap_or(0.0);
+        let can_scroll = main_bounds > 0.0 && content_main > main_bounds;
+
+        if sync.last_cfg.is_none() {
+            sync.last_cfg = Some(target);
+            sync.last_reported = target;
+            if target > 0.0 {
+                let mut op = SetAbsoluteScrollOp {
+                    target,
+                    horizontal: self.horizontal,
+                };
+                self.inner.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut op,
+                );
+                if !can_scroll {
+                    sync.pending_initial = Some(target);
+                }
+            }
+        } else if let Some(pending) = sync.pending_initial {
+            if can_scroll {
+                sync.pending_initial = None;
+                sync.last_cfg = Some(pending);
+                sync.last_reported = pending;
+                let mut op = SetAbsoluteScrollOp {
+                    target: pending,
+                    horizontal: self.horizontal,
+                };
+                self.inner.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut op,
+                );
+            }
+        } else if let Some(prev_cfg) = sync.last_cfg {
+            if (target - prev_cfg).abs() >= 0.5 && (target - sync.last_reported).abs() >= 1.0 {
+                sync.last_cfg = Some(target);
+                sync.last_reported = target;
+                let mut op = SetAbsoluteScrollOp {
+                    target,
+                    horizontal: self.horizontal,
+                };
+                self.inner.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut op,
+                );
+            } else {
+                sync.last_cfg = Some(target);
+            }
+        }
+        node
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.reported.set(None);
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if let Some(rep) = self.reported.take() {
+            let sync = tree.state.downcast_mut::<IcedScrollSyncState>();
+            if sync.pending_initial.is_none() {
+                sync.last_reported = rep;
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, iced::Renderer>> {
+        self.inner.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 fn wrap_scrollable<'a, M: 'a>(
     id: Option<&str>,
     horizontal: bool,
+    cfg_offset: f32,
     content: Element<'a, M>,
     on_scroll: impl Fn(VirtualScrollMetrics) -> M + 'a,
 ) -> Element<'a, M> {
@@ -576,11 +894,14 @@ fn wrap_scrollable<'a, M: 'a>(
     } else {
         Direction::Vertical(Scrollbar::default())
     };
+    let initial_target = sanitize_non_negative(cfg_offset);
+    let reported = Rc::new(Cell::new(None));
+    let reported_cb = Rc::clone(&reported);
     let mut scroll = scrollable::Scrollable::with_direction(content, direction)
         .width(Length::Fill)
         .height(Length::Fill)
         .on_scroll(move |vp| {
-            let offset = if horizontal {
+            let raw_offset = if horizontal {
                 vp.absolute_offset().x
             } else {
                 vp.absolute_offset().y
@@ -590,6 +911,12 @@ fn wrap_scrollable<'a, M: 'a>(
             } else {
                 vp.bounds().height
             };
+            let offset = if viewport <= 0.0 && raw_offset == 0.0 && initial_target > 0.0 {
+                initial_target
+            } else {
+                reported_cb.set(Some(raw_offset));
+                raw_offset
+            };
             on_scroll(VirtualScrollMetrics { offset, viewport })
         });
     if let Some(raw_id) = id
@@ -597,7 +924,12 @@ fn wrap_scrollable<'a, M: 'a>(
     {
         scroll = scroll.id(Id::from(raw_id.to_owned()));
     }
-    scroll.into()
+    Element::new(SyncedScrollable {
+        cfg_offset: initial_target,
+        horizontal,
+        reported,
+        inner: scroll.into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,6 +939,7 @@ fn build_lane_column<'a, T, M: 'a, F>(
     gap: f32,
     width: Length,
     measured_sizes: &BTreeMap<usize, f32>,
+    extra_sizes: Option<&BTreeMap<usize, f32>>,
     on_measure: Option<&ItemMeasureCallback<'a, M>>,
     render_item: &mut F,
 ) -> Element<'a, M>
@@ -625,6 +958,7 @@ where
                     vi.index,
                     false,
                     measured_sizes,
+                    extra_sizes,
                     on_measure,
                     render_item(item, vi.index),
                 ));
@@ -649,6 +983,7 @@ fn wrap_with_sticky<'a, T, M: 'a, F>(
     horizontal: bool,
     gap: f32,
     measured_sizes: &BTreeMap<usize, f32>,
+    extra_sizes: Option<&BTreeMap<usize, f32>>,
     on_measure: Option<&ItemMeasureCallback<'a, M>>,
     scroll: Element<'a, M>,
     render_item: &mut F,
@@ -667,6 +1002,7 @@ where
                 vi.index,
                 horizontal,
                 measured_sizes,
+                extra_sizes,
                 on_measure,
                 render_item(item, vi.index),
             ));
@@ -709,56 +1045,61 @@ where
     cfg.lanes = 1;
     let horizontal = cfg.horizontal;
     let gap = sanitize_non_negative(cfg.gap);
-    let slice = compute_virtual_window(&cfg);
+    let has_measure = on_measure.is_some();
 
-    let flow_lane = &slice.lanes[0];
-    let content: Element<'a, M> = if horizontal {
-        let mut track = Row::new().height(Length::Fill);
-        if slice.leading_spacer > 0.0 {
-            track = track.push(build_horizontal_spacer(slice.leading_spacer));
-        }
-        if !flow_lane.items.is_empty() {
-            let mut rendered = Vec::with_capacity(flow_lane.items.len());
-            for vi in &flow_lane.items {
-                if let Some(item) = items.get(vi.index) {
-                    rendered.push(wrap_maybe_measured(
-                        vi.index,
-                        true,
-                        &cfg.measured_sizes,
-                        on_measure.as_ref(),
-                        render_item(item, vi.index),
-                    ));
-                }
+    with_iced_cached_window(id, has_measure, &cfg, |slice, extra_sizes| {
+        let flow_lane = &slice.lanes[0];
+        let content: Element<'a, M> = if horizontal {
+            let mut track = Row::new().height(Length::Fill);
+            if slice.leading_spacer > 0.0 {
+                track = track.push(build_horizontal_spacer(slice.leading_spacer));
             }
-            track = track.push(Row::with_children(rendered).spacing(gap));
-        }
-        if slice.trailing_spacer > 0.0 {
-            track = track.push(build_horizontal_spacer(slice.trailing_spacer));
-        }
-        track.into()
-    } else {
-        build_lane_column(
-            flow_lane,
+            if !flow_lane.items.is_empty() {
+                let mut rendered = Vec::with_capacity(flow_lane.items.len());
+                for vi in &flow_lane.items {
+                    if let Some(item) = items.get(vi.index) {
+                        rendered.push(wrap_maybe_measured(
+                            vi.index,
+                            true,
+                            &cfg.measured_sizes,
+                            extra_sizes,
+                            on_measure.as_ref(),
+                            render_item(item, vi.index),
+                        ));
+                    }
+                }
+                track = track.push(Row::with_children(rendered).spacing(gap));
+            }
+            if slice.trailing_spacer > 0.0 {
+                track = track.push(build_horizontal_spacer(slice.trailing_spacer));
+            }
+            track.into()
+        } else {
+            build_lane_column(
+                flow_lane,
+                items,
+                gap,
+                Length::Fill,
+                &cfg.measured_sizes,
+                extra_sizes,
+                on_measure.as_ref(),
+                &mut render_item,
+            )
+        };
+
+        let scroll = wrap_scrollable(id, horizontal, cfg.scroll_offset, content, on_scroll);
+        wrap_with_sticky(
+            &slice.sticky_items,
             items,
+            horizontal,
             gap,
-            Length::Fill,
             &cfg.measured_sizes,
+            extra_sizes,
             on_measure.as_ref(),
+            scroll,
             &mut render_item,
         )
-    };
-
-    let scroll = wrap_scrollable(id, horizontal, content, on_scroll);
-    wrap_with_sticky(
-        &slice.sticky_items,
-        items,
-        horizontal,
-        gap,
-        &cfg.measured_sizes,
-        on_measure.as_ref(),
-        scroll,
-        &mut render_item,
-    )
+    })
 }
 
 /// Renders a windowed virtual list in Iced 0.14.
@@ -838,37 +1179,41 @@ where
     cfg.lanes = cfg.lanes.max(1);
     cfg.horizontal = false;
     let gap = sanitize_non_negative(cfg.gap);
-    let slice = compute_virtual_window(&cfg);
+    let has_measure = on_measure.is_some();
 
-    let mut lane_columns = Vec::with_capacity(slice.lanes.len());
-    for lane_slice in &slice.lanes {
-        lane_columns.push(build_lane_column(
-            lane_slice,
+    with_iced_cached_window(id, has_measure, &cfg, |slice, extra_sizes| {
+        let mut lane_columns = Vec::with_capacity(slice.lanes.len());
+        for lane_slice in &slice.lanes {
+            lane_columns.push(build_lane_column(
+                lane_slice,
+                items,
+                gap,
+                Length::FillPortion(1),
+                &cfg.measured_sizes,
+                extra_sizes,
+                on_measure.as_ref(),
+                &mut render_item,
+            ));
+        }
+
+        let content: Element<'a, M> = Row::with_children(lane_columns)
+            .spacing(gap)
+            .width(Length::Fill)
+            .into();
+
+        let scroll = wrap_scrollable(id, false, cfg.scroll_offset, content, on_scroll);
+        wrap_with_sticky(
+            &slice.sticky_items,
             items,
+            false,
             gap,
-            Length::FillPortion(1),
             &cfg.measured_sizes,
+            extra_sizes,
             on_measure.as_ref(),
+            scroll,
             &mut render_item,
-        ));
-    }
-
-    let content: Element<'a, M> = Row::with_children(lane_columns)
-        .spacing(gap)
-        .width(Length::Fill)
-        .into();
-
-    let scroll = wrap_scrollable(id, false, content, on_scroll);
-    wrap_with_sticky(
-        &slice.sticky_items,
-        items,
-        false,
-        gap,
-        &cfg.measured_sizes,
-        on_measure.as_ref(),
-        scroll,
-        &mut render_item,
-    )
+        )
+    })
 }
 
 /// Renders a windowed multi-lane virtual grid in Iced 0.14.

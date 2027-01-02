@@ -324,12 +324,20 @@ impl Element for DrakiChart {
         let chart_size = Size::new(f32::from(bounds.size.width), f32::from(bounds.size.height));
         let effective = &layout_state.effective_spec;
 
-        // Register pointer move / click / release / scroll handlers for interactive charts.
-        {
+        let has_interactive_legend = effective.show_legend && effective.interactive_legend;
+        let has_point_click = self.on_point_click.is_some();
+        let hover_interactive = effective.show_tooltip || has_interactive_legend || has_point_click;
+        let click_interactive = has_interactive_legend || effective.zoomable || has_point_click;
+
+        // Register pointer move / click / release / scroll handlers only when interactive.
+        if hover_interactive || effective.zoomable {
             let state_move = Rc::clone(&layout_state.state_rc);
             let spec_move = Arc::clone(effective);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
                 if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if !hover_interactive && !state_move.borrow().inner.is_panning {
                     return;
                 }
                 let local = if bounds.contains(&ev.position) {
@@ -348,7 +356,9 @@ impl Element for DrakiChart {
                     window.refresh();
                 }
             });
+        }
 
+        if click_interactive {
             let state_down = Rc::clone(&layout_state.state_rc);
             let spec_down = Arc::clone(effective);
             let is_dark = self.is_dark;
@@ -360,43 +370,57 @@ impl Element for DrakiChart {
                 {
                     return;
                 }
-                cx.stop_propagation();
                 let local = Point::new(
                     f32::from(ev.position.x - bounds.origin.x),
                     f32::from(ev.position.y - bounds.origin.y),
                 );
-                let outcome = {
+                let (outcome, is_panning) = {
                     let mut st = state_down.borrow_mut();
-                    st.inner.cursor = Some(local);
+                    if !has_interactive_legend
+                        && !(spec_down.zoomable && st.inner.is_zoomed())
+                        && on_click.is_none()
+                    {
+                        return;
+                    }
+                    if on_click.is_some() || spec_down.show_tooltip {
+                        st.inner.cursor = Some(local);
+                    }
                     let hit_scene = cached_or_render(&mut st, &spec_down, chart_size, is_dark);
-                    st.inner.on_pointer_down(
+                    let outcome = st.inner.on_pointer_down(
                         local,
                         &hit_scene,
                         &spec_down,
                         ev.click_count.min(255) as u8,
-                    )
+                    );
+                    (outcome, st.inner.is_panning)
                 };
+                let point_handled = on_click.is_some() && outcome.clicked_point.is_some();
+                let chrome_redraw = outcome.needs_redraw && outcome.clicked_point.is_none();
+                let chrome_handled = chrome_redraw || is_panning;
+                if point_handled || chrome_handled {
+                    cx.stop_propagation();
+                }
                 if let Some(clicked) = outcome.clicked_point
                     && let Some(cb) = on_click.as_ref()
                 {
                     cb(clicked, window, cx);
                 }
-                if outcome.needs_redraw {
-                    window.refresh();
-                }
-            });
-
-            let state_up = Rc::clone(&layout_state.state_rc);
-            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                    return;
-                }
-                if state_up.borrow_mut().inner.on_pointer_up() {
+                if point_handled || chrome_redraw {
                     window.refresh();
                 }
             });
 
             if effective.zoomable {
+                let state_up = Rc::clone(&layout_state.state_rc);
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _cx| {
+                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    if state_up.borrow_mut().inner.on_pointer_up() {
+                        window.refresh();
+                    }
+                });
+
                 let state_scroll = Rc::clone(&layout_state.state_rc);
                 let spec_scroll = Arc::clone(effective);
                 window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
@@ -817,30 +841,129 @@ mod tests {
     }
 
     #[test]
-    fn chart_mousedown_stops_propagation_and_axis_sizes_construct_cleanly() {
+    fn chart_axis_portion_and_fill_sizing_drives_gpui_flex_layout_hit_bounds() {
+        use gpui::{Context, Modifiers, ParentElement as _, Render, TestAppContext};
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        fn two_point_spec(series_label: &str) -> ChartSpec {
+            ChartSpec {
+                kind: ChartKind::Line,
+                labels: vec!["T0".into(), "T1".into()],
+                series: vec![ChartSeries {
+                    label: series_label.into(),
+                    values: vec![15.0, 15.0],
+                    ..ChartSeries::default()
+                }],
+                show_legend: false,
+                animate: false,
+                ..ChartSpec::default()
+            }
+        }
+
+        struct FlexRowChartsApp {
+            hits: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for FlexRowChartsApp {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let left_hits = Rc::clone(&self.hits);
+                let right_hits = Rc::clone(&self.hits);
+                div()
+                    .flex()
+                    .flex_row()
+                    .w(px(360.0))
+                    .h(px(180.0))
+                    .child(
+                        DrakiChart::new("portion-left", two_point_spec("Left"), false)
+                            .width_portion(1.0)
+                            .height_fill()
+                            .on_point_click(move |ev, _, _| {
+                                left_hits.borrow_mut().push(ev.series_label);
+                            }),
+                    )
+                    .child(
+                        DrakiChart::new("portion-right", two_point_spec("Right"), false)
+                            .width_portion(2.0)
+                            .height_fill()
+                            .on_point_click(move |ev, _, _| {
+                                right_hits.borrow_mut().push(ev.series_label);
+                            }),
+                    )
+            }
+        }
+
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = TestAppContext::single();
+        let (_view, visual_cx) = cx.add_window_view(|_, _| FlexRowChartsApp {
+            hits: Rc::clone(&hits),
+        });
+        visual_cx.run_until_parked();
+
+        // 1:2 width_portion inside 360x180 lays out Left in [0..120] and Right in [120..360].
+        let left_plot = render_chart_scene(
+            &two_point_spec("Left"),
+            &ChartState::default(),
+            Size::new(120.0, 180.0),
+            false,
+        )
+        .plot_rect
+        .expect("left plot");
+        let right_plot = render_chart_scene(
+            &two_point_spec("Right"),
+            &ChartState::default(),
+            Size::new(240.0, 180.0),
+            false,
+        )
+        .plot_rect
+        .expect("right plot");
+
+        let left_pt = point(
+            px(left_plot.x + left_plot.width * 0.5),
+            px(left_plot.y + left_plot.height * 0.5),
+        );
+        visual_cx.simulate_mouse_down(left_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        assert_eq!(hits.borrow().as_slice(), &["Left"]);
+
+        let right_pt = point(
+            px(120.0 + right_plot.x + right_plot.width * 0.5),
+            px(right_plot.y + right_plot.height * 0.5),
+        );
+        visual_cx.simulate_mouse_down(right_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        assert_eq!(hits.borrow().as_slice(), &["Left", "Right"]);
+    }
+
+    #[test]
+    fn chart_mousedown_propagates_empty_space_clicks_and_stops_on_interactive_hits() {
         use gpui::{
-            Context, InteractiveElement as _, Modifiers, ParentElement as _, Render,
-            TestAppContext, div, point,
+            Context, InteractiveElement as _, Modifiers, ParentElement as _, Render, TestAppContext,
         };
         use std::cell::Cell;
 
-        let chart = DrakiChart::new("axis-probe", ChartSpec::default(), false)
-            .width_fill()
-            .height_shrink();
-        assert!(matches!(chart.width, ChartAxisSize::Fill));
-        assert!(matches!(chart.height, ChartAxisSize::Shrink));
-        let chart_portion = chart.width_portion(2.0).height_portion(3.0);
-        assert!(matches!(chart_portion.width, ChartAxisSize::Portion(p) if (p - 2.0).abs() < 1e-6));
-        assert!(matches!(chart_portion.height, ChartAxisSize::Portion(p) if (p - 3.0).abs() < 1e-6));
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
 
         struct ChartClickApp {
             parent_clicks: Rc<Cell<usize>>,
+            point_events: Rc<RefCell<Vec<ChartClickEvent>>>,
             spec: ChartSpec,
         }
 
         impl Render for ChartClickApp {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let parent_clicks = Rc::clone(&self.parent_clicks);
+                let point_events = Rc::clone(&self.point_events);
                 div()
                     .w(px(300.0))
                     .h(px(200.0))
@@ -850,40 +973,233 @@ mod tests {
                     .child(
                         DrakiChart::new("stop-prop-chart", self.spec.clone(), false)
                             .width(px(300.0))
-                            .height(px(200.0)),
+                            .height(px(200.0))
+                            .on_point_click(move |ev, _, _| {
+                                point_events.borrow_mut().push(ev);
+                            }),
                     )
             }
         }
 
+        let spec = ChartSpec {
+            kind: ChartKind::Line,
+            labels: vec!["A".into(), "B".into(), "C".into()],
+            series: vec![ChartSeries {
+                label: "S".into(),
+                values: vec![10.0, 20.0, 30.0],
+                ..ChartSeries::default()
+            }],
+            show_legend: true,
+            animate: false,
+            ..ChartSpec::default()
+        };
+        let ref_scene = render_chart_scene(
+            &spec,
+            &ChartState::default(),
+            Size::new(300.0, 200.0),
+            false,
+        );
+        let plot = ref_scene.plot_rect.expect("plot rect");
+        let datum_pt = point(
+            px(plot.x + plot.width * 0.5),
+            px(plot.y + plot.height * 0.5),
+        );
+        let legend_hit = &ref_scene.legend_hits[0].rect;
+        let legend_pt = point(px(legend_hit.x + 4.0), px(legend_hit.y + 4.0));
+
+        let mut hidden_ref_state = ChartState::default();
+        hidden_ref_state.toggle_series(0);
+        let hidden_ref_scene =
+            render_chart_scene(&spec, &hidden_ref_state, Size::new(300.0, 200.0), false);
+        let hidden_legend_hit = &hidden_ref_scene.legend_hits[0].rect;
+        let hidden_legend_pt = point(px(hidden_legend_hit.x + 4.0), px(hidden_legend_hit.y + 4.0));
+
         let parent_clicks = Rc::new(Cell::new(0));
+        let point_events = Rc::new(RefCell::new(Vec::new()));
         let mut cx = TestAppContext::single();
         let (_view, visual_cx) = cx.add_window_view(|_, _| ChartClickApp {
             parent_clicks: Rc::clone(&parent_clicks),
-            spec: ChartSpec {
-                kind: ChartKind::Bar,
-                labels: vec!["A".into(), "B".into()],
-                series: vec![ChartSeries {
-                    label: "S".into(),
-                    values: vec![10.0, 20.0],
-                    ..ChartSeries::default()
-                }],
-                ..ChartSpec::default()
-            },
+            point_events: Rc::clone(&point_events),
+            spec,
         });
         visual_cx.run_until_parked();
 
-        visual_cx.simulate_mouse_move(point(px(150.0), px(100.0)), None, Modifiers::none());
+        // 1. Clicking empty margin space (top-left corner outside plot and legend) bubbles to parent.
+        visual_cx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::none());
         visual_cx.simulate_mouse_down(
-            point(px(150.0), px(100.0)),
+            point(px(2.0), px(2.0)),
             MouseButton::Left,
             Modifiers::none(),
         );
         visual_cx.run_until_parked();
         assert_eq!(
             parent_clicks.get(),
-            0,
-            "chart mouse down must call cx.stop_propagation()"
+            1,
+            "empty-space click inside chart bounds must bubble to parent matching Iced"
         );
+        assert!(point_events.borrow().is_empty());
+
+        // 2. Clicking the middle datum point stops propagation and delivers exact ChartClickEvent.
+        visual_cx.simulate_mouse_move(datum_pt, None, Modifiers::none());
+        visual_cx.simulate_mouse_down(datum_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        {
+            let events = point_events.borrow();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].series_index, 0);
+            assert_eq!(events[0].series_label, "S");
+            assert_eq!(events[0].point_index, 1);
+            assert_eq!(events[0].label, "B");
+            assert!((events[0].value - 20.0).abs() < 1e-6);
+        }
+        assert_eq!(
+            parent_clicks.get(),
+            1,
+            "clicking a chart datum must call cx.stop_propagation()"
+        );
+
+        // 3. Clicking an interactive legend item stops propagation without firing on_point_click,
+        // and actually hides series 0 so subsequent plot clicks bubble until toggled back on.
+        visual_cx.simulate_mouse_move(legend_pt, None, Modifiers::none());
+        visual_cx.simulate_mouse_down(legend_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        assert_eq!(
+            parent_clicks.get(),
+            1,
+            "clicking an interactive legend item must call cx.stop_propagation()"
+        );
+        assert_eq!(
+            point_events.borrow().len(),
+            1,
+            "legend toggle must not invoke on_point_click"
+        );
+
+        visual_cx.simulate_mouse_move(datum_pt, None, Modifiers::none());
+        visual_cx.simulate_mouse_down(datum_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        assert_eq!(point_events.borrow().len(), 1);
+        assert_eq!(
+            parent_clicks.get(),
+            2,
+            "with all series hidden via legend toggle, plot click has no datum hit and bubbles"
+        );
+
+        visual_cx.simulate_mouse_move(hidden_legend_pt, None, Modifiers::none());
+        visual_cx.simulate_mouse_down(hidden_legend_pt, MouseButton::Left, Modifiers::none());
+        visual_cx.run_until_parked();
+        assert_eq!(parent_clicks.get(), 2);
+        assert_eq!(point_events.borrow().len(), 1);
+
+        // 4. A chart WITHOUT on_point_click must bubble plot-center clicks across non-interactive
+        // and legend-enabled (tooltip off & on) configurations, while still stopping on legend hits.
+        struct NonInteractiveChartClickApp {
+            parent_clicks: Rc<Cell<usize>>,
+            spec: ChartSpec,
+        }
+        impl Render for NonInteractiveChartClickApp {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let parent_clicks = Rc::clone(&self.parent_clicks);
+                div()
+                    .w(px(300.0))
+                    .h(px(200.0))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        parent_clicks.set(parent_clicks.get() + 1);
+                    })
+                    .child(
+                        DrakiChart::new("non-interactive-chart", self.spec.clone(), false)
+                            .width(px(300.0))
+                            .height(px(200.0)),
+                    )
+            }
+        }
+
+        let base_non_interactive = ChartSpec {
+            kind: ChartKind::Line,
+            labels: vec!["Start".into(), "End".into()],
+            series: vec![ChartSeries {
+                label: "Ops".into(),
+                values: vec![20.0, 20.0],
+                ..ChartSeries::default()
+            }],
+            show_tooltip: false,
+            show_legend: false,
+            animate: false,
+            ..ChartSpec::default()
+        };
+        let non_int_scene = render_chart_scene(
+            &base_non_interactive,
+            &ChartState::default(),
+            Size::new(300.0, 200.0),
+            false,
+        );
+        let non_int_plot = non_int_scene.plot_rect.expect("non-interactive plot rect");
+        let non_int_center = point(
+            px(non_int_plot.x + non_int_plot.width * 0.5),
+            px(non_int_plot.y + non_int_plot.height * 0.5),
+        );
+
+        let non_interactive_parent_clicks = Rc::new(Cell::new(0));
+        let mut cx2 = TestAppContext::single();
+        let (_view2, visual_cx2) = cx2.add_window_view(|_, _| NonInteractiveChartClickApp {
+            parent_clicks: Rc::clone(&non_interactive_parent_clicks),
+            spec: base_non_interactive.clone(),
+        });
+        visual_cx2.run_until_parked();
+        visual_cx2.simulate_mouse_move(non_int_center, None, Modifiers::none());
+        visual_cx2.simulate_mouse_down(non_int_center, MouseButton::Left, Modifiers::none());
+        visual_cx2.run_until_parked();
+        assert_eq!(
+            non_interactive_parent_clicks.get(),
+            1,
+            "non-interactive LineChart plot-center click must bubble to parent"
+        );
+
+        for show_tooltip in [false, true] {
+            let mut legend_only_spec = base_non_interactive.clone();
+            legend_only_spec.show_legend = true;
+            legend_only_spec.show_tooltip = show_tooltip;
+            let lo_scene = render_chart_scene(
+                &legend_only_spec,
+                &ChartState::default(),
+                Size::new(300.0, 200.0),
+                false,
+            );
+            let lo_plot = lo_scene.plot_rect.expect("legend-only plot rect");
+            let lo_center = point(
+                px(lo_plot.x + lo_plot.width * 0.5),
+                px(lo_plot.y + lo_plot.height * 0.5),
+            );
+            let lo_legend_rect = &lo_scene.legend_hits[0].rect;
+            let lo_legend_pt = point(px(lo_legend_rect.x + 4.0), px(lo_legend_rect.y + 4.0));
+
+            let legend_only_parent_clicks = Rc::new(Cell::new(0));
+            let mut cx3 = TestAppContext::single();
+            let (_view3, visual_cx3) = cx3.add_window_view(|_, _| NonInteractiveChartClickApp {
+                parent_clicks: Rc::clone(&legend_only_parent_clicks),
+                spec: legend_only_spec,
+            });
+            visual_cx3.run_until_parked();
+
+            visual_cx3.simulate_mouse_down(lo_center, MouseButton::Left, Modifiers::none());
+            visual_cx3.run_until_parked();
+            assert_eq!(
+                legend_only_parent_clicks.get(),
+                1,
+                "LineChart without on_point_click must bubble plot clicks (show_tooltip={show_tooltip})"
+            );
+
+            visual_cx3.simulate_mouse_down(lo_legend_pt, MouseButton::Left, Modifiers::none());
+            visual_cx3.run_until_parked();
+            assert_eq!(
+                legend_only_parent_clicks.get(),
+                1,
+                "interactive legend click without on_point_click must stop propagation (show_tooltip={show_tooltip})"
+            );
+        }
     }
 
     #[test]

@@ -316,8 +316,7 @@ fn build_window_virtualizer(
     let mut virtualizer =
         Virtualizer::new(options).expect("sanitized VirtualWindowConfig produces valid options");
     if !cfg.measured_sizes.is_empty() {
-        virtualizer
-            .seed_measured_sizes(cfg.measured_sizes.iter().map(|(&idx, &size)| (idx, size)));
+        virtualizer.seed_measured_sizes(cfg.measured_sizes.iter().map(|(&idx, &size)| (idx, size)));
     }
     if let Some(extra) = extra_sizes
         && !extra.is_empty()
@@ -457,6 +456,27 @@ pub fn should_update_virtual_window(
     next_offset: f32,
     next_viewport: f32,
 ) -> bool {
+    should_update_virtual_window_with_extra_sizes(
+        cfg,
+        prev_offset,
+        prev_viewport,
+        next_offset,
+        next_viewport,
+        None,
+    )
+}
+
+/// Evaluates [`should_update_virtual_window`] while overlaying borrowed `extra_sizes` on top of
+/// `cfg.measured_sizes` without cloning [`VirtualWindowConfig`] or allocating an intermediate
+/// [`BTreeMap`].
+pub fn should_update_virtual_window_with_extra_sizes(
+    cfg: &VirtualWindowConfig,
+    prev_offset: f32,
+    prev_viewport: f32,
+    next_offset: f32,
+    next_viewport: f32,
+    extra_sizes: Option<&BTreeMap<usize, f32>>,
+) -> bool {
     fn single_lane_flow_bounds(
         virtualizer: &mut Virtualizer,
         offset: f32,
@@ -510,7 +530,7 @@ pub fn should_update_virtual_window(
         return false;
     }
 
-    let mut virtualizer = build_window_virtualizer(cfg, prev_viewport, None);
+    let mut virtualizer = build_window_virtualizer(cfg, prev_viewport, extra_sizes);
     if cfg.lanes <= 1 {
         let prev_bounds = single_lane_flow_bounds(&mut virtualizer, prev_offset, prev_viewport);
         let next_bounds = single_lane_flow_bounds(&mut virtualizer, next_offset, next_viewport);

@@ -2810,6 +2810,8 @@ mod tests {
 
     #[test]
     fn hub_tracks_router_theme_state_actions_perf_and_style_overrides() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Demo App", r#"{"routes":["/","/settings"]}"#);
         assert_eq!(hub.manifest()["routes"][1], "/settings");
 
@@ -2939,6 +2941,8 @@ mod tests {
 
     #[test]
     fn hub_recorder_commands_update_state_and_forward_to_host_queue() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let dir = crate::test_support::TempDirGuard::new("hub-rec-cmds");
         let hub = DevToolsHub::new("gpui", "Rec Cmds", "{}");
         assert_eq!(hub.recording_session_id(), 0);
@@ -3115,6 +3119,8 @@ mod tests {
 
     #[test]
     fn multi_window_nodes_merge_for_api_nodes_and_input_routes_by_window_label() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("gpui", "Multi Window", "{}");
         hub.begin_frame_nodes_for("main", 800.0, 600.0);
         hub.record_node_bounds(sample_node("page:Home#1", "main-btn", 12.0));
@@ -3235,6 +3241,8 @@ mod tests {
 
     #[test]
     fn hub_export_recording_confines_paths_validates_payloads_and_isolates_local_exports() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let allowed = crate::test_support::TempDirGuard::new("hub-allowed");
         let outside = crate::test_support::TempDirGuard::new("hub-outside");
         let hub =
@@ -3354,6 +3362,8 @@ mod tests {
 
     #[test]
     fn hub_caps_style_overrides_and_router_history() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Caps", "{}");
         for idx in 0..MAX_STYLE_OVERRIDES {
             hub.apply_command(DevToolsCommand::SetStyleOverride {
@@ -3403,6 +3413,8 @@ mod tests {
 
     #[test]
     fn hub_tracks_multi_window_metadata_node_labels_click_resolution_and_high_level_commands() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("gpui", "Studio", "{}");
 
         hub.upsert_window_info(LiveWindowInfo {
@@ -3529,6 +3541,8 @@ mod tests {
 
     #[test]
     fn hub_tracks_visual_generation_and_pending_commands() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Visual Gen", "{}");
         assert_eq!(hub.visual_generation(), 0);
         assert!(!hub.has_pending_commands());
@@ -3558,6 +3572,8 @@ mod tests {
 
     #[test]
     fn hub_dormant_gate_frame_guard_panic_safety_and_uid_visual_indexes() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::with_build_id("gpui", "Hub CodeMap", 0x1122_3344_5566_7788);
         assert!(!hub.is_active());
 
@@ -3752,6 +3768,8 @@ mod tests {
 
     #[test]
     fn hub_dormant_poller_inspector_guard_lazy_nodes_and_atomic_screenshot_check() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::with_build_id("gpui", "Dormant Fast Paths", 0x1234);
         assert!(!hub.is_active());
         assert!(!hub.is_inspector_open());
@@ -3832,6 +3850,8 @@ mod tests {
 
     #[test]
     fn hub_caps_live_nodes_subscribers_and_style_override_uid_eviction() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Memory Caps", "{}");
 
         // 1. Live nodes per window cap (MAX_LIVE_NODES_PER_WINDOW) via both push and record.
@@ -3941,6 +3961,8 @@ mod tests {
 
     #[test]
     fn hub_records_frame_timings_only_when_active_and_exposes_diagnostics() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let hub = DevToolsHub::with_build_id("gpui", "Diagnostics", 0x55);
         // Dormant fast-path ignores frame timing recordings.
         hub.record_frame_duration_us(20_000);
@@ -4021,6 +4043,8 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     #[test]
     fn hub_async_frame_wait_async_screenshot_and_background_export_guard() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _rt_guard = crate::test_support::RuntimeDebugGuard::lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -30,12 +30,14 @@ import {
   FiVolume2,
 } from "react-icons/fi";
 import { mono, sans } from "../fonts";
+import { model } from "./.draki/page.gen";
 
 const secretStore = {
   set: (key: StrInput, value: StrInput) => pluginEffect("secret-store", "set", [key, value]),
   get: (key: StrInput, targetSetter: StringSetter) =>
     pluginEffect("secret-store", "get", [key], targetSetter),
-  delete: (key: StrInput) => pluginEffect("secret-store", "delete", [key]),
+  delete: (key: StrInput, targetSetter: StringSetter) =>
+    pluginEffect("secret-store", "delete", [key], targetSetter),
 };
 
 const autostart = {
@@ -278,7 +280,10 @@ export default function PluginsPage() {
                   variant="outline"
                   size="sm"
                   data-testid="plugin-secret-get-btn"
-                  onClick={secretStore.get("api_token", setSecretVal)}
+                  onClick={batch(
+                    setSecretVal("(not found)"),
+                    secretStore.get("api_token", setSecretVal),
+                  )}
                 >
                   <Text class="text-xs font-medium">Get</Text>
                 </Button>
@@ -286,7 +291,7 @@ export default function PluginsPage() {
                   variant="secondary"
                   size="sm"
                   data-testid="plugin-secret-delete-btn"
-                  onClick={secretStore.delete("api_token")}
+                  onClick={secretStore.delete("api_token", setSecretVal)}
                 >
                   <Text class="text-xs font-medium">Delete</Text>
                 </Button>
@@ -377,6 +382,13 @@ export default function PluginsPage() {
                     <Text class="text-xs font-medium">Sim Hotkey</Text>
                   </Row>
                 </Button>
+                <Text
+                  data-testid="plugin-hotkey-status"
+                  style={{ fontFamily: mono }}
+                  class="text-xs font-semibold text-violet-700 dark:text-violet-400"
+                >
+                  {model.hotkey_status}
+                </Text>
                 <Button
                   variant="secondary"
                   size="sm"

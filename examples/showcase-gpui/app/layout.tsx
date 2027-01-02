@@ -153,6 +153,14 @@ export default function RootLayout({
                   Charts &amp; Data
                 </KitSidebarItem>
                 <KitSidebarItem
+                  href="/parity"
+                  data-testid="nav-parity"
+                  active={route.is("/parity")}
+                  icon={<FiColumns className="size-3.5 text-fuchsia-600 dark:text-fuchsia-400" />}
+                >
+                  Engine Parity
+                </KitSidebarItem>
+                <KitSidebarItem
                   href="/studio"
                   data-testid="nav-studio"
                   active={route.is("/studio")}

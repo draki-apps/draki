@@ -20,18 +20,26 @@ use gpui::{
 };
 
 use crate::options::VirtualItem;
-pub use crate::window::{VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement};
 use crate::window::{
-    VirtualLaneSlice, VirtualWindowConfig, VirtualWindowSlice, compute_virtual_window,
-    compute_virtual_window_with_extra_sizes, sanitize_non_negative,
+    ITEM_MEASURE_EPSILON, VirtualLaneSlice, VirtualWindowConfig, VirtualWindowSlice,
+    compute_virtual_window, compute_virtual_window_with_extra_sizes, sanitize_non_negative,
+    should_update_virtual_window, should_update_virtual_window_with_extra_sizes,
 };
+pub use crate::window::{VirtualItemMeasurement, VirtualItemSizeCache, apply_item_measurement};
 
 const GPUI_ITEM_SIZE_CACHE_CAP: usize = 256;
 const GPUI_SCROLL_SYNC_EPSILON: f32 = 0.01;
 
+#[derive(Clone, Copy, Debug)]
+struct GpuiScrollSyncEntry {
+    last_cfg: f32,
+    last_handle: f32,
+    pending_initial_offset: Option<f32>,
+}
+
 #[derive(Default)]
 struct GpuiScrollSyncStore {
-    map: HashMap<ElementId, (f32, f32)>,
+    map: HashMap<ElementId, GpuiScrollSyncEntry>,
     order: VecDeque<ElementId>,
 }
 
@@ -58,14 +66,27 @@ impl GpuiScrollSyncStore {
         }
     }
 
-    fn get(&mut self, id: &ElementId) -> Option<(f32, f32)> {
+    fn get(&mut self, id: &ElementId) -> Option<GpuiScrollSyncEntry> {
         let val = self.map.get(id).copied()?;
         self.touch(id);
         Some(val)
     }
 
-    fn set(&mut self, id: &ElementId, last_cfg: f32, last_handle: f32) {
-        self.map.insert(id.clone(), (last_cfg, last_handle));
+    fn set(
+        &mut self,
+        id: &ElementId,
+        last_cfg: f32,
+        last_handle: f32,
+        pending_initial_offset: Option<f32>,
+    ) {
+        self.map.insert(
+            id.clone(),
+            GpuiScrollSyncEntry {
+                last_cfg,
+                last_handle,
+                pending_initial_offset,
+            },
+        );
         self.touch(id);
     }
 
@@ -76,8 +97,33 @@ impl GpuiScrollSyncStore {
 }
 
 #[derive(Default)]
+struct GpuiSizeCacheEntry {
+    cache: VirtualItemSizeCache,
+    generation: u64,
+}
+
+impl GpuiSizeCacheEntry {
+    fn record(&mut self, index: usize, size: f32) -> bool {
+        if self.cache.record(index, size) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retain_in_bounds(&mut self, count: usize) {
+        let before = self.cache.len();
+        self.cache.retain_in_bounds(count);
+        if self.cache.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Default)]
 struct GpuiSizeCacheStore {
-    map: HashMap<ElementId, VirtualItemSizeCache>,
+    map: HashMap<ElementId, GpuiSizeCacheEntry>,
     order: VecDeque<ElementId>,
 }
 
@@ -104,7 +150,7 @@ impl GpuiSizeCacheStore {
         }
     }
 
-    fn get_mut(&mut self, id: &ElementId) -> Option<&mut VirtualItemSizeCache> {
+    fn get_mut(&mut self, id: &ElementId) -> Option<&mut GpuiSizeCacheEntry> {
         if !self.map.contains_key(id) {
             return None;
         }
@@ -112,9 +158,9 @@ impl GpuiSizeCacheStore {
         self.map.get_mut(id)
     }
 
-    fn get_or_insert(&mut self, id: &ElementId) -> &mut VirtualItemSizeCache {
+    fn get_or_insert(&mut self, id: &ElementId) -> &mut GpuiSizeCacheEntry {
         if !self.map.contains_key(id) {
-            self.map.insert(id.clone(), VirtualItemSizeCache::default());
+            self.map.insert(id.clone(), GpuiSizeCacheEntry::default());
         }
         self.touch(id);
         self.map.get_mut(id).expect("gpui item size cache inserted")
@@ -131,8 +177,126 @@ impl GpuiSizeCacheStore {
         }
         self.map
             .get(id)
-            .map(VirtualItemSizeCache::snapshot)
+            .map(|entry| entry.cache.snapshot())
             .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct GpuiScrollLastStore {
+    map: HashMap<String, (f32, f32)>,
+    order: VecDeque<String>,
+}
+
+impl GpuiScrollLastStore {
+    fn touch(&mut self, vkey: &str) {
+        if self.order.back().is_some_and(|existing| existing == vkey) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == vkey) {
+            let existing = self
+                .order
+                .remove(pos)
+                .expect("indexed gpui scroll last key");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(vkey.to_owned());
+        }
+        while self.order.len() > GPUI_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if evicted == vkey {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get(&mut self, vkey: &str) -> Option<(f32, f32)> {
+        let val = self.map.get(vkey).copied()?;
+        self.touch(vkey);
+        Some(val)
+    }
+
+    fn set(&mut self, vkey: &str, offset: f32, viewport: f32) {
+        if let Some(existing) = self.map.get_mut(vkey) {
+            *existing = (offset, viewport);
+        } else {
+            self.map.insert(vkey.to_owned(), (offset, viewport));
+        }
+        self.touch(vkey);
+    }
+
+    fn remove(&mut self, vkey: &str) {
+        self.map.remove(vkey);
+        self.order.retain(|existing| existing != vkey);
+    }
+}
+
+#[derive(Default)]
+struct GpuiMeasureSentEntry {
+    last_generation: u64,
+    sent_sizes: BTreeMap<usize, f32>,
+}
+
+#[derive(Default)]
+struct GpuiMeasureSentStore {
+    map: HashMap<ElementId, GpuiMeasureSentEntry>,
+    order: VecDeque<ElementId>,
+}
+
+impl GpuiMeasureSentStore {
+    fn touch(&mut self, id: &ElementId) {
+        if self.order.back() == Some(id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == id) {
+            let existing = self
+                .order
+                .remove(pos)
+                .expect("indexed gpui measure sent id");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(id.clone());
+        }
+        while self.order.len() > GPUI_ITEM_SIZE_CACHE_CAP {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if &evicted == id {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.map.remove(&evicted);
+        }
+    }
+
+    fn get_or_insert(&mut self, id: &ElementId) -> &mut GpuiMeasureSentEntry {
+        if !self.map.contains_key(id) {
+            self.map.insert(id.clone(), GpuiMeasureSentEntry::default());
+        }
+        self.touch(id);
+        self.map
+            .get_mut(id)
+            .expect("gpui measure sent entry inserted")
+    }
+
+    fn is_up_to_date(&mut self, id: &ElementId, generation: u64) -> bool {
+        let matches = self
+            .map
+            .get(id)
+            .is_some_and(|entry| entry.last_generation == generation);
+        if matches {
+            self.touch(id);
+        }
+        matches
+    }
+
+    fn remove(&mut self, id: &ElementId) {
+        self.map.remove(id);
+        self.order.retain(|existing| existing != id);
     }
 }
 
@@ -141,6 +305,10 @@ thread_local! {
         RefCell::new(GpuiSizeCacheStore::default());
     static GPUI_SCROLL_SYNC_STATE: RefCell<GpuiScrollSyncStore> =
         RefCell::new(GpuiScrollSyncStore::default());
+    static GPUI_SCROLL_LAST_STATE: RefCell<GpuiScrollLastStore> =
+        RefCell::new(GpuiScrollLastStore::default());
+    static GPUI_MEASURE_SENT_STATE: RefCell<GpuiMeasureSentStore> =
+        RefCell::new(GpuiMeasureSentStore::default());
 }
 
 #[derive(Clone)]
@@ -162,46 +330,23 @@ impl GpuiMeasureSink {
                 let Ok(mut store) = slot.try_borrow_mut() else {
                     return compute_virtual_window(resolved);
                 };
-                let Some(cache) = store.get_mut(id) else {
+                let Some(entry) = store.get_mut(id) else {
                     return compute_virtual_window(resolved);
                 };
-                if cache.is_empty() {
+                if entry.cache.is_empty() {
                     return compute_virtual_window(resolved);
                 }
-                cache.retain_in_bounds(item_count);
-                if resolved.measured_sizes.is_empty() {
-                    compute_virtual_window_with_extra_sizes(resolved, Some(cache.as_map()))
-                } else {
-                    let merged = cache.apply_to_config(resolved.clone());
-                    compute_virtual_window(&merged)
-                }
+                entry.retain_in_bounds(item_count);
+                compute_virtual_window_with_extra_sizes(resolved, Some(entry.cache.as_map()))
             }),
             Self::Shared(cache) => {
-                enum SharedPlan {
-                    Default,
-                    Merged(VirtualWindowConfig),
-                    Computed(VirtualWindowSlice),
-                }
-                let plan = {
-                    let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
-                    if guard.is_empty() {
-                        SharedPlan::Default
-                    } else {
-                        guard.retain_in_bounds(item_count);
-                        if resolved.measured_sizes.is_empty() {
-                            SharedPlan::Computed(compute_virtual_window_with_extra_sizes(
-                                resolved,
-                                Some(guard.as_map()),
-                            ))
-                        } else {
-                            SharedPlan::Merged(guard.apply_to_config(resolved.clone()))
-                        }
-                    }
-                };
-                match plan {
-                    SharedPlan::Default => compute_virtual_window(resolved),
-                    SharedPlan::Merged(merged) => compute_virtual_window(&merged),
-                    SharedPlan::Computed(slice) => slice,
+                let mut guard = cache.lock().expect("gpui item size cache mutex poisoned");
+                if guard.is_empty() {
+                    drop(guard);
+                    compute_virtual_window(resolved)
+                } else {
+                    guard.retain_in_bounds(item_count);
+                    compute_virtual_window_with_extra_sizes(resolved, Some(guard.as_map()))
                 }
             }
         }
@@ -214,10 +359,10 @@ impl GpuiMeasureSink {
                 let Ok(mut store) = slot.try_borrow_mut() else {
                     return false;
                 };
-                let cache = store.get_or_insert(id);
+                let entry = store.get_or_insert(id);
                 let mut changed = false;
                 for &(idx, size) in measurements {
-                    if cache.record(idx, size) {
+                    if entry.record(idx, size) {
                         changed = true;
                     }
                 }
@@ -261,7 +406,117 @@ pub fn gpui_cached_item_sizes(id: impl Into<ElementId>) -> BTreeMap<usize, f32> 
     })
 }
 
-/// Clears the thread-local GPUI [`VirtualItemSizeCache`] and scroll sync state for `id`.
+/// Drains newly measured or changed GPUI item extents for `id` without cloning `BTreeMap` on
+/// steady-state frames where no item measurement generation changed.
+pub fn gpui_drain_dirty_item_measurements(id: impl Into<ElementId>) -> Vec<VirtualItemMeasurement> {
+    let key = id.into();
+    GPUI_ITEM_SIZE_CACHES.with(|cache_slot| {
+        let Ok(mut cache_store) = cache_slot.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let Some(cache_entry) = cache_store.get_mut(&key) else {
+            return Vec::new();
+        };
+        if cache_entry.cache.is_empty() {
+            return Vec::new();
+        }
+        let current_generation = cache_entry.generation;
+        GPUI_MEASURE_SENT_STATE.with(|sent_slot| {
+            let Ok(mut sent_store) = sent_slot.try_borrow_mut() else {
+                return Vec::new();
+            };
+            if sent_store.is_up_to_date(&key, current_generation) {
+                return Vec::new();
+            }
+            let sent_entry = sent_store.get_or_insert(&key);
+            sent_entry
+                .sent_sizes
+                .retain(|idx, _| cache_entry.cache.get(*idx).is_some());
+            let mut out = Vec::new();
+            let sizes = cache_entry.cache.as_map();
+            for (&idx, &size) in sizes {
+                let changed = sent_entry
+                    .sent_sizes
+                    .get(&idx)
+                    .map(|prev_size| (prev_size - size).abs() >= ITEM_MEASURE_EPSILON)
+                    .unwrap_or(true);
+                if changed {
+                    if out.is_empty() {
+                        out.reserve(sizes.len());
+                    }
+                    sent_entry.sent_sizes.insert(idx, size);
+                    out.push(VirtualItemMeasurement { index: idx, size });
+                }
+            }
+            sent_entry.last_generation = current_generation;
+            out
+        })
+    })
+}
+
+/// Reads the last emitted `(scroll_offset, viewport)` pair for `vkey` from an LRU-capped
+/// thread-local table (`256` entries) with zero `String` allocation on steady-state lookups.
+pub fn gpui_get_last_scroll(vkey: &str) -> Option<(f32, f32)> {
+    GPUI_SCROLL_LAST_STATE.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut store| store.get(vkey))
+    })
+}
+
+/// Updates the last emitted `(scroll_offset, viewport)` pair for `vkey` in an LRU-capped
+/// thread-local table (`256` entries), updating existing entries in place without allocating.
+pub fn gpui_set_last_scroll(vkey: &str, offset: f32, viewport: f32) {
+    GPUI_SCROLL_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.set(vkey, offset, viewport);
+        }
+    });
+}
+
+/// Clears the last emitted `(scroll_offset, viewport)` pair for `vkey`.
+pub fn clear_gpui_last_scroll(vkey: &str) {
+    GPUI_SCROLL_LAST_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(vkey);
+        }
+    });
+}
+
+/// Evaluates [`should_update_virtual_window_with_extra_sizes`] with cached GPUI item sizes for
+/// `id` without cloning `cfg` or its `BTreeMap`.
+pub fn gpui_should_update_cached_window(
+    id: impl Into<ElementId>,
+    cfg: &VirtualWindowConfig,
+    prev_off: f32,
+    prev_vp: f32,
+    next_off: f32,
+    next_vp: f32,
+) -> bool {
+    let key = id.into();
+    GPUI_ITEM_SIZE_CACHES.with(|slot| {
+        let Ok(mut store) = slot.try_borrow_mut() else {
+            return should_update_virtual_window(cfg, prev_off, prev_vp, next_off, next_vp);
+        };
+        let Some(entry) = store.get_mut(&key) else {
+            return should_update_virtual_window(cfg, prev_off, prev_vp, next_off, next_vp);
+        };
+        if entry.cache.is_empty() {
+            return should_update_virtual_window(cfg, prev_off, prev_vp, next_off, next_vp);
+        }
+        should_update_virtual_window_with_extra_sizes(
+            cfg,
+            prev_off,
+            prev_vp,
+            next_off,
+            next_vp,
+            Some(entry.cache.as_map()),
+        )
+    })
+}
+
+/// Clears the thread-local GPUI [`VirtualItemSizeCache`], measurement tracking, and scroll sync
+/// state for `id`.
 pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
     let key = id.into();
     GPUI_ITEM_SIZE_CACHES.with(|slot| {
@@ -270,6 +525,11 @@ pub fn clear_gpui_item_size_cache(id: impl Into<ElementId>) {
         }
     });
     GPUI_SCROLL_SYNC_STATE.with(|slot| {
+        if let Ok(mut store) = slot.try_borrow_mut() {
+            store.remove(&key);
+        }
+    });
+    GPUI_MEASURE_SENT_STATE.with(|slot| {
         if let Ok(mut store) = slot.try_borrow_mut() {
             store.remove(&key);
         }
@@ -320,11 +580,26 @@ pub fn set_scroll_handle_offset(scroll_handle: &ScrollHandle, offset: f32, horiz
 fn resolve_gpui_config(
     id: &ElementId,
     scroll_handle: &ScrollHandle,
+    cfg: VirtualWindowConfig,
+    item_count: usize,
+) -> VirtualWindowConfig {
+    resolve_gpui_config_with_bounds(
+        id,
+        scroll_handle,
+        scroll_handle.bounds().size,
+        cfg,
+        item_count,
+    )
+}
+
+fn resolve_gpui_config_with_bounds(
+    id: &ElementId,
+    scroll_handle: &ScrollHandle,
+    bounds: gpui::Size<gpui::Pixels>,
     mut cfg: VirtualWindowConfig,
     item_count: usize,
 ) -> VirtualWindowConfig {
     cfg.count = item_count;
-    let bounds = scroll_handle.bounds().size;
     let has_live_bounds = f32::from(bounds.width) > 0.0 || f32::from(bounds.height) > 0.0;
     let handle_offset = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
     let sanitized_cfg = sanitize_non_negative(cfg.scroll_offset);
@@ -336,27 +611,71 @@ fn resolve_gpui_config(
     });
 
     let effective_offset = match prev {
-        Some((last_cfg, last_handle)) => {
-            let cfg_changed = (sanitized_cfg - last_cfg).abs() >= GPUI_SCROLL_SYNC_EPSILON;
-            let handle_changed = (handle_offset - last_handle).abs() >= GPUI_SCROLL_SYNC_EPSILON;
+        Some(entry) => {
+            let cfg_changed = (sanitized_cfg - entry.last_cfg).abs() >= GPUI_SCROLL_SYNC_EPSILON;
+            let handle_changed =
+                (handle_offset - entry.last_handle).abs() >= GPUI_SCROLL_SYNC_EPSILON;
             if cfg_changed && !handle_changed {
                 // Caller updated scrollOffset programmatically without user scrolling:
                 // push the new offset into ScrollHandle so the rendered viewport stays in sync.
                 set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                let pending = if !has_live_bounds && sanitized_cfg > 0.0 {
+                    Some(sanitized_cfg)
+                } else {
+                    None
+                };
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
-                        store.set(id, sanitized_cfg, sanitized_cfg);
+                        store.set(
+                            id,
+                            sanitized_cfg,
+                            if has_live_bounds {
+                                sanitized_cfg
+                            } else {
+                                post_handle
+                            },
+                            pending,
+                        );
                     }
                 });
                 sanitized_cfg
             } else if !has_live_bounds && handle_offset == 0.0 && sanitized_cfg > 0.0 {
-                // Unmeasured fresh ScrollHandle before first layout honors initial cfg.scroll_offset.
+                // Pre-layout frame: push initial offset into ScrollHandle and preserve pending
+                // target so it survives the first layout pass if GPUI ignores/clamps pre-layout offset.
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
-                        store.set(id, sanitized_cfg, handle_offset);
+                        store.set(id, sanitized_cfg, post_handle, Some(sanitized_cfg));
                     }
                 });
                 sanitized_cfg
+            } else if has_live_bounds && let Some(pending) = entry.pending_initial_offset {
+                // First frame after live bounds arrive: if GPUI ignored or clamped the pre-layout
+                // `set_offset` back to 0.0, re-apply `pending` once instead of snapping to 0.0.
+                let resolved = if handle_offset == 0.0 {
+                    set_scroll_handle_offset(scroll_handle, pending, cfg.horizontal);
+                    pending
+                } else {
+                    handle_offset
+                };
+                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(
+                            id,
+                            sanitized_cfg,
+                            if post_handle > 0.0 {
+                                post_handle
+                            } else {
+                                resolved
+                            },
+                            None,
+                        );
+                    }
+                });
+                resolved
             } else {
                 // Live ScrollHandle movement takes precedence (including scrolling back to 0.0).
                 let resolved = if handle_offset > 0.0 || has_live_bounds {
@@ -366,24 +685,50 @@ fn resolve_gpui_config(
                 };
                 GPUI_SCROLL_SYNC_STATE.with(|slot| {
                     if let Ok(mut store) = slot.try_borrow_mut() {
-                        store.set(id, sanitized_cfg, handle_offset);
+                        store.set(
+                            id,
+                            sanitized_cfg,
+                            handle_offset,
+                            entry.pending_initial_offset,
+                        );
                     }
                 });
                 resolved
             }
         }
         None => {
-            let resolved = if handle_offset > 0.0 || has_live_bounds {
-                handle_offset
-            } else {
+            if handle_offset == 0.0 && sanitized_cfg > 0.0 {
+                set_scroll_handle_offset(scroll_handle, sanitized_cfg, cfg.horizontal);
+                let post_handle = scroll_offset_from_handle(scroll_handle, cfg.horizontal);
+                let pending = (!has_live_bounds).then_some(sanitized_cfg);
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(
+                            id,
+                            sanitized_cfg,
+                            if has_live_bounds {
+                                sanitized_cfg
+                            } else {
+                                post_handle
+                            },
+                            pending,
+                        );
+                    }
+                });
                 sanitized_cfg
-            };
-            GPUI_SCROLL_SYNC_STATE.with(|slot| {
-                if let Ok(mut store) = slot.try_borrow_mut() {
-                    store.set(id, sanitized_cfg, handle_offset);
-                }
-            });
-            resolved
+            } else {
+                let resolved = if handle_offset > 0.0 || has_live_bounds {
+                    handle_offset
+                } else {
+                    sanitized_cfg
+                };
+                GPUI_SCROLL_SYNC_STATE.with(|slot| {
+                    if let Ok(mut store) = slot.try_borrow_mut() {
+                        store.set(id, sanitized_cfg, handle_offset, None);
+                    }
+                });
+                resolved
+            }
         }
     };
     cfg.scroll_offset = effective_offset;
@@ -420,14 +765,14 @@ fn attach_prepaint_measurement(
                     let Ok(mut store) = slot.try_borrow_mut() else {
                         return;
                     };
-                    let cache = store.get_or_insert(id);
+                    let entry = store.get_or_insert(id);
                     for (&index, bounds) in item_indices.iter().zip(child_bounds.iter()) {
                         let measured = if horizontal {
                             f32::from(bounds.size.width)
                         } else {
                             f32::from(bounds.size.height)
                         };
-                        if cache.record(index, measured) {
+                        if entry.record(index, measured) {
                             changed = true;
                         }
                     }
@@ -965,5 +1310,150 @@ mod tests {
             sink.record_batch(&[(0, 1.0)]);
         }));
         assert!(panicked.is_err(), "poisoned size cache must panic");
+    }
+
+    #[test]
+    fn gpui_initial_scroll_offset_survives_pre_layout_zero_bounds_to_live_bounds() {
+        let id = ElementId::Name("initial-offset-survives".into());
+        clear_gpui_item_size_cache(id.clone());
+
+        let handle = ScrollHandle::new();
+        let base_cfg = VirtualWindowConfig::new(1_000, 40.0)
+            .with_viewport_size(300.0)
+            .with_scroll_offset(400.0);
+
+        // Frame 1: pre-layout bounds are 0x0, handle starts at 0.0, cfg requests 400.0.
+        let frame1 = resolve_gpui_config_with_bounds(
+            &id,
+            &handle,
+            gpui::size(px(0.0), px(0.0)),
+            base_cfg.clone(),
+            1_000,
+        );
+        assert_eq!(frame1.scroll_offset, 400.0);
+        assert_eq!(frame1.viewport_size, 300.0);
+
+        // Simulate GPUI ignoring/resetting pre-layout ScrollHandle offset back to 0.0 before layout.
+        set_scroll_handle_offset(&handle, 0.0, false);
+        assert_eq!(scroll_offset_from_handle(&handle, false), 0.0);
+
+        // Frame 2: live bounds arrive (800x600). Initial offset 400.0 must be preserved and
+        // re-applied to ScrollHandle instead of snapping back to 0.0!
+        let frame2 = resolve_gpui_config_with_bounds(
+            &id,
+            &handle,
+            gpui::size(px(800.0), px(600.0)),
+            base_cfg.clone(),
+            1_000,
+        );
+        assert_eq!(frame2.scroll_offset, 400.0);
+        assert_eq!(frame2.viewport_size, 600.0);
+        assert_eq!(scroll_offset_from_handle(&handle, false), 400.0);
+
+        // Frame 3: once pending initial offset is consumed, user scrolling back to 0.0 is honored.
+        set_scroll_handle_offset(&handle, 0.0, false);
+        let frame3 = resolve_gpui_config_with_bounds(
+            &id,
+            &handle,
+            gpui::size(px(800.0), px(600.0)),
+            base_cfg,
+            1_000,
+        );
+        assert_eq!(frame3.scroll_offset, 0.0);
+
+        clear_gpui_item_size_cache(id);
+    }
+
+    #[test]
+    fn gpui_scroll_last_dirty_measurements_and_cached_window_helpers_are_bounded_and_exact() {
+        // 1. LRU cap on GPUI_SCROLL_LAST_STATE (256 entries) + in-place update without eviction loss.
+        for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
+            let key = format!("vscroll-{idx}");
+            gpui_set_last_scroll(&key, idx as f32 * 10.0, 400.0);
+        }
+        assert_eq!(gpui_get_last_scroll("vscroll-0"), None);
+        assert_eq!(gpui_get_last_scroll("vscroll-1"), Some((10.0, 400.0)));
+        gpui_set_last_scroll("vscroll-extra", 99.0, 500.0);
+        assert_eq!(gpui_get_last_scroll("vscroll-1"), Some((10.0, 400.0)));
+        assert_eq!(gpui_get_last_scroll("vscroll-2"), None);
+        clear_gpui_last_scroll("vscroll-extra");
+        assert_eq!(gpui_get_last_scroll("vscroll-extra"), None);
+
+        // 2. Generation-gated gpui_drain_dirty_item_measurements avoids steady-state clones
+        //    and emits only >= 0.5px deltas, while capping GPUI_MEASURE_SENT_STATE at 256.
+        let list_id = ElementId::Name("dirty-measure-list".into());
+        clear_gpui_item_size_cache(list_id.clone());
+        assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
+
+        assert!(gpui_record_item_measurements(
+            list_id.clone(),
+            &[(0, 120.0), (1, 80.0), (2, 200.0)],
+        ));
+        assert_eq!(
+            gpui_drain_dirty_item_measurements(list_id.clone()),
+            vec![
+                VirtualItemMeasurement {
+                    index: 0,
+                    size: 120.0
+                },
+                VirtualItemMeasurement {
+                    index: 1,
+                    size: 80.0
+                },
+                VirtualItemMeasurement {
+                    index: 2,
+                    size: 200.0
+                },
+            ]
+        );
+        // Steady-state frame with no new measurements performs zero clone and returns empty.
+        assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
+        // Sub-epsilon (< 0.5px) jitter does not advance generation.
+        assert!(!gpui_record_item_measurements(
+            list_id.clone(),
+            &[(1, 80.2)]
+        ));
+        assert!(gpui_drain_dirty_item_measurements(list_id.clone()).is_empty());
+        // Real resize on item 1 emits only item 1.
+        assert!(gpui_record_item_measurements(
+            list_id.clone(),
+            &[(1, 140.0)]
+        ));
+        assert_eq!(
+            gpui_drain_dirty_item_measurements(list_id.clone()),
+            vec![VirtualItemMeasurement {
+                index: 1,
+                size: 140.0
+            }]
+        );
+
+        // 3. gpui_should_update_cached_window uses cached variable sizes without cloning cfg.
+        //    With item 0 = 120px [0..120), item 1 = 140px [120..260), item 2 = 200px [260..460),
+        //    overscan = 0, viewport = 200px:
+        //    At offset 10 [10..210) -> visible [0, 1]; at offset 55 [55..255) -> visible is STILL [0, 1]
+        //    (whereas uniform 40px estimate would have crossed the 40px boundary 10 -> 55!).
+        let cfg = VirtualWindowConfig::new(20, 40.0)
+            .with_viewport_size(200.0)
+            .with_overscan(0);
+        assert!(
+            !gpui_should_update_cached_window(list_id.clone(), &cfg, 10.0, 200.0, 55.0, 200.0),
+            "cached 120px item 0 + 140px item 1 keep visible window [0, 1] across 10 -> 55"
+        );
+        assert!(
+            gpui_should_update_cached_window(list_id.clone(), &cfg, 10.0, 200.0, 125.0, 200.0),
+            "crossing 120px boundary of cached item 0 shifts startIndex 0 -> 1"
+        );
+
+        // Verify GPUI_MEASURE_SENT_STATE LRU cap at 256.
+        for idx in 0..=GPUI_ITEM_SIZE_CACHE_CAP {
+            let id = ElementId::Integer(50_000 + idx as u64);
+            gpui_record_item_measurements(id.clone(), &[(0, 64.0)]);
+            assert_eq!(gpui_drain_dirty_item_measurements(id).len(), 1);
+        }
+        GPUI_MEASURE_SENT_STATE.with(|slot| {
+            assert_eq!(slot.borrow().map.len(), GPUI_ITEM_SIZE_CACHE_CAP);
+        });
+
+        clear_gpui_item_size_cache(list_id);
     }
 }

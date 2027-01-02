@@ -6,7 +6,7 @@
 //! `window.request_animation_frame()` with zero boilerplate on the root `App` view.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use web_time::Instant;
 
@@ -18,15 +18,75 @@ pub use draki_motion::{
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FocusHandle, GlobalElementId, HitboxBehavior,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _,
-    Window, WindowId, div, point, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _, Window,
+    WindowId, div, point, px,
 };
 
 type UnmountMotionKey = (WindowId, ElementId);
 
+const MAX_ACTIVE_UNMOUNT_MOTIONS: usize = 1024;
+
+#[derive(Default)]
+struct ActiveUnmountMotionStore {
+    set: HashSet<UnmountMotionKey>,
+    order: VecDeque<UnmountMotionKey>,
+}
+
+impl ActiveUnmountMotionStore {
+    fn contains(&self, key: &UnmountMotionKey) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: UnmountMotionKey) {
+        if self.set.insert(key.clone()) {
+            self.order.push_back(key);
+            while self.order.len() > MAX_ACTIVE_UNMOUNT_MOTIONS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        } else if self.order.back() != Some(&key)
+            && let Some(pos) = self.order.iter().position(|existing| existing == &key)
+        {
+            let existing = self.order.remove(pos).expect("indexed gpui unmount key");
+            self.order.push_back(existing);
+        }
+    }
+
+    fn remove(&mut self, key: &UnmountMotionKey) -> bool {
+        if self.set.remove(key) {
+            self.order.retain(|existing| existing != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_window(&mut self, window_id: WindowId) -> usize {
+        let before = self.set.len();
+        self.set.retain(|(wid, _)| *wid != window_id);
+        let removed = before.saturating_sub(self.set.len());
+        if removed > 0 {
+            self.order.retain(|(wid, _)| *wid != window_id);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 thread_local! {
-    static ACTIVE_UNMOUNT_MOTIONS: RefCell<HashSet<UnmountMotionKey>> =
-        RefCell::new(HashSet::new());
+    static ACTIVE_UNMOUNT_MOTIONS: RefCell<ActiveUnmountMotionStore> =
+        RefCell::new(ActiveUnmountMotionStore::default());
 }
 
 /// Returns `true` when an `unmount_on_exit` [`DrakiMotion`] identified by `id` should be included
@@ -40,12 +100,17 @@ pub fn should_mount_unmount_on_exit(id: &ElementId, active_when: bool, window: &
         return true;
     }
     let key = (window.window_handle().window_id(), id.clone());
-    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow().contains(&key))
+    ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow().contains(&key))
+}
+
+/// Prunes all tracked `unmount_on_exit` motion entries belonging to `window_id`.
+pub fn prune_unmount_motions_for_window(window_id: WindowId) -> usize {
+    ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().prune_window(window_id))
 }
 
 #[cfg(test)]
 pub(crate) fn reset_active_unmount_motions_for_test() {
-    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow_mut().clear());
+    ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().clear());
 }
 
 /// Backwards-compatible alias for [`MotionPose`].
@@ -56,7 +121,19 @@ pub type DrakiMotionConfig = MotionConfig;
 struct GpuiMotionState {
     controller: MotionController,
     last_tick: Option<Instant>,
-    registered_unmount_motion: bool,
+    registered_unmount_key: Option<UnmountMotionKey>,
+}
+
+impl Drop for GpuiMotionState {
+    fn drop(&mut self) {
+        if let Some(key) = self.registered_unmount_key.take() {
+            let _ = ACTIVE_UNMOUNT_MOTIONS.try_with(|store| {
+                if let Ok(mut store) = store.try_borrow_mut() {
+                    let _ = store.remove(&key);
+                }
+            });
+        }
+    }
 }
 
 impl GpuiMotionState {
@@ -64,7 +141,7 @@ impl GpuiMotionState {
         Self {
             controller: MotionController::new(config, active_when),
             last_tick: None,
-            registered_unmount_motion: false,
+            registered_unmount_key: None,
         }
     }
 
@@ -179,21 +256,29 @@ impl Element for DrakiMotion {
             st.prepare_retarget(when_changed, now);
             let running = st.tick(config, now);
             let mounted = st.controller.is_mounted(config);
+            let window_id = window.window_handle().window_id();
             let unmount_transition = if config.unmount_on_exit {
-                if mounted && !st.registered_unmount_motion {
-                    st.registered_unmount_motion = true;
-                    Some(true)
-                } else if !mounted && st.registered_unmount_motion {
-                    st.registered_unmount_motion = false;
-                    Some(false)
+                if mounted {
+                    let needs_register = st
+                        .registered_unmount_key
+                        .as_ref()
+                        .is_none_or(|(wid, eid)| *wid != window_id || eid != &self.id);
+                    if needs_register {
+                        let next_key = (window_id, self.id.clone());
+                        let prev_key = st.registered_unmount_key.replace(next_key.clone());
+                        Some((prev_key, Some(next_key)))
+                    } else {
+                        None
+                    }
                 } else {
-                    None
+                    st.registered_unmount_key
+                        .take()
+                        .map(|prev_key| (Some(prev_key), None))
                 }
-            } else if st.registered_unmount_motion {
-                st.registered_unmount_motion = false;
-                Some(false)
             } else {
-                None
+                st.registered_unmount_key
+                    .take()
+                    .map(|prev_key| (Some(prev_key), None))
             };
             (
                 st.controller.current_pose(),
@@ -206,14 +291,17 @@ impl Element for DrakiMotion {
         };
 
         let mut just_unmounted = false;
-        if let Some(should_insert) = unmount_transition {
-            let key = (window.window_handle().window_id(), self.id.clone());
-            ACTIVE_UNMOUNT_MOTIONS.with(|set| {
-                let mut set = set.borrow_mut();
-                if should_insert {
-                    set.insert(key);
-                } else {
-                    just_unmounted = set.remove(&key);
+        if let Some((prev_key, next_key)) = unmount_transition {
+            ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+                let mut store = store.borrow_mut();
+                if let Some(prev) = prev_key {
+                    let removed = store.remove(&prev);
+                    if next_key.is_none() {
+                        just_unmounted = removed;
+                    }
+                }
+                if let Some(next) = next_key {
+                    store.insert(next);
                 }
             });
         }
@@ -614,8 +702,8 @@ mod tests {
     fn exiting_motion_blocks_child_pointer_and_keyboard_interaction() {
         use gpui::{
             Context, InputEvent as _, InteractiveElement as _, KeyDownEvent, Modifiers,
-            ParentElement as _, Render, StatefulInteractiveElement as _, TestAppContext, div, point,
-            px,
+            ParentElement as _, Render, StatefulInteractiveElement as _, TestAppContext, div,
+            point, px,
         };
         use std::cell::Cell;
 
@@ -763,6 +851,92 @@ mod tests {
 
         assert_eq!(clicks.get(), 1, "exiting motion must block child clicks");
         assert_eq!(keys.get(), 1, "exiting motion must block child key events");
+
+        reset_active_unmount_motions_for_test();
+    }
+
+    #[test]
+    fn gpui_unmount_motions_are_lru_bounded_and_pruned_on_window_close_and_state_drop() {
+        use gpui::{Context, Render, TestAppContext};
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        reset_active_unmount_motions_for_test();
+
+        struct ClosingMotionView;
+        impl Render for ClosingMotionView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let cfg = MotionConfig {
+                    initial: MotionPose {
+                        opacity: 0.0,
+                        ..MotionPose::IDENTITY
+                    },
+                    animate: MotionPose {
+                        opacity: 1.0,
+                        ..MotionPose::IDENTITY
+                    },
+                    exit: Some(MotionPose {
+                        opacity: 0.0,
+                        ..MotionPose::IDENTITY
+                    }),
+                    unmount_on_exit: true,
+                    ..MotionConfig::default()
+                };
+                DrakiMotion::new(
+                    "closing-win-motion",
+                    div().w(px(20.0)).h(px(20.0)),
+                    cfg,
+                    true,
+                )
+            }
+        }
+
+        // 1. Opening two windows registers per-window entries; closing one window drops its
+        //    GpuiMotionState and automatically prunes ONLY that window's entry!
+        let mut cx = TestAppContext::single();
+        let win1 = cx.add_window(|_, _| ClosingMotionView);
+        let win2 = cx.add_window(|_, _| ClosingMotionView);
+        cx.run_until_parked();
+
+        let win1_id = win1.window_id();
+        let win2_id = win2.window_id();
+        let motion_id = ElementId::Name("closing-win-motion".into());
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            assert!(store.borrow().contains(&(win1_id, motion_id.clone())));
+            assert!(store.borrow().contains(&(win2_id, motion_id.clone())));
+            assert_eq!(store.borrow().len(), 2);
+        });
+
+        // Close window 1 -> GpuiMotionState::drop removes win1_id while preserving win2_id!
+        win1.update(&mut cx, |_, window, _| window.remove_window())
+            .expect("remove win1");
+        cx.run_until_parked();
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            assert!(!store.borrow().contains(&(win1_id, motion_id.clone())));
+            assert!(store.borrow().contains(&(win2_id, motion_id.clone())));
+            assert_eq!(store.borrow().len(), 1);
+        });
+
+        // Explicit prune_unmount_motions_for_window also removes all entries for a WindowId.
+        assert_eq!(prune_unmount_motions_for_window(win2_id), 1);
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| assert_eq!(store.borrow().len(), 0));
+
+        // 2. Bounded LRU growth at MAX_ACTIVE_UNMOUNT_MOTIONS (1024).
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            let mut store = store.borrow_mut();
+            for idx in 0..(MAX_ACTIVE_UNMOUNT_MOTIONS + 16) {
+                store.insert((win2_id, ElementId::Integer(idx as u64)));
+            }
+            assert_eq!(store.len(), MAX_ACTIVE_UNMOUNT_MOTIONS);
+            assert!(!store.contains(&(win2_id, ElementId::Integer(0))));
+            assert!(store.contains(&(
+                win2_id,
+                ElementId::Integer(MAX_ACTIVE_UNMOUNT_MOTIONS as u64)
+            )));
+        });
 
         reset_active_unmount_motions_for_test();
     }

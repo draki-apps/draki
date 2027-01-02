@@ -213,16 +213,9 @@ function emitIcedVirtualCall(
 
     let itemsArg = itemsSlice;
     let cfgArg = cfgExpr;
-    if (useAutoMeasureCache || shouldThrottle) {
+    if (shouldThrottle) {
       stmts.push(`let __draki_vitems = ${itemsSlice};`, `let mut __draki_vcfg = ${cfgExpr};`);
-      if (shouldThrottle) {
-        stmts.push(...emitIcedVcfgCheckStmts(hasMeasuredSizes));
-      }
-      if (useAutoMeasureCache) {
-        stmts.push(
-          `__draki_vcfg = ${NS}::iced_apply_cached_sizes(__draki_vcache_key, __draki_vitems.len(), __draki_vcfg);`,
-        );
-      }
+      stmts.push(...emitIcedVcfgCheckStmts(hasMeasuredSizes));
       itemsArg = "__draki_vitems";
       cfgArg = "__draki_vcfg";
     }

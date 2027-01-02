@@ -1307,6 +1307,7 @@ mod tests {
 
     #[test]
     fn iced_devtools_starts_on_ipc_endpoint_and_exposes_hub() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let endpoint = draki_devtools::default_ipc_endpoint("iced-unit");
         let dt = IcedDevTools::start_on_endpoint(
             &endpoint,
@@ -1491,6 +1492,7 @@ mod tests {
 
     #[test]
     fn resolve_wrap_style_computes_overrides_alpha_scaling_and_highlight_precedence() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Style Resolve Test", "{}");
         assert_eq!(
             resolve_wrap_style("page:Home#0", &hub),
@@ -1576,6 +1578,7 @@ mod tests {
 
     #[test]
     fn wrap_element_handles_passthrough_hidden_override_and_highlight() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Wrap Test", "{}");
 
         // Untouched passthrough preserves exact boxed widget pointer and Fixed sizing.
@@ -1659,6 +1662,7 @@ mod tests {
 
     #[test]
     fn maybe_explain_toggles_layout_explain_overlay() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Explain Test", "{}");
         assert!(!hub.layout_explain());
 
@@ -1690,6 +1694,7 @@ mod tests {
         use iced::futures::StreamExt as _;
         use std::sync::mpsc;
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Stream Test", "{}");
         hub.apply_command(DevToolsCommand::RouterPush {
             url: "/docs".into(),
@@ -1765,6 +1770,7 @@ mod tests {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Bounds Test", "{}");
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
             crate::DEFAULT_FONT,
@@ -1884,6 +1890,8 @@ mod tests {
     fn surface_sync_tracks_first_draw_mutations_resizes_widget_invalidation_and_hub_generations() {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
+
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
 
         struct InvalidatingLeaf {
             invalidate_on_click: bool,
@@ -2085,6 +2093,7 @@ mod tests {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("iced", "Internal Layout Sync Test", "{}");
         let sync = IcedSurfaceSync::default();
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
@@ -2125,7 +2134,9 @@ mod tests {
         // Steady-state AboutToWait view + diff + layout at identical child bounds stays clean.
         let mut root_steady = build_view(191.0);
         tree.diff(root_steady.as_widget());
-        let _ = root_steady.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let _ = root_steady
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
         assert!(sync.is_clean_at(&hub, tok1));
 
         // Internal child layout shift (e.g. Collapsible settling 191px -> 236px at same outer
@@ -2154,15 +2165,18 @@ mod tests {
         // Steady-state relayout at the new 236px width remains clean.
         let mut root_settled = build_view(236.0);
         tree.diff(root_settled.as_widget());
-        let _ = root_settled.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let _ = root_settled
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
         assert!(sync.is_clean_at(&hub, tok2));
     }
 
     #[test]
     fn track_node_if_active_is_zero_cost_when_dormant_and_records_parent_hierarchy_when_active() {
-        use std::sync::atomic::AtomicBool;
         use draki_devtools::CodeMap;
+        use std::sync::atomic::AtomicBool;
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let build_id = 0xa1b2_c3d4_e5f6_0718_u64;
         let hub = DevToolsHub::with_build_id("iced", "Dormant & Tree", build_id);
         assert!(!hub.is_active());
@@ -2241,10 +2255,8 @@ mod tests {
         ))
         .expect("headless tiny-skia renderer");
         let mut tree = iced::advanced::widget::Tree::new(root.as_widget());
-        let limits = iced::advanced::layout::Limits::new(
-            iced::Size::ZERO,
-            iced::Size::new(400.0, 300.0),
-        );
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 300.0));
         let node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 300.0));
         root.as_widget().draw(
@@ -2326,8 +2338,14 @@ mod tests {
         assert!((inspect.nodes[1].anomalies.overflow_x - 80.0).abs() < 1e-2);
 
         // Compact uid style & highlight resolution routes readable-ID overrides through CodeMap.
-        assert_eq!(resolve_wrap_style_uid(0, &hub), ResolvedWrapAction::Passthrough);
-        assert_eq!(resolve_wrap_style_uid(2, &hub), ResolvedWrapAction::Passthrough);
+        assert_eq!(
+            resolve_wrap_style_uid(0, &hub),
+            ResolvedWrapAction::Passthrough
+        );
+        assert_eq!(
+            resolve_wrap_style_uid(2, &hub),
+            ResolvedWrapAction::Passthrough
+        );
         hub.apply_command(DevToolsCommand::SetStyleOverride {
             node_id: "page:Home#1".into(),
             patch: StyleOverride {
@@ -2354,6 +2372,7 @@ mod tests {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let dt = IcedDevTools::dormant_with_build_id("Dormant Iced", 0x4433_2211);
         assert!(!dt.is_server_active());
         assert!(!dt.hub().is_active());
@@ -2408,6 +2427,8 @@ mod tests {
         use iced::advanced::widget::Tree;
         use iced::advanced::{Layout, Shell};
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
         #[derive(Debug, Clone, PartialEq, Eq)]
         enum Msg {
             Clicked,
@@ -2457,7 +2478,12 @@ mod tests {
                 hub,
             );
             let col = iced::widget::column![btn, input].spacing(12).padding(12);
-            wrap_frame_bounds_scope_synced_for_window(col.into(), hub, dt.surface_sync(), "inspector")
+            wrap_frame_bounds_scope_synced_for_window(
+                col.into(),
+                hub,
+                dt.surface_sync(),
+                "inspector",
+            )
         };
 
         let mut current_text = String::new();
@@ -2509,7 +2535,13 @@ mod tests {
             }
         };
 
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
 
         // 1. Click button with Cursor::Unavailable (simulating OS cursor outside window).
         let _ = crate::recorder::inject_click_node_task(
@@ -2520,7 +2552,13 @@ mod tests {
             PointerButton::Left,
             || Msg::Noop,
         );
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert_eq!(clicks, 1);
 
         // 2. Type Unicode/CJK + spaces + digits into text_input.
@@ -2535,7 +2573,13 @@ mod tests {
             },
             || Msg::Noop,
         );
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert_eq!(current_text, "你好 Draki 123");
 
         // 3. Immediate second type_into with clear=true replaces existing content cleanly.
@@ -2550,7 +2594,13 @@ mod tests {
             },
             || Msg::Noop,
         );
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert_eq!(current_text, "clean-reset");
 
         // 4. Third type_into with clear=false appends without clobbering double-clicked word.
@@ -2565,12 +2615,24 @@ mod tests {
             },
             || Msg::Noop,
         );
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert_eq!(current_text, "clean-reset-tail");
         assert_eq!(hub.recorder_status().click_count, 4);
         // Synthetic mutation during `update` (after `draw`) marks `surface_sync` dirty until redrawn.
         assert!(dt.surface_sync().clean_token(hub).is_none());
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert!(dt.surface_sync().clean_token(hub).is_some());
 
         // 5. Unknown test_id / mismatched window_label is a no-op and per-window queues stay isolated.
@@ -2588,7 +2650,13 @@ mod tests {
             "other-window",
             crate::recorder::build_click_events(20.0, 20.0, PointerButton::Left),
         );
-        pump_cycle(&mut tree, &mut renderer, &mut clipboard, &mut current_text, &mut clicks);
+        pump_cycle(
+            &mut tree,
+            &mut renderer,
+            &mut clipboard,
+            &mut current_text,
+            &mut clicks,
+        );
         assert_eq!(clicks, 1);
         assert_eq!(hub.recorder_status().click_count, 4);
         assert_eq!(
@@ -2603,6 +2671,8 @@ mod tests {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
         use iced::advanced::{Layout, Shell};
+
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
 
         let dt = IcedDevTools::dormant_with_build_id("Scroll Bounds Test", 0);
         let hub = dt.hub();
@@ -2642,11 +2712,9 @@ mod tests {
             );
             let header = iced::widget::Space::new().width(200).height(24);
             let sidebar = iced::widget::Space::new().width(30).height(124);
-            let shell_layout = iced::widget::row![
-                sidebar,
-                iced::widget::column![header, scroll].spacing(0)
-            ]
-            .spacing(0);
+            let shell_layout =
+                iced::widget::row![sidebar, iced::widget::column![header, scroll].spacing(0)]
+                    .spacing(0);
             wrap_frame_bounds_scope(shell_layout.into(), hub)
         };
 
@@ -2657,10 +2725,8 @@ mod tests {
         ))
         .expect("headless tiny-skia renderer");
         let mut clipboard = NullClipboard;
-        let limits = iced::advanced::layout::Limits::new(
-            iced::Size::ZERO,
-            iced::Size::new(260.0, 150.0),
-        );
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(260.0, 150.0));
         let viewport = iced::Rectangle::with_size(iced::Size::new(260.0, 150.0));
         let mut tree = {
             let root = build_ui();

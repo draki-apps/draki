@@ -420,11 +420,7 @@ impl DeepLinkPlugin {
 
     /// Validates `raw`, emits a `"deep-link"` `"opened"` event, navigates if mapped, and notifies
     /// the configured [`DeepLinkListener`].
-    pub fn handle_url(
-        &self,
-        raw: &str,
-        handle: &AppHandle,
-    ) -> Result<DeepLinkUrl, DeepLinkError> {
+    pub fn handle_url(&self, raw: &str, handle: &AppHandle) -> Result<DeepLinkUrl, DeepLinkError> {
         let parsed = self.parse_url(raw)?;
         self.dispatch_parsed(&parsed, handle);
         Ok(parsed)
@@ -434,7 +430,7 @@ impl DeepLinkPlugin {
         let route = self.route_mapper.map_route(parsed);
         if let Some(hub) = draki_runtime::mock_io::global_hub() {
             hub.record_journal(
-                PLUGIN_NAME,
+                "deep_link",
                 EVENT_OPENED,
                 serde_json::json!({
                     "raw": parsed.raw,
@@ -527,7 +523,8 @@ impl DrakiPlugin for DeepLinkPlugin {
         {
             return;
         }
-        let Ok(envelope) = serde_json::from_str::<SingleInstanceArgsEnvelope>(&plugin_event.payload)
+        let Ok(envelope) =
+            serde_json::from_str::<SingleInstanceArgsEnvelope>(&plugin_event.payload)
         else {
             return;
         };
@@ -599,10 +596,7 @@ mod tests {
     #[test]
     fn validates_and_normalizes_schemes_per_rfc3986() {
         assert_eq!(validate_scheme("Draki", false).unwrap(), "draki");
-        assert_eq!(
-            validate_scheme("my+App-2.0", false).unwrap(),
-            "my+app-2.0"
-        );
+        assert_eq!(validate_scheme("my+App-2.0", false).unwrap(), "my+app-2.0");
         assert_eq!(
             validate_scheme("http-custom", false).unwrap(),
             "http-custom"
@@ -610,20 +604,8 @@ mod tests {
         assert_eq!(validate_scheme("HTTPS", true).unwrap(), "https");
 
         for invalid in [
-            "",
-            " ",
-            " draki",
-            "draki ",
-            "my app",
-            "1app",
-            "-app",
-            "+app",
-            ".app",
-            "my_app",
-            "app:name",
-            "app/path",
-            "http",
-            "HTTPS",
+            "", " ", " draki", "draki ", "my app", "1app", "-app", "+app", ".app", "my_app",
+            "app:name", "app/path", "http", "HTTPS",
         ] {
             let err = validate_scheme(invalid, false)
                 .expect_err("invalid or disallowed scheme must fail");
@@ -722,10 +704,7 @@ mod tests {
         assert_eq!(meta.macos_url_schemes, vec!["draki", "draki-mark"]);
         assert_eq!(
             meta.linux_mime_types,
-            vec![
-                "x-scheme-handler/draki",
-                "x-scheme-handler/draki-mark"
-            ]
+            vec!["x-scheme-handler/draki", "x-scheme-handler/draki-mark"]
         );
         assert_eq!(meta.windows_url_schemes, vec!["draki", "draki-mark"]);
         assert!(meta.macos_info_plist.is_empty());
@@ -762,17 +741,15 @@ mod tests {
 
         let plugin = DeepLinkPlugin::new(["draki"])
             .unwrap()
-            .with_initial_args(vec![
-                "draki".to_string(),
-                "draki://docs/intro".to_string(),
-            ])
+            .with_initial_args(vec!["draki".to_string(), "draki://docs/intro".to_string()])
             .with_listener(listener.clone())
             .with_route_mapper(|url: &DeepLinkUrl| {
                 let host_seg = url.host.as_deref().unwrap_or("");
                 Some(format!("/{host_seg}{}", url.path))
             });
 
-        host.register_plugin(plugin).expect("register deep-link plugin");
+        host.register_plugin(plugin)
+            .expect("register deep-link plugin");
         host.boot().expect("boot lifecycle");
 
         // Cold-start arg should emit PluginEvent and Navigate command.
@@ -908,7 +885,10 @@ mod tests {
         assert_eq!(handled.host.as_deref(), Some("settings"));
         assert_eq!(handled.path, "/profile");
         assert_eq!(handled.query_param("section"), Some("keys"));
-        match cmd_rx.try_recv().expect("handle_url must emit EVENT_OPENED") {
+        match cmd_rx
+            .try_recv()
+            .expect("handle_url must emit EVENT_OPENED")
+        {
             AppCommand::Plugin(PluginEvent {
                 plugin,
                 kind,
@@ -973,28 +953,38 @@ mod tests {
         assert_eq!(from_query.query_param("tab"), Some("edit"));
 
         // 3. Web URL carrying `?deep_link=/relative/path`.
-        let from_rel_query =
-            parse_web_location("https://app.draki.dev/?deep_link=%2Fsettings%2Fkeys%3Fp%3D1", &schemes)
-                .unwrap();
+        let from_rel_query = parse_web_location(
+            "https://app.draki.dev/?deep_link=%2Fsettings%2Fkeys%3Fp%3D1",
+            &schemes,
+        )
+        .unwrap();
         assert_eq!(from_rel_query.scheme, "draki");
         assert_eq!(from_rel_query.path, "/settings/keys");
         assert_eq!(from_rel_query.query_param("p"), Some("1"));
 
         // 4. Web URL carrying `#/...` hash route.
-        let from_hash =
-            parse_web_location("https://app.draki.dev/index.html#/projects/alpha?view=board", &schemes)
-                .unwrap();
+        let from_hash = parse_web_location(
+            "https://app.draki.dev/index.html#/projects/alpha?view=board",
+            &schemes,
+        )
+        .unwrap();
         assert_eq!(from_hash.scheme, "draki");
         assert_eq!(from_hash.path, "/projects/alpha");
         assert_eq!(from_hash.query_param("view"), Some("board"));
 
         // 5. Disallowed schemes, non-route fragments, and plain web pages return None.
         assert_eq!(
-            parse_web_location("https://app.draki.dev/?deep_link=javascript%3Aalert(1)", &schemes),
+            parse_web_location(
+                "https://app.draki.dev/?deep_link=javascript%3Aalert(1)",
+                &schemes
+            ),
             None
         );
         assert_eq!(
-            parse_web_location("https://app.draki.dev/?deep_link=evil%3A%2F%2Fbad", &schemes),
+            parse_web_location(
+                "https://app.draki.dev/?deep_link=evil%3A%2F%2Fbad",
+                &schemes
+            ),
             None
         );
         assert_eq!(
@@ -1079,16 +1069,17 @@ mod tests {
         }
 
         // Safe single-slash relative query and fragment routes still parse with host == None.
-        let safe_query =
-            parse_web_location("https://app.draki.dev/?deep_link=%2Fnotes%2F42%3Ftab%3D1", &schemes)
-                .expect("safe relative query route must parse");
+        let safe_query = parse_web_location(
+            "https://app.draki.dev/?deep_link=%2Fnotes%2F42%3Ftab%3D1",
+            &schemes,
+        )
+        .expect("safe relative query route must parse");
         assert_eq!(safe_query.host, None);
         assert_eq!(safe_query.path, "/notes/42");
         assert_eq!(safe_query.query_param("tab"), Some("1"));
 
-        let safe_fragment =
-            parse_web_location("https://app.draki.dev/#/notes/42?tab=2", &schemes)
-                .expect("safe relative fragment route must parse");
+        let safe_fragment = parse_web_location("https://app.draki.dev/#/notes/42?tab=2", &schemes)
+            .expect("safe relative fragment route must parse");
         assert_eq!(safe_fragment.host, None);
         assert_eq!(safe_fragment.path, "/notes/42");
         assert_eq!(safe_fragment.query_param("tab"), Some("2"));
@@ -1114,7 +1105,11 @@ mod tests {
             .unwrap()
             .with_initial_args(vec!["draki://docs/cli-arg".to_string()])
             .with_route_mapper(|url: &DeepLinkUrl| {
-                Some(format!("/{}{}", url.host.as_deref().unwrap_or(""), url.path))
+                Some(format!(
+                    "/{}{}",
+                    url.host.as_deref().unwrap_or(""),
+                    url.path
+                ))
             });
         host.register_plugin(plugin).unwrap();
         host.boot().unwrap();
@@ -1157,13 +1152,17 @@ mod tests {
 
         let journal = hub.journal();
         assert!(
+            journal.iter().all(|e| e.plugin == "deep_link"),
+            "all deep-link journal entries must use canonical `deep_link` key: {journal:?}"
+        );
+        assert!(
             journal
                 .iter()
                 .any(|e| e.plugin == "deep_link" && e.op == "take_initial_urls")
         );
         let opened_journal: Vec<_> = journal
             .iter()
-            .filter(|e| e.plugin == PLUGIN_NAME && e.op == EVENT_OPENED)
+            .filter(|e| e.plugin == "deep_link" && e.op == EVENT_OPENED)
             .collect();
         assert_eq!(opened_journal.len(), 3);
         assert_eq!(opened_journal[2].response["route"], "/notes/77");

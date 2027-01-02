@@ -813,6 +813,15 @@ describe("Iced Cross-Engine Runtime, Router, State & Shortcut Parity (Wave 1B)",
     assertValidRustSyntax(shortcutRs);
 
     assert.ok(shortcutRs.includes("struct __DrakiShortcutCapture<"));
+    assert.ok(shortcutRs.includes("struct __DrakiShortcutWindowState"));
+    assert.ok(!shortcutRs.includes("__DRAKI_ICED_IME_ACTIVE"));
+    assert.ok(
+      shortcutRs.includes(
+        "static __DRAKI_ICED_IME_WINDOWS: std::sync::Mutex<std::collections::BTreeSet<iced::window::Id>>",
+      ),
+    );
+    assert.ok(shortcutRs.includes("fn __draki_iced_key_event_for_window("));
+    assert.ok(shortcutRs.includes("fn __draki_iced_update_ime_state_for_window("));
     assert.ok(
       shortcutRs.includes("__DrakiShortcutCapture::new(el, |key_ev| self.match_shortcut(key_ev, true))"),
     );
@@ -823,5 +832,98 @@ describe("Iced Cross-Engine Runtime, Router, State & Shortcut Parity (Wave 1B)",
       /iced::keyboard::Key::Unidentified => \{\s*if has_cmd_or_alt_mod && !is_windows_altgr \{/,
     );
     assert.ok(shortcutRs.includes("__DrakiComboBoxFocus::new("));
+  });
+
+  test("per-window IME tracking isolates active Preedit suppression across multiple Iced windows", () => {
+    const shortcutIr = runWithEvalContext({ engine: "iced" }, (ctx) => {
+      const [fired, setFired] = useUiState(0, "fired");
+      useShortcut("Alt+P", setFired(1), { allowInInput: true });
+      return {
+        version: 1 as const,
+        kind: "page" as const,
+        source: "app/page.tsx",
+        local_states: ctx.localStates.decls,
+        shortcuts: ctx.localStates.shortcuts,
+        root: validateAndLowerNode(jsx(Text, { children: fired })),
+      };
+    });
+
+    const rs = formatRustCode(
+      generateAppRouterRs(
+        {
+          appDir: "/tmp/app",
+          layouts: [],
+          parallelSlots: [],
+          pages: [
+            {
+              segments: [],
+              tsxPath: "app/page.tsx",
+              variantName: "Home",
+              moduleName: "page_home",
+              appMsgVariant: "PageHome",
+              viewFnName: "view_page_home",
+              params: [],
+              layoutIndices: [],
+              ir: shortcutIr,
+            },
+          ],
+        },
+        "/tmp/out",
+      ),
+    );
+    assertValidRustSyntax(rs);
+
+    // Verify per-window IME lifecycle rules in emitted Rust helpers:
+    // 1. Preedit inserts/removes only the target `window_id`.
+    const imeFn = sliceRustBlock(
+      rs,
+      "fn __draki_iced_update_ime_state_for_window(",
+      "fn __draki_iced_parse_key_event(",
+    );
+    assert.ok(imeFn.includes("active.remove(&window_id);"), imeFn);
+    assert.ok(imeFn.includes("active.insert(window_id);"), imeFn);
+    assert.ok(
+      imeFn.includes("iced::window::Event::Unfocused | iced::window::Event::Closed"),
+      imeFn,
+    );
+    assert.ok(imeFn.includes("__draki_iced_clear_ime_for_window(window_id);"), imeFn);
+
+    // 2. Key parsing checks only `__draki_iced_is_ime_active(window_id)`.
+    const parseFn = sliceRustBlock(
+      rs,
+      "fn __draki_iced_parse_key_event_for_window(",
+      "struct __DrakiShortcutWindowState",
+    );
+    assert.ok(parseFn.includes("if __draki_iced_is_ime_active(window_id) {"), parseFn);
+
+    // 3. Per-window widget tree state updates its own `win_id` and cleans up on Drop.
+    const dropBlock = sliceRustBlock(
+      rs,
+      "impl Drop for __DrakiShortcutWindowState",
+      "struct __DrakiShortcutCapture",
+    );
+    assert.ok(dropBlock.includes("__draki_iced_clear_ime_for_window(self.window_id);"), dropBlock);
+
+    const captureUpdate = sliceRustBlock(
+      rs,
+      "fn update(",
+      "fn mouse_interaction(",
+    );
+    assert.match(
+      captureUpdate,
+      /let win_id = tree\s*\.state\s*\.downcast_ref::<__DrakiShortcutWindowState>\(\)\s*\.window_id;/,
+    );
+    assert.ok(
+      captureUpdate.includes("__draki_set_active_event_window(Some(win_id));"),
+      captureUpdate,
+    );
+    assert.ok(
+      captureUpdate.includes("__draki_iced_update_ime_state_for_window(win_id, event);"),
+      captureUpdate,
+    );
+    assert.ok(
+      captureUpdate.includes("__draki_iced_parse_key_event_for_window(win_id, event, false)"),
+      captureUpdate,
+    );
   });
 });

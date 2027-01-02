@@ -2617,15 +2617,28 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
 
 
-    // GPUI emits unified draki_plugin_virtual::VirtualItemMeasurement matching Iced
+    // GPUI emits unified draki_plugin_virtual::VirtualItemMeasurement via zero-clone dirty drain
+    // and gpui_should_update_cached_window when measureItems is enabled.
     assert.ok(
-      gpuiRust.includes("let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement>"),
+      gpuiRust.includes(
+        'let __draki_measure_pairs: Vec<draki_plugin_virtual::VirtualItemMeasurement> = draki_plugin_virtual::gpui::gpui_drain_dirty_item_measurements("hook-cb-list");',
+      ),
       gpuiRust,
     );
     assert.ok(
-      gpuiRust.includes("draki_plugin_virtual::VirtualItemMeasurement { index: *idx, size: *size }"),
+      gpuiRust.includes(
+        'draki_plugin_virtual::gpui::gpui_should_update_cached_window("cache-resp-list", &__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)',
+      ),
       gpuiRust,
     );
+    assert.ok(
+      gpuiRust.includes(
+        'draki_plugin_virtual::should_update_virtual_window(&__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)',
+      ),
+      gpuiRust,
+    );
+    assert.ok(!gpuiRust.includes("gpui_cached_item_sizes"), gpuiRust);
+    assert.ok(!gpuiRust.includes("__DRAKI_VMEASURE_SENT"), gpuiRust);
     assert.ok(gpuiRust.includes("f32::round(__measurement.size) as i32"), gpuiRust);
     assert.ok(gpuiRust.includes('format!("{}:{}", __measurement.index, __measurement.size)'), gpuiRust);
     assert.ok(!gpuiRust.includes("__measurement.0"), gpuiRust);
@@ -2639,11 +2652,8 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     );
     const icedRust = String(icedFiles[0]!.content);
     assertRustfmtValid(icedRust, "Iced auto-measured virtual page");
-    // Exactly 4 cache-backed widgets use the list-id-keyed Iced VirtualItemSizeCache helpers
-    assert.equal(
-      icedRust.match(/draki_plugin_virtual::iced::iced_apply_cached_sizes\(__draki_vcache_key,/g)?.length,
-      4,
-    );
+    // Zero per-render iced_apply_cached_sizes BTreeMap clones; 4 cache-backed widgets record measurements directly.
+    assert.ok(!icedRust.includes("iced_apply_cached_sizes"), icedRust);
     assert.equal(
       icedRust.match(/draki_plugin_virtual::iced::iced_record_item_measurement\(__draki_vcache_key, __m\)/g)?.length,
       4,
@@ -3042,21 +3052,44 @@ describe("@draki/virtual Draki hooks and declarative TSX components", () => {
     assert.ok(!gpuiRust.includes("let __draki_vkey: String = String::from("), gpuiRust);
     assert.ok(!gpuiRust.includes("__draki_vkey.clone()"), gpuiRust);
     assert.ok(!gpuiRust.includes(".get(&__draki_vkey)"), gpuiRust);
-
-    const vkeyDeclCount = gpuiRust.match(/let __draki_vkey: &str = /g)?.length ?? 0;
-    assert.equal(vkeyDeclCount, 4, gpuiRust);
-    const borrowLookupCount =
-      gpuiRust.match(/__slot\.borrow\(\)\.get\(__draki_vkey\)\.copied\(\)/g)?.length ?? 0;
-    assert.equal(borrowLookupCount, 4, gpuiRust);
-    const inPlaceUpdateCount =
-      gpuiRust.match(/if let Some\(__entry\) = __map\.get_mut\(__draki_vkey\)/g)?.length ?? 0;
-    assert.equal(inPlaceUpdateCount, 4, gpuiRust);
+    assert.ok(!gpuiRust.includes("__DRAKI_VSCROLL_LAST"), gpuiRust);
+    assert.ok(!gpuiRust.includes("__DRAKI_VMEASURE_SENT"), gpuiRust);
+    assert.ok(!gpuiRust.includes("gpui_cached_item_sizes"), gpuiRust);
     assert.ok(
-      gpuiRust.includes("if __draki_measured.is_empty() { Vec::new() }"),
+      gpuiRust.includes("__draki_vcfg.count = <[_]>::len(&(state.data.rows)[..]);"),
       gpuiRust,
     );
     assert.ok(
-      gpuiRust.includes("if let Some(existing) = map.get_mut(__draki_vkey)"),
+      gpuiRust.includes("fn __draki_hrtb<T, F: Fn(T, &mut gpui::Window, &mut gpui::App)>(f: F) -> F { f }"),
+      gpuiRust,
+    );
+
+    const vkeyDeclCount = gpuiRust.match(/let __draki_vkey: &str = /g)?.length ?? 0;
+    assert.equal(vkeyDeclCount, 4, gpuiRust);
+    const getLastScrollCount =
+      gpuiRust.match(/draki_plugin_virtual::gpui::gpui_get_last_scroll\(__draki_vkey\)/g)?.length ?? 0;
+    assert.equal(getLastScrollCount, 4, gpuiRust);
+    const setLastScrollCount =
+      gpuiRust.match(
+        /draki_plugin_virtual::gpui::gpui_set_last_scroll\(__draki_vkey, __draki_off, __draki_vp\)/g,
+      )?.length ?? 0;
+    assert.equal(setLastScrollCount, 4, gpuiRust);
+    assert.ok(
+      gpuiRust.includes(
+        'draki_plugin_virtual::gpui::gpui_drain_dirty_item_measurements("perf-list-measured")',
+      ),
+      gpuiRust,
+    );
+    assert.ok(
+      gpuiRust.includes(
+        'draki_plugin_virtual::gpui::gpui_should_update_cached_window("perf-table-cache", &__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)',
+      ),
+      gpuiRust,
+    );
+    assert.ok(
+      gpuiRust.includes(
+        'draki_plugin_virtual::gpui::gpui_should_update_cached_window("perf-list-measured", &__draki_vcfg, prev_off, prev_vp, __draki_off, __draki_vp)',
+      ),
       gpuiRust,
     );
 

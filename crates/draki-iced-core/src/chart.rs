@@ -208,10 +208,7 @@ impl DrakiChartState {
             hover_bits: cursor_bits(cursor),
         };
         {
-            let cache = self
-                .scene_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = self.scene_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.as_ref()
                 && cached.key == key
             {
@@ -225,10 +222,7 @@ impl DrakiChartState {
             size,
             is_dark,
         ));
-        let mut cache = self
-            .scene_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.scene_cache.lock().unwrap_or_else(|e| e.into_inner());
         *cache = Some(CachedChartScene {
             key,
             scene: Arc::clone(&rendered),
@@ -492,6 +486,12 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             iced::widget::canvas::Event::Mouse(
                 iced::mouse::Event::CursorMoved { .. } | iced::mouse::Event::CursorLeft,
             ) => {
+                let hover_interactive = effective.show_tooltip
+                    || (effective.show_legend && effective.interactive_legend)
+                    || self.on_point_click.is_some();
+                if !hover_interactive && !(effective.zoomable && state.inner.is_panning) {
+                    return None;
+                }
                 let rel = cursor.position_in(bounds).map(|p| Point::new(p.x, p.y));
                 if state.inner.on_pointer_move(rel, size, &effective) {
                     return Some(iced::widget::canvas::Action::request_redraw());
@@ -501,6 +501,12 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             iced::widget::canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(
                 iced::mouse::Button::Left,
             )) => {
+                let has_interactive_legend = effective.show_legend && effective.interactive_legend;
+                let has_point_click = self.on_point_click.is_some();
+                let zoom_click_active = effective.zoomable && state.inner.is_zoomed();
+                if !has_interactive_legend && !zoom_click_active && !has_point_click {
+                    return None;
+                }
                 let rel = cursor.position_in(bounds)?;
                 let pt = Point::new(rel.x, rel.y);
                 let now = iced::time::Instant::now();
@@ -509,11 +515,16 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
                     _ => 1,
                 };
                 state.last_click_at = Some(now);
-                state.inner.cursor = Some(pt);
+                let hit_cursor = if has_point_click || effective.show_tooltip {
+                    state.inner.cursor = Some(pt);
+                    Some(pt)
+                } else {
+                    None
+                };
 
                 let (hit_scene, _) = state.get_or_render_scene(
                     &effective,
-                    Some(pt),
+                    hit_cursor,
                     size,
                     state.is_dark_or_default(),
                 );
@@ -521,13 +532,15 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
                     .inner
                     .on_pointer_down(pt, &hit_scene, &effective, click_count);
 
+                let chrome_handled = (outcome.needs_redraw && outcome.clicked_point.is_none())
+                    || state.inner.is_panning;
                 if let Some(clicked) = outcome.clicked_point
                     && let Some(handler) = self.on_point_click.as_ref()
                 {
                     let msg = handler(clicked);
                     return Some(iced::widget::canvas::Action::publish(msg).and_capture());
                 }
-                if outcome.needs_redraw {
+                if chrome_handled {
                     return Some(iced::widget::canvas::Action::request_redraw().and_capture());
                 }
                 None
@@ -573,9 +586,13 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             state.sync_theme_and_report_devtools(self.debug_id.as_deref(), &effective, theme);
         let size = Size::new(bounds.width, bounds.height);
         let live_cursor = cursor.position_in(bounds).map(|p| Point::new(p.x, p.y));
+        let interactive = effective.show_tooltip
+            || (effective.show_legend && effective.interactive_legend)
+            || self.on_point_click.is_some();
+        let effective_cursor = if interactive { live_cursor } else { None };
 
         let (scene, geometry_dirty) =
-            state.resolve_scene_for_draw(&effective, live_cursor, size, is_dark);
+            state.resolve_scene_for_draw(&effective, effective_cursor, size, is_dark);
         if geometry_dirty {
             state.geometry_cache.clear();
         }
@@ -600,17 +617,18 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
             return iced::mouse::Interaction::default();
         };
         let effective = effective_chart_spec_cow(&self.spec, self.debug_id.as_deref());
+        let interactive = effective.show_tooltip
+            || (effective.show_legend && effective.interactive_legend)
+            || self.on_point_click.is_some();
         let pt = Point::new(rel.x, rel.y);
+        let effective_cursor = if interactive { Some(pt) } else { None };
         let size = Size::new(bounds.width, bounds.height);
         let is_dark = state.is_dark_or_default();
         let layout = chart_layout_key(&state.inner, state.data_revision, size, &effective, is_dark);
-        let want_hover_bits = cursor_bits(Some(pt));
+        let want_hover_bits = cursor_bits(effective_cursor);
 
         let cached_for_layout = {
-            let cache = state
-                .scene_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = state.scene_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache
                 .as_ref()
                 .filter(|c| c.key.layout == layout)
@@ -620,7 +638,7 @@ impl<Message> iced::widget::canvas::Program<Message> for DrakiChartProgram<Messa
         let (scene, exact_cursor) = if let Some((cached_hover, scene)) = cached_for_layout {
             (scene, cached_hover == want_hover_bits)
         } else {
-            let (fresh, _) = state.get_or_render_scene(&effective, Some(pt), size, is_dark);
+            let (fresh, _) = state.get_or_render_scene(&effective, effective_cursor, size, is_dark);
             (fresh, true)
         };
 
@@ -675,7 +693,11 @@ fn cursor_bits(cursor: Option<Point>) -> Option<(u32, u32)> {
 
 #[inline]
 fn plot_contains_with_margin(plot: Rect, pt: Point, kind: ChartKind) -> bool {
-    let margin = if kind == ChartKind::Scatter { 36.0 } else { 12.0 };
+    let margin = if kind == ChartKind::Scatter {
+        36.0
+    } else {
+        12.0
+    };
     pt.x >= plot.x - margin
         && pt.x <= plot.right() + margin
         && pt.y >= plot.y - margin
@@ -838,7 +860,10 @@ fn chart_layout_key(
 ) -> ChartLayoutKey {
     ChartLayoutKey {
         spec_hash: hash_chart_spec(spec),
-        size_bits: (canonical_f32_bits(size.width), canonical_f32_bits(size.height)),
+        size_bits: (
+            canonical_f32_bits(size.width),
+            canonical_f32_bits(size.height),
+        ),
         is_dark,
         progress_bits: canonical_f32_bits(state.entrance_progress(spec.animate)),
         data_anim_bits: canonical_f32_bits(state.data_progress(spec.animate)),
@@ -1267,7 +1292,10 @@ mod tests {
             size,
             false,
         );
-        assert!(dirty3, "cursor moved into plot, so GPU geometry must refresh");
+        assert!(
+            dirty3,
+            "cursor moved into plot, so GPU geometry must refresh"
+        );
         assert!(scene3.hovered_click.is_some());
         assert!(
             Arc::ptr_eq(&hovered_cached, &scene3),
@@ -1278,5 +1306,206 @@ mod tests {
         let (dark_scene, dirty_dark) = state.resolve_scene_for_draw(&spec, None, size, true);
         assert!(dirty_dark);
         assert!(!Arc::ptr_eq(&scene3, &dark_scene));
+    }
+
+    #[test]
+    fn non_interactive_iced_chart_preserves_scene_and_geometry_cache_across_hover_moves() {
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        let default_font = if cfg!(target_os = "windows") {
+            iced::Font::with_name("Segoe UI")
+        } else {
+            iced::Font::DEFAULT
+        };
+        let renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                default_font,
+                iced::Pixels(16.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless tiny-skia renderer");
+
+        let mut spec = sample_spec();
+        spec.animate = false;
+        spec.show_tooltip = false;
+        spec.show_legend = false;
+        // Keep default `spec.interactive_legend == true` to ensure hidden legends never mark
+        // a non-interactive `<LineChart tooltip={false} legend={false} />` as interactive.
+
+        let prog = DrakiChartProgram::<()>::new(spec.clone());
+        let mut state = DrakiChartState::default();
+        state.inner.sync_spec(&spec);
+        let bounds = iced::Rectangle::with_size(iced::Size::new(360.0, 220.0));
+
+        // Initial draw without cursor populates scene_cache with hover_bits == None
+        // and emits non-empty cached canvas geometry.
+        let initial_geoms = iced::widget::canvas::Program::draw(
+            &prog,
+            &state,
+            &renderer,
+            &iced::Theme::Light,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert_eq!(initial_geoms.len(), 1);
+        let initial_geom_dbg = format!("{:?}", initial_geoms[0]);
+
+        let (initial_key, initial_scene) = {
+            let guard = state.scene_cache.lock().expect("scene_cache lock");
+            let cached = guard.as_ref().expect("cached scene");
+            (cached.key, Arc::clone(&cached.scene))
+        };
+        assert_eq!(initial_key.hover_bits, None);
+
+        // Seed `geometry_cache` with an empty sentinel of identical bounds so any spurious
+        // `state.geometry_cache.clear()` inside `Program::draw` would repaint and fail.
+        state.geometry_cache.clear();
+        let sentinel_geom = state
+            .geometry_cache
+            .draw(&renderer, bounds.size(), |_frame| {});
+        let sentinel_dbg = format!("{sentinel_geom:?}");
+        assert_ne!(
+            initial_geom_dbg, sentinel_dbg,
+            "initial chart draw must populate non-empty canvas primitives"
+        );
+
+        let plot = initial_scene.plot_rect.expect("plot rect");
+        let probe_points = [
+            (2.0, 2.0),
+            (plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+            (plot.right() - 6.0, plot.bottom() - 6.0),
+        ];
+
+        for (x, y) in probe_points {
+            let cursor = iced::mouse::Cursor::Available(iced::Point::new(x, y));
+            let move_action = iced::widget::canvas::Program::update(
+                &prog,
+                &mut state,
+                &iced::widget::canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
+                    position: iced::Point::new(x, y),
+                }),
+                bounds,
+                cursor,
+            );
+            assert!(move_action.is_none());
+            let press_action = iced::widget::canvas::Program::update(
+                &prog,
+                &mut state,
+                &iced::widget::canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )),
+                bounds,
+                cursor,
+            );
+            assert!(
+                press_action.is_none(),
+                "non-interactive chart click must not be captured so parent MouseArea fires"
+            );
+            let interaction =
+                iced::widget::canvas::Program::mouse_interaction(&prog, &state, bounds, cursor);
+            assert_eq!(interaction, iced::mouse::Interaction::default());
+            let hover_geoms = iced::widget::canvas::Program::draw(
+                &prog,
+                &state,
+                &renderer,
+                &iced::Theme::Light,
+                bounds,
+                cursor,
+            );
+            assert_eq!(hover_geoms.len(), 1);
+            assert_eq!(
+                format!("{:?}", hover_geoms[0]),
+                sentinel_dbg,
+                "non-interactive draw must preserve geometry_cache without clearing or repainting"
+            );
+            let guard = state.scene_cache.lock().expect("scene_cache lock");
+            let cached = guard.as_ref().expect("cached scene");
+            assert_eq!(cached.key.hover_bits, None);
+            assert!(
+                Arc::ptr_eq(&initial_scene, &cached.scene),
+                "non-interactive chart must not invalidate scene_cache on hover or click"
+            );
+            let drawn_key = *state.last_drawn_key.lock().expect("last_drawn_key lock");
+            assert_eq!(drawn_key, Some(initial_key));
+        }
+
+        // Actual theme invalidation must mark geometry dirty, clear geometry_cache, and repaint.
+        let dark_geoms = iced::widget::canvas::Program::draw(
+            &prog,
+            &state,
+            &renderer,
+            &iced::Theme::Dark,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert_eq!(dark_geoms.len(), 1);
+        assert_ne!(
+            format!("{:?}", dark_geoms[0]),
+            sentinel_dbg,
+            "theme switch must clear geometry_cache and repaint chart primitives"
+        );
+
+        // With interactive legend visible and on_point_click == None, plot-body clicks must bubble
+        // uncaptured BOTH when show_tooltip is false AND when show_tooltip is true (where
+        // hovered_click is Some and outcome.needs_redraw is true), while legend clicks capture.
+        for show_tooltip in [false, true] {
+            let mut legend_spec = sample_spec();
+            legend_spec.animate = false;
+            legend_spec.show_tooltip = show_tooltip;
+            legend_spec.show_legend = true;
+            legend_spec.interactive_legend = true;
+            let legend_prog = DrakiChartProgram::<()>::new(legend_spec.clone());
+            let mut legend_state = DrakiChartState::default();
+            legend_state.inner.sync_spec(&legend_spec);
+            let (legend_scene, _) = legend_state.resolve_scene_for_draw(
+                &legend_spec,
+                None,
+                Size::new(bounds.width, bounds.height),
+                false,
+            );
+            let legend_plot = legend_scene.plot_rect.expect("plot rect");
+            let plot_center = iced::Point::new(
+                legend_plot.x + legend_plot.width * 0.5,
+                legend_plot.y + legend_plot.height * 0.5,
+            );
+            let plot_press = iced::widget::canvas::Program::update(
+                &legend_prog,
+                &mut legend_state,
+                &iced::widget::canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )),
+                bounds,
+                iced::mouse::Cursor::Available(plot_center),
+            );
+            assert!(
+                plot_press.is_none(),
+                "plot-body click without on_point_click must not be captured (show_tooltip={show_tooltip})"
+            );
+
+            let legend_hit = legend_scene.legend_hits[0].rect;
+            let legend_pt = iced::Point::new(legend_hit.x + 4.0, legend_hit.y + 4.0);
+            let legend_press = iced::widget::canvas::Program::update(
+                &legend_prog,
+                &mut legend_state,
+                &iced::widget::canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )),
+                bounds,
+                iced::mouse::Cursor::Available(legend_pt),
+            );
+            let (published_msg, redraw_req, event_status) = legend_press
+                .expect("interactive legend click must return an action")
+                .into_inner();
+            assert_eq!(published_msg, None);
+            assert_eq!(redraw_req, iced::window::RedrawRequest::NextFrame);
+            assert_eq!(
+                event_status,
+                iced::event::Status::Captured,
+                "interactive legend click must capture event so parent MouseArea does not fire"
+            );
+            assert!(legend_state.inner.is_series_hidden(0));
+        }
     }
 }

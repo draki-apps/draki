@@ -14,11 +14,9 @@ _UNDERSCORE_JOURNAL_PLUGINS: dict[str, str] = {
 }
 
 
-def resolve_journal_plugin(plugin: str, op: str) -> str:
+def resolve_journal_plugin(plugin: str, _op: str = "") -> str:
     """Normalize plugin names to the canonical `plugin` field recorded in MockIoHub's journal."""
     cleaned = plugin.strip()
-    if cleaned in ("deep-link", "deep_link"):
-        return "deep_link" if op.strip() == "take_initial_urls" else "deep-link"
     return _UNDERSCORE_JOURNAL_PLUGINS.get(cleaned, cleaned)
 
 

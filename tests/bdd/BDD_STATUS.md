@@ -2,13 +2,13 @@
 
 Last updated: 2027-01-02
 
-Latest run: gpui & iced suite (23/23 active passed)
+Latest run: gpui & iced suite (24/24 active passed)
 
 Stable key: **feature path + scenario name** (line numbers omitted).
 
 Legend: `[x]` passed · `[ ]` failing · `[?]` tagged, not run yet · `-` not tagged for engine
 
-Scenarios: 23 total · iced 22 active · gpui 23 active
+Scenarios: 24 total · iced 23 active · gpui 24 active
 
 | #   | Feature | Scenario | iced | gpui |
 | --- | ------- | -------- | ---- | ---- |
@@ -35,3 +35,4 @@ Scenarios: 23 total · iced 22 active · gpui 23 active
 | 21  | `features/18_multi_window_devtools.feature` | ExitWhenAllClosed keeps secondary window alive until closed via DevTools close_window | [x] | [x] |
 | 22  | `features/19_plugins_mock_io.feature` | Deterministic Mock IO clipboard, notification, dialog, opener, and screenshot behave identically | [x] | [x] |
 | 23  | `features/19_plugins_mock_io.feature` | Deterministic Mock IO secret-store, autostart, a11y, tray, hotkey, and deep-link behave identically | [x] | [x] |
+| 24  | `features/20_cross_engine_parity.feature` | VirtualList initialOffset survives frames, chart empty-space clicks bubble, and Stack Show fallback swaps arms identically | [x] | [x] |

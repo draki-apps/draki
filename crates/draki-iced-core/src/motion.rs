@@ -1,8 +1,10 @@
 //! Thin Iced 0.14 `advanced::Widget` adapter powered by the engine-agnostic
 //! [`draki_motion`] physics & animation kernel.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 pub use draki_motion::{
     DecayParams, LINEAR_CURVE, LayoutDelta, LayoutRect, LayoutTracker, MotionConfig,
@@ -10,8 +12,158 @@ pub use draki_motion::{
     TransitionDriver, evaluate_cubic_bezier, sample_curve, sample_track, spring_from_bounce,
 };
 
+const MAX_ACTIVE_UNMOUNT_MOTIONS: usize = 1024;
+
+#[derive(Default)]
+struct ActiveUnmountMotionStore {
+    counts: HashMap<Arc<str>, usize>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl ActiveUnmountMotionStore {
+    fn contains(&self, key: &str) -> bool {
+        self.counts.get(key).is_some_and(|&count| count > 0)
+    }
+
+    fn touch(&mut self, key: &Arc<str>) {
+        if self.order.back().is_some_and(|existing| existing == key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            let existing = self.order.remove(pos).expect("indexed unmount motion key");
+            self.order.push_back(existing);
+        } else {
+            self.order.push_back(Arc::clone(key));
+        }
+        while self.order.len() > MAX_ACTIVE_UNMOUNT_MOTIONS {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if &evicted == key {
+                self.order.push_back(evicted);
+                break;
+            }
+            self.counts.remove(&evicted);
+        }
+    }
+
+    fn retain_key(&mut self, key: &str) -> Arc<str> {
+        if let Some((existing_arc, count)) = self.counts.get_key_value(key) {
+            let shared = Arc::clone(existing_arc);
+            let next = count.saturating_add(1);
+            if let Some(slot) = self.counts.get_mut(key) {
+                *slot = next;
+            }
+            self.touch(&shared);
+            return shared;
+        }
+        let shared: Arc<str> = Arc::from(key);
+        self.counts.insert(Arc::clone(&shared), 1);
+        self.touch(&shared);
+        shared
+    }
+
+    fn retain_arc(&mut self, key: &Arc<str>) {
+        if let Some(count) = self.counts.get_mut(key.as_ref()) {
+            *count = count.saturating_add(1);
+        } else {
+            self.counts.insert(Arc::clone(key), 1);
+        }
+        self.touch(key);
+    }
+
+    fn release(&mut self, key: &str) -> bool {
+        let should_remove = match self.counts.get_mut(key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => return false,
+        };
+        if should_remove {
+            self.counts.remove(key);
+            self.order.retain(|existing| existing.as_ref() != key);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.counts.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+}
+
 thread_local! {
-    static ACTIVE_UNMOUNT_MOTIONS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ACTIVE_UNMOUNT_MOTIONS: RefCell<ActiveUnmountMotionStore> =
+        RefCell::new(ActiveUnmountMotionStore::default());
+}
+
+/// RAII per-tree unmount registration stored inside [`DrakiMotionState`].
+///
+/// Automatically releases its refcount in [`ACTIVE_UNMOUNT_MOTIONS`] when the widget finishes
+/// exiting, when a parent route unmounts mid-exit, or when an Iced window closes and drops its
+/// `widget::Tree`.
+#[derive(Debug, Default)]
+struct UnmountRegistration(Option<Arc<str>>);
+
+impl Clone for UnmountRegistration {
+    fn clone(&self) -> Self {
+        if let Some(ref key) = self.0 {
+            ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+                if let Ok(mut store) = store.try_borrow_mut() {
+                    store.retain_arc(key);
+                }
+            });
+        }
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for UnmountRegistration {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            let _ = ACTIVE_UNMOUNT_MOTIONS.try_with(|store| {
+                if let Ok(mut store) = store.try_borrow_mut() {
+                    let _ = store.release(&key);
+                }
+            });
+        }
+    }
+}
+
+impl UnmountRegistration {
+    fn sync(&mut self, key: Option<&str>, mounted: bool) -> bool {
+        if mounted {
+            match (&self.0, key) {
+                (Some(existing), Some(k)) if existing.as_ref() == k => false,
+                (None, None) => false,
+                _ => {
+                    if let Some(prev) = self.0.take() {
+                        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+                            let _ = store.borrow_mut().release(&prev);
+                        });
+                    }
+                    if let Some(k) = key {
+                        let shared =
+                            ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().retain_key(k));
+                        self.0 = Some(shared);
+                    }
+                    false
+                }
+            }
+        } else if let Some(prev) = self.0.take() {
+            ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().release(&prev))
+        } else {
+            false
+        }
+    }
 }
 
 /// Returns `true` when an `unmount_on_exit` [`DrakiMotion`] identified by `key` should be
@@ -21,27 +173,12 @@ pub fn should_mount_unmount_on_exit(key: &str, active_when: bool) -> bool {
     if active_when {
         return true;
     }
-    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow().contains(key))
-}
-
-fn sync_unmount_key(key: Option<&str>, mounted: bool) -> bool {
-    let Some(key) = key else {
-        return false;
-    };
-    ACTIVE_UNMOUNT_MOTIONS.with(|set| {
-        let mut set = set.borrow_mut();
-        if mounted {
-            set.insert(key.to_string());
-            false
-        } else {
-            set.remove(key)
-        }
-    })
+    ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow().contains(key))
 }
 
 #[cfg(test)]
 pub(crate) fn reset_active_unmount_motions_for_test() {
-    ACTIVE_UNMOUNT_MOTIONS.with(|set| set.borrow_mut().clear());
+    ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().clear());
 }
 
 /// Backwards-compatible alias for [`MotionPose`].
@@ -77,6 +214,7 @@ pub struct DrakiMotionState {
     controller: MotionController,
     last_tick: Option<iced::time::Instant>,
     pending_retarget: bool,
+    unmount_reg: UnmountRegistration,
 }
 
 impl DrakiMotionState {
@@ -85,6 +223,7 @@ impl DrakiMotionState {
             controller: MotionController::new(config, active_when),
             last_tick: None,
             pending_retarget: false,
+            unmount_reg: UnmountRegistration::default(),
         }
     }
 
@@ -133,7 +272,7 @@ pub struct DrakiMotion<'a, Message> {
     child: iced::Element<'a, Message>,
     config: MotionConfig,
     active_when: bool,
-    unmount_key: Option<String>,
+    unmount_key: Option<Cow<'a, str>>,
 }
 
 impl<'a, Message> DrakiMotion<'a, Message> {
@@ -152,7 +291,7 @@ impl<'a, Message> DrakiMotion<'a, Message> {
 
     /// Associates a stable key for `unmount_on_exit` flex-gap suppression via
     /// [`should_mount_unmount_on_exit`].
-    pub fn with_unmount_key(mut self, key: impl Into<String>) -> Self {
+    pub fn with_unmount_key(mut self, key: impl Into<Cow<'a, str>>) -> Self {
         self.unmount_key = Some(key.into());
         self
     }
@@ -243,12 +382,17 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
         let state = tree.state.downcast_mut::<DrakiMotionState>();
-        if state.controller.set_active_when(self.config, self.active_when) {
+        if state
+            .controller
+            .set_active_when(self.config, self.active_when)
+        {
             state.pending_retarget = true;
         }
         let mounted = state.controller.is_mounted(self.config);
         if self.config.unmount_on_exit {
-            let _ = sync_unmount_key(self.unmount_key.as_deref(), mounted);
+            let _ = state.unmount_reg.sync(self.unmount_key.as_deref(), mounted);
+        } else {
+            let _ = state.unmount_reg.sync(None, false);
         }
         if !mounted {
             return iced::advanced::layout::Node::new(iced::Size::ZERO);
@@ -260,7 +404,10 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         let mut child_limits = *limits;
         if let Some(w) = pose.width {
             let clamped_w = w.max(0.0);
-            if matches!(child_declared.width, iced::Length::Fill | iced::Length::FillPortion(_)) {
+            if matches!(
+                child_declared.width,
+                iced::Length::Fill | iced::Length::FillPortion(_)
+            ) {
                 child_limits = child_limits.width(iced::Length::Fixed(clamped_w));
             }
         }
@@ -312,9 +459,12 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             return;
         }
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -345,7 +495,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             }
         }
 
-        let when_changed = state.controller.set_active_when(self.config, self.active_when)
+        let when_changed = state
+            .controller
+            .set_active_when(self.config, self.active_when)
             || std::mem::take(&mut state.pending_retarget);
         let (redraw_when, relayout_when) = state.sync_retarget(when_changed, self.config, now);
         if redraw_when || (state.controller.is_animating() && state.last_tick.is_none()) {
@@ -362,12 +514,12 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             iced::Event::Window(iced::window::Event::RedrawRequested(redraw_now)) => {
                 let (still_running, layout_changed) = state.tick(self.config, *redraw_now);
                 let unmounted_now = if self.config.unmount_on_exit {
-                    sync_unmount_key(
+                    state.unmount_reg.sync(
                         self.unmount_key.as_deref(),
                         state.controller.is_mounted(self.config),
                     )
                 } else {
-                    false
+                    state.unmount_reg.sync(None, false)
                 };
                 if layout_changed || unmounted_now {
                     shell.invalidate_layout();
@@ -433,7 +585,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         let flip = state.controller.layout_delta();
         let child_layout = layout.children().next().unwrap_or(layout);
         let clipped_vp = if self.config.should_clip() {
-            viewport.intersection(&bounds).unwrap_or(iced::Rectangle::with_size(iced::Size::ZERO))
+            viewport
+                .intersection(&bounds)
+                .unwrap_or(iced::Rectangle::with_size(iced::Size::ZERO))
         } else {
             *viewport
         };
@@ -720,10 +874,12 @@ mod tests {
 
         // Halfway through first forward cycle (t = 0.2 + 0.5 = 0.7s).
         assert!(state.tick(cfg, t0 + Duration::from_millis(700)).0);
-        assert!(state
-            .controller
-            .current_pose()
-            .approx_eq(MotionPose::transform(50.0, 0.0, 1.0)));
+        assert!(
+            state
+                .controller
+                .current_pose()
+                .approx_eq(MotionPose::transform(50.0, 0.0, 1.0))
+        );
 
         // After repeat = 1 with reverse = true (total_cycles = 2.0 => t >= 2.2s), finishes at initial.
         assert!(state.tick(cfg, t0 + Duration::from_millis(1500)).0);
@@ -780,10 +936,12 @@ mod tests {
         assert!(state.tick(cfg, t0 + Duration::from_millis(1000)).0);
         assert!(state.tick(cfg, t0 + Duration::from_millis(2000)).0);
         assert!(state.tick(cfg, t0 + Duration::from_millis(2500)).0);
-        assert!(state
-            .controller
-            .current_pose()
-            .approx_eq(MotionPose::transform(0.0, 32.0, 1.0)));
+        assert!(
+            state
+                .controller
+                .current_pose()
+                .approx_eq(MotionPose::transform(0.0, 32.0, 1.0))
+        );
     }
 
     #[test]
@@ -821,10 +979,8 @@ mod tests {
         let leaf = iced::advanced::layout::Node::new(iced::Size::new(300.0, 200.0));
         let container_node =
             iced::advanced::layout::Node::with_children(iced::Size::new(300.0, 200.0), vec![leaf]);
-        let limits = iced::advanced::layout::Limits::new(
-            iced::Size::ZERO,
-            iced::Size::new(800.0, 600.0),
-        );
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0));
 
         // Even with transform-only pose (width/height = None) fitting within limits,
         // the returned Node must wrap `container_node` so `layout.children().next()`
@@ -861,10 +1017,8 @@ mod tests {
         assert_eq!(animated.children()[0].size(), iced::Size::new(224.0, 400.0));
 
         // Animated dimensions clamp to finite parent limits so narrow windows never overflow.
-        let narrow_limits = iced::advanced::layout::Limits::new(
-            iced::Size::ZERO,
-            iced::Size::new(100.0, 120.0),
-        );
+        let narrow_limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(100.0, 120.0));
         let inner_wide = iced::advanced::layout::Node::new(iced::Size::new(280.0, 400.0));
         let clamped_animated = wrap_child_layout(
             inner_wide,
@@ -899,7 +1053,7 @@ mod tests {
 
     #[test]
     fn nested_motion_inside_collapsed_visible_collapsible_receives_redraws_and_clicks_while_exiting_blocks_clicks()
-    {
+     {
         use iced::advanced::renderer::Headless;
         use iced::advanced::widget::Tree;
         use iced::advanced::{Layout, Shell};
@@ -953,12 +1107,13 @@ mod tests {
             ..MotionConfig::default()
         };
 
-        let make_tree = |outer_open: bool, inner_open: bool| -> iced::Element<'static, &'static str> {
-            let btn = iced::widget::button(iced::widget::Space::new().width(32).height(32))
-                .on_press("clicked");
-            let inner = DrakiMotion::new(btn, inner_cfg, inner_open);
-            DrakiMotion::new(inner, outer_cfg, outer_open).into()
-        };
+        let make_tree =
+            |outer_open: bool, inner_open: bool| -> iced::Element<'static, &'static str> {
+                let btn = iced::widget::button(iced::widget::Space::new().width(32).height(32))
+                    .on_press("clicked");
+                let inner = DrakiMotion::new(btn, inner_cfg, inner_open);
+                DrakiMotion::new(inner, outer_cfg, outer_open).into()
+            };
 
         let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 400.0));
         let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
@@ -993,7 +1148,12 @@ mod tests {
             }
         }
         let inner_state = tree.children[0].state.downcast_ref::<DrakiMotionState>();
-        assert!(inner_state.controller.current_pose().approx_eq(MotionPose::IDENTITY));
+        assert!(
+            inner_state
+                .controller
+                .current_pose()
+                .approx_eq(MotionPose::IDENTITY)
+        );
 
         // Pointer hover & click inside the collapsed 48px visible rail must reach the button.
         let pt = iced::Point::new(16.0, 16.0);
@@ -1009,7 +1169,9 @@ mod tests {
         );
         for ev in [
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
         ] {
             let mut shell = Shell::new(&mut msgs);
             el.as_widget_mut().update(
@@ -1030,7 +1192,9 @@ mod tests {
         msgs.clear();
         let mut el_exit = make_tree(false, false);
         tree.diff(el_exit.as_widget());
-        node = el_exit.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        node = el_exit
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
 
         // Anchor `t_exit` BEFORE the mouse event so `t_exit <= Instant::now()`, making the first
         // `RedrawRequested(t_exit)` deterministically evaluate `dt = 0.0` and re-anchor `last_tick`.
@@ -1038,7 +1202,9 @@ mod tests {
         let mut click_shell = Shell::new(&mut msgs);
         for ev in [
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
         ] {
             el_exit.as_widget_mut().update(
                 &mut tree,
@@ -1061,7 +1227,10 @@ mod tests {
             "pending_retarget from layout() must trigger relayout"
         );
         drop(click_shell);
-        assert!(msgs.is_empty(), "exiting dismissing motion must block clicks");
+        assert!(
+            msgs.is_empty(),
+            "exiting dismissing motion must block clicks"
+        );
         assert_eq!(
             el_exit.as_widget().mouse_interaction(
                 &tree,
@@ -1124,14 +1293,17 @@ mod tests {
         )
         .into();
         let mut hidden_tree = Tree::new(&hidden_tree_el);
-        let hidden_node = hidden_tree_el
-            .as_widget_mut()
-            .layout(&mut hidden_tree, &renderer, &limits);
-        assert!(!hidden_tree
-            .state
-            .downcast_ref::<DrakiMotionState>()
-            .controller
-            .is_interactive(hidden_parent_cfg));
+        let hidden_node =
+            hidden_tree_el
+                .as_widget_mut()
+                .layout(&mut hidden_tree, &renderer, &limits);
+        assert!(
+            !hidden_tree
+                .state
+                .downcast_ref::<DrakiMotionState>()
+                .controller
+                .is_interactive(hidden_parent_cfg)
+        );
 
         let mut blocked_msgs = Vec::new();
         for i in 0..=10 {
@@ -1150,16 +1322,20 @@ mod tests {
                 &viewport,
             );
         }
-        assert!(hidden_tree.children[0]
-            .state
-            .downcast_ref::<DrakiMotionState>()
-            .controller
-            .current_pose()
-            .approx_eq(MotionPose::IDENTITY));
+        assert!(
+            hidden_tree.children[0]
+                .state
+                .downcast_ref::<DrakiMotionState>()
+                .controller
+                .current_pose()
+                .approx_eq(MotionPose::IDENTITY)
+        );
 
         for ev in [
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
         ] {
             let mut shell = Shell::new(&mut blocked_msgs);
             hidden_tree_el.as_widget_mut().update(
@@ -1286,5 +1462,126 @@ mod tests {
             );
         }
         assert!(!should_mount_unmount_on_exit(key, false));
+    }
+
+    #[test]
+    fn unmount_motions_isolate_multi_window_trees_clean_up_on_drop_and_bound_growth() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        reset_active_unmount_motions_for_test();
+
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let limits = iced::advanced::layout::Limits::NONE;
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Tween {
+                duration: 0.1,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: true,
+            ..MotionConfig::default()
+        };
+
+        // 1. Multi-window isolation & Drop cleanup:
+        //    Window A and Window B both mount the same motion key `"shared-toast"`.
+        let shared_key = "shared-toast";
+        let mut win_a_el: iced::Element<'_, ()> =
+            DrakiMotion::new(iced::widget::Space::new().width(10).height(10), cfg, true)
+                .with_unmount_key(shared_key)
+                .into();
+        let mut win_a_tree = Tree::new(&win_a_el);
+        let _ = win_a_el
+            .as_widget_mut()
+            .layout(&mut win_a_tree, &renderer, &limits);
+
+        let mut win_b_el: iced::Element<'_, ()> =
+            DrakiMotion::new(iced::widget::Space::new().width(10).height(10), cfg, true)
+                .with_unmount_key(shared_key)
+                .into();
+        let mut win_b_tree = Tree::new(&win_b_el);
+        let _ = win_b_el
+            .as_widget_mut()
+            .layout(&mut win_b_tree, &renderer, &limits);
+
+        assert!(should_mount_unmount_on_exit(shared_key, false));
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            assert_eq!(store.borrow().len(), 1);
+            assert_eq!(store.borrow().counts.get(shared_key), Some(&2));
+        });
+
+        // Steady-state re-layout of Window A performs zero duplicate insertion.
+        let shared_arc_before = ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            store
+                .borrow()
+                .counts
+                .get_key_value(shared_key)
+                .map(|(k, _)| Arc::as_ptr(k))
+                .expect("shared key registered")
+        });
+        let _ = win_a_el
+            .as_widget_mut()
+            .layout(&mut win_a_tree, &renderer, &limits);
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            let borrowed = store.borrow();
+            let (k, &count) = borrowed
+                .counts
+                .get_key_value(shared_key)
+                .expect("registered");
+            assert_eq!(count, 2);
+            assert_eq!(Arc::as_ptr(k), shared_arc_before);
+        });
+
+        // Closing Window B drops its widget::Tree -> decrements refcount 2 -> 1 without
+        // colliding with or unmounting Window A's active motion!
+        drop(win_b_tree);
+        assert!(
+            should_mount_unmount_on_exit(shared_key, false),
+            "closing Window B must not unmount Window A's active motion with the same key"
+        );
+
+        // Closing Window A drops its widget::Tree -> refcount hits 0 and removes key.
+        drop(win_a_tree);
+        assert!(!should_mount_unmount_on_exit(shared_key, false));
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| assert_eq!(store.borrow().len(), 0));
+
+        // 2. Bounded LRU growth when > MAX_ACTIVE_UNMOUNT_MOTIONS live registrations exist.
+        let mut live_regs = Vec::with_capacity(MAX_ACTIVE_UNMOUNT_MOTIONS + 8);
+        for idx in 0..(MAX_ACTIVE_UNMOUNT_MOTIONS + 8) {
+            let mut reg = UnmountRegistration::default();
+            let key = format!("bounded-iced-motion-{idx}");
+            assert!(!reg.sync(Some(&key), true));
+            live_regs.push(reg);
+        }
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| {
+            assert_eq!(store.borrow().len(), MAX_ACTIVE_UNMOUNT_MOTIONS);
+        });
+        assert!(!should_mount_unmount_on_exit(
+            "bounded-iced-motion-0",
+            false
+        ));
+        assert!(should_mount_unmount_on_exit(
+            &format!("bounded-iced-motion-{MAX_ACTIVE_UNMOUNT_MOTIONS}"),
+            false,
+        ));
+        drop(live_regs);
+        ACTIVE_UNMOUNT_MOTIONS.with(|store| assert_eq!(store.borrow().len(), 0));
     }
 }

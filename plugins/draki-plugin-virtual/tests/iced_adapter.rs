@@ -3,11 +3,11 @@
 
 use std::cell::RefCell;
 
-use draki_plugin_virtual::{VirtualScrollMetrics, VirtualWindowConfig};
 use draki_plugin_virtual::iced::{
     virtual_grid, virtual_grid_measured, virtual_list, virtual_list_measured, virtual_table,
     virtual_table_measured,
 };
+use draki_plugin_virtual::{VirtualScrollMetrics, VirtualWindowConfig};
 use iced::advanced::layout::Limits;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Tree;
@@ -61,10 +61,13 @@ fn iced_virtual_list_windows_10k_items_verifies_payloads_spacers_and_scroll_call
     );
     assert_eq!(top_rendered.into_inner(), (0..=16).collect::<Vec<_>>());
 
-    // Tree structure at offset 0: Scrollable -> Column([items_col(17), trailing_spacer]).
+    // Tree structure at offset 0: SyncedScrollable -> Scrollable -> Column([items_col(17), trailing_spacer]).
     let mut top_tree = Tree::new(&top_el);
-    assert_eq!(top_tree.children[0].children.len(), 2);
-    assert_eq!(top_tree.children[0].children[0].children.len(), 17);
+    assert_eq!(top_tree.children[0].children[0].children.len(), 2);
+    assert_eq!(
+        top_tree.children[0].children[0].children[0].children.len(),
+        17
+    );
     let size = top_el.as_widget().size();
     assert_eq!(size.width, Length::Fill);
     assert_eq!(size.height, Length::Fill);
@@ -116,11 +119,17 @@ fn iced_virtual_list_windows_10k_items_verifies_payloads_spacers_and_scroll_call
                 .into()
         },
     );
-    assert_eq!(mid_rendered.into_inner(), (4_998..=5_016).collect::<Vec<_>>());
+    assert_eq!(
+        mid_rendered.into_inner(),
+        (4_998..=5_016).collect::<Vec<_>>()
+    );
     let mut mid_tree = Tree::new(&mid_el);
-    // Scrollable -> Column([leading_spacer, items_col(19), trailing_spacer]).
-    assert_eq!(mid_tree.children[0].children.len(), 3);
-    assert_eq!(mid_tree.children[0].children[1].children.len(), 19);
+    // SyncedScrollable -> Scrollable -> Column([leading_spacer, items_col(19), trailing_spacer]).
+    assert_eq!(mid_tree.children[0].children[0].children.len(), 3);
+    assert_eq!(
+        mid_tree.children[0].children[0].children[1].children.len(),
+        19
+    );
     let mid_node = mid_el
         .as_widget_mut()
         .layout(&mut mid_tree, &renderer, &limits);
@@ -157,9 +166,7 @@ fn iced_virtual_list_horizontal_layout_scroll_and_sticky_variants() {
     let mut h_tree = Tree::new(&h_el);
     let viewport = Rectangle::with_size(Size::new(300.0, 200.0));
     let limits = Limits::new(Size::ZERO, viewport.size());
-    let h_node = h_el
-        .as_widget_mut()
-        .layout(&mut h_tree, &renderer, &limits);
+    let h_node = h_el.as_widget_mut().layout(&mut h_tree, &renderer, &limits);
     assert_eq!(h_node.children()[0].bounds().width, 100_000.0);
 
     let mut msgs = Vec::new();
@@ -254,10 +261,13 @@ fn iced_virtual_grid_table_and_empty_edge_cases() {
         .collect();
     assert_eq!(grid_indices, expected_grid);
     let grid_tree = Tree::new(&grid_el);
-    // Outer sticky wrapper Column([sticky_col(1), scrollable(row of 4 lanes)]).
+    // Outer sticky wrapper Column([sticky_col(1), synced_scrollable(scrollable(row of 4 lanes))]).
     assert_eq!(grid_tree.children.len(), 2);
     assert_eq!(grid_tree.children[0].children.len(), 1);
-    assert_eq!(grid_tree.children[1].children[0].children.len(), 4);
+    assert_eq!(
+        grid_tree.children[1].children[0].children[0].children.len(),
+        4
+    );
 
     // Table with sticky header mounts [header, body] as 2 children in root Column.
     let mut table_indices = Vec::new();
@@ -280,7 +290,7 @@ fn iced_virtual_grid_table_and_empty_edge_cases() {
     let table_tree = Tree::new(&table_el);
     assert_eq!(table_tree.children.len(), 2);
 
-    // Table without header returns Scrollable directly (1 child).
+    // Table without header returns SyncedScrollable directly (1 child).
     let mut headless_indices = Vec::new();
     let headless_table: Element<'_, Msg> = virtual_table(
         Some("users-table-headless"),
@@ -307,23 +317,45 @@ fn iced_virtual_grid_table_and_empty_edge_cases() {
         .with_gap(f32::NAN)
         .with_padding(10.0, 20.0)
         .with_sticky_indices(vec![0]);
-    let e_list: Element<'_, Msg> = virtual_list(Some("e-l"), &empty, bad_empty_cfg.clone(), Msg::Scrolled, |_, _| {
-        calls += 1;
-        text("never").into()
-    });
-    let e_grid: Element<'_, Msg> = virtual_grid(Some("e-g"), &empty, bad_empty_cfg.clone().with_lanes(3), Msg::Scrolled, |_, _| {
-        calls += 1;
-        text("never").into()
-    });
-    let e_table: Element<'_, Msg> = virtual_table(Some("e-t"), None, &empty, bad_empty_cfg, Msg::Scrolled, |_, _| {
-        calls += 1;
-        text("never").into()
-    });
+    let e_list: Element<'_, Msg> = virtual_list(
+        Some("e-l"),
+        &empty,
+        bad_empty_cfg.clone(),
+        Msg::Scrolled,
+        |_, _| {
+            calls += 1;
+            text("never").into()
+        },
+    );
+    let e_grid: Element<'_, Msg> = virtual_grid(
+        Some("e-g"),
+        &empty,
+        bad_empty_cfg.clone().with_lanes(3),
+        Msg::Scrolled,
+        |_, _| {
+            calls += 1;
+            text("never").into()
+        },
+    );
+    let e_table: Element<'_, Msg> = virtual_table(
+        Some("e-t"),
+        None,
+        &empty,
+        bad_empty_cfg,
+        Msg::Scrolled,
+        |_, _| {
+            calls += 1;
+            text("never").into()
+        },
+    );
     assert_eq!(calls, 0);
     // Padding spacers [leading(10), trailing(20)] remain mounted on empty list track.
-    assert_eq!(Tree::new(&e_list).children[0].children.len(), 2);
-    assert_eq!(Tree::new(&e_grid).children[0].children.len(), 3);
-    assert_eq!(Tree::new(&e_table).children[0].children.len(), 2);
+    assert_eq!(Tree::new(&e_list).children[0].children[0].children.len(), 2);
+    assert_eq!(Tree::new(&e_grid).children[0].children[0].children.len(), 3);
+    assert_eq!(
+        Tree::new(&e_table).children[0].children[0].children.len(),
+        2
+    );
 }
 
 #[test]
@@ -577,7 +609,9 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
     }
 
     let renderer = headless_renderer();
-    let heights = [45.0_f32, 95.0, 120.0, 60.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0];
+    let heights = [
+        45.0_f32, 95.0, 120.0, 60.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0,
+    ];
     let viewport = Rectangle::with_size(Size::new(300.0, 240.0));
     let limits = Limits::new(Size::ZERO, viewport.size());
     let mut cb = clipboard::Null;
@@ -635,12 +669,30 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
     assert_eq!(
         initial_measured,
         vec![
-            VirtualItemMeasurement { index: 0, size: 45.0 },
-            VirtualItemMeasurement { index: 1, size: 95.0 },
-            VirtualItemMeasurement { index: 2, size: 120.0 },
-            VirtualItemMeasurement { index: 3, size: 60.0 },
-            VirtualItemMeasurement { index: 4, size: 40.0 },
-            VirtualItemMeasurement { index: 5, size: 40.0 },
+            VirtualItemMeasurement {
+                index: 0,
+                size: 45.0
+            },
+            VirtualItemMeasurement {
+                index: 1,
+                size: 95.0
+            },
+            VirtualItemMeasurement {
+                index: 2,
+                size: 120.0
+            },
+            VirtualItemMeasurement {
+                index: 3,
+                size: 60.0
+            },
+            VirtualItemMeasurement {
+                index: 4,
+                size: 40.0
+            },
+            VirtualItemMeasurement {
+                index: 5,
+                size: 40.0
+            },
         ]
     );
 
@@ -733,9 +785,18 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
     assert_eq!(
         extract_measured(&h_msgs),
         vec![
-            VirtualItemMeasurement { index: 0, size: 80.0 },
-            VirtualItemMeasurement { index: 1, size: 130.0 },
-            VirtualItemMeasurement { index: 2, size: 90.0 },
+            VirtualItemMeasurement {
+                index: 0,
+                size: 80.0
+            },
+            VirtualItemMeasurement {
+                index: 1,
+                size: 130.0
+            },
+            VirtualItemMeasurement {
+                index: 2,
+                size: 90.0
+            },
         ]
     );
 
@@ -775,10 +836,22 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
     assert_eq!(
         g_measured,
         vec![
-            VirtualItemMeasurement { index: 0, size: 55.0 },
-            VirtualItemMeasurement { index: 1, size: 75.0 },
-            VirtualItemMeasurement { index: 2, size: 65.0 },
-            VirtualItemMeasurement { index: 3, size: 85.0 },
+            VirtualItemMeasurement {
+                index: 0,
+                size: 55.0
+            },
+            VirtualItemMeasurement {
+                index: 1,
+                size: 75.0
+            },
+            VirtualItemMeasurement {
+                index: 2,
+                size: 65.0
+            },
+            VirtualItemMeasurement {
+                index: 3,
+                size: 85.0
+            },
         ]
     );
 
@@ -815,8 +888,14 @@ fn iced_auto_measured_adapters_measure_variable_items_and_suppress_duplicate_red
     assert_eq!(
         extract_measured(&tbl_msgs),
         vec![
-            VirtualItemMeasurement { index: 0, size: 62.0 },
-            VirtualItemMeasurement { index: 1, size: 88.0 },
+            VirtualItemMeasurement {
+                index: 0,
+                size: 62.0
+            },
+            VirtualItemMeasurement {
+                index: 1,
+                size: 88.0
+            },
         ]
     );
 }
@@ -834,15 +913,24 @@ fn iced_keyed_size_cache_isolates_lists_and_min_size_enforces_floor() {
 
     assert!(iced_record_item_measurement(
         "list-a",
-        VirtualItemMeasurement { index: 0, size: 96.0 },
+        VirtualItemMeasurement {
+            index: 0,
+            size: 96.0
+        },
     ));
     assert!(!iced_record_item_measurement(
         "list-a",
-        VirtualItemMeasurement { index: 0, size: 96.2 },
+        VirtualItemMeasurement {
+            index: 0,
+            size: 96.2
+        },
     ));
     assert!(iced_record_item_measurement(
         "list-b",
-        VirtualItemMeasurement { index: 0, size: 48.0 },
+        VirtualItemMeasurement {
+            index: 0,
+            size: 48.0
+        },
     ));
 
     let cfg_a = iced_apply_cached_sizes("list-a", 10, VirtualWindowConfig::new(10, 40.0));
@@ -853,10 +941,16 @@ fn iced_keyed_size_cache_isolates_lists_and_min_size_enforces_floor() {
     // Shrink eviction drops out-of-bounds indices without affecting the other list.
     assert!(iced_record_item_measurement(
         "list-a",
-        VirtualItemMeasurement { index: 5, size: 140.0 },
+        VirtualItemMeasurement {
+            index: 5,
+            size: 140.0
+        },
     ));
     let shrunk = iced_apply_cached_sizes("list-a", 2, VirtualWindowConfig::new(2, 40.0));
-    assert_eq!(shrunk.measured_sizes.keys().copied().collect::<Vec<_>>(), vec![0]);
+    assert_eq!(
+        shrunk.measured_sizes.keys().copied().collect::<Vec<_>>(),
+        vec![0]
+    );
     assert_eq!(iced_cached_item_sizes("list-b").get(&0), Some(&48.0));
 
     clear_iced_item_size_cache("list-a");
@@ -881,4 +975,213 @@ fn iced_keyed_size_cache_isolates_lists_and_min_size_enforces_floor() {
         .as_widget_mut()
         .layout(&mut tree, &renderer, &tight_limits);
     assert_eq!(tight_node.bounds().size(), Size::new(100.0, 80.0));
+}
+
+#[test]
+fn iced_zero_clone_cached_window_and_render_use_cache_without_cloning_cfg_map() {
+    use draki_plugin_virtual::iced::{
+        clear_iced_item_size_cache, iced_cached_item_sizes, iced_record_item_measurement,
+        iced_should_update_cached_window, virtual_list_auto_measured,
+    };
+    use draki_plugin_virtual::{
+        VirtualItemMeasurement, should_update_virtual_window_with_extra_sizes,
+    };
+
+    #[allow(dead_code)]
+    #[derive(Debug, Clone)]
+    enum ZeroCloneMsg {
+        Scroll(VirtualScrollMetrics),
+        Measure(VirtualItemMeasurement),
+    }
+
+    let key = "zero-clone-iced-list";
+    clear_iced_item_size_cache(key);
+
+    assert!(iced_record_item_measurement(
+        key,
+        VirtualItemMeasurement {
+            index: 0,
+            size: 120.0,
+        },
+    ));
+    assert!(iced_record_item_measurement(
+        key,
+        VirtualItemMeasurement {
+            index: 1,
+            size: 80.0,
+        },
+    ));
+    assert!(iced_record_item_measurement(
+        key,
+        VirtualItemMeasurement {
+            index: 2,
+            size: 200.0,
+        },
+    ));
+
+    // Config has an EMPTY measured_sizes map (no iced_apply_cached_sizes BTreeMap clone).
+    let base_cfg = VirtualWindowConfig::new(100, 40.0)
+        .with_viewport_size(300.0)
+        .with_overscan(0)
+        .with_scroll_offset(200.0);
+    assert!(base_cfg.measured_sizes.is_empty());
+
+    // 1. iced_should_update_cached_window and should_update_virtual_window_with_extra_sizes
+    //    consult cached variable heights directly without cloning base_cfg.
+    let snapshot = iced_cached_item_sizes(key);
+    assert!(!iced_should_update_cached_window(
+        key, &base_cfg, 10.0, 300.0, 90.0, 300.0
+    ));
+    assert_eq!(
+        iced_should_update_cached_window(key, &base_cfg, 10.0, 300.0, 125.0, 300.0),
+        should_update_virtual_window_with_extra_sizes(
+            &base_cfg,
+            10.0,
+            300.0,
+            125.0,
+            300.0,
+            Some(&snapshot),
+        )
+    );
+    assert!(iced_should_update_cached_window(
+        key, &base_cfg, 10.0, 300.0, 125.0, 300.0
+    ));
+
+    // 2. virtual_list_auto_measured reads ICED_ITEM_SIZE_CACHES directly during render
+    //    even when base_cfg.measured_sizes is empty:
+    //    total = 120 + 80 + 200 + 97 * 40 = 4,280px; at offset 200 -> items [2, 3, 4, 5].
+    let renderer = headless_renderer();
+    let items: Vec<usize> = (0..100).collect();
+    let mut rendered = Vec::new();
+    let mut el: Element<'_, ZeroCloneMsg> = virtual_list_auto_measured(
+        Some(key),
+        &items,
+        base_cfg,
+        ZeroCloneMsg::Scroll,
+        ZeroCloneMsg::Measure,
+        |_item, idx| {
+            rendered.push(idx);
+            let h = match idx {
+                0 => 120.0,
+                1 => 80.0,
+                2 => 200.0,
+                _ => 40.0,
+            };
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(h))
+                .into()
+        },
+    );
+    assert_eq!(rendered, vec![2, 3, 4, 5]);
+    let mut tree = Tree::new(&el);
+    let node = el.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &Limits::new(Size::ZERO, Size::new(300.0, 300.0)),
+    );
+    assert_eq!(node.children()[0].bounds().height, 4_280.0);
+
+    clear_iced_item_size_cache(key);
+}
+
+#[test]
+fn iced_virtual_list_preserves_initial_scroll_offset_across_zero_bounds_frame1_and_live_frame2() {
+    let renderer = headless_renderer();
+    let items: Vec<usize> = (0..100).collect();
+    let mut cb = clipboard::Null;
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+
+    // Frame 1: initial scroll_offset = 400.0 while bounds are 0x0 before first real window layout.
+    let cfg_f1 = VirtualWindowConfig::new(items.len(), 40.0)
+        .with_viewport_size(0.0)
+        .with_overscan(0)
+        .with_scroll_offset(400.0);
+    let mut el_f1: Element<'_, Msg> = virtual_list_measured(
+        Some("iced-init-offset"),
+        &items,
+        cfg_f1,
+        Msg::Measured,
+        |_item, _idx| {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    let mut tree = Tree::new(&el_f1);
+    let zero_vp = Rectangle::with_size(Size::ZERO);
+    let node_f1 =
+        el_f1
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::ZERO));
+    let mut msgs_f1 = Vec::new();
+    let mut shell_f1 = Shell::new(&mut msgs_f1);
+    el_f1.as_widget_mut().update(
+        &mut tree,
+        &redraw,
+        Layout::new(&node_f1),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut shell_f1,
+        &zero_vp,
+    );
+    for msg in &msgs_f1 {
+        if let Msg::Measured(metrics) = msg {
+            assert_eq!(
+                metrics.offset, 400.0,
+                "Frame 1 must not snap initial offset to 0.0"
+            );
+        }
+    }
+
+    // Frame 2: live 800x600 viewport arrives -> Scrollable state syncs to 400.0 and renders items 10..25.
+    let mut rendered_f2 = Vec::new();
+    let cfg_f2 = VirtualWindowConfig::new(items.len(), 40.0)
+        .with_viewport_size(600.0)
+        .with_overscan(0)
+        .with_scroll_offset(400.0);
+    let mut el_f2: Element<'_, Msg> = virtual_list_measured(
+        Some("iced-init-offset"),
+        &items,
+        cfg_f2,
+        Msg::Measured,
+        |_item, idx| {
+            rendered_f2.push(idx);
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(40.0))
+                .into()
+        },
+    );
+    assert_eq!(rendered_f2, (10..25).collect::<Vec<_>>());
+    tree.diff(&el_f2);
+    let live_vp = Rectangle::with_size(Size::new(800.0, 600.0));
+    let node_f2 = el_f2.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &Limits::new(Size::ZERO, live_vp.size()),
+    );
+    let mut msgs_f2 = Vec::new();
+    let mut shell_f2 = Shell::new(&mut msgs_f2);
+    el_f2.as_widget_mut().update(
+        &mut tree,
+        &redraw,
+        Layout::new(&node_f2),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut cb,
+        &mut shell_f2,
+        &live_vp,
+    );
+    assert_eq!(
+        msgs_f2,
+        vec![Msg::Measured(VirtualScrollMetrics {
+            offset: 400.0,
+            viewport: 600.0,
+        })]
+    );
 }

@@ -3,7 +3,7 @@
   "appDir": "./app",
   "outDir": "./src/generated",
   "defaultTheme": "light",
-  "plugins": ["mdx"],
+  "plugins": ["mdx", "@draki/virtual"],
   "mdx": {
     "prose": {
       "size": "base",

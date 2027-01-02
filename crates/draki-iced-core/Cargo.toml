@@ -28,6 +28,7 @@ raw-window-handle = { version = "0.6", optional = true }
 
 [dev-dependencies]
 draki-bdd-harness = { path = "../../tests/bdd/rust-harness" }
+iced = { version = "0.14", default-features = false, features = ["advanced"] }
 iced_runtime = "0.14"
 
 [[test]]

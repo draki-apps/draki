@@ -52,8 +52,7 @@ pub fn decode_debug_element_uid(element_id: &ElementId) -> Option<u32> {
             parse_uid_from_node_id(name.as_ref())
         }
         ElementId::NamedChild(parent, child_name) => {
-            parse_uid_from_node_id(child_name.as_ref())
-                .or_else(|| decode_debug_element_uid(parent))
+            parse_uid_from_node_id(child_name.as_ref()).or_else(|| decode_debug_element_uid(parent))
         }
         _ => None,
     }
@@ -220,9 +219,7 @@ pub fn has_shared_lease() -> bool {
 
 /// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
 pub fn register_shared_http_hub(hub: &Arc<DevToolsHub>) {
-    let mut guard = SHARED_HTTP_HUB
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = SHARED_HTTP_HUB.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(hub);
 }
 
@@ -241,9 +238,7 @@ pub fn global_hub() -> Option<Arc<DevToolsHub>> {
 }
 
 fn register_shared_capturer(capturer: &Arc<crate::recorder::GpuiFrameCapturer>) {
-    let mut guard = SHARED_CAPTURER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = SHARED_CAPTURER.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(capturer);
 }
 
@@ -277,9 +272,7 @@ fn register_active_hub_with_index(
     hub: Arc<DevToolsHub>,
     node_index: Arc<HashMap<String, NodeDebugMeta>>,
 ) {
-    let mut guard = active_slots()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = active_slots().write().unwrap_or_else(|e| e.into_inner());
     guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &hub));
     guard.push(ActiveDevToolsSlot { hub, node_index });
 }
@@ -636,7 +629,11 @@ impl GpuiDevTools {
             endpoint, mode, "gpui", app_title, build_id,
         )?;
         let active_hub = Arc::clone(session.hub());
-        Ok(Self::from_hub_and_session(Some(session), active_hub, app_title))
+        Ok(Self::from_hub_and_session(
+            Some(session),
+            active_hub,
+            app_title,
+        ))
     }
 
     /// Attaches a secondary window to the process-wide shared DevTools lease using `build_id`.
@@ -818,10 +815,10 @@ impl GpuiDevTools {
         if requests.is_empty() {
             return;
         }
-        let result = self
-            .lease
-            .capturer()
-            .capture_window_png_now(window, window_label, window_title);
+        let result =
+            self.lease
+                .capturer()
+                .capture_window_png_now(window, window_label, window_title);
         if let Ok(ref png) = result {
             self.lease
                 .active_hub
@@ -1406,20 +1403,14 @@ mod tests {
 
     fn clear_all_shared_slots() {
         clear_active_hub();
-        *SHARED_HTTP_HUB
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Weak::new();
-        *SHARED_CAPTURER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Weak::new();
+        *SHARED_HTTP_HUB.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
+        *SHARED_CAPTURER.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
         *SHARED_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
     }
 
     impl ActiveHubGuard {
         fn acquire() -> Self {
-            let guard = GLOBAL_SLOT_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = GLOBAL_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             clear_all_shared_slots();
             Self(guard)
         }
@@ -1521,6 +1512,7 @@ mod tests {
 
     #[test]
     fn gpui_devtools_starts_on_ipc_endpoint_and_registers_active_hub() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let _guard = ActiveHubGuard::acquire();
         assert!(active_hub().is_none());
 
@@ -1744,6 +1736,7 @@ mod tests {
 
     #[test]
     fn apply_devtools_style_applies_overrides_highlight_and_layout_explain_to_div_and_stateful() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let hub = DevToolsHub::new("gpui", "Style Test", SAMPLE_MANIFEST);
         hub.apply_command(DevToolsCommand::SetStyleOverride {
             node_id: "page:Home#1".into(),
@@ -1809,6 +1802,7 @@ mod tests {
 
     #[test]
     fn multi_window_active_hub_stack_restores_primary_on_secondary_drop() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let _guard = ActiveHubGuard::acquire();
         let secondary_manifest = r#"{
             "elements": [{
@@ -1890,6 +1884,7 @@ mod tests {
 
     #[test]
     fn shared_http_hub_merges_window_nodes_and_routes_input_by_label() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let _guard = ActiveHubGuard::acquire();
         let ep = draki_devtools::default_ipc_endpoint("gpui-shared");
         let primary = GpuiDevTools::start_on_endpoint(
@@ -1964,6 +1959,7 @@ mod tests {
 
     #[test]
     fn attach_shared_shares_hub_and_capturer_and_dropping_secondary_keeps_primary_active() {
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let _guard = ActiveHubGuard::acquire();
         let ep = draki_devtools::default_ipc_endpoint("gpui-attach");
         let primary = GpuiDevTools::start_on_endpoint(
@@ -1996,9 +1992,15 @@ mod tests {
         // Closing primary while a secondary window remains open (ExitWhenAllClosed) must keep
         // the shared DevTools IPC server and hub alive until the secondary also drops.
         let surviving_secondary = GpuiDevTools::attach_shared("Inspector", SAMPLE_MANIFEST);
-        let shared_endpoint = primary.endpoint().expect("primary devtools endpoint").to_string();
+        let shared_endpoint = primary
+            .endpoint()
+            .expect("primary devtools endpoint")
+            .to_string();
         drop(primary);
-        assert_eq!(surviving_secondary.endpoint(), Some(shared_endpoint.as_str()));
+        assert_eq!(
+            surviving_secondary.endpoint(),
+            Some(shared_endpoint.as_str())
+        );
         assert!(active_hub().is_some_and(|h| Arc::ptr_eq(&h, surviving_secondary.hub())));
         drop(surviving_secondary);
         assert!(active_hub().is_none());
@@ -2006,11 +2008,16 @@ mod tests {
 
     #[test]
     fn gpui_compact_uid_ids_dormant_tracking_and_codemap_inspector_resolution() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use draki_devtools::{CodeMap, StyleOverride};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
 
         assert_eq!(decode_debug_element_uid(&debug_element_id(42)), Some(42));
-        assert_eq!(decode_debug_element_uid(&debug_loop_element_id(42, 7)), Some(42));
+        assert_eq!(
+            decode_debug_element_uid(&debug_loop_element_id(42, 7)),
+            Some(42)
+        );
         assert_eq!(decode_debug_element_uid(&debug_element_id(0)), None);
         assert_eq!(decode_debug_element_uid(&debug_loop_element_id(0, 7)), None);
         assert_eq!(decode_debug_element_uid(&ElementId::Integer(42)), None);
@@ -2097,8 +2104,7 @@ mod tests {
             Some("page:Home#7")
         );
         assert_eq!(
-            lookup_element_id(&debug_loop_element_id(7, 3), &idx)
-                .and_then(|m| m.source_display()),
+            lookup_element_id(&debug_loop_element_id(7, 3), &idx).and_then(|m| m.source_display()),
             Some("app/page.tsx:12:9".to_string())
         );
 
@@ -2161,10 +2167,11 @@ mod tests {
 
     #[test]
     fn dormant_gpui_devtools_skips_polling_and_capturer_and_handles_repeated_layout_and_frame_timings()
-    {
+     {
         use draki_devtools::CodeMapStatus;
         use gpui::{Render, TestAppContext};
 
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
         let _guard = ActiveHubGuard::acquire();
         assert!(!has_shared_lease());
 
@@ -2215,7 +2222,14 @@ mod tests {
                 let (_, mut tracked_state2) = tracked.request_layout(None, None, window, cx);
                 assert!(tracked_state1.is_some());
                 assert!(tracked_state2.is_none());
-                tracked.prepaint(None, None, Bounds::default(), &mut tracked_state2, window, cx);
+                tracked.prepaint(
+                    None,
+                    None,
+                    Bounds::default(),
+                    &mut tracked_state2,
+                    window,
+                    cx,
+                );
                 tracked.paint(
                     None,
                     None,
