@@ -550,10 +550,9 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 radius: hit.radius + 3.0,
                 stroke: StrokeStyle::solid(col, 2.0),
             });
-            let mut rows = vec![
-                (col, "X".to_string(), spec.x_axis.format.format(hit.xv)),
-                (col, "Y".to_string(), spec.y_axis.format.format(hit.yv)),
-            ];
+            let mut rows = Vec::with_capacity(3);
+            rows.push((col, "X".to_string(), spec.x_axis.format.format(hit.xv)));
+            rows.push((col, "Y".to_string(), spec.y_axis.format.format(hit.yv)));
             if let Some(sv) = hit.sv {
                 rows.push((col, "Size".to_string(), spec.y_axis.format.format(sv)));
             }

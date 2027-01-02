@@ -162,7 +162,7 @@ impl NumericScale {
         }
         let step_f = finite_domain(step.abs().max(1e-6), 1.0);
 
-        let mut ticks = Vec::new();
+        let mut ticks = Vec::with_capacity(tick_count.max(2));
         if valid_forced_min.is_some() || valid_forced_max.is_some() {
             for i in 0..tick_count {
                 let frac = i as f64 / (tick_count - 1).max(1) as f64;
@@ -253,7 +253,7 @@ impl NumericScale {
 
         let span = max_exp.saturating_sub(min_exp).max(1);
         let exp_step = (span / 6).max(1);
-        let mut ticks = Vec::new();
+        let mut ticks = Vec::with_capacity(8);
         let mut e = min_exp;
         let mut guard = 0usize;
         while e <= max_exp && guard < 64 {
@@ -304,9 +304,9 @@ impl NumericScale {
                 }
             }
             AxisScale::Log => {
-                let min = f64::from(self.min).max(1e-6);
-                let max = f64::from(self.max).max(min * 1.01).max(1e-6);
-                let safe_v = f64::from(v).max(min).max(1e-6);
+                let min = f64::from(self.min).max(1.0e-38);
+                let max = f64::from(self.max).max(min * 1.01).max(1.0e-38);
+                let safe_v = f64::from(v).max(min).max(1.0e-38);
                 let lo = min.log10();
                 let hi = max.log10();
                 let span = hi - lo;

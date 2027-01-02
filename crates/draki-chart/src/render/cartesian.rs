@@ -506,13 +506,18 @@ impl<'a> CartesianContext<'a> {
 
     #[inline]
     fn y_for_animated(&self, v: f32, side: AxisSide) -> f32 {
-        if self.settled {
+        if self.settled || !v.is_finite() {
             return self.y_for_raw(v, side);
         }
         let scale = self.scale_for(side);
         let base = scale.baseline();
-        let animated_v = base + (v - base) * self.progress;
-        self.y_for_raw(animated_v, side)
+        let animated_v =
+            f64::from(base) + (f64::from(v) - f64::from(base)) * f64::from(self.progress);
+        if animated_v.is_finite() {
+            self.y_for_raw(animated_v as f32, side)
+        } else {
+            self.y_for_raw(v, side)
+        }
     }
 
     #[inline]
@@ -520,6 +525,30 @@ impl<'a> CartesianContext<'a> {
         let scale = self.scale_for(side);
         self.y_for_raw(scale.baseline(), side)
     }
+}
+
+/// Bounds X-axis label width estimation to at most 64 evenly sampled labels so
+/// 120Hz hover/pan frames stay O(1) even on 100k+ point series.
+fn sample_max_label_width(labels: &[String], vis_start: usize, count: usize) -> f32 {
+    const MAX_SAMPLES: usize = 64;
+    let slice_len = labels.len().saturating_sub(vis_start).min(count);
+    if slice_len == 0 {
+        return 44.0;
+    }
+    let mut max_w = 44.0_f32;
+    if slice_len <= MAX_SAMPLES {
+        for lbl in &labels[vis_start..vis_start + slice_len] {
+            max_w = max_w.max(estimate_text_width(lbl, 10.0) + 14.0);
+        }
+        return max_w;
+    }
+    let last = slice_len - 1;
+    let denom = MAX_SAMPLES - 1;
+    for i in 0..MAX_SAMPLES {
+        let offset = (i * last) / denom;
+        max_w = max_w.max(estimate_text_width(&labels[vis_start + offset], 10.0) + 14.0);
+    }
+    max_w
 }
 
 #[inline]
@@ -669,14 +698,7 @@ fn draw_cartesian_grid_and_axes(
 
     // X-axis labels + optional vertical gridlines.
     let count = ctx.visible_count();
-    let max_lbl_w = ctx
-        .spec
-        .labels
-        .iter()
-        .skip(ctx.vis_start)
-        .take(count)
-        .map(|l| estimate_text_width(l, 10.0) + 14.0)
-        .fold(44.0_f32, f32::max);
+    let max_lbl_w = sample_max_label_width(&ctx.spec.labels, ctx.vis_start, count);
     let step = ((count as f32 * max_lbl_w) / ctx.plot.width.max(1.0))
         .ceil()
         .max(1.0) as usize;
@@ -1092,11 +1114,8 @@ fn draw_line_and_area_series(
                     for &bp in bot_pts.iter().rev() {
                         area_cmds.push(PathCmd::LineTo(bp));
                     }
-                } else {
-                    area_cmds.push(PathCmd::LineTo(Point::new(
-                        top_pts.last().unwrap().x,
-                        baseline_y,
-                    )));
+                } else if let Some(last) = top_pts.last() {
+                    area_cmds.push(PathCmd::LineTo(Point::new(last.x, baseline_y)));
                     area_cmds.push(PathCmd::LineTo(Point::new(top_pts[0].x, baseline_y)));
                 }
                 area_cmds.push(PathCmd::Close);
@@ -1293,7 +1312,7 @@ fn draw_cartesian_hover(
         .cloned()
         .unwrap_or_else(|| format!("#{}", hi + 1));
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(ctx.visible_indices.len());
     let mut best_click: Option<(f32, ChartClickEvent)> = None;
     let stacked = ctx.spec.stacking != StackingMode::None;
     let stacked_area = stacked && ctx.spec.kind == ChartKind::Area;
@@ -1803,7 +1822,7 @@ fn render_horizontal_bar(
         } else {
             1.0
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(visible_indices.len());
         for &si in visible_indices {
             if let Some(&val) = values[si].get(hr)
                 && val.is_finite()
