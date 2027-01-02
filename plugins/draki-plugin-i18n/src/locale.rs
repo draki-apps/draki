@@ -161,6 +161,63 @@ impl Locale {
     }
 }
 
+/// Normalizes an OS / POSIX locale string (e.g. `zh_CN.UTF-8`, `en_US@euro`, `C.UTF-8`)
+/// into a canonical BCP-47 locale tag, returning `None` for `"C"`, `"POSIX"`, or malformed tags.
+pub fn normalize_posix_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_encoding = trimmed.split(['.', '@']).next().unwrap_or(trimmed).trim();
+    if without_encoding.is_empty()
+        || without_encoding.eq_ignore_ascii_case("c")
+        || without_encoding.eq_ignore_ascii_case("posix")
+    {
+        return None;
+    }
+    Locale::parse(without_encoding)
+        .ok()
+        .map(|loc| loc.as_str().to_string())
+}
+
+/// Negotiates the best supported catalog [`Locale`] for a raw user preference or OS locale string.
+///
+/// Walks the requested locale's BCP-47 fallback chain against `available`, then falls back to any
+/// available locale sharing the same primary language subtag (e.g. `zh_CN.UTF-8` -> `zh-CN` or `zh-Hans`,
+/// `en-US` -> `en`), and finally returns `fallback`.
+pub fn negotiate_locale(requested: &str, available: &[Locale], fallback: &Locale) -> Locale {
+    let trimmed = requested.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return fallback.clone();
+    }
+
+    let parsed = normalize_posix_locale_tag(trimmed)
+        .and_then(|tag| Locale::parse(&tag).ok())
+        .or_else(|| Locale::parse(trimmed).ok());
+
+    let Some(target) = parsed else {
+        return fallback.clone();
+    };
+
+    for candidate in target.fallback_chain(None) {
+        if available.contains(&candidate) {
+            return candidate;
+        }
+    }
+
+    if let Some(same_lang) = available
+        .iter()
+        .find(|loc| loc.language() == target.language())
+    {
+        return same_lang.clone();
+    }
+
+    fallback.clone()
+}
+
 impl FromStr for Locale {
     type Err = I18nError;
 

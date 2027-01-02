@@ -116,8 +116,17 @@ export function emitI18nPayloadExpr(op: PluginEffectOp, fns: PluginPayloadFns): 
   if (op.command === "load_json" && op.args.length >= 2) {
     return `format!("{{\\"locale\\":{},\\"json\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
   }
+  if (op.command === "load_yaml" && op.args.length >= 2) {
+    return `format!("{{\\"locale\\":{},\\"yaml\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
+  }
+  if (op.command === "load_toml" && op.args.length >= 2) {
+    return `format!("{{\\"locale\\":{},\\"toml\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
+  }
   if (op.command === "load_file" && op.args.length >= 2) {
     return `format!("{{\\"locale\\":{},\\"path\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)})`;
+  }
+  if (op.command === "load_dir" && op.args.length >= 1) {
+    return `format!("{{\\"path\\":{}}}", ${jsonString(fns, op.args[0]!)})`;
   }
   if (op.command === "set_override" && op.args.length >= 3) {
     return `format!("{{\\"locale\\":{},\\"key\\":{},\\"template\\":{}}}", ${jsonString(fns, op.args[0]!)}, ${jsonString(fns, op.args[1]!)}, ${jsonString(fns, op.args[2]!)})`;

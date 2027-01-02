@@ -36,11 +36,15 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "test": "node --import tsx --test test/*.test.tsx"
+  },
   "draki": {
     "engines": [
       "iced",
       "gpui"
     ],
+    "compilerPlugin": true,
     "crates": {
       "draki-plugin-i18n": "0.3"
     }

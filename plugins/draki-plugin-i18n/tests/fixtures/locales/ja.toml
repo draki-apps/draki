@@ -1,0 +1,13 @@
+# External Japanese TOML locale catalog fixture
+greeting = "こんにちは、{name}！"
+
+[app]
+name = "Draki"
+tagline = "TSX ネイティブ UI"
+
+[settings]
+title = "設定"
+appearance = "外観"
+
+[items]
+count = "{count, plural, other {# 件}}"

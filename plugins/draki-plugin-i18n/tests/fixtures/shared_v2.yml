@@ -1,0 +1,8 @@
+_version: 2
+tray:
+  show:
+    en: "Show Window"
+    zh-CN: "显示主窗口"
+  quit:
+    en: "Quit {app}"
+    zh-CN: "退出 {app}"

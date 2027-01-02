@@ -1,0 +1,10 @@
+# External Chinese locale catalog fixture
+app:
+  name: Draki
+  tagline: "原生 TSX 桌面界面"
+settings:
+  title: 设置
+  appearance: 外观
+items:
+  count: "共 {count} 项"
+greeting: "你好，{name}！"

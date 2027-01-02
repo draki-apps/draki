@@ -1,0 +1,14 @@
+{
+  "app": {
+    "name": "Draki",
+    "tagline": "Native UI from TSX"
+  },
+  "settings": {
+    "title": "Settings",
+    "appearance": "Appearance"
+  },
+  "items": {
+    "count": "{count, plural, zero {No items} one {# item} other {# items}}"
+  },
+  "greeting": "Hello, {name}!"
+}

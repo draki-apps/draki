@@ -17,6 +17,9 @@ pub enum I18nError {
     #[error("invalid catalog structure for locale `{locale}`: {reason}")]
     CatalogFormat { locale: String, reason: String },
 
+    #[error("i18n catalog validation failed: {reason}")]
+    CatalogValidation { reason: String },
+
     #[error("failed to read catalog file `{path}`: {source}")]
     Io {
         path: PathBuf,

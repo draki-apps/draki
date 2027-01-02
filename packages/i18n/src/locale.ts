@@ -252,3 +252,69 @@ export function cldrPluralCategory(locale: string, n: number): PluralCategory {
 
   return isInt && i === 1 ? "one" : "other";
 }
+
+/**
+ * Strips POSIX encoding/modifier suffixes (e.g. `"zh_CN.UTF-8@euro"` -> `"zh-CN"`),
+ * returning `undefined` for `"C"`, `"POSIX"`, or empty inputs.
+ */
+export function normalizePosixLocaleTag(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "C" || trimmed === "POSIX") return undefined;
+  const base = trimmed.split(/[.@]/)[0]?.trim() ?? "";
+  if (!base || base === "C" || base === "POSIX") return undefined;
+  return base.replace(/_/g, "-");
+}
+
+/**
+ * Negotiates the best available catalog locale for one or more preferred BCP-47 / POSIX
+ * locale tags, walking subtag truncations (`zh-Hans-CN -> zh-Hans -> zh`), region-matched
+ * or primary-language catalog siblings (`zh -> zh-CN`), and finally `fallbackLocale`.
+ */
+export function negotiateLocale<TLocale extends string = string>(
+  preferred: string | readonly string[],
+  availableLocales: readonly TLocale[],
+  fallbackLocale: TLocale,
+): TLocale {
+  const canonicalFallback = canonicalizeLocale(fallbackLocale) as TLocale;
+  if (availableLocales.length === 0) return canonicalFallback;
+
+  const availableByCanonical = new Map<string, TLocale>();
+  const parsedAvailable: Array<{ tag: TLocale; parsed: ParsedLocale }> = [];
+  for (const avail of availableLocales) {
+    const parsed = parseLocale(avail);
+    availableByCanonical.set(parsed.canonical, parsed.canonical as TLocale);
+    parsedAvailable.push({ tag: parsed.canonical as TLocale, parsed });
+  }
+
+  const list = typeof preferred === "string" ? [preferred] : preferred;
+  for (const rawCandidate of list) {
+    if (typeof rawCandidate !== "string") continue;
+    const normalized = normalizePosixLocaleTag(rawCandidate);
+    if (!normalized) continue;
+    let parsed: ParsedLocale;
+    try {
+      parsed = parseLocale(normalized);
+    } catch {
+      continue;
+    }
+
+    for (const step of buildFallbackChain(parsed.canonical)) {
+      const direct = availableByCanonical.get(step);
+      if (direct !== undefined) return direct;
+    }
+
+    if (parsed.region) {
+      const regionMatch = parsedAvailable.find(
+        (item) =>
+          item.parsed.language === parsed.language && item.parsed.region === parsed.region,
+      );
+      if (regionMatch) return regionMatch.tag;
+    }
+
+    const langMatch = parsedAvailable.find((item) => item.parsed.language === parsed.language);
+    if (langMatch) return langMatch.tag;
+  }
+
+  return availableByCanonical.get(canonicalFallback) ?? canonicalFallback;
+}
+

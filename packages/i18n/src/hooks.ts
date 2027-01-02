@@ -6,7 +6,9 @@ import {
   pluginEffect,
   useContext,
   useUiState,
+  type BatchableAction,
   type BoolExpr,
+  type CombinedActionBinding,
   type DrakiChild,
   type EffectArgInput,
   type IrExpr,
@@ -20,7 +22,9 @@ import {
 } from "@draki/core";
 import { jsx } from "@draki/core/jsx-runtime";
 import {
+  isCatalogDefinition,
   normalizeDirectionOverrides,
+  refreshCatalogIfNeeded,
   type CatalogDefinition,
 } from "./catalog.ts";
 import {
@@ -43,6 +47,11 @@ import {
   type PluralBranch,
 } from "./icu.ts";
 import {
+  resolveProjectDefaultCatalog,
+  type RegisteredLocale,
+  type RegisteredTranslationKey,
+} from "./loader.ts";
+import {
   FRENCH_LIKE_LANGS,
   INVARIABLE_PLURAL_LANGS,
   MODULO_PLURAL_LANGS,
@@ -61,6 +70,16 @@ export interface UseI18nOptions<TLocale extends string = string> {
   readonly defaultLocale?: TLocale;
   readonly stateName?: string;
   readonly directionOverrides?: Readonly<Partial<Record<string, TextDirection>>>;
+  /**
+   * Optional reactive locale expression bound directly to a Rust `#[draki_model]` state field
+   * (e.g. `locale: model.effective_locale`) instead of allocating a per-page `useUiState` field.
+   */
+  readonly locale?: StrExpr<TLocale> | StrExpr<string>;
+  /**
+   * Optional contract or UI action batched automatically when `i18n.setLocale(...)` is triggered
+   * (e.g. `onSetLocale: actions.setLocalePref`).
+   */
+  readonly onSetLocale?: (locale: string) => BatchableAction;
 }
 
 export interface I18nHandle<
@@ -74,10 +93,13 @@ export interface I18nHandle<
   readonly dir: StrExpr<"rtl" | "ltr">;
   readonly catalog: CatalogDefinition<TLocale, TKey>;
   t(key: TKey, params?: I18nParams): StrExpr;
-  setLocale(nextLocale: TLocale | (string & {})): LocalActionBinding;
+  setLocale(nextLocale: TLocale | (string & {})): LocalActionBinding | CombinedActionBinding;
   cycleLocale(locales?: readonly string[]): LocalActionBinding;
   loadCatalogJson(locale: StrInput, json: StrInput): LocalActionBinding;
+  loadCatalogYaml(locale: StrInput, yaml: StrInput): LocalActionBinding;
+  loadCatalogToml(locale: StrInput, toml: StrInput): LocalActionBinding;
   loadCatalogFile(locale: StrInput, path: StrInput): LocalActionBinding;
+  loadLocalesDir(dirPath: StrInput): LocalActionBinding;
   setOverride(locale: StrInput, key: StrInput, template: StrInput): LocalActionBinding;
   removeOverride(locale: StrInput, key: StrInput): LocalActionBinding;
   clearOverrides(locale?: StrInput): LocalActionBinding;
@@ -98,8 +120,8 @@ export interface TransProps<
 }
 
 export type I18nProviderProps<
-  TLocale extends string = string,
-  TKey extends string = string,
+  TLocale extends string = RegisteredLocale,
+  TKey extends string = RegisteredTranslationKey,
 > =
   | {
       readonly i18n: I18nHandle<TLocale, TKey>;
@@ -108,7 +130,7 @@ export type I18nProviderProps<
     }
   | ({
       readonly i18n?: undefined;
-      readonly catalog: CatalogDefinition<TLocale, TKey>;
+      readonly catalog?: CatalogDefinition<TLocale, TKey>;
       readonly children?: DrakiChild;
     } & UseI18nOptions<TLocale>);
 
@@ -116,6 +138,21 @@ const I18nContext = createContext<I18nHandle<any, any> | null>(null);
 
 function normalizeStaticLocaleArg(value: StrInput): StrInput {
   return typeof value === "string" ? canonicalizeLocale(value) : value;
+}
+
+function irExprEquals(a: IrExpr, b: IrExpr): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "literal_string" && b.kind === "literal_string") {
+    return a.value === b.value;
+  }
+  if (a.kind === "literal_number" && b.kind === "literal_number") {
+    return Object.is(a.value, b.value);
+  }
+  if (a.kind === "literal_bool" && b.kind === "literal_bool") {
+    return a.value === b.value;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function buildDynamicPluralCondition(
@@ -432,18 +469,52 @@ function buildRtlCheckExpr(
 
 /**
  * Compile-time zero-JS + dynamic runtime i18n hook built purely on `@draki/core` primitives
- * (`useUiState`, `draki_ops`, `batch`, and `pluginEffect("i18n", ...)`).
+ * (`useUiState` or contract `model.*` locale state, `draki_ops`, `batch`, and `pluginEffect("i18n", ...)`).
+ *
+ * Accepts an explicit `CatalogDefinition` from `defineI18n(...)` (recommended external `locales/` files)
+ * or omits `catalog` to auto-discover `<projectDir>/locales` by convention.
  */
+export function useI18n<
+  TLocale extends string = RegisteredLocale,
+  TKey extends string = RegisteredTranslationKey,
+>(options?: UseI18nOptions<TLocale>): I18nHandle<TLocale, TKey>;
 export function useI18n<TLocale extends string, TKey extends string>(
   catalog: CatalogDefinition<TLocale, TKey>,
-  options: UseI18nOptions<TLocale> = {},
+  options?: UseI18nOptions<TLocale>,
+): I18nHandle<TLocale, TKey>;
+export function useI18n<TLocale extends string, TKey extends string>(
+  catalogOrOptions?: CatalogDefinition<TLocale, TKey> | UseI18nOptions<TLocale>,
+  maybeOptions?: UseI18nOptions<TLocale>,
 ): I18nHandle<TLocale, TKey> {
+  const hasExplicitCatalog = isCatalogDefinition(catalogOrOptions);
+  const rawCatalog = hasExplicitCatalog
+    ? catalogOrOptions
+    : (resolveProjectDefaultCatalog() as unknown as CatalogDefinition<TLocale, TKey>);
+  const catalog = refreshCatalogIfNeeded(rawCatalog);
+  const options: UseI18nOptions<TLocale> = hasExplicitCatalog
+    ? (maybeOptions ?? {})
+    : ((catalogOrOptions as UseI18nOptions<TLocale> | undefined) ?? {});
+
   const defaultLocale = (
     options.defaultLocale ? canonicalizeLocale(options.defaultLocale) : catalog.defaultLocale
   ) as TLocale;
   const stateName = options.stateName ?? "locale";
 
-  const [localeState, setLocaleUi] = useUiState(defaultLocale, stateName);
+  let localeState: StrExpr;
+  let setLocaleUi: StringSetter | undefined;
+  if (options.locale !== undefined) {
+    if (getSymbolicKind(options.locale) !== "str") {
+      throw new StaticEvalError(
+        `useI18n(..., { locale }) requires a symbolic StrExpr (such as model.locale or model.effective_locale).`,
+      );
+    }
+    localeState = options.locale as StrExpr;
+  } else {
+    const [uiState, uiSetter] = useUiState(defaultLocale, stateName);
+    localeState = uiState;
+    setLocaleUi = uiSetter;
+  }
+
   const locale = localeState as StrExpr<TLocale>;
   const isRtl = buildRtlCheckExpr(localeState, catalog, options.directionOverrides);
   const dir = isRtl.select("rtl", "ltr") as StrExpr<"rtl" | "ltr">;
@@ -452,10 +523,11 @@ export function useI18n<TLocale extends string, TKey extends string>(
     if (typeof key !== "string" || key.length === 0) {
       throw new StaticEvalError(`i18n.t(key) requires a non-empty static translation key.`);
     }
-    const defaultTemplate = resolveCatalogTemplate(catalog, defaultLocale, key);
-    if (defaultTemplate === undefined && !catalog.keys.includes(key)) {
+    const activeCatalog = refreshCatalogIfNeeded(catalog);
+    const defaultTemplate = resolveCatalogTemplate(activeCatalog, defaultLocale, key);
+    if (defaultTemplate === undefined && !activeCatalog.keys.includes(key)) {
       throw new StaticEvalError(
-        `Unknown compile-time i18n key "${key}". Register it in defineCatalog(...) or use i18n.tDynamic("${key}", setter) for runtime-only keys.`,
+        `Unknown compile-time i18n key "${key}". Add it to your locale files under "${activeCatalog.localesDir ?? "locales"}/" or use i18n.tDynamic("${key}", setter) for runtime-only keys.`,
       );
     }
 
@@ -466,7 +538,7 @@ export function useI18n<TLocale extends string, TKey extends string>(
       params,
     );
 
-    const nonDefaultLocales = catalog.locales.filter((loc) => loc !== defaultLocale);
+    const nonDefaultLocales = activeCatalog.locales.filter((loc) => loc !== defaultLocale);
     if (nonDefaultLocales.length === 0) {
       return makeStrExprFromIr(fallbackIr);
     }
@@ -474,26 +546,39 @@ export function useI18n<TLocale extends string, TKey extends string>(
     let current: StrExpr | IrExpr = fallbackIr;
     for (let i = nonDefaultLocales.length - 1; i >= 0; i -= 1) {
       const loc = nonDefaultLocales[i]!;
-      const tpl = resolveCatalogTemplate(catalog, loc, key) ?? fallbackTemplate;
+      const tpl = resolveCatalogTemplate(activeCatalog, loc, key) ?? fallbackTemplate;
       const branchIr = compileTokensToIr(parseIcuTemplate(tpl), loc, params);
+      if (current === fallbackIr && irExprEquals(branchIr, fallbackIr)) {
+        continue;
+      }
       current = localeState.eq(loc).select(toStrInput(branchIr), toStrInput(current));
     }
 
     return "kind" in current ? makeStrExprFromIr(current) : current;
   };
 
-  const setLocale = (nextLocale: TLocale | (string & {})): LocalActionBinding => {
+  const setLocale = (
+    nextLocale: TLocale | (string & {}),
+  ): LocalActionBinding | CombinedActionBinding => {
     const canonical = canonicalizeLocale(nextLocale);
-    return batch(
-      setLocaleUi(canonical),
-      pluginEffect("i18n", "set_locale", [canonical]),
-    );
+    const pluginCmd = pluginEffect("i18n", "set_locale", [canonical]);
+    if (setLocaleUi !== undefined) {
+      return options.onSetLocale
+        ? batch(setLocaleUi(canonical), options.onSetLocale(canonical), pluginCmd)
+        : batch(setLocaleUi(canonical), pluginCmd);
+    }
+    return options.onSetLocale ? batch(options.onSetLocale(canonical), pluginCmd) : pluginCmd;
   };
 
   const cycleLocale = (locales?: readonly string[]): LocalActionBinding => {
     const list = (locales ?? catalog.locales).map((loc) => canonicalizeLocale(loc));
     if (list.length === 0) {
       throw new StaticEvalError(`i18n.cycleLocale(locales) requires at least one locale.`);
+    }
+    if (!setLocaleUi) {
+      throw new StaticEvalError(
+        `i18n.cycleLocale() requires UI-managed locale state; when binding an external contract model locale ({ locale: model.* }), dispatch a Rust contract action instead.`,
+      );
     }
     return batch(
       setLocaleUi.cycle(list),
@@ -504,8 +589,17 @@ export function useI18n<TLocale extends string, TKey extends string>(
   const loadCatalogJson = (targetLocale: StrInput, json: StrInput): LocalActionBinding =>
     pluginEffect("i18n", "load_json", [normalizeStaticLocaleArg(targetLocale), json]);
 
+  const loadCatalogYaml = (targetLocale: StrInput, yaml: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "load_yaml", [normalizeStaticLocaleArg(targetLocale), yaml]);
+
+  const loadCatalogToml = (targetLocale: StrInput, toml: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "load_toml", [normalizeStaticLocaleArg(targetLocale), toml]);
+
   const loadCatalogFile = (targetLocale: StrInput, path: StrInput): LocalActionBinding =>
     pluginEffect("i18n", "load_file", [normalizeStaticLocaleArg(targetLocale), path]);
+
+  const loadLocalesDir = (dirPath: StrInput): LocalActionBinding =>
+    pluginEffect("i18n", "load_dir", [dirPath]);
 
   const setOverride = (
     targetLocale: StrInput,
@@ -580,7 +674,10 @@ export function useI18n<TLocale extends string, TKey extends string>(
     setLocale,
     cycleLocale,
     loadCatalogJson,
+    loadCatalogYaml,
+    loadCatalogToml,
     loadCatalogFile,
+    loadLocalesDir,
     setOverride,
     removeOverride,
     clearOverrides,
@@ -590,22 +687,31 @@ export function useI18n<TLocale extends string, TKey extends string>(
 
 /**
  * Provides an `I18nHandle` to descendant components (`useI18nContext()` and `<Trans id="..." />`)
- * using compile-time `@draki/core` Context. Accepts either an existing `i18n` handle or a `catalog`
- * (automatically calling `useI18n(catalog, ...)`).
+ * using compile-time `@draki/core` Context. Accepts an existing `i18n` handle, an explicit `catalog`,
+ * or omits both to auto-load external locale files from `<projectDir>/locales`.
  */
-export function I18nProvider<TLocale extends string, TKey extends string>(
-  props: I18nProviderProps<TLocale, TKey>,
-): RawComponentNode {
-  const handle =
+export function I18nProvider<
+  TLocale extends string = RegisteredLocale,
+  TKey extends string = RegisteredTranslationKey,
+>(props: I18nProviderProps<TLocale, TKey>): RawComponentNode {
+  const hookOpts: UseI18nOptions<TLocale> =
     props.i18n !== undefined
-      ? props.i18n
-      : useI18n(props.catalog, {
+      ? {}
+      : {
           ...(props.defaultLocale !== undefined ? { defaultLocale: props.defaultLocale } : {}),
           ...(props.stateName !== undefined ? { stateName: props.stateName } : {}),
           ...(props.directionOverrides !== undefined
             ? { directionOverrides: props.directionOverrides }
             : {}),
-        });
+          ...(props.locale !== undefined ? { locale: props.locale } : {}),
+          ...(props.onSetLocale !== undefined ? { onSetLocale: props.onSetLocale } : {}),
+        };
+  const handle =
+    props.i18n !== undefined
+      ? props.i18n
+      : props.catalog !== undefined
+        ? useI18n(props.catalog, hookOpts)
+        : useI18n<TLocale, TKey>(hookOpts);
   return jsx(I18nContext.Provider, {
     value: handle,
     children: props.children,
@@ -614,8 +720,8 @@ export function I18nProvider<TLocale extends string, TKey extends string>(
 
 /** Reads the nearest enclosing `<I18nProvider>` handle. */
 export function useI18nContext<
-  TLocale extends string = string,
-  TKey extends string = string,
+  TLocale extends string = RegisteredLocale,
+  TKey extends string = RegisteredTranslationKey,
 >(): I18nHandle<TLocale, TKey> {
   const ctx = useContext(I18nContext);
   if (!ctx) {
@@ -630,12 +736,10 @@ export function useI18nContext<
  * Declarative translated text component built purely on `@draki/core`'s `<Text>`.
  * Uses the explicit `i18n` prop when provided, or reads from the enclosing `<I18nProvider>`.
  */
-export function Trans<TLocale extends string = string, TKey extends string = string>({
-  i18n,
-  id,
-  values,
-  ...textProps
-}: TransProps<TLocale, TKey>): RawHNode {
+export function Trans<
+  TLocale extends string = RegisteredLocale,
+  TKey extends string = RegisteredTranslationKey,
+>({ i18n, id, values, ...textProps }: TransProps<TLocale, TKey>): RawHNode {
   const resolved = i18n ?? (useContext(I18nContext) as I18nHandle<TLocale, TKey> | null);
   if (!resolved) {
     throw new StaticEvalError(

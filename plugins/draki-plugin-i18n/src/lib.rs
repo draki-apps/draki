@@ -1,5 +1,6 @@
 //! Dynamic runtime and compile-time internationalization (`i18n`) plugin for Draki.
 
+mod catalog_format;
 mod engine;
 mod error;
 mod format;
@@ -8,23 +9,98 @@ mod plural;
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
+
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent,
     TargetPlatform,
 };
 use serde_json::Value;
 
+pub use catalog_format::CatalogFormat;
 pub use engine::{
-    CatalogFileLoader, DummyI18nEventListener, FsCatalogLoader, I18nEngine, I18nEvent,
-    I18nEventListener, MissingKeyPolicy, MockIoCatalogLoader, PLUGIN_NAME, detect_web_locales,
+    CatalogDiagnostics, CatalogFileLoader, DiscoveredLocaleFile, DummyI18nEventListener,
+    FsCatalogLoader, I18nEngine, I18nEvent, I18nEventListener, MissingKeyPolicy,
+    MockIoCatalogLoader, PLUGIN_NAME, PlaceholderMismatch, detect_web_locales,
 };
 pub use error::I18nError;
 pub use format::{
     FormatValue, extract_placeholders, format_args_vec, format_template, format_template_owned,
     validate_template,
 };
-pub use locale::{Locale, TextDirection};
+pub use locale::{Locale, TextDirection, negotiate_locale, normalize_posix_locale_tag};
 pub use plural::{PluralCategory, plural_category};
+
+/// Embeds standalone external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`) at compile
+/// time via `include_str!(...)` into a validated [`I18nEngine`].
+///
+/// # Example
+/// ```ignore
+/// let engine = draki_plugin_i18n::include_i18n_engine!(
+///     default = "en",
+///     "en" => "../locales/en.json",
+///     "zh-CN" => "../locales/zh-CN.json",
+/// )?;
+/// ```
+#[macro_export]
+macro_rules! include_i18n_engine {
+    (
+        default = $default_locale:expr,
+        $(allow_partial = $allow_partial:expr,)?
+        $(
+            $locale:literal => $path:literal
+        ),+ $(,)?
+    ) => {{
+        (|| -> ::std::result::Result<$crate::I18nEngine, $crate::I18nError> {
+            let engine = $crate::I18nEngine::new($default_locale)?;
+            $(
+                let format = $crate::CatalogFormat::from_path(::std::path::Path::new($path))
+                    .ok_or_else(|| $crate::I18nError::CatalogFormat {
+                        locale: ($locale).to_string(),
+                        reason: ::std::format!("unsupported catalog file extension on `{}`", $path),
+                    })?;
+                engine.load_catalog_str($locale, format, include_str!($path))?;
+            )+
+            let allow_partial = false $(|| $allow_partial)?;
+            engine.validate_catalogs(allow_partial)?;
+            ::std::result::Result::Ok(engine)
+        })()
+    }};
+    (
+        default = $default_locale:expr,
+        shared = $shared_path:literal $(,)?
+    ) => {{
+        (|| -> ::std::result::Result<$crate::I18nEngine, $crate::I18nError> {
+            let engine = $crate::I18nEngine::new($default_locale)?;
+            let format = $crate::CatalogFormat::from_path(::std::path::Path::new($shared_path))
+                .ok_or_else(|| $crate::I18nError::CatalogFormat {
+                    locale: "shared".to_string(),
+                    reason: ::std::format!("unsupported catalog file extension on `{}`", $shared_path),
+                })?;
+            engine.load_shared_catalog_str(format, include_str!($shared_path))?;
+            engine.validate_catalogs(false)?;
+            ::std::result::Result::Ok(engine)
+        })()
+    }};
+}
+
+/// Embeds standalone external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`) at compile
+/// time via `include_str!(...)` into a ready-to-register [`I18nPlugin`].
+///
+/// # Example
+/// ```ignore
+/// let i18n_plugin = draki_plugin_i18n::include_locales!(
+///     default = "en",
+///     "en" => "../locales/en.yml",
+///     "zh-CN" => "../locales/zh-CN.yml",
+/// )?;
+/// ```
+#[macro_export]
+macro_rules! include_locales {
+    ($($tt:tt)+) => {{
+        $crate::include_i18n_engine!($($tt)+).map($crate::I18nPlugin::with_engine)
+    }};
+}
 
 const OUTBOUND_EVENT_KINDS: &[&str] = &[
     "locale_changed",
@@ -46,6 +122,18 @@ pub struct I18nPlugin {
 impl I18nPlugin {
     pub fn new(default_locale: &str) -> Result<Self, I18nError> {
         Ok(Self::with_engine(I18nEngine::new(default_locale)?))
+    }
+
+    /// Discovers and loads all external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`)
+    /// inside `locales_dir` and returns a configured [`I18nPlugin`].
+    pub fn from_locales_dir(
+        locales_dir: impl AsRef<Path>,
+        default_locale: &str,
+    ) -> Result<Self, I18nError> {
+        Ok(Self::with_engine(I18nEngine::from_locales_dir(
+            locales_dir,
+            default_locale,
+        )?))
     }
 
     pub fn with_engine(engine: I18nEngine) -> Self {
@@ -73,9 +161,24 @@ impl I18nPlugin {
                 self.engine.load_catalog_json(&locale, &raw_json)?;
                 Ok(())
             }
+            "load_yaml" => {
+                let (locale, raw_yaml) = parse_load_text_payload("load_yaml", payload, "yaml")?;
+                self.engine.load_catalog_yaml(&locale, &raw_yaml)?;
+                Ok(())
+            }
+            "load_toml" => {
+                let (locale, raw_toml) = parse_load_text_payload("load_toml", payload, "toml")?;
+                self.engine.load_catalog_toml(&locale, &raw_toml)?;
+                Ok(())
+            }
             "load_file" => {
                 let (locale, path) = parse_pair_payload(command, payload, "locale", "path")?;
                 self.engine.load_catalog_file(&locale, &path)?;
+                Ok(())
+            }
+            "load_dir" => {
+                let dir_path = parse_single_field("load_dir", payload, "path")?;
+                self.engine.load_locales_dir(&dir_path)?;
                 Ok(())
             }
             "set_override" => {
@@ -151,7 +254,7 @@ impl DrakiPlugin for I18nPlugin {
                 "error": err.to_string(),
             })
             .to_string();
-            let error_kind = if plugin_event.kind == "load_file" {
+            let error_kind = if matches!(plugin_event.kind.as_str(), "load_file" | "load_dir") {
                 "load_file_error"
             } else {
                 "error"
@@ -257,6 +360,35 @@ fn parse_load_json_payload(payload: &str) -> Result<(String, String), I18nError>
                 message: "expected `<locale>\\n<json>` or JSON object payload".to_string(),
             })?;
     Ok((locale.trim().to_string(), raw_json.to_string()))
+}
+
+fn parse_load_text_payload(
+    command: &str,
+    payload: &str,
+    field: &str,
+) -> Result<(String, String), I18nError> {
+    let trimmed = payload.trim_start();
+    if trimmed.starts_with('{') {
+        let obj = parse_json_object(command, trimmed)?;
+        let locale = require_json_str(command, &obj, "locale")?;
+        let raw_text = obj
+            .get(field)
+            .or_else(|| obj.get("catalog"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| I18nError::InvalidEventPayload {
+                command: command.to_string(),
+                message: format!("JSON payload missing string field `{field}`"),
+            })?;
+        return Ok((locale, raw_text.to_string()));
+    }
+    let (locale, raw_text) =
+        payload
+            .split_once('\n')
+            .ok_or_else(|| I18nError::InvalidEventPayload {
+                command: command.to_string(),
+                message: format!("expected `<locale>\\n<{field}>` or JSON object payload"),
+            })?;
+    Ok((locale.trim().to_string(), raw_text.to_string()))
 }
 
 fn parse_override_payload(payload: &str) -> Result<(String, String, String), I18nError> {

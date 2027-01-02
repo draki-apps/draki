@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{AppHandle, PluginEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use crate::catalog_format::{CatalogFormat, ParsedCatalog, parse_catalog_document};
 use crate::error::I18nError;
-use crate::format::{FormatValue, format_template, format_template_owned};
-use crate::locale::{Locale, TextDirection};
+use crate::format::{FormatValue, extract_placeholders, format_template, format_template_owned};
+use crate::locale::{Locale, TextDirection, negotiate_locale, normalize_posix_locale_tag};
 
 /// Canonical plugin name used for [`PluginEvent`] broadcasts and lifecycle registration.
 pub const PLUGIN_NAME: &str = "i18n";
@@ -31,6 +31,44 @@ impl MissingKeyPolicy {
             Self::CustomPlaceholder(placeholder) => placeholder.replace("{key}", key),
         }
     }
+}
+
+/// Cross-locale ICU placeholder mismatch detected by [`I18nEngine::diagnose_catalogs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceholderMismatch {
+    pub key: String,
+    pub expected_locale: Locale,
+    pub expected: Vec<String>,
+    pub actual_locale: Locale,
+    pub actual: Vec<String>,
+}
+
+/// Structured cross-locale validation report produced by [`I18nEngine::diagnose_catalogs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogDiagnostics {
+    pub locales: Vec<Locale>,
+    pub default_locale: Locale,
+    pub keys: Vec<String>,
+    pub missing_keys: BTreeMap<Locale, Vec<String>>,
+    pub extra_keys: BTreeMap<Locale, Vec<String>>,
+    pub placeholder_mismatches: Vec<PlaceholderMismatch>,
+}
+
+impl CatalogDiagnostics {
+    /// Returns `true` when there are no placeholder mismatches and (unless `allow_partial_locales`
+    /// is `true`) no missing keys in any loaded locale.
+    pub fn is_clean(&self, allow_partial_locales: bool) -> bool {
+        self.placeholder_mismatches.is_empty()
+            && (allow_partial_locales || self.missing_keys.is_empty())
+    }
+}
+
+/// Metadata for a discovered standalone locale catalog file inside a `locales/` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredLocaleFile {
+    pub path: PathBuf,
+    pub relative_path: PathBuf,
+    pub format: CatalogFormat,
 }
 
 /// Structured lifecycle events emitted by [`I18nEngine`].
@@ -155,13 +193,29 @@ struct EngineState {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Pluggable loader for reading i18n catalog files and querying the system locale.
+/// Pluggable loader for reading i18n catalog files, discovering `locales/` directories,
+/// and querying the system locale.
 pub trait CatalogFileLoader: Send + Sync {
     fn read_catalog_file(
         &self,
         path: &Path,
         allowed_roots: &[PathBuf],
     ) -> Result<String, I18nError>;
+
+    fn list_locale_files(
+        &self,
+        dir: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Vec<DiscoveredLocaleFile>, I18nError> {
+        let _ = allowed_roots;
+        Err(I18nError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "directory catalog discovery is not supported by this CatalogFileLoader",
+            ),
+        })
+    }
 
     fn system_locale(&self) -> Option<String>;
 }
@@ -183,7 +237,7 @@ impl CatalogFileLoader for FsCatalogLoader {
                 path: path.to_path_buf(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
-                    "loading i18n catalog files from disk is not supported on wasm32; use load_catalog_json instead",
+                    "loading i18n catalog files from disk is not supported on wasm32; use load_catalog_str or include_locales! instead",
                 ),
             })
         }
@@ -198,6 +252,33 @@ impl CatalogFileLoader for FsCatalogLoader {
         }
     }
 
+    fn list_locale_files(
+        &self,
+        dir: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Vec<DiscoveredLocaleFile>, I18nError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = allowed_roots;
+            Err(I18nError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "discovering i18n locale directories on disk is not supported on wasm32; use include_locales! instead",
+                ),
+            })
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let canon_dir = validate_catalog_dir(dir, allowed_roots)?;
+            let mut discovered = Vec::new();
+            collect_fs_locale_files(&canon_dir, &canon_dir, &mut discovered)?;
+            discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            Ok(discovered)
+        }
+    }
+
     fn system_locale(&self) -> Option<String> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -208,7 +289,7 @@ impl CatalogFileLoader for FsCatalogLoader {
         {
             for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
                 if let Ok(raw) = std::env::var(key)
-                    && let Some(tag) = normalize_posix_locale(&raw)
+                    && let Some(tag) = normalize_posix_locale_tag(&raw)
                 {
                     return Some(tag);
                 }
@@ -216,19 +297,6 @@ impl CatalogFileLoader for FsCatalogLoader {
             None
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn normalize_posix_locale(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed, "C" | "POSIX") {
-        return None;
-    }
-    let without_encoding = trimmed.split(['.', '@']).next().unwrap_or(trimmed);
-    if without_encoding.is_empty() || matches!(without_encoding, "C" | "POSIX") {
-        return None;
-    }
-    Some(without_encoding.replace('_', "-"))
 }
 
 /// Deterministic [`CatalogFileLoader`] backed by [`MockIoHub`] with zero host OS/filesystem I/O.
@@ -265,12 +333,64 @@ impl CatalogFileLoader for MockIoCatalogLoader {
             })
     }
 
+    fn list_locale_files(
+        &self,
+        dir: &Path,
+        _allowed_roots: &[PathBuf],
+    ) -> Result<Vec<DiscoveredLocaleFile>, I18nError> {
+        let snapshot = self.hub.i18n_snapshot();
+        let dir_norm = dir.to_string_lossy().replace('\\', "/");
+        let dir_trimmed = dir_norm.trim_end_matches('/');
+        let prefix = format!("{dir_trimmed}/");
+
+        let mut saw_under_dir = false;
+        let mut discovered = Vec::new();
+
+        for orig_key in snapshot.files.keys() {
+            let key_norm = orig_key.replace('\\', "/");
+            let Some(rel_str) = key_norm.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rel_str.is_empty() {
+                continue;
+            }
+            saw_under_dir = true;
+            if rel_str.split('/').any(|seg| seg.starts_with('.')) {
+                continue;
+            }
+            let rel_path = PathBuf::from(rel_str);
+            let Some(format) = CatalogFormat::from_path(&rel_path) else {
+                continue;
+            };
+            discovered.push(DiscoveredLocaleFile {
+                path: PathBuf::from(orig_key),
+                relative_path: rel_path,
+                format,
+            });
+        }
+
+        if !saw_under_dir {
+            return Err(I18nError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "mock i18n locales directory not found",
+                ),
+            });
+        }
+
+        discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        Ok(discovered)
+    }
+
     fn system_locale(&self) -> Option<String> {
         self.hub.i18n_system_locale()
     }
 }
 
-fn active_catalog_loader(explicit: &Option<Arc<dyn CatalogFileLoader>>) -> Arc<dyn CatalogFileLoader> {
+fn active_catalog_loader(
+    explicit: &Option<Arc<dyn CatalogFileLoader>>,
+) -> Arc<dyn CatalogFileLoader> {
     if let Some(loader) = explicit {
         return Arc::clone(loader);
     }
@@ -288,8 +408,9 @@ struct EngineInner {
     loader: Mutex<Option<Arc<dyn CatalogFileLoader>>>,
 }
 
-/// Thread-safe, cloneable dynamic internationalization engine supporting static startup catalogs,
-/// runtime JSON/file catalog loading, OTA overrides, BCP-47 fallback chains, and ICU formatting.
+/// Thread-safe, cloneable dynamic internationalization engine supporting standalone external
+/// `.json`/`.yml`/`.toml` locale catalogs, compile-time embedded catalogs, OTA overrides,
+/// BCP-47 fallback chains, cross-locale diagnostics, and ICU formatting.
 #[derive(Clone)]
 pub struct I18nEngine {
     inner: Arc<EngineInner>,
@@ -371,6 +492,22 @@ impl I18nEngine {
         })
     }
 
+    /// Discovers and loads all external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`,
+    /// including namespaced `<locale>/<ns>.*` subdirectories and `rust-i18n` `_version: 2` files)
+    /// from `locales_dir`, configuring `locales_dir` as an allowed root and validating ICU syntax
+    /// and cross-locale placeholder parity.
+    pub fn from_locales_dir(
+        locales_dir: impl AsRef<Path>,
+        default_locale: &str,
+    ) -> Result<Self, I18nError> {
+        let dir_path = locales_dir.as_ref().to_path_buf();
+        let engine = Self::new(default_locale)?;
+        engine.set_allowed_roots(vec![dir_path.clone()]);
+        engine.load_locales_dir(&dir_path)?;
+        engine.validate_catalogs(true)?;
+        Ok(engine)
+    }
+
     /// Creates an [`I18nEngine`] whose `default_locale` is `fallback` and whose initial
     /// `current_locale` is initialized from [`CatalogFileLoader::system_locale`] (automatically
     /// routing through [`MockIoHub`] when Mock IO is active).
@@ -421,7 +558,7 @@ impl I18nEngine {
         })
     }
 
-    /// Overrides the [`CatalogFileLoader`] used by this engine for `load_catalog_file`.
+    /// Overrides the [`CatalogFileLoader`] used by this engine for `load_catalog_file` and `load_locales_dir`.
     pub fn with_catalog_loader(self, loader: Arc<dyn CatalogFileLoader>) -> Self {
         *self.inner.loader.lock().expect("i18n loader lock poisoned") = Some(loader);
         self
@@ -522,6 +659,31 @@ impl I18nEngine {
         locales.into_iter().collect()
     }
 
+    /// Negotiates the best supported catalog [`Locale`] for `requested` (handling `"system"`,
+    /// `"auto"`, POSIX `zh_CN.UTF-8` tags, and BCP-47 fallback chains against loaded locales).
+    pub fn negotiate_locale(&self, requested: &str) -> Locale {
+        let available = self.available_locales();
+        let fallback = self.default_locale();
+        let trimmed = requested.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("system")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            if let Some(sys_tag) = self.resolve_loader().system_locale() {
+                return negotiate_locale(&sys_tag, &available, &fallback);
+            }
+            return fallback;
+        }
+        negotiate_locale(trimmed, &available, &fallback)
+    }
+
+    /// Negotiates `requested` against loaded locales (resolving `"system"` and POSIX tags)
+    /// and switches the active locale to the negotiated target.
+    pub fn set_negotiated_locale(&self, requested: &str) -> Result<Locale, I18nError> {
+        let resolved = self.negotiate_locale(requested);
+        self.set_locale(resolved.as_str())
+    }
+
     /// Switches the active locale and notifies listeners / host when the locale changes.
     pub fn set_locale(&self, locale: &str) -> Result<Locale, I18nError> {
         let next = Locale::parse(locale)?;
@@ -545,16 +707,7 @@ impl I18nEngine {
         Ok(next)
     }
 
-    /// Loads or merges pre-flattened key/template pairs into `locale`.
-    pub fn load_catalog_map(
-        &self,
-        locale: &str,
-        entries: BTreeMap<String, String>,
-    ) -> Result<usize, I18nError> {
-        let parsed = Locale::parse(locale)?;
-        for key in entries.keys() {
-            validate_key(key)?;
-        }
+    fn merge_flat_entries(&self, parsed: Locale, entries: BTreeMap<String, String>) -> usize {
         let key_count = entries.len();
         {
             let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
@@ -568,37 +721,90 @@ impl I18nEngine {
             locale: parsed,
             key_count,
         });
-        Ok(key_count)
+        key_count
+    }
+
+    /// Loads or merges pre-flattened key/template pairs into `locale`.
+    pub fn load_catalog_map(
+        &self,
+        locale: &str,
+        entries: BTreeMap<String, String>,
+    ) -> Result<usize, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        for key in entries.keys() {
+            validate_key(key)?;
+        }
+        Ok(self.merge_flat_entries(parsed, entries))
+    }
+
+    /// Loads a JSON, YAML, or TOML catalog string into `locale`.
+    pub fn load_catalog_str(
+        &self,
+        locale: &str,
+        format: CatalogFormat,
+        raw: &str,
+    ) -> Result<usize, I18nError> {
+        self.load_catalog_str_with_prefix(locale, format, "", raw)
+    }
+
+    /// Loads a JSON, YAML, or TOML catalog string into `locale` under a dot-separated `prefix`
+    /// namespace (e.g. `"settings"` for `locales/en/settings.yml`).
+    pub fn load_catalog_str_with_prefix(
+        &self,
+        locale: &str,
+        format: CatalogFormat,
+        prefix: &str,
+        raw: &str,
+    ) -> Result<usize, I18nError> {
+        let parsed = Locale::parse(locale)?;
+        match parse_catalog_document(parsed.as_str(), format, raw, prefix)? {
+            ParsedCatalog::Single(flat) => Ok(self.merge_flat_entries(parsed, flat)),
+            ParsedCatalog::MultiV2(mut by_locale) => {
+                let entries = by_locale.remove(&parsed).unwrap_or_default();
+                Ok(self.merge_flat_entries(parsed, entries))
+            }
+        }
+    }
+
+    /// Loads a `rust-i18n` `_version: 2` multi-locale shared catalog string across all locales it defines.
+    pub fn load_shared_catalog_str(
+        &self,
+        format: CatalogFormat,
+        raw: &str,
+    ) -> Result<usize, I18nError> {
+        match parse_catalog_document("shared", format, raw, "")? {
+            ParsedCatalog::MultiV2(by_locale) => {
+                let mut total = 0usize;
+                for (loc, entries) in by_locale {
+                    total += self.merge_flat_entries(loc, entries);
+                }
+                Ok(total)
+            }
+            ParsedCatalog::Single(_) => Err(I18nError::CatalogFormat {
+                locale: "shared".to_string(),
+                reason: "shared multi-locale catalog must declare `_version: 2`".to_string(),
+            }),
+        }
     }
 
     /// Dynamically loads a JSON catalog (supporting nested object flattening) into `locale`.
     pub fn load_catalog_json(&self, locale: &str, raw_json: &str) -> Result<usize, I18nError> {
-        let parsed = Locale::parse(locale)?;
-        let value: Value =
-            serde_json::from_str(raw_json).map_err(|err| I18nError::InvalidJson {
-                locale: parsed.as_str().to_string(),
-                message: err.to_string(),
-            })?;
-        let mut flat = BTreeMap::new();
-        flatten_json_catalog(&parsed, &value, "", &mut flat)?;
-        let key_count = flat.len();
-        {
-            let mut guard = self.inner.state.write().expect("i18n state lock poisoned");
-            guard
-                .catalogs
-                .entry(parsed.clone())
-                .or_default()
-                .extend(flat);
-        }
-        self.emit_event(&I18nEvent::CatalogLoaded {
-            locale: parsed,
-            key_count,
-        });
-        Ok(key_count)
+        self.load_catalog_str(locale, CatalogFormat::Json, raw_json)
     }
 
-    /// Restricts [`Self::load_catalog_file`] (and the `load_file` plugin event) to files whose
-    /// canonical path is inside one of `roots`. An empty list rejects every load.
+    /// Dynamically loads a YAML catalog (`.yml` / `.yaml`, supporting nested mappings and block scalars) into `locale`.
+    pub fn load_catalog_yaml(&self, locale: &str, raw_yaml: &str) -> Result<usize, I18nError> {
+        self.load_catalog_str(locale, CatalogFormat::Yaml, raw_yaml)
+    }
+
+    /// Dynamically loads a TOML catalog (`.toml`, supporting tables, dotted keys, and multiline strings) into `locale`.
+    pub fn load_catalog_toml(&self, locale: &str, raw_toml: &str) -> Result<usize, I18nError> {
+        self.load_catalog_str(locale, CatalogFormat::Toml, raw_toml)
+    }
+
+    /// Restricts [`Self::load_catalog_file`] and [`Self::load_locales_dir`] (plus `load_file` /
+    /// `load_dir` plugin commands) to paths whose canonical location sits inside one of `roots`.
+    /// An empty list rejects every filesystem load.
     pub fn set_allowed_roots(&self, roots: Vec<PathBuf>) {
         *self
             .inner
@@ -607,7 +813,7 @@ impl I18nEngine {
             .expect("i18n allowed roots poisoned") = roots;
     }
 
-    /// Dynamically loads a JSON catalog file from disk into `locale`.
+    /// Dynamically loads a `.json`, `.yml`, `.yaml`, or `.toml` catalog file from disk into `locale`.
     ///
     /// On `wasm32`, returns a clean [`I18nError::Io`] (`ErrorKind::Unsupported`) error instead
     /// of attempting filesystem I/O. On native targets the path must sit inside a configured
@@ -619,6 +825,7 @@ impl I18nEngine {
     ) -> Result<usize, I18nError> {
         let parsed = Locale::parse(locale)?;
         let path_ref = path.as_ref();
+        let format = CatalogFormat::from_path(path_ref).unwrap_or(CatalogFormat::Json);
         let roots = self
             .inner
             .allowed_roots
@@ -627,7 +834,284 @@ impl I18nEngine {
             .clone();
         let loader = self.resolve_loader();
         let raw = loader.read_catalog_file(path_ref, &roots)?;
-        self.load_catalog_json(parsed.as_str(), &raw)
+        self.load_catalog_str(parsed.as_str(), format, &raw)
+    }
+
+    /// Discovers and loads all external locale catalog files (`.json`, `.yml`, `.yaml`, `.toml`)
+    /// inside `locales_dir`, supporting:
+    /// - `<locales_dir>/<locale>.{json,yml,yaml,toml}`
+    /// - `<locales_dir>/<locale>/<namespace>.{json,yml,yaml,toml}` (including nested subdirectories and `index.*`)
+    /// - `rust-i18n` `_version: 1` and `_version: 2` multi-locale files
+    pub fn load_locales_dir(&self, locales_dir: impl AsRef<Path>) -> Result<usize, I18nError> {
+        let dir_ref = locales_dir.as_ref();
+        let roots = self
+            .inner
+            .allowed_roots
+            .lock()
+            .expect("i18n allowed roots poisoned")
+            .clone();
+        let loader = self.resolve_loader();
+        let discovered = loader.list_locale_files(dir_ref, &roots)?;
+
+        if discovered.is_empty() {
+            return Err(I18nError::CatalogValidation {
+                reason: format!(
+                    "no locale catalog files (.json, .yml, .yaml, .toml) found in `{}`",
+                    dir_ref.display()
+                ),
+            });
+        }
+
+        let mut seen_top_locale_files: BTreeMap<Locale, PathBuf> = BTreeMap::new();
+        let mut seen_namespace_stems: BTreeMap<(Locale, String), PathBuf> = BTreeMap::new();
+        let mut staged: BTreeMap<Locale, BTreeMap<String, String>> = BTreeMap::new();
+
+        for item in discovered {
+            let components: Vec<String> = item
+                .relative_path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(os) => os.to_str().map(ToString::to_string),
+                    _ => None,
+                })
+                .collect();
+            if components.is_empty() {
+                continue;
+            }
+
+            let raw = loader.read_catalog_file(&item.path, &roots)?;
+
+            if components.len() == 1 {
+                let file_name = &components[0];
+                let stem = Path::new(file_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file_name);
+
+                let parsed_doc = parse_catalog_document(stem, item.format, &raw, "")?;
+                match parsed_doc {
+                    ParsedCatalog::MultiV2(by_locale) => {
+                        for (loc, entries) in by_locale {
+                            merge_staged_entries(&loc, entries, staged.entry(loc.clone()).or_default())?;
+                        }
+                    }
+                    ParsedCatalog::Single(flat) => {
+                        let locale = Locale::parse(stem)?;
+                        if let Some(prev) = seen_top_locale_files.get(&locale) {
+                            return Err(I18nError::CatalogFormat {
+                                locale: locale.as_str().to_string(),
+                                reason: format!(
+                                    "duplicate top-level locale files `{}` and `{}` both canonicalize to `{locale}`",
+                                    prev.display(),
+                                    item.relative_path.display()
+                                ),
+                            });
+                        }
+                        seen_top_locale_files.insert(locale.clone(), item.relative_path.clone());
+                        merge_staged_entries(
+                            &locale,
+                            flat,
+                            staged.entry(locale.clone()).or_default(),
+                        )?;
+                    }
+                }
+            } else {
+                let locale = Locale::parse(&components[0])?;
+                let file_name = components.last().expect("non-empty components");
+                let stem = Path::new(file_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file_name);
+
+                let mut stem_id_parts = components[1..components.len() - 1].to_vec();
+                stem_id_parts.push(stem.to_string());
+                let stem_id = stem_id_parts.join(".");
+
+                if let Some(prev) = seen_namespace_stems.get(&(locale.clone(), stem_id.clone())) {
+                    return Err(I18nError::CatalogFormat {
+                        locale: locale.as_str().to_string(),
+                        reason: format!(
+                            "duplicate namespace locale files `{}` and `{}` resolve to `{stem_id}`",
+                            prev.display(),
+                            item.relative_path.display()
+                        ),
+                    });
+                }
+                seen_namespace_stems
+                    .insert((locale.clone(), stem_id), item.relative_path.clone());
+
+                let mut ns_parts = components[1..components.len() - 1].to_vec();
+                if stem != "index" {
+                    ns_parts.push(stem.to_string());
+                }
+                let namespace = ns_parts.join(".");
+
+                match parse_catalog_document(locale.as_str(), item.format, &raw, &namespace)? {
+                    ParsedCatalog::Single(flat) => {
+                        merge_staged_entries(
+                            &locale,
+                            flat,
+                            staged.entry(locale.clone()).or_default(),
+                        )?;
+                    }
+                    ParsedCatalog::MultiV2(_) => {
+                        return Err(I18nError::CatalogFormat {
+                            locale: locale.as_str().to_string(),
+                            reason: format!(
+                                "namespaced locale file `{}` must not declare `_version: 2`",
+                                item.relative_path.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut total_keys = 0usize;
+        for (locale, entries) in staged {
+            total_keys += self.merge_flat_entries(locale, entries);
+        }
+        Ok(total_keys)
+    }
+
+    /// Inspects all loaded catalogs, validating ICU message syntax on every entry and returning
+    /// structured missing-key, extra-key, and cross-locale placeholder-mismatch diagnostics.
+    pub fn diagnose_catalogs(&self) -> Result<CatalogDiagnostics, I18nError> {
+        let (default_locale, snapshot) = {
+            let guard = self.inner.state.read().expect("i18n state lock poisoned");
+            (guard.default_locale.clone(), guard.catalogs.clone())
+        };
+
+        if snapshot.is_empty() {
+            return Err(I18nError::CatalogValidation {
+                reason: "no locale catalogs are loaded".to_string(),
+            });
+        }
+        let Some(default_entries) = snapshot.get(&default_locale) else {
+            let loaded: Vec<String> = snapshot.keys().map(ToString::to_string).collect();
+            return Err(I18nError::CatalogValidation {
+                reason: format!(
+                    "default locale `{default_locale}` is not defined in loaded catalogs [{}]",
+                    loaded.join(", ")
+                ),
+            });
+        };
+
+        let locales: Vec<Locale> = snapshot.keys().cloned().collect();
+        let mut all_keys_set = BTreeSet::new();
+        let mut placeholders_by_locale: BTreeMap<Locale, BTreeMap<String, Vec<String>>> =
+            BTreeMap::new();
+
+        for (locale, entries) in &snapshot {
+            let mut per_key = BTreeMap::new();
+            for (key, template) in entries {
+                all_keys_set.insert(key.clone());
+                let vars = extract_placeholders(template)?;
+                per_key.insert(key.clone(), vars.into_iter().collect());
+            }
+            placeholders_by_locale.insert(locale.clone(), per_key);
+        }
+
+        let keys: Vec<String> = all_keys_set.into_iter().collect();
+        let mut missing_keys: BTreeMap<Locale, Vec<String>> = BTreeMap::new();
+        let mut extra_keys: BTreeMap<Locale, Vec<String>> = BTreeMap::new();
+
+        for (locale, entries) in &snapshot {
+            let missing: Vec<String> = keys
+                .iter()
+                .filter(|k| !entries.contains_key(*k))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                missing_keys.insert(locale.clone(), missing);
+            }
+            if *locale != default_locale {
+                let extras: Vec<String> = entries
+                    .keys()
+                    .filter(|k| !default_entries.contains_key(*k))
+                    .cloned()
+                    .collect();
+                if !extras.is_empty() {
+                    extra_keys.insert(locale.clone(), extras);
+                }
+            }
+        }
+
+        let mut ordered_locales = Vec::with_capacity(locales.len());
+        ordered_locales.push(default_locale.clone());
+        for loc in &locales {
+            if *loc != default_locale {
+                ordered_locales.push(loc.clone());
+            }
+        }
+
+        let mut placeholder_mismatches = Vec::new();
+        for key in &keys {
+            let mut ref_locale: Option<&Locale> = None;
+            let mut ref_vars: Option<&Vec<String>> = None;
+
+            for loc in &ordered_locales {
+                let Some(vars) = placeholders_by_locale.get(loc).and_then(|m| m.get(key)) else {
+                    continue;
+                };
+                match (ref_locale, ref_vars) {
+                    (None, None) => {
+                        ref_locale = Some(loc);
+                        ref_vars = Some(vars);
+                    }
+                    (Some(expected_loc), Some(expected_vars)) => {
+                        if vars != expected_vars {
+                            placeholder_mismatches.push(PlaceholderMismatch {
+                                key: key.clone(),
+                                expected_locale: expected_loc.clone(),
+                                expected: expected_vars.clone(),
+                                actual_locale: loc.clone(),
+                                actual: vars.clone(),
+                            });
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        Ok(CatalogDiagnostics {
+            locales,
+            default_locale,
+            keys,
+            missing_keys,
+            extra_keys,
+            placeholder_mismatches,
+        })
+    }
+
+    /// Validates all loaded catalogs for ICU syntax, cross-locale placeholder parity, and
+    /// (when `allow_partial_locales` is `false`) complete key parity across every locale.
+    pub fn validate_catalogs(&self, allow_partial_locales: bool) -> Result<(), I18nError> {
+        let diag = self.diagnose_catalogs()?;
+        if !allow_partial_locales
+            && let Some((locale, missing)) = diag.missing_keys.iter().next()
+        {
+            return Err(I18nError::CatalogValidation {
+                reason: format!(
+                    "locale `{locale}` is missing required translation key(s): {}",
+                    missing.join(", ")
+                ),
+            });
+        }
+        if let Some(first) = diag.placeholder_mismatches.first() {
+            return Err(I18nError::CatalogValidation {
+                reason: format!(
+                    "placeholder mismatch for key `{}`: locale `{}` expects {{{}}} but locale `{}` uses {{{}}}",
+                    first.key,
+                    first.expected_locale,
+                    first.expected.join(", "),
+                    first.actual_locale,
+                    first.actual.join(", ")
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Removes all loaded catalog entries, overrides, and direction overrides for `locale`.
@@ -850,6 +1334,23 @@ impl I18nEngine {
     }
 }
 
+fn merge_staged_entries(
+    locale: &Locale,
+    incoming: BTreeMap<String, String>,
+    target: &mut BTreeMap<String, String>,
+) -> Result<(), I18nError> {
+    for (k, v) in incoming {
+        if target.contains_key(&k) {
+            return Err(I18nError::CatalogFormat {
+                locale: locale.as_str().to_string(),
+                reason: format!("duplicate flattened key `{k}` across external locale files"),
+            });
+        }
+        target.insert(k, v);
+    }
+    Ok(())
+}
+
 fn resolve_direction_locked(state: &EngineState, locale: &Locale) -> TextDirection {
     let chain = locale.fallback_chain(None);
     for candidate in &chain {
@@ -897,77 +1398,121 @@ fn validate_key(key: &str) -> Result<(), I18nError> {
     Ok(())
 }
 
-fn flatten_json_catalog(
-    locale: &Locale,
-    value: &Value,
-    prefix: &str,
-    out: &mut BTreeMap<String, String>,
-) -> Result<(), I18nError> {
-    let Value::Object(map) = value else {
-        return Err(I18nError::CatalogFormat {
-            locale: locale.as_str().to_string(),
-            reason: if prefix.is_empty() {
-                "catalog root must be a JSON object".to_string()
-            } else {
-                format!("entry `{prefix}` must be a string or nested object")
-            },
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_catalog_dir(dir: &Path, roots: &[PathBuf]) -> Result<PathBuf, I18nError> {
+    if roots.is_empty() {
+        return Err(I18nError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "load_dir is disabled until allowed roots are configured",
+            ),
         });
-    };
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(I18nError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locales directory path must not be a symlink",
+            ),
+        });
+    }
+    let canon_dir = std::fs::canonicalize(dir).map_err(|source| I18nError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let allowed = roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| canon_dir.starts_with(&canon_root))
+    });
+    if !allowed {
+        return Err(I18nError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locales directory is outside the allowed roots",
+            ),
+        });
+    }
+    let meta = std::fs::metadata(&canon_dir).map_err(|source| I18nError::Io {
+        path: canon_dir.clone(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(I18nError::Io {
+            path: canon_dir,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "locales path is not a directory",
+            ),
+        });
+    }
+    Ok(canon_dir)
+}
 
-    for (seg, child) in map {
-        if seg.trim().is_empty()
-            || seg != seg.trim()
-            || seg.chars().any(char::is_control)
-            || seg.starts_with('.')
-            || seg.ends_with('.')
-            || seg.contains("..")
-        {
-            return Err(I18nError::CatalogFormat {
-                locale: locale.as_str().to_string(),
-                reason: format!("invalid catalog key segment `{seg}`"),
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_fs_locale_files(
+    root_dir: &Path,
+    current_dir: &Path,
+    out: &mut Vec<DiscoveredLocaleFile>,
+) -> Result<(), I18nError> {
+    let read_dir = std::fs::read_dir(current_dir).map_err(|source| I18nError::Io {
+        path: current_dir.to_path_buf(),
+        source,
+    })?;
+    let mut entries = Vec::new();
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|source| I18nError::Io {
+            path: current_dir.to_path_buf(),
+            source,
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let sym_meta = std::fs::symlink_metadata(&path).map_err(|source| I18nError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(I18nError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "catalog path must not be a symlink",
+                ),
             });
         }
-        let full_key = if prefix.is_empty() {
-            seg.clone()
-        } else {
-            format!("{prefix}.{seg}")
-        };
-        match child {
-            Value::String(text) => {
-                if out.contains_key(&full_key) {
-                    return Err(I18nError::CatalogFormat {
-                        locale: locale.as_str().to_string(),
-                        reason: format!("duplicate flattened key `{full_key}`"),
-                    });
-                }
-                out.insert(full_key, text.clone());
-            }
-            Value::Object(_) => {
-                flatten_json_catalog(locale, child, &full_key, out)?;
-            }
-            other => {
-                return Err(I18nError::CatalogFormat {
-                    locale: locale.as_str().to_string(),
-                    reason: format!(
-                        "entry `{full_key}` has unsupported JSON value type `{}` (expected string or object)",
-                        json_type_name(other)
-                    ),
-                });
-            }
+        if sym_meta.is_dir() {
+            collect_fs_locale_files(root_dir, &path, out)?;
+        } else if sym_meta.is_file()
+            && let Some(format) = CatalogFormat::from_path(&path)
+        {
+            let rel = path
+                .strip_prefix(root_dir)
+                .unwrap_or(&path)
+                .to_path_buf();
+            out.push(DiscoveredLocaleFile {
+                path,
+                relative_path: rel,
+                format,
+            });
         }
     }
     Ok(())
-}
-
-fn json_type_name(val: &Value) -> &'static str {
-    match val {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
