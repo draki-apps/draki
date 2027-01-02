@@ -50,21 +50,23 @@ pub use export::{
 pub use hub::{
     COMMAND_CHANNEL_CAPACITY, CommandDispatchError, DevToolsHub, FRAME_TIMING_WINDOW,
     FrameNodeGuard, InspectError, InspectorActiveGuard, JANK_THRESHOLD_MS, LivePollerGuard,
-    MAX_ACTION_LOG_ENTRIES, MAX_LIVE_NODES_PER_WINDOW, MAX_SUBSCRIBERS, PendingScreenshotRequest,
-    ScreenshotRequestError,
+    MAX_ACTION_LOG_ENTRIES, MAX_LAZY_STATE_DEBUG_BYTES, MAX_LIVE_NODES_PER_WINDOW, MAX_SUBSCRIBERS,
+    PendingScreenshotRequest, PollerWakeSubscription, ScreenshotRequestError,
+    StateDebugConsumerGuard,
 };
 pub use protocol::{
-    ActionLogEntry, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot, DiagnosticsSnapshot,
-    InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo,
-    LiveWindowsSnapshot, PerfSummary, RouterSnapshot, SourceLocation, StyleOverride, ThemeSnapshot,
-    parse_hex_rgba, parse_pointer_button,
+    ActionLogEntry, CompactLoopKey, DevToolsCommand, DevToolsInputEvent, DevToolsSnapshot,
+    DiagnosticsSnapshot, InspectNode, InspectSnapshot, LayoutAnomaly, LiveNodeBounds,
+    LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary, RouterSnapshot,
+    SourceLocation, StagedNodeBounds, StyleOverride, ThemeSnapshot, parse_hex_rgba,
+    parse_pointer_button,
 };
 pub use recorder::{
     ClickRipple, DrakiTraceBundle, EnvRecordSettings, KEY_BADGE_LIFETIME_MS, KeyBadge,
-    LivePointerTrailState, MAX_RECORDER_TOTAL_BYTES, PointerButton, RIPPLE_LIFETIME_MS,
-    RecordedFrame, RecordedInputEvent, RecordedInputKind, RecorderConfig, RecorderStatusSnapshot,
-    RetainPolicy, TRAIL_LIFETIME_MS, TestRecordOptions, TestRecorderGuard, TrailPoint,
-    build_overlay_at_time,
+    LivePointerTrailState, MAX_RECORDER_TOTAL_BYTES, PointerButton, REDACTED_SECRET_INPUT,
+    RIPPLE_LIFETIME_MS, RecordedFrame, RecordedInputEvent, RecordedInputKind, RecorderConfig,
+    RecorderStatusSnapshot, RetainPolicy, TRAIL_LIFETIME_MS, TestRecordOptions, TestRecorderGuard,
+    TrailPoint, build_overlay_at_time, redact_masked_key_event, redact_masked_key_up,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 pub use registry::{

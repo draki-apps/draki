@@ -25,6 +25,70 @@ thread_local! {
     static SCROLL_HANDLES_BY_RAW_ID: RefCell<HashMap<String, (u64, ScrollHandle)>> =
         RefCell::new(HashMap::new());
     static SCROLL_HANDLE_OBSERVER: RefCell<Option<ScrollHandleObserver>> = const { RefCell::new(None) };
+    static MASKED_FOCUS_HANDLES: RefCell<Vec<FocusHandle>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers or unregisters a GPUI [`FocusHandle`] as belonging to a masked (`<Input secure>`) input.
+pub fn set_masked_focus_handle(handle: &FocusHandle, masked: bool) {
+    MASKED_FOCUS_HANDLES.with(|list| {
+        let mut list = list.borrow_mut();
+        if masked {
+            if !list.contains(handle) {
+                list.push(handle.clone());
+            }
+        } else {
+            list.retain(|h| h != handle);
+        }
+    });
+}
+
+/// Returns `true` when the currently focused GPUI element in `window` belongs to a masked
+/// (`<Input secure>`) input registered with [`InputHost`] or [`set_masked_focus_handle`].
+pub fn is_masked_input_focused(window: &Window, cx: &App) -> bool {
+    let Some(focused) = window.focused(cx) else {
+        return false;
+    };
+    MASKED_FOCUS_HANDLES.with(|list| list.borrow().iter().any(|h| h == &focused))
+}
+
+struct MaskedFocusGuard {
+    handle: Option<FocusHandle>,
+}
+
+impl MaskedFocusGuard {
+    #[cfg(test)]
+    const fn none() -> Self {
+        Self { handle: None }
+    }
+
+    fn new(handle: Option<FocusHandle>) -> Self {
+        if let Some(ref h) = handle {
+            set_masked_focus_handle(h, true);
+        }
+        Self { handle }
+    }
+
+    fn set_masked(&mut self, handle: &FocusHandle, masked: bool) {
+        if masked {
+            if self.handle.as_ref() != Some(handle) {
+                if let Some(prev) = self.handle.take() {
+                    set_masked_focus_handle(&prev, false);
+                }
+                set_masked_focus_handle(handle, true);
+                self.handle = Some(handle.clone());
+            }
+        } else if let Some(prev) = self.handle.take() {
+            set_masked_focus_handle(&prev, false);
+        }
+    }
+}
+
+impl Drop for MaskedFocusGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.handle.take() {
+            set_masked_focus_handle(&prev, false);
+        }
+    }
 }
 
 fn next_scroll_handle_id() -> u64 {
@@ -631,6 +695,7 @@ struct InputRecord<E, S> {
     pending_snap_to_end: Cell<bool>,
     last_placeholder: String,
     last_masked: bool,
+    masked_guard: MaskedFocusGuard,
     callbacks: Rc<dyn Any>,
     _subscription: S,
 }
@@ -785,6 +850,13 @@ struct KeyedInputStore<I, T, L, D, H, S> {
     focus_aliases: HashMap<String, String>,
     scroll_aliases: HashMap<String, String>,
     frame_tracking: bool,
+    seen_inputs: usize,
+    seen_textareas: usize,
+    seen_sliders: usize,
+    seen_selects: usize,
+    seen_scroll_handles: usize,
+    wrapped_epoch: bool,
+    dirty_mid_frame: bool,
 }
 
 impl<I, T, L, D, H, S> Default for KeyedInputStore<I, T, L, D, H, S> {
@@ -799,6 +871,13 @@ impl<I, T, L, D, H, S> Default for KeyedInputStore<I, T, L, D, H, S> {
             focus_aliases: HashMap::new(),
             scroll_aliases: HashMap::new(),
             frame_tracking: false,
+            seen_inputs: 0,
+            seen_textareas: 0,
+            seen_sliders: 0,
+            seen_selects: 0,
+            seen_scroll_handles: 0,
+            wrapped_epoch: false,
+            dirty_mid_frame: false,
         }
     }
 }
@@ -817,32 +896,122 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     }
 
     fn mark_input_touched(&mut self, key: &str) {
-        if let Some(entry) = self.inputs.get_mut(key) {
+        if let Some(entry) = self.inputs.get_mut(key)
+            && entry.last_seen_frame != self.frame_seq
+        {
             entry.last_seen_frame = self.frame_seq;
+            if self.frame_tracking {
+                self.seen_inputs += 1;
+            }
         }
     }
 
     fn mark_textarea_touched(&mut self, key: &str) {
-        if let Some(entry) = self.textareas.get_mut(key) {
+        if let Some(entry) = self.textareas.get_mut(key)
+            && entry.last_seen_frame != self.frame_seq
+        {
             entry.last_seen_frame = self.frame_seq;
+            if self.frame_tracking {
+                self.seen_textareas += 1;
+            }
         }
     }
 
     fn mark_slider_touched(&mut self, key: &str) {
-        if let Some(entry) = self.sliders.get_mut(key) {
+        if let Some(entry) = self.sliders.get_mut(key)
+            && entry.last_seen_frame != self.frame_seq
+        {
             entry.last_seen_frame = self.frame_seq;
+            if self.frame_tracking {
+                self.seen_sliders += 1;
+            }
         }
     }
 
     fn mark_select_touched(&mut self, key: &str) {
-        if let Some(entry) = self.selects.get_mut(key) {
+        if let Some(entry) = self.selects.get_mut(key)
+            && entry.last_seen_frame != self.frame_seq
+        {
             entry.last_seen_frame = self.frame_seq;
+            if self.frame_tracking {
+                self.seen_selects += 1;
+            }
         }
     }
 
     fn mark_scroll_handle_touched(&mut self, key: &str) {
-        if let Some(entry) = self.scroll_handles.get_mut(key) {
+        if let Some(entry) = self.scroll_handles.get_mut(key)
+            && entry.last_seen_frame != self.frame_seq
+        {
             entry.last_seen_frame = self.frame_seq;
+            if self.frame_tracking {
+                self.seen_scroll_handles += 1;
+            }
+        }
+    }
+
+    fn insert_input(&mut self, key: String, mut record: InputRecord<I, S>) {
+        record.last_seen_frame = self.frame_seq;
+        let replaced = self.inputs.insert(key, record);
+        if self.frame_tracking {
+            let already_counted = replaced
+                .as_ref()
+                .is_some_and(|prev| prev.last_seen_frame == self.frame_seq);
+            if !already_counted {
+                self.seen_inputs += 1;
+            }
+        }
+    }
+
+    fn insert_textarea(&mut self, key: String, mut record: TextareaRecord<T, S>) {
+        record.last_seen_frame = self.frame_seq;
+        let replaced = self.textareas.insert(key, record);
+        if self.frame_tracking {
+            let already_counted = replaced
+                .as_ref()
+                .is_some_and(|prev| prev.last_seen_frame == self.frame_seq);
+            if !already_counted {
+                self.seen_textareas += 1;
+            }
+        }
+    }
+
+    fn insert_slider(&mut self, key: String, mut record: SliderRecord<L, S>) {
+        record.last_seen_frame = self.frame_seq;
+        let replaced = self.sliders.insert(key, record);
+        if self.frame_tracking {
+            let already_counted = replaced
+                .as_ref()
+                .is_some_and(|prev| prev.last_seen_frame == self.frame_seq);
+            if !already_counted {
+                self.seen_sliders += 1;
+            }
+        }
+    }
+
+    fn insert_select(&mut self, key: String, mut record: SelectRecord<D, S>) {
+        record.last_seen_frame = self.frame_seq;
+        let replaced = self.selects.insert(key, record);
+        if self.frame_tracking {
+            let already_counted = replaced
+                .as_ref()
+                .is_some_and(|prev| prev.last_seen_frame == self.frame_seq);
+            if !already_counted {
+                self.seen_selects += 1;
+            }
+        }
+    }
+
+    fn insert_scroll_handle(&mut self, key: String, mut record: ScrollRecord<H>) {
+        record.last_seen_frame = self.frame_seq;
+        let replaced = self.scroll_handles.insert(key, record);
+        if self.frame_tracking {
+            let already_counted = replaced
+                .as_ref()
+                .is_some_and(|prev| prev.last_seen_frame == self.frame_seq);
+            if !already_counted {
+                self.seen_scroll_handles += 1;
+            }
         }
     }
 
@@ -928,6 +1097,9 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     }
 
     fn remove(&mut self, key: &str) -> bool {
+        if self.frame_tracking {
+            self.dirty_mid_frame = true;
+        }
         let removed_input = self.inputs.remove(key).is_some();
         let removed_textarea = self.textareas.remove(key).is_some();
         let removed_slider = self.sliders.remove(key).is_some();
@@ -938,6 +1110,9 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     }
 
     fn retain_keys(&mut self, active: &HashSet<String>) {
+        if self.frame_tracking {
+            self.dirty_mid_frame = true;
+        }
         self.inputs.retain(|k, _| active.contains(k));
         self.textareas.retain(|k, _| active.contains(k));
         self.sliders.retain(|k, _| active.contains(k));
@@ -947,6 +1122,9 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
     }
 
     fn clear_prefix(&mut self, prefix: &str) -> usize {
+        if self.frame_tracking {
+            self.dirty_mid_frame = true;
+        }
         let before = self.len();
         self.inputs.retain(|k, _| !k.starts_with(prefix));
         self.textareas.retain(|k, _| !k.starts_with(prefix));
@@ -966,31 +1144,76 @@ impl<I, T, L, D, H, S> KeyedInputStore<I, T, L, D, H, S> {
         self.focus_aliases.clear();
         self.scroll_aliases.clear();
         self.frame_tracking = false;
+        self.seen_inputs = 0;
+        self.seen_textareas = 0;
+        self.seen_sliders = 0;
+        self.seen_selects = 0;
+        self.seen_scroll_handles = 0;
+        self.wrapped_epoch = false;
+        self.dirty_mid_frame = false;
     }
 
     fn begin_frame(&mut self) {
-        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let next_seq = self.frame_seq.wrapping_add(1);
+        self.wrapped_epoch = next_seq == 0;
+        self.frame_seq = next_seq;
         self.frame_tracking = true;
+        self.seen_inputs = 0;
+        self.seen_textareas = 0;
+        self.seen_sliders = 0;
+        self.seen_selects = 0;
+        self.seen_scroll_handles = 0;
+        self.dirty_mid_frame = false;
     }
 
     fn end_frame(&mut self) -> usize {
         if !self.frame_tracking {
             return 0;
         }
+        self.frame_tracking = false;
+        // Steady-state O(1) fast path: when every cached entry was re-touched in this frame and
+        // no mid-frame removal or u64 epoch wrap occurred, skip all 7 HashMap::retain scans.
+        if !self.wrapped_epoch
+            && !self.dirty_mid_frame
+            && self.seen_inputs == self.inputs.len()
+            && self.seen_textareas == self.textareas.len()
+            && self.seen_sliders == self.sliders.len()
+            && self.seen_selects == self.selects.len()
+            && self.seen_scroll_handles == self.scroll_handles.len()
+        {
+            return 0;
+        }
+
         let before = self.len();
         let active_frame = self.frame_seq;
-        self.inputs.retain(|_, r| r.last_seen_frame == active_frame);
-        self.textareas
-            .retain(|_, r| r.last_seen_frame == active_frame);
-        self.sliders
-            .retain(|_, r| r.last_seen_frame == active_frame);
-        self.selects
-            .retain(|_, r| r.last_seen_frame == active_frame);
-        self.scroll_handles
-            .retain(|_, r| r.last_seen_frame == active_frame);
-        self.frame_tracking = false;
-        self.prune_stale_aliases();
-        before - self.len()
+        if self.seen_inputs != self.inputs.len() || self.wrapped_epoch || self.dirty_mid_frame {
+            self.inputs.retain(|_, r| r.last_seen_frame == active_frame);
+        }
+        if self.seen_textareas != self.textareas.len() || self.wrapped_epoch || self.dirty_mid_frame
+        {
+            self.textareas
+                .retain(|_, r| r.last_seen_frame == active_frame);
+        }
+        if self.seen_sliders != self.sliders.len() || self.wrapped_epoch || self.dirty_mid_frame {
+            self.sliders
+                .retain(|_, r| r.last_seen_frame == active_frame);
+        }
+        if self.seen_selects != self.selects.len() || self.wrapped_epoch || self.dirty_mid_frame {
+            self.selects
+                .retain(|_, r| r.last_seen_frame == active_frame);
+        }
+        if self.seen_scroll_handles != self.scroll_handles.len()
+            || self.wrapped_epoch
+            || self.dirty_mid_frame
+        {
+            self.scroll_handles
+                .retain(|_, r| r.last_seen_frame == active_frame);
+        }
+        let pruned = before - self.len();
+        if pruned > 0 || self.dirty_mid_frame {
+            self.prune_stale_aliases();
+        }
+        pruned
     }
 }
 
@@ -1200,7 +1423,7 @@ impl InputHost {
             }
             let handle_id = next_scroll_handle_id();
             let handle = ScrollHandle::new();
-            self.store.scroll_handles.insert(
+            self.store.insert_scroll_handle(
                 key.to_string(),
                 ScrollRecord {
                     handle: handle.clone(),
@@ -1448,6 +1671,10 @@ impl InputHost {
             let pending_snap = entry.pending_snap_to_end.replace(false);
             let diff = entry.compute_prop_diff(value, placeholder, masked);
             let entity = entry.entity.clone();
+            if diff.masked {
+                let fh = entity.read(cx).focus_handle(cx);
+                entry.masked_guard.set_masked(&fh, masked);
+            }
             if manage_raw_id_alias {
                 if let Some(old) = prev_alias
                     && self.store.focus_aliases.get(&old).map(String::as_str) == Some(key)
@@ -1492,6 +1719,7 @@ impl InputHost {
                 .default_value(initial_owned)
                 .masked(masked)
         });
+        let masked_guard = MaskedFocusGuard::new(masked.then(|| entity.read(cx).focus_handle(cx)));
         let sync = Rc::new(RefCell::new(SyncTracker::new(value)));
         let synced_cb = Rc::clone(&sync);
         let callbacks_slot = Rc::new(CallbackSlot::new(next_callbacks));
@@ -1531,7 +1759,7 @@ impl InputHost {
                 }
             },
         );
-        self.store.inputs.insert(
+        self.store.insert_input(
             key.to_string(),
             InputRecord {
                 entity: entity.clone(),
@@ -1541,6 +1769,7 @@ impl InputHost {
                 pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 last_masked: masked,
+                masked_guard,
                 callbacks: callbacks_slot,
                 _subscription: subscription,
             },
@@ -1618,7 +1847,7 @@ impl InputHost {
                 }
             },
         );
-        self.store.textareas.insert(
+        self.store.insert_textarea(
             key.to_string(),
             TextareaRecord {
                 entity: entity.clone(),
@@ -1711,7 +1940,7 @@ impl InputHost {
                 }
             },
         );
-        self.store.sliders.insert(
+        self.store.insert_slider(
             key.to_string(),
             SliderRecord {
                 entity: entity.clone(),
@@ -1836,7 +2065,7 @@ impl InputHost {
                 }
             },
         );
-        self.store.selects.insert(
+        self.store.insert_select(
             key.to_string(),
             SelectRecord {
                 entity: entity.clone(),
@@ -1882,8 +2111,7 @@ mod tests {
         masked: bool,
         drops: &Rc<Cell<usize>>,
     ) {
-        store.mark_input_touched(key);
-        store.inputs.insert(
+        store.insert_input(
             key.to_string(),
             InputRecord {
                 entity: DropCounter(Rc::clone(drops)),
@@ -1893,6 +2121,7 @@ mod tests {
                 pending_snap_to_end: Cell::new(false),
                 last_placeholder: placeholder.to_string(),
                 last_masked: masked,
+                masked_guard: MaskedFocusGuard::none(),
                 callbacks: Rc::new(CallbackSlot::new(())),
                 _subscription: (),
             },
@@ -1906,8 +2135,7 @@ mod tests {
         placeholder: &str,
         drops: &Rc<Cell<usize>>,
     ) {
-        store.mark_textarea_touched(key);
-        store.textareas.insert(
+        store.insert_textarea(
             key.to_string(),
             TextareaRecord {
                 entity: DropCounter(Rc::clone(drops)),
@@ -1930,8 +2158,7 @@ mod tests {
         value: f32,
         drops: &Rc<Cell<usize>>,
     ) {
-        store.mark_slider_touched(key);
-        store.sliders.insert(
+        store.insert_slider(
             key.to_string(),
             SliderRecord {
                 entity: DropCounter(Rc::clone(drops)),
@@ -1954,8 +2181,7 @@ mod tests {
         searchable: bool,
         drops: &Rc<Cell<usize>>,
     ) {
-        store.mark_select_touched(key);
-        store.selects.insert(
+        store.insert_select(
             key.to_string(),
             SelectRecord {
                 entity: DropCounter(Rc::clone(drops)),
@@ -1977,11 +2203,10 @@ mod tests {
         raw_id: Option<&str>,
         drops: &Rc<Cell<usize>>,
     ) {
-        store.mark_scroll_handle_touched(key);
         if let Some(alias) = raw_id {
             store.register_scroll_alias(alias, key);
         }
-        store.scroll_handles.insert(
+        store.insert_scroll_handle(
             key.to_string(),
             ScrollRecord {
                 handle: DropCounter(Rc::clone(drops)),
@@ -2438,8 +2663,7 @@ mod tests {
         let plain_select_focused = Rc::new(Cell::new(true));
 
         let insert_input = |store: &mut ProbeStore, key: &str, focused: &Rc<Cell<bool>>| {
-            store.mark_input_touched(key);
-            store.inputs.insert(
+            store.insert_input(
                 key.to_string(),
                 InputRecord {
                     entity: Probe {
@@ -2452,14 +2676,14 @@ mod tests {
                     pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     last_masked: false,
+                    masked_guard: MaskedFocusGuard::none(),
                     callbacks: Rc::new(CallbackSlot::new(())),
                     _subscription: (),
                 },
             );
         };
         let insert_textarea = |store: &mut ProbeStore, key: &str, focused: &Rc<Cell<bool>>| {
-            store.mark_textarea_touched(key);
-            store.textareas.insert(
+            store.insert_textarea(
                 key.to_string(),
                 TextareaRecord {
                     entity: Probe {
@@ -2477,8 +2701,7 @@ mod tests {
         };
         let insert_select =
             |store: &mut ProbeStore, key: &str, searchable: bool, focused: &Rc<Cell<bool>>| {
-                store.mark_select_touched(key);
-                store.selects.insert(
+                store.insert_select(
                     key.to_string(),
                     SelectRecord {
                         entity: Probe {
@@ -2581,8 +2804,7 @@ mod tests {
         let editor_focused = Rc::new(Cell::new(true));
 
         let insert_input = |store: &mut BoolStore, key: &str, focused: &Rc<Cell<bool>>| {
-            store.mark_input_touched(key);
-            store.inputs.insert(
+            store.insert_input(
                 key.to_string(),
                 InputRecord {
                     entity: Rc::clone(focused),
@@ -2592,14 +2814,14 @@ mod tests {
                     pending_snap_to_end: Cell::new(false),
                     last_placeholder: String::new(),
                     last_masked: false,
+                    masked_guard: MaskedFocusGuard::none(),
                     callbacks: Rc::new(CallbackSlot::new(())),
                     _subscription: (),
                 },
             );
         };
         let insert_textarea = |store: &mut BoolStore, key: &str, focused: &Rc<Cell<bool>>| {
-            store.mark_textarea_touched(key);
-            store.textareas.insert(
+            store.insert_textarea(
                 key.to_string(),
                 TextareaRecord {
                     entity: Rc::clone(focused),

@@ -1,12 +1,13 @@
 //! Atomic host command queue and structured dispatch errors for [`super::DevToolsHub`].
 //!
 //! Guarantees send-before-commit ordering: shadow state is mutated only after the command has been
-//! accepted onto the bounded host UI channel (`COMMAND_CHANNEL_CAPACITY`), preventing silent
-//! command drops and phantom state divergence when the channel is full or closed.
+//! accepted onto the bounded host UI queue (`COMMAND_CHANNEL_CAPACITY`), preventing silent command
+//! drops and phantom state divergence when the queue is full or closed, while performing zero heap
+//! allocations while dormant.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use thiserror::Error;
 
@@ -29,37 +30,38 @@ pub enum CommandDispatchError {
 }
 
 struct CommandQueueState {
-    rx: Option<flume::Receiver<(u64, DevToolsCommand)>>,
-    deferred: VecDeque<(u64, DevToolsCommand)>,
+    closed: bool,
+    items: VecDeque<(u64, DevToolsCommand)>,
 }
 
 pub(super) struct CommandDispatcher {
     next_cmd_id: AtomicU64,
-    cmd_tx: flume::Sender<(u64, DevToolsCommand)>,
+    pending_count: AtomicUsize,
+    closed: AtomicBool,
     queue: Mutex<CommandQueueState>,
 }
 
 impl CommandDispatcher {
     pub(super) fn new() -> Self {
-        let (cmd_tx, cmd_rx) = flume::bounded(COMMAND_CHANNEL_CAPACITY);
         Self {
             next_cmd_id: AtomicU64::new(1),
-            cmd_tx,
+            pending_count: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
             queue: Mutex::new(CommandQueueState {
-                rx: Some(cmd_rx),
-                deferred: VecDeque::new(),
+                closed: false,
+                items: VecDeque::new(),
             }),
         }
     }
 
-    /// Atomically enqueues `cmd` onto the bounded host channel and invokes `commit_shadow_state`
+    /// Atomically enqueues `cmd` onto the bounded host queue and invokes `commit_shadow_state`
     /// only when enqueue succeeds.
     ///
-    /// Holding `queue` across both `try_send` and `commit_shadow_state` enforces two invariants:
+    /// Holding `queue` across both enqueue and `commit_shadow_state` enforces two invariants:
     /// 1. If the queue (including window-deferred items) is full or closed, `commit_shadow_state`
     ///    never runs — eliminating phantom state divergence.
     /// 2. Concurrent callers commit shadow state in the exact sequence order their commands enter
-    ///    `cmd_tx`.
+    ///    the queue.
     pub(super) fn try_enqueue_then_commit<F>(
         &self,
         cmd: DevToolsCommand,
@@ -68,67 +70,60 @@ impl CommandDispatcher {
     where
         F: FnOnce(&DevToolsCommand),
     {
-        let queue = lock_or_recover(&self.queue);
-        let Some(ref rx) = queue.rx else {
+        let mut queue = lock_or_recover(&self.queue);
+        if queue.closed {
             return Err(CommandDispatchError::QueueClosed);
-        };
-        if queue.deferred.len().saturating_add(rx.len()) >= COMMAND_CHANNEL_CAPACITY {
+        }
+        if queue.items.len() >= COMMAND_CHANNEL_CAPACITY {
             return Err(CommandDispatchError::QueueFull {
                 capacity: COMMAND_CHANNEL_CAPACITY,
             });
         }
 
         let cmd_id = self.next_cmd_id.fetch_add(1, Ordering::AcqRel);
-        match self.cmd_tx.try_send((cmd_id, cmd.clone())) {
-            Ok(()) => {
-                commit_shadow_state(&cmd);
-                Ok(cmd_id)
-            }
-            Err(flume::TrySendError::Full(_)) => Err(CommandDispatchError::QueueFull {
-                capacity: COMMAND_CHANNEL_CAPACITY,
-            }),
-            Err(flume::TrySendError::Disconnected(_)) => Err(CommandDispatchError::QueueClosed),
-        }
+        commit_shadow_state(&cmd);
+        queue.items.push_back((cmd_id, cmd));
+        self.pending_count
+            .store(queue.items.len(), Ordering::Release);
+        Ok(cmd_id)
     }
 
     pub(super) fn close(&self) {
         let mut queue = lock_or_recover(&self.queue);
-        queue.rx = None;
-        queue.deferred.clear();
+        queue.closed = true;
+        queue.items.clear();
+        self.pending_count.store(0, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
     }
 
+    #[inline]
     pub(super) fn is_closed(&self) -> bool {
-        lock_or_recover(&self.queue).rx.is_none() || self.cmd_tx.is_disconnected()
+        self.closed.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub(super) fn has_pending(&self) -> bool {
-        let queue = lock_or_recover(&self.queue);
-        !queue.deferred.is_empty() || queue.rx.as_ref().is_some_and(|rx| !rx.is_empty())
+        self.pending_count.load(Ordering::Acquire) > 0
     }
 
+    #[inline]
     pub(super) fn pending_len(&self) -> usize {
-        let queue = lock_or_recover(&self.queue);
-        queue
-            .deferred
-            .len()
-            .saturating_add(queue.rx.as_ref().map_or(0, flume::Receiver::len))
+        self.pending_count.load(Ordering::Acquire)
     }
 
     pub(super) fn drain_all(&self) -> (Vec<u64>, Vec<DevToolsCommand>) {
-        let drained: Vec<(u64, DevToolsCommand)> = {
-            let mut queue = lock_or_recover(&self.queue);
-            let mut out: Vec<(u64, DevToolsCommand)> = queue.deferred.drain(..).collect();
-            if let Some(ref rx) = queue.rx {
-                out.extend(rx.try_iter());
-            }
-            out
-        };
-        let mut ids = Vec::with_capacity(drained.len());
-        let mut cmds = Vec::with_capacity(drained.len());
-        for (id, cmd) in drained {
+        if !self.has_pending() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut queue = lock_or_recover(&self.queue);
+        let len = queue.items.len();
+        let mut ids = Vec::with_capacity(len);
+        let mut cmds = Vec::with_capacity(len);
+        for (id, cmd) in queue.items.drain(..) {
             ids.push(id);
             cmds.push(cmd);
         }
+        self.pending_count.store(0, Ordering::Release);
         (ids, cmds)
     }
 
@@ -136,15 +131,14 @@ impl CommandDispatcher {
         &self,
         matches_window: impl Fn(&DevToolsCommand) -> bool,
     ) -> (Vec<u64>, Vec<DevToolsCommand>) {
-        let mut queue = lock_or_recover(&self.queue);
-        let mut queued: Vec<(u64, DevToolsCommand)> = queue.deferred.drain(..).collect();
-        if let Some(ref rx) = queue.rx {
-            queued.extend(rx.try_iter());
+        if !self.has_pending() {
+            return (Vec::new(), Vec::new());
         }
+        let mut queue = lock_or_recover(&self.queue);
         let mut mine_ids = Vec::new();
         let mut mine_cmds = Vec::new();
         let mut deferred = VecDeque::new();
-        for (cmd_id, cmd) in queued {
+        for (cmd_id, cmd) in queue.items.drain(..) {
             if matches_window(&cmd) {
                 mine_ids.push(cmd_id);
                 mine_cmds.push(cmd);
@@ -152,7 +146,9 @@ impl CommandDispatcher {
                 deferred.push_back((cmd_id, cmd));
             }
         }
-        queue.deferred = deferred;
+        queue.items = deferred;
+        self.pending_count
+            .store(queue.items.len(), Ordering::Release);
         (mine_ids, mine_cmds)
     }
 }

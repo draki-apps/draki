@@ -1,19 +1,17 @@
 //! Iced 0.14 bridge to the embedded [`draki_devtools`] server, live element overrides,
 //! layout explain overlay, surface draw-epoch tracking, and command subscription polling.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use draki_devtools::{
-    CapabilityMode, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
-    LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
+    CapabilityMode, CompactLoopKey, DevToolsCommand, DevToolsHub, DevToolsInputEvent,
+    DevToolsSession, PointerButton, StagedNodeBounds, parse_hex_rgba, parse_pointer_button,
 };
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
-
-const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Snapshot token proving that [`IcedSurfaceSync`] and [`DevToolsHub`] were both draw-clean at a
 /// specific `(mutation_seq, hub_gen)` pair.
@@ -401,48 +399,59 @@ fn enqueue_coalesced(pending: &mut VecDeque<IcedDevToolsPoll>, item: IcedDevTool
     pending.push_back(item);
 }
 
+struct HubPollState<M> {
+    weak_hub: std::sync::Weak<DevToolsHub>,
+    wake_rx: draki_devtools::PollerWakeSubscription,
+    pending: VecDeque<IcedDevToolsPoll>,
+    map: fn(IcedDevToolsPoll) -> M,
+}
+
 fn hub_poll_stream<M: Send + 'static>(
     key: &HubSubKey<M>,
 ) -> impl iced::futures::Stream<Item = M> + Send + use<M> {
-    let weak_hub = Arc::downgrade(&key.hub);
-    let map = key.map;
-    let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(64);
-    let _ = std::thread::Builder::new()
-        .name("draki-iced-devtools-hub".to_string())
-        .spawn(move || {
-            let mut pending: VecDeque<IcedDevToolsPoll> = VecDeque::new();
-            loop {
-                std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
-                if tx.is_closed() {
-                    break;
-                }
-                let hub_alive = if let Some(hub) = weak_hub.upgrade() {
-                    for cmd in hub.drain_commands() {
-                        enqueue_coalesced(&mut pending, map_command(cmd));
-                    }
-                    true
-                } else {
-                    false
-                };
-                while let Some(item) = pending.pop_front() {
-                    match tx.try_send(map(item.clone())) {
-                        Ok(()) => {}
-                        Err(err) if err.is_disconnected() => return,
-                        Err(_) => {
-                            pending.push_front(item);
-                            break;
-                        }
-                    }
-                }
-                if !hub_alive && pending.is_empty() {
-                    break;
+    let state = HubPollState {
+        weak_hub: Arc::downgrade(&key.hub),
+        wake_rx: key.hub.subscribe_poller_wake(),
+        pending: VecDeque::new(),
+        map: key.map,
+    };
+    iced::futures::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(item) = st.pending.pop_front() {
+                let msg = (st.map)(item);
+                return Some((msg, st));
+            }
+            st.wake_rx.try_drain();
+            {
+                // Scope the upgraded `Arc<DevToolsHub>` strictly before `.await` so the
+                // suspended stream future never retains a strong reference preventing `Drop`.
+                let hub = st.weak_hub.upgrade()?;
+                for cmd in hub.drain_commands() {
+                    enqueue_coalesced(&mut st.pending, map_command(cmd));
                 }
             }
-        });
-    rx
+            if let Some(item) = st.pending.pop_front() {
+                let msg = (st.map)(item);
+                return Some((msg, st));
+            }
+            if !st.wake_rx.recv_async().await {
+                if let Some(hub) = st.weak_hub.upgrade() {
+                    for cmd in hub.drain_commands() {
+                        enqueue_coalesced(&mut st.pending, map_command(cmd));
+                    }
+                    if let Some(item) = st.pending.pop_front() {
+                        let msg = (st.map)(item);
+                        return Some((msg, st));
+                    }
+                }
+                return None;
+            }
+        }
+    })
 }
 
-/// Streams mapped [`IcedDevToolsPoll`] messages drained from `hub` into an Iced subscription.
+/// Streams mapped [`IcedDevToolsPoll`] messages drained from `hub` into an event-driven (`0 Hz`
+/// idle) Iced subscription.
 pub fn subscription<M: Send + 'static>(
     hub: &Arc<DevToolsHub>,
     map: fn(IcedDevToolsPoll) -> M,
@@ -468,29 +477,56 @@ impl<M: 'static> std::hash::Hash for TickSubKey<M> {
     }
 }
 
+struct TickPollState<M> {
+    _poller_guard: draki_devtools::LivePollerGuard,
+    weak_hub: std::sync::Weak<DevToolsHub>,
+    wake_rx: draki_devtools::PollerWakeSubscription,
+    make: fn() -> M,
+    initial_check_done: bool,
+}
+
 fn tick_poll_stream<M: Send + 'static>(
     key: &TickSubKey<M>,
 ) -> impl iced::futures::Stream<Item = M> + Send + use<M> {
-    let make = key.make;
-    let hub = Arc::clone(&key.hub);
-    let (mut tx, rx) = iced::futures::channel::mpsc::channel::<M>(1);
-    let _ = std::thread::Builder::new()
-        .name("draki-iced-devtools-tick".to_string())
-        .spawn(move || {
-            let _poller_guard = hub.register_live_poller();
-            loop {
-                std::thread::sleep(DEVTOOLS_POLL_INTERVAL);
-                if tx.is_closed() {
-                    break;
+    let poller_guard = key.hub.register_live_poller();
+    let wake_rx = key.hub.subscribe_poller_wake();
+    if key.hub.is_recording() {
+        key.hub.ensure_recording_poller_ticker();
+    }
+    let state = TickPollState {
+        _poller_guard: poller_guard,
+        weak_hub: Arc::downgrade(&key.hub),
+        wake_rx,
+        make: key.make,
+        initial_check_done: false,
+    };
+    iced::futures::stream::unfold(state, |mut st| async move {
+        if !st.initial_check_done {
+            st.initial_check_done = true;
+            st.wake_rx.try_drain();
+            if st.weak_hub.upgrade().is_some_and(|hub| {
+                if hub.is_recording() {
+                    hub.ensure_recording_poller_ticker();
                 }
-                match tx.try_send(make()) {
-                    Ok(()) => {}
-                    Err(err) if err.is_full() => {}
-                    Err(_) => break,
-                }
+                hub.has_pending_commands()
+                    || hub.has_pending_screenshot_requests()
+                    || hub.is_recording()
+            }) {
+                let msg = (st.make)();
+                return Some((msg, st));
             }
-        });
-    rx
+        }
+        if !st.wake_rx.recv_async().await {
+            return None;
+        }
+        if let Some(hub) = st.weak_hub.upgrade()
+            && hub.is_recording()
+        {
+            hub.ensure_recording_poller_ticker();
+        }
+        let msg = (st.make)();
+        Some((msg, st))
+    })
 }
 
 fn hex_to_iced_color(hex: &str) -> Option<iced::Color> {
@@ -669,7 +705,7 @@ fn track_node_slow<'a, M: 'a>(
     iced::Element::new(BoundsTracker {
         content: wrapped,
         uid: spec.uid,
-        loop_key,
+        loop_key: loop_key.map(CompactLoopKey::from),
         node_id: None,
         test_id: spec.test_id,
         tag: Some(spec.tag),
@@ -924,26 +960,60 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
             shell,
             viewport,
         );
+        let capture_active = self.hub.is_recording() || self.hub.is_overlay_enabled();
+        if matches!(
+            event,
+            iced::Event::Window(iced::window::Event::RedrawRequested(_))
+        ) {
+            let masked = is_secure_input_method(shell.input_method());
+            self.hub.set_focused_input_masked(masked);
+            tree.state
+                .downcast_mut::<FrameBoundsScopeState>()
+                .synthetic_tracker
+                .set_focused_input_masked(masked);
+        } else if capture_active && is_focus_changing_event(event) {
+            let mut probe_msgs: Vec<M> = Vec::new();
+            let mut probe_shell = iced::advanced::Shell::new(&mut probe_msgs);
+            let probe_ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ));
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                &probe_ev,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut probe_shell,
+                viewport,
+            );
+            let masked = is_secure_input_method(probe_shell.input_method());
+            self.hub.set_focused_input_masked(masked);
+            tree.state
+                .downcast_mut::<FrameBoundsScopeState>()
+                .synthetic_tracker
+                .set_focused_input_masked(masked);
+        }
         let queued = crate::recorder::drain_synthetic_window_events(self.hub, self.window_label);
         let mut synthetic_mutated = false;
         if !queued.is_empty() {
             let steps = {
                 let state = tree.state.downcast_mut::<FrameBoundsScopeState>();
-                let expanded = crate::recorder::expand_synthetic_iced_events(
+                crate::recorder::expand_synthetic_iced_events(
                     &queued,
                     &mut state.synthetic_cursor,
                     &mut state.synthetic_modifiers,
-                );
-                for (iced_ev, _) in &expanded {
+                )
+            };
+            for (iced_ev, synth_pt) in steps {
+                {
+                    let state = tree.state.downcast_mut::<FrameBoundsScopeState>();
                     let _ = crate::recorder::record_iced_event(
                         &mut state.synthetic_tracker,
-                        iced_ev,
+                        &iced_ev,
                         self.hub,
                     );
                 }
-                expanded
-            };
-            for (iced_ev, synth_pt) in steps {
                 let synth_cursor = synth_pt
                     .map(iced::mouse::Cursor::Available)
                     .unwrap_or(cursor);
@@ -966,6 +1036,29 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for FrameBoundsSc
                     synthetic_mutated = true;
                 }
                 shell.merge(sub_shell, std::convert::identity);
+                if capture_active && is_focus_changing_event(&iced_ev) {
+                    let mut probe_msgs: Vec<M> = Vec::new();
+                    let mut probe_shell = iced::advanced::Shell::new(&mut probe_msgs);
+                    let probe_ev = iced::Event::Window(iced::window::Event::RedrawRequested(
+                        iced::time::Instant::now(),
+                    ));
+                    self.content.as_widget_mut().update(
+                        &mut tree.children[0],
+                        &probe_ev,
+                        layout,
+                        synth_cursor,
+                        renderer,
+                        clipboard,
+                        &mut probe_shell,
+                        viewport,
+                    );
+                    let masked = is_secure_input_method(probe_shell.input_method());
+                    self.hub.set_focused_input_masked(masked);
+                    tree.state
+                        .downcast_mut::<FrameBoundsScopeState>()
+                        .synthetic_tracker
+                        .set_focused_input_masked(masked);
+                }
             }
             shell.request_redraw();
         }
@@ -1151,10 +1244,36 @@ fn current_draw_scroll_translation(viewport: &iced::Rectangle) -> (f32, f32) {
     })
 }
 
+#[inline]
+fn is_secure_input_method(im: &iced::advanced::InputMethod) -> bool {
+    matches!(
+        im,
+        iced::advanced::InputMethod::Enabled {
+            purpose: iced::advanced::input_method::Purpose::Secure,
+            ..
+        }
+    )
+}
+
+#[inline]
+fn is_focus_changing_event(ev: &iced::Event) -> bool {
+    matches!(
+        ev,
+        iced::Event::Mouse(
+            iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::ButtonReleased(_)
+        ) | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(
+                iced::keyboard::key::Named::Tab | iced::keyboard::key::Named::Escape
+            ),
+            ..
+        })
+    )
+}
+
 struct BoundsTracker<'a, M> {
     content: iced::Element<'a, M>,
     uid: u32,
-    loop_key: Option<String>,
+    loop_key: Option<CompactLoopKey>,
     node_id: Option<&'static str>,
     test_id: Option<&'static str>,
     tag: Option<&'static str>,
@@ -1255,15 +1374,14 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
     ) {
         let bounds = layout.bounds();
         let (tx, ty) = current_draw_scroll_translation(viewport);
-        let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
+        let _node_guard = self.hub.push_staged_node(StagedNodeBounds {
             uid: self.uid,
             loop_key: self.loop_key.clone(),
             parent_idx: None,
-            node_id: self.node_id.map(str::to_string).unwrap_or_default(),
-            test_id: self.test_id.map(str::to_string),
-            tag: self.tag.map(str::to_string),
-            text: self.text.clone(),
-            window_label: String::new(),
+            node_id: self.node_id.map(Cow::Borrowed),
+            test_id: self.test_id.map(Cow::Borrowed),
+            tag: self.tag.map(Cow::Borrowed),
+            text: self.text.as_deref().map(|s| Cow::Owned(s.to_owned())),
             x: bounds.x - tx,
             y: bounds.y - ty,
             width: bounds.width,
@@ -1304,6 +1422,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for BoundsTracker
 mod tests {
     use super::*;
     use draki_devtools::StyleOverride;
+    use std::time::Duration;
 
     #[test]
     fn iced_devtools_starts_on_ipc_endpoint_and_exposes_hub() {
@@ -2815,5 +2934,198 @@ mod tests {
         );
         pump(&mut tree, &mut renderer, &mut clipboard, &mut clicks);
         assert_eq!(clicks, 1);
+    }
+
+    #[test]
+    fn tick_poll_stream_is_zero_hz_when_idle_wakes_on_commands_and_exits_on_drop() {
+        use iced::futures::StreamExt as _;
+        use std::sync::mpsc;
+
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+        let hub = DevToolsHub::new("iced", "Zero Hz Idle Test", "{}");
+        let key = TickSubKey {
+            id: Arc::as_ptr(&hub) as usize,
+            hub: Arc::clone(&hub),
+            make: || 42usize,
+        };
+        let stream = tick_poll_stream(&key);
+        assert!(hub.has_live_poller());
+
+        let (tx, rx) = mpsc::channel::<Option<usize>>();
+        let reader = std::thread::spawn(move || {
+            iced::futures::executor::block_on(async move {
+                iced::futures::pin_mut!(stream);
+                loop {
+                    let item = stream.next().await;
+                    let done = item.is_none();
+                    if tx.send(item).is_err() || done {
+                        break;
+                    }
+                }
+            });
+        });
+
+        // Over 80ms of complete idle (which previously produced >= 3 25ms ticks), 0 ticks fire.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "idle tick_poll_stream must emit 0 wakeups (0 Hz)"
+        );
+
+        // Dispatching a command immediately wakes the parked stream.
+        hub.apply_command(DevToolsCommand::ToggleLayoutExplain { enabled: true });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("wake on command"),
+            Some(42)
+        );
+        let _ = hub.drain_commands();
+
+        // Dropping key and hub closes the wake bus and terminates the stream cleanly.
+        drop(key);
+        drop(hub);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("clean stream exit on drop"),
+            None
+        );
+        reader.join().expect("reader thread join");
+    }
+
+    #[test]
+    fn secure_text_input_redacts_key_hud_and_trace_bundle_in_iced_frame_scope() {
+        use draki_devtools::{REDACTED_SECRET_INPUT, RecordedInputKind, RecorderConfig};
+        use iced::advanced::clipboard::Null as NullClipboard;
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell};
+
+        let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        #[derive(Debug, Clone)]
+        enum Msg {
+            PasswordChanged(String),
+            Noop,
+        }
+
+        let dt = IcedDevTools::dormant_with_build_id("Iced Secret Masking", 0x1234_5678);
+        let hub = dt.hub();
+        hub.set_inspection_active(true);
+        hub.start_recording(RecorderConfig {
+            fps: 15,
+            show_overlay: true,
+            ..Default::default()
+        });
+
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+        let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 140.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+        let mut clipboard = NullClipboard;
+
+        let build_ui = |pw_val: &str| -> iced::Element<'_, Msg> {
+            let pw_input = wrap_tracked_element(
+                iced::widget::text_input("Password...", pw_val)
+                    .id(iced::widget::Id::new("pw-input"))
+                    .secure(true)
+                    .on_input(Msg::PasswordChanged)
+                    .into(),
+                "page:Login#pw",
+                Some("pw-input"),
+                "Input",
+                None,
+                hub,
+            );
+            wrap_frame_bounds_scope(iced::widget::column![pw_input].padding(12).into(), hub)
+        };
+
+        let mut password = String::new();
+        let mut tree = {
+            let root = build_ui(&password);
+            Tree::new(&root)
+        };
+        let pump = |tree: &mut Tree,
+                    renderer: &mut iced::Renderer,
+                    clipboard: &mut NullClipboard,
+                    password: &mut String| {
+            let mut root = build_ui(password);
+            root.as_widget_mut().diff(tree);
+            let node = root.as_widget_mut().layout(tree, renderer, &limits);
+            root.as_widget().draw(
+                tree,
+                renderer,
+                &iced::Theme::Dark,
+                &iced::advanced::renderer::Style::default(),
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let mut msgs = Vec::new();
+            let mut shell = Shell::new(&mut msgs);
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ));
+            root.as_widget_mut().update(
+                tree,
+                &redraw,
+                Layout::new(&node),
+                iced::mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut shell,
+                &viewport,
+            );
+            for m in msgs {
+                if let Msg::PasswordChanged(next) = m {
+                    *password = next;
+                }
+            }
+        };
+
+        pump(&mut tree, &mut renderer, &mut clipboard, &mut password);
+
+        // Click and type `s3cr3t-pw` into the unfocused `<Input secure>` field.
+        let _ = crate::recorder::inject_type_into_task(
+            None,
+            hub,
+            crate::recorder::TypeIntoRequest {
+                window_label: Some("main"),
+                test_id: "pw-input",
+                text: "s3cr3t-pw".to_string(),
+                clear: true,
+            },
+            || Msg::Noop,
+        );
+        pump(&mut tree, &mut renderer, &mut clipboard, &mut password);
+        assert_eq!(password, "s3cr3t-pw");
+        assert!(hub.is_focused_input_masked());
+
+        let overlay = hub.live_pointer_overlay();
+        let hud_labels: Vec<&str> = overlay
+            .recent_keys
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect();
+        assert!(hud_labels.contains(&REDACTED_SECRET_INPUT));
+        for ch in ["s", "3", "c", "r", "t", "p", "w", "s3cr3t-pw"] {
+            assert!(
+                !hud_labels.iter().any(|l| l.contains(ch)),
+                "Iced key HUD leaked `{ch}` in {hud_labels:?}"
+            );
+        }
+
+        let trace = hub.export_trace_bundle();
+        let trace_json = trace.to_json_string().expect("serialize trace");
+        assert!(!trace_json.contains("s3cr3t-pw"));
+        for ev in &trace.events {
+            if let RecordedInputKind::KeyDown { key, .. } | RecordedInputKind::KeyUp { key } =
+                &ev.event
+            {
+                assert_eq!(key, REDACTED_SECRET_INPUT);
+            }
+        }
     }
 }

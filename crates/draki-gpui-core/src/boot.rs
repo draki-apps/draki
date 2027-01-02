@@ -120,6 +120,14 @@ pub fn dispatch_plugin_event_hooks(plugin: &str, kind: &str, payload: &str) -> b
     refresh
 }
 
+/// Returns `true` when at least one process-wide plugin event hook is registered.
+pub fn has_plugin_event_hooks() -> bool {
+    !PLUGIN_EVENT_HOOKS
+        .lock()
+        .expect("plugin event hook mutex poisoned")
+        .is_empty()
+}
+
 #[cfg(test)]
 pub(crate) fn reset_plugin_event_hooks_for_test() {
     PLUGIN_EVENT_HOOKS
@@ -130,9 +138,61 @@ pub(crate) fn reset_plugin_event_hooks_for_test() {
 
 type WindowThemeSyncFn = Box<dyn Fn(ThemePreference, ThemeMode, ThemeMode, &mut App)>;
 
+/// Per-window predicate deciding whether a host [`draki_runtime::PluginEvent`] applies to a
+/// given window (e.g. matching in-flight plugin request waiters or subscribed page hooks),
+/// allowing unrelated/hidden windows to skip `PluginEvent` cloning and GPUI window wakeups.
+pub type WindowPluginEventFilter = Box<dyn Fn(&draki_runtime::PluginEvent) -> bool>;
+
 thread_local! {
     static GPUI_WINDOW_THEME_LISTENERS: std::cell::RefCell<Vec<(WindowId, WindowThemeSyncFn)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static GPUI_WINDOW_PLUGIN_FILTERS: std::cell::RefCell<Vec<(WindowId, WindowPluginEventFilter)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers a per-window predicate filtering which [`draki_runtime::PluginEvent`]s wake `window_id`.
+pub fn register_window_plugin_filter(
+    window_id: WindowId,
+    filter: impl Fn(&draki_runtime::PluginEvent) -> bool + 'static,
+) {
+    GPUI_WINDOW_PLUGIN_FILTERS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|(id, _)| *id != window_id);
+        list.push((window_id, Box::new(filter)));
+    });
+}
+
+/// Unregisters a window's plugin event filter on window close.
+pub fn unregister_window_plugin_filter(window_id: WindowId) {
+    GPUI_WINDOW_PLUGIN_FILTERS.with(|cell| {
+        cell.borrow_mut().retain(|(id, _)| *id != window_id);
+    });
+}
+
+/// Returns whether `window_id` has registered a per-window plugin event filter.
+pub fn has_window_plugin_filter(window_id: WindowId) -> bool {
+    GPUI_WINDOW_PLUGIN_FILTERS.with(|cell| cell.borrow().iter().any(|(id, _)| *id == window_id))
+}
+
+/// Returns `true` when `event` should wake and dispatch to `window_id`.
+///
+/// Windows without a registered [`WindowPluginEventFilter`] default to `true` for full
+/// backwards compatibility; when process-wide [`register_plugin_event_hook`] callbacks are
+/// installed, events are also delivered so global hooks can request redraws.
+pub fn should_deliver_plugin_event_to_window(
+    window_id: WindowId,
+    event: &draki_runtime::PluginEvent,
+) -> bool {
+    if has_plugin_event_hooks() {
+        return true;
+    }
+    GPUI_WINDOW_PLUGIN_FILTERS.with(|cell| {
+        let list = cell.borrow();
+        match list.iter().find(|(id, _)| *id == window_id) {
+            Some((_, filter)) => filter(event),
+            None => true,
+        }
+    })
 }
 
 /// Registers a per-window callback invoked whenever another window updates the process-wide theme.
@@ -1491,6 +1551,7 @@ pub fn run_app_with_shared_lifecycle<V, F, H>(
         let close_shutdown = shutdown.clone();
         cx.on_window_closed(move |cx, closed_id| {
             unregister_window_theme_listener(closed_id);
+            unregister_window_plugin_filter(closed_id);
             let is_main = {
                 let mut guard = close_window_id
                     .lock()
@@ -1994,8 +2055,25 @@ where
                 let mut guard = lc.lock().expect("gpui app lifecycle mutex poisoned");
                 guard.dispatch_event(&SystemEvent::Plugin(event.clone()));
             }
-            for (any_window, view) in registry_all(&ctx.registry) {
-                let ev = event.clone();
+            let targets: Vec<(AnyWindowHandle, Entity<V>)> = cx.update(|_cx| {
+                registry_all(&ctx.registry)
+                    .into_iter()
+                    .filter(|(any_window, _)| {
+                        should_deliver_plugin_event_to_window(any_window.window_id(), &event)
+                    })
+                    .collect()
+            });
+            let mut iter = targets.into_iter().peekable();
+            let mut pending_event = Some(event);
+            while let Some((any_window, view)) = iter.next() {
+                let ev = if iter.peek().is_some() {
+                    pending_event
+                        .as_ref()
+                        .expect("plugin event present")
+                        .clone()
+                } else {
+                    pending_event.take().expect("plugin event present")
+                };
                 let _ = cx.update_window(any_window, |_root, window, cx| {
                     view.update(cx, |v, cx| {
                         on_command(v, AppCommand::Plugin(ev), window, cx);
@@ -2084,6 +2162,7 @@ pub fn run_multi_window_app<V, F, H>(
         let close_shutdown = shutdown.clone();
         cx.on_window_closed(move |cx, window_id| {
             unregister_window_theme_listener(window_id);
+            unregister_window_plugin_filter(window_id);
             let (closed_label, remaining) = {
                 let mut guard = close_registry
                     .lock()
@@ -3045,6 +3124,28 @@ mod tests {
         }
     }
 
+    static PLUGIN_HOOKS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PluginHooksTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PluginHooksTestGuard {
+        fn lock() -> Self {
+            let guard = PLUGIN_HOOKS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            super::reset_plugin_event_hooks_for_test();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for PluginHooksTestGuard {
+        fn drop(&mut self) {
+            super::reset_plugin_event_hooks_for_test();
+        }
+    }
+
     fn record_plugin_hook(plugin: &str, kind: &str, payload: &str) -> bool {
         PLUGIN_HOOK_LOG.with(|log| {
             log.borrow_mut().push(format!("{plugin}:{kind}:{payload}"));
@@ -3054,7 +3155,7 @@ mod tests {
 
     #[test]
     fn plugin_event_hooks_dispatch_every_hook_and_report_refresh() {
-        super::reset_plugin_event_hooks_for_test();
+        let _hooks_guard = PluginHooksTestGuard::lock();
         PLUGIN_HOOK_LOG.with(|log| log.borrow_mut().clear());
         register_plugin_event_hook(record_plugin_hook);
         register_plugin_event_hook(record_plugin_hook);
@@ -3070,7 +3171,6 @@ mod tests {
                 "summon:refresh:1".to_string(),
             ]
         );
-        super::reset_plugin_event_hooks_for_test();
         PLUGIN_HOOK_LOG.with(|log| log.borrow_mut().clear());
     }
 
@@ -3288,5 +3388,62 @@ mod tests {
         assert_eq!(Arc::strong_count(&second_token), 1);
         assert!(super::has_window_theme_listener(w2));
         assert_eq!(Arc::strong_count(&w2_token), 2);
+    }
+
+    #[test]
+    fn window_plugin_event_filter_targets_registered_waiters_and_cleans_up() {
+        let _hooks_guard = PluginHooksTestGuard::lock();
+        struct CleanupPluginFilters([WindowId; 3]);
+        impl Drop for CleanupPluginFilters {
+            fn drop(&mut self) {
+                for id in self.0 {
+                    super::unregister_window_plugin_filter(id);
+                }
+            }
+        }
+
+        let w_main = WindowId::from(9101);
+        let w_settings = WindowId::from(9102);
+        let w_legacy = WindowId::from(9103);
+        let _cleanup = CleanupPluginFilters([w_main, w_settings, w_legacy]);
+
+        // Only w_main awaits `fs` events; w_settings awaits `clipboard` events; w_legacy has no
+        // filter (backwards-compatible default receives all events).
+        super::register_window_plugin_filter(w_main, |ev| ev.plugin == "fs");
+        super::register_window_plugin_filter(w_settings, |ev| ev.plugin == "clipboard");
+        assert!(super::has_window_plugin_filter(w_main));
+        assert!(super::has_window_plugin_filter(w_settings));
+        assert!(!super::has_window_plugin_filter(w_legacy));
+
+        let fs_ev = PluginEvent::new("fs", "read_result", "{}");
+        let tray_ev = PluginEvent::new("tray", "click", "{}");
+        assert!(super::should_deliver_plugin_event_to_window(w_main, &fs_ev));
+        assert!(!super::should_deliver_plugin_event_to_window(
+            w_settings, &fs_ev
+        ));
+        assert!(super::should_deliver_plugin_event_to_window(
+            w_legacy, &fs_ev
+        ));
+
+        // Unrelated event skips BOTH filtered windows without cloning or waking them.
+        assert!(!super::should_deliver_plugin_event_to_window(
+            w_main, &tray_ev
+        ));
+        assert!(!super::should_deliver_plugin_event_to_window(
+            w_settings, &tray_ev
+        ));
+
+        // Global plugin event hook overrides per-window filter so redraw hooks still fire.
+        super::register_plugin_event_hook(record_plugin_hook);
+        assert!(super::should_deliver_plugin_event_to_window(
+            w_settings, &fs_ev
+        ));
+        super::reset_plugin_event_hooks_for_test();
+
+        super::unregister_window_plugin_filter(w_settings);
+        assert!(!super::has_window_plugin_filter(w_settings));
+        assert!(super::should_deliver_plugin_event_to_window(
+            w_settings, &fs_ev
+        ));
     }
 }

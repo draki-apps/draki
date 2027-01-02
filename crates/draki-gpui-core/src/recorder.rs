@@ -118,36 +118,30 @@ pub fn wrap_root_with_recorder(content: AnyElement, hub: Arc<DevToolsHub>) -> An
 }
 
 /// Wraps `content` with recorder chrome and a per-window live-node frame scope.
+///
+/// Mounts the 4 Capture-phase mouse/scroll listeners and 2 `capture_key_down/up` listeners ONLY
+/// when `hub.is_recording() || hub.is_overlay_enabled()`, so active DevTools inspection incurs
+/// zero extra capture listeners per frame when not recording.
 pub fn wrap_root_with_recorder_for_window(
     content: AnyElement,
     hub: Arc<DevToolsHub>,
     window_label: &str,
 ) -> AnyElement {
+    let overlay_active = hub.is_overlay_enabled() || hub.is_recording();
+    if !overlay_active {
+        return crate::devtools::wrap_frame_bounds_scope_for_window(content, hub, window_label);
+    }
+
     let key_down_hub = Arc::clone(&hub);
     let key_up_hub = Arc::clone(&hub);
     let canvas_hub = Arc::clone(&hub);
 
-    let overlay_active = hub.is_overlay_enabled() || hub.is_recording();
-    let overlay_snapshot = if overlay_active {
-        Some(hub.live_pointer_overlay())
-    } else {
-        None
-    };
-
-    let rec_badge = overlay_snapshot
-        .as_ref()
-        .filter(|state| state.recording)
-        .map(|_| render_rec_badge());
-
-    let key_hud = overlay_snapshot
-        .as_ref()
-        .filter(|state| state.overlay_enabled && !state.recent_keys.is_empty())
-        .map(render_key_hud);
+    let overlay_snapshot = hub.live_pointer_overlay();
+    let rec_badge = overlay_snapshot.recording.then(render_rec_badge);
+    let key_hud = (overlay_snapshot.overlay_enabled && !overlay_snapshot.recent_keys.is_empty())
+        .then(|| render_key_hud(&overlay_snapshot));
     let had_key_hud = key_hud.is_some();
 
-    // Hitbox-free canvas: registers passive Capture-phase mouse/scroll listeners even when idle
-    // (1ns AtomicBool check) so toggling Record/Overlay on captures immediately without blocking
-    // clicks, popovers, or GPUI Inspector element picking.
     let overlay_canvas = canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -172,8 +166,37 @@ pub fn wrap_root_with_recorder_for_window(
     div()
         .relative()
         .size_full()
-        .capture_key_down(move |ev: &KeyDownEvent, window, _cx| {
+        .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
             if !key_down_hub.is_recording() && !key_down_hub.is_overlay_enabled() {
+                return;
+            }
+            let masked = crate::widgets::is_masked_input_focused(window, cx)
+                || key_down_hub.is_focused_input_masked();
+            key_down_hub.set_focused_input_masked(masked);
+            if masked {
+                let raw_char = ev.keystroke.key_char.as_deref();
+                let key = extract_key_label(&ev.keystroke);
+                if key.is_empty() {
+                    if raw_char.is_some_and(|s| !s.is_empty()) {
+                        key_down_hub.record_key_down(
+                            draki_devtools::REDACTED_SECRET_INPUT.to_string(),
+                            Vec::new(),
+                        );
+                        if key_down_hub.is_overlay_enabled() {
+                            window.refresh();
+                        }
+                    }
+                    return;
+                }
+                let mods = format_gpui_modifiers(&ev.keystroke.modifiers);
+                if let Some((redacted_key, redacted_mods)) =
+                    draki_devtools::redact_masked_key_event(&key, &mods, raw_char)
+                {
+                    key_down_hub.record_key_down(redacted_key, redacted_mods);
+                    if key_down_hub.is_overlay_enabled() {
+                        window.refresh();
+                    }
+                }
                 return;
             }
             let key = extract_key_label(&ev.keystroke);
@@ -185,13 +208,21 @@ pub fn wrap_root_with_recorder_for_window(
                 }
             }
         })
-        .capture_key_up(move |ev: &KeyUpEvent, _window, _cx| {
+        .capture_key_up(move |ev: &KeyUpEvent, window, cx| {
             if !key_up_hub.is_recording() {
                 return;
             }
+            let masked = crate::widgets::is_masked_input_focused(window, cx)
+                || key_up_hub.is_focused_input_masked();
             let key = extract_key_label(&ev.keystroke);
             if !key.is_empty() {
-                key_up_hub.record_key_up(key);
+                if masked {
+                    if let Some(redacted) = draki_devtools::redact_masked_key_up(&key) {
+                        key_up_hub.record_key_up(redacted);
+                    }
+                } else {
+                    key_up_hub.record_key_up(key);
+                }
             }
         })
         .child(crate::devtools::wrap_frame_bounds_scope_for_window(
@@ -1661,6 +1692,170 @@ impl GpuiFrameCapturer {
         self.pump_occluded_frame_if_due(window)
     }
 
+    /// Fulfills pending `StateApi.screenshot` requests for `window` by capturing raw GPU pixels
+    /// (or window handle metadata) on the GPUI thread and offloading RGBA downsampling + PNG
+    /// encoding onto `hub.export_coordinator()`.
+    pub fn capture_window_png_async(
+        &self,
+        window: &Window,
+        window_label: &str,
+        title: &str,
+        requests: Vec<draki_devtools::PendingScreenshotRequest>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+
+        #[cfg(all(
+            feature = "devtools-capture",
+            any(target_os = "macos", target_os = "windows")
+        ))]
+        if self.use_gpu_capture {
+            let rendered = window
+                .render_to_image()
+                .map_err(|err| format!("gpu render_to_image failed: {err}"));
+            let img = match rendered {
+                Ok(img) => img,
+                Err(err) => {
+                    for req in requests {
+                        req.respond(Err(err.clone()));
+                    }
+                    return;
+                }
+            };
+            let width = img.width();
+            let height = img.height();
+            if width == 0 || height == 0 {
+                let err = "gpu render_to_image returned empty image".to_string();
+                for req in requests {
+                    req.respond(Err(err.clone()));
+                }
+                return;
+            }
+            let scale_factor = window.scale_factor();
+            let raw_rgba = img.into_raw();
+            let hub = Arc::clone(&self.hub);
+            let label_owned = window_label.to_string();
+            let payload = Arc::new(Mutex::new(Some((raw_rgba, requests))));
+            let worker_payload = Arc::clone(&payload);
+            let worker_hub = Arc::clone(&hub);
+            let worker_label = label_owned.clone();
+            let submitted = hub
+                .export_coordinator()
+                .submit_queued(None, move |_cancel| {
+                    if let Some((raw_rgba, requests)) = worker_payload
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let (dst_w, dst_h, rgba) =
+                            downsample_gpu_rgba(width, height, scale_factor, raw_rgba);
+                        let result = draki_devtools::encode_rgba_to_png(dst_w, dst_h, &rgba)
+                            .map_err(|err| format!("png encode failed: {err}"));
+                        if let Ok(ref png) = result {
+                            worker_hub.set_window_screenshot_png(&worker_label, png.clone());
+                        }
+                        for req in requests {
+                            req.respond(result.clone());
+                        }
+                    }
+                    Ok(())
+                });
+            if submitted.is_err()
+                && let Some((raw_rgba, requests)) =
+                    payload.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let (dst_w, dst_h, rgba) =
+                    downsample_gpu_rgba(width, height, scale_factor, raw_rgba);
+                let result = draki_devtools::encode_rgba_to_png(dst_w, dst_h, &rgba)
+                    .map_err(|err| format!("png encode failed: {err}"));
+                if let Ok(ref png) = result {
+                    hub.set_window_screenshot_png(&label_owned, png.clone());
+                }
+                for req in requests {
+                    req.respond(result.clone());
+                }
+            }
+            return;
+        }
+
+        #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
+        {
+            let native_window_id = extract_native_window_id(window);
+            let bounds = extract_window_capture_rect(window);
+            let title_owned = title.to_string();
+            let label_owned = window_label.to_string();
+            let backend = Arc::clone(self.backend());
+            let allow_crop = self.monitor_crop_fallback.load(Ordering::Acquire);
+            let hub = Arc::clone(&self.hub);
+            let payload = Arc::new(Mutex::new(Some(requests)));
+            let worker_payload = Arc::clone(&payload);
+            let worker_hub = Arc::clone(&hub);
+            let worker_label = label_owned.clone();
+            let worker_title = title_owned.clone();
+            let worker_backend = Arc::clone(&backend);
+            let encode_backend = move |backend_ref: Arc<dyn CaptureBackend>, title_str: &str| {
+                let client = ScreenshotClient::new(backend_ref);
+                if !client.has_screen_permission() {
+                    return Err("screen capture permission denied".to_string());
+                }
+                let img = capture_once_with_fallback(
+                    &client,
+                    native_window_id,
+                    title_str,
+                    bounds,
+                    allow_crop,
+                )
+                .ok_or_else(|| format!("no matching window found for `{title_str}`"))?;
+                draki_devtools::encode_rgba_to_png(img.width, img.height, &img.rgba)
+                    .map_err(|err| format!("png encode failed: {err}"))
+            };
+            let submitted = hub
+                .export_coordinator()
+                .submit_queued(None, move |_cancel| {
+                    if let Some(requests) = worker_payload
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let result = encode_backend(worker_backend, &worker_title);
+                        if let Ok(ref png) = result {
+                            worker_hub.set_window_screenshot_png(&worker_label, png.clone());
+                        }
+                        for req in requests {
+                            req.respond(result.clone());
+                        }
+                    }
+                    Ok(())
+                });
+            if submitted.is_err()
+                && let Some(requests) = payload.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let result = self.capture_backend_png_now(native_window_id, &title_owned, bounds);
+                if let Ok(ref png) = result {
+                    hub.set_window_screenshot_png(&label_owned, png.clone());
+                }
+                for req in requests {
+                    req.respond(result.clone());
+                }
+            }
+        }
+        #[cfg(any(
+            all(feature = "devtools-xcap", target_arch = "wasm32"),
+            not(feature = "devtools-xcap")
+        ))]
+        {
+            let result = self.capture_window_png_now(window, window_label, title);
+            if let Ok(ref png) = result {
+                self.hub
+                    .set_window_screenshot_png(window_label, png.clone());
+            }
+            for req in requests {
+                req.respond(result.clone());
+            }
+        }
+    }
+
     /// Captures a single on-demand PNG screenshot for `window` (`GET /api/screenshot`).
     ///
     /// Uses GPUI's native GPU `window.render_to_image()` on macOS/Windows when `devtools-capture`
@@ -3070,5 +3265,211 @@ mod tests {
             let val = view.read(app).input.read(app).value().to_string();
             assert_eq!(val, "简体中文 rust!");
         });
+    }
+
+    #[test]
+    fn masked_password_input_redacts_key_hud_and_trace_bundle_without_leaking_plaintext() {
+        use draki_devtools::{REDACTED_SECRET_INPUT, RecordedInputKind, RecorderConfig};
+        use gpui::{Context, Render, TestAppContext};
+        use gpui_component::input::Input;
+
+        struct LoginHarness {
+            hub: Arc<DevToolsHub>,
+            host: crate::widgets::InputHost,
+            username: String,
+            password: String,
+        }
+
+        impl Render for LoginHarness {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.host.begin_frame();
+                let user_state = self.host.ensure_input_with_events(
+                    "page_login_user",
+                    Some("user"),
+                    &self.username,
+                    "Username",
+                    false,
+                    window,
+                    cx,
+                    Some(Box::new(|this: &mut Self, next, _, _| {
+                        this.username = next;
+                    })),
+                    None,
+                    None,
+                    None,
+                );
+                let pw_state = self.host.ensure_input_with_events(
+                    "page_login_pw",
+                    Some("pw"),
+                    &self.password,
+                    "Password",
+                    true,
+                    window,
+                    cx,
+                    Some(Box::new(|this: &mut Self, next, _, _| {
+                        this.password = next;
+                    })),
+                    None,
+                    None,
+                    None,
+                );
+                self.host.end_frame();
+
+                let root = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .child(crate::devtools::track_node_bounds_with_hub(
+                        div()
+                            .w(px(220.0))
+                            .h(px(36.0))
+                            .child(Input::new(&user_state))
+                            .into_any_element(),
+                        "page:Login#user",
+                        Some("user-input"),
+                        "Input",
+                        None,
+                        Arc::clone(&self.hub),
+                    ))
+                    .child(crate::devtools::track_node_bounds_with_hub(
+                        div()
+                            .w(px(220.0))
+                            .h(px(36.0))
+                            .child(Input::new(&pw_state))
+                            .into_any_element(),
+                        "page:Login#pw",
+                        Some("pw-input"),
+                        "Input",
+                        None,
+                        Arc::clone(&self.hub),
+                    ))
+                    .into_any_element();
+
+                wrap_root_with_recorder_for_window(root, Arc::clone(&self.hub), "main")
+            }
+        }
+
+        let hub = DevToolsHub::new("gpui", "Secret Redaction Test", "{}");
+        hub.start_recording(RecorderConfig {
+            fps: 30,
+            show_overlay: true,
+            ..RecorderConfig::default()
+        });
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let view_hub = Arc::clone(&hub);
+        let (view, visual_cx) = cx.add_window_view(|_window, _cx| LoginHarness {
+            hub: view_hub,
+            host: crate::widgets::InputHost::new(),
+            username: String::new(),
+            password: String::new(),
+        });
+        visual_cx.run_until_parked();
+
+        // Plaintext username input records normally.
+        visual_cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                assert!(this.host.focus_by_id("user", window, cx));
+            });
+            inject_input(
+                window,
+                app,
+                DevToolsInputEvent::KeyDown {
+                    key: "a".to_string(),
+                    modifiers: Vec::new(),
+                    text: None,
+                },
+            );
+        });
+        visual_cx.run_until_parked();
+
+        // Focus `<Input secure>` and type + InsertText secret password characters.
+        visual_cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                assert!(this.host.focus_by_id("pw", window, cx));
+            });
+            window.refresh();
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, app| {
+            for ch in ["s", "3", "c"] {
+                inject_input(
+                    window,
+                    app,
+                    DevToolsInputEvent::KeyDown {
+                        key: ch.to_string(),
+                        modifiers: Vec::new(),
+                        text: None,
+                    },
+                );
+                inject_input(
+                    window,
+                    app,
+                    DevToolsInputEvent::KeyUp {
+                        key: ch.to_string(),
+                        modifiers: Vec::new(),
+                    },
+                );
+            }
+            inject_input(
+                window,
+                app,
+                DevToolsInputEvent::InsertText {
+                    text: "r3t-pw".to_string(),
+                },
+            );
+            inject_input(
+                window,
+                app,
+                DevToolsInputEvent::KeyDown {
+                    key: "Enter".to_string(),
+                    modifiers: Vec::new(),
+                    text: None,
+                },
+            );
+        });
+        visual_cx.run_until_parked();
+
+        // InputState itself received the full secret password!
+        visual_cx.update(|_, app| {
+            assert_eq!(view.read(app).password, "s3cr3t-pw");
+        });
+
+        // Live key-HUD badges MUST contain REDACTED_SECRET_INPUT and zero secret characters!
+        let overlay = hub.live_pointer_overlay();
+        let hud_labels: Vec<&str> = overlay
+            .recent_keys
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect();
+        assert!(hud_labels.contains(&REDACTED_SECRET_INPUT));
+        for leaked in ["s", "3", "c", "r3t-pw", "s3cr3t-pw"] {
+            assert!(
+                !hud_labels.iter().any(|label| label.contains(leaked)),
+                "key HUD leaked secret `{leaked}` in {hud_labels:?}"
+            );
+        }
+
+        // Exported `.draki-trace.json` bundle MUST redact all secret keystrokes while preserving Enter.
+        let trace = hub.export_trace_bundle();
+        let trace_json = serde_json::to_string(&trace).expect("serialize trace bundle");
+        assert!(!trace_json.contains("s3cr3t-pw"));
+        assert!(!trace_json.contains("r3t-pw"));
+        assert!(trace.events.iter().any(|ev| matches!(
+            &ev.event,
+            RecordedInputKind::KeyDown { key, .. } if key == REDACTED_SECRET_INPUT
+        )));
+        assert!(trace.events.iter().any(|ev| matches!(
+            &ev.event,
+            RecordedInputKind::KeyDown { key, .. } if key == "enter"
+        )));
     }
 }

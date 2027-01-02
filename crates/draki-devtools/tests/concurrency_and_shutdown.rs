@@ -214,14 +214,53 @@ fn devtools_server_drop_completes_within_bounded_time_despite_wedged_spawn_block
         .block_on(async { xidl_jsonrpc::connect(&bound_endpoint).await })
         .err()
         .expect("IPC endpoint must be closed after DevToolsServer::drop");
-    assert!(matches!(
-        connect_err.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-    ));
+    assert!(
+        is_closed_ipc_connect_error(&connect_err),
+        "unexpected IPC connect error immediately after DevToolsServer::drop: {connect_err:?}"
+    );
 
     client_thread
         .join()
         .expect("client thread exited after server drop");
+
+    // Once the disconnected client thread has also dropped its peer handle, every platform
+    // (including Windows `npfs.sys`) must report the pipe/socket endpoint as absent/refused.
+    let post_join_err = reconnect_rt
+        .block_on(async { xidl_jsonrpc::connect(&bound_endpoint).await })
+        .err()
+        .expect("IPC endpoint must remain closed after client thread joins");
+    assert!(
+        matches!(
+            post_join_err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
+        "unexpected IPC connect error after client handle teardown: {post_join_err:?}"
+    );
+}
+
+fn is_closed_ipc_connect_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // On Windows `npfs.sys`, if all server `NamedPipeServer` handles are closed while the
+        // aborted peer thread is still unwinding its `NamedPipeClient` handle, `CreateFileW`
+        // reports `ERROR_PIPE_BUSY` (231) or `ERROR_ACCESS_DENIED` (5) until the last peer
+        // handle closes, after which it reports `ERROR_FILE_NOT_FOUND` (`ErrorKind::NotFound`).
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]

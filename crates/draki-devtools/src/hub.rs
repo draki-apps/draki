@@ -1,6 +1,7 @@
 //! Thread-safe state store, action ring buffer, command queue, and live subscriber fan-out.
 
 mod commands;
+mod frame_encoder;
 mod live_nodes;
 mod screenshots;
 
@@ -32,7 +33,7 @@ use crate::export::{ExportCancelToken, ExportCoordinator, ExportError};
 use crate::protocol::{
     ActionLogEntry, DevToolsCommand, DevToolsSnapshot, DiagnosticsSnapshot, InspectSnapshot,
     LiveNodeBounds, LiveNodesSnapshot, LiveWindowInfo, LiveWindowsSnapshot, PerfSummary,
-    RouterSnapshot, StyleOverride, ThemeSnapshot,
+    RouterSnapshot, StagedNodeBounds, StyleOverride, ThemeSnapshot,
 };
 use crate::recorder::{
     DrakiTraceBundle, LivePointerTrailState, PointerButton, RecorderConfig, RecorderStatusSnapshot,
@@ -44,9 +45,11 @@ pub use commands::{COMMAND_CHANNEL_CAPACITY, CommandDispatchError};
 pub use screenshots::{PendingScreenshotRequest, ScreenshotRequestError};
 
 use commands::CommandDispatcher;
+use frame_encoder::FrameEncoderQueue;
 use live_nodes::{
-    LiveNodesStore, MAX_DRAINED_CMD_FRAMES, WindowFrameNodes, enrich_live_node, nonempty_label,
-    normalize_window_label, sanitize_viewport, select_node_by_id,
+    LazyWindowDebugProvider, LiveNodesStore, MAX_DRAINED_CMD_FRAMES, WindowFrameNodes,
+    enrich_live_node, nonempty_label, normalize_window_label, normalize_window_label_str,
+    sanitize_viewport, select_staged_node_by_id,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use screenshots::ScreenshotPlan;
@@ -62,11 +65,32 @@ pub const MAX_DEVTOOLS_ROUTER_HISTORY: usize = 512;
 pub const MAX_LIVE_NODES_PER_WINDOW: usize = 16_384;
 /// Maximum concurrent `watch_snapshots` subscribers (oldest evicted once disconnected ones are pruned).
 pub const MAX_SUBSCRIBERS: usize = 64;
+/// Maximum UTF-8 byte length produced by lazy `{:#?}` state-debug formatters (`64 KiB`).
+pub const MAX_LAZY_STATE_DEBUG_BYTES: usize = 64 * 1024;
 /// Frame duration (milliseconds) above which a frame counts as janky (60 Hz frame budget).
 pub const JANK_THRESHOLD_MS: f64 = 1000.0 / 60.0;
 /// Number of recent frame durations retained for FPS and percentile diagnostics.
 pub const FRAME_TIMING_WINDOW: usize = 240;
 const RECENT_PERF_WINDOW: usize = 64;
+
+static NEXT_HUB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+type LazyStateDebugProvider = Arc<dyn Fn() -> (String, String, String) + Send + Sync>;
+
+fn cap_lazy_state_debug(mut raw: String) -> String {
+    if raw.len() <= MAX_LAZY_STATE_DEBUG_BYTES {
+        return raw;
+    }
+    const SUFFIX: &str = "\n… [truncated to 64 KiB]";
+    let budget = MAX_LAZY_STATE_DEBUG_BYTES.saturating_sub(SUFFIX.len());
+    let mut cut = budget;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    raw.truncate(cut);
+    raw.push_str(SUFFIX);
+    raw
+}
 
 struct HubState {
     engine: String,
@@ -77,6 +101,9 @@ struct HubState {
     page_state_debug: String,
     layouts_state_debug: String,
     slots_state_debug: String,
+    lazy_state_provider: Option<LazyStateDebugProvider>,
+    lazy_state_generation: u64,
+    lazy_state_evaluated_gen: u64,
     actions: VecDeque<ActionLogEntry>,
     next_action_seq: u64,
     total_actions: u64,
@@ -153,14 +180,49 @@ pub enum InspectError {
 
 /// RAII guard marking an active window DevTools poller attached to a [`DevToolsHub`].
 pub struct LivePollerGuard {
-    hub: Arc<DevToolsHub>,
+    hub: std::sync::Weak<DevToolsHub>,
 }
 
 impl Drop for LivePollerGuard {
     fn drop(&mut self) {
-        self.hub.live_pollers.fetch_sub(1, Ordering::AcqRel);
-        self.hub.refresh_active_flag();
-        self.hub.notify_frame_waiters();
+        if let Some(hub) = self.hub.upgrade() {
+            hub.live_pollers.fetch_sub(1, Ordering::AcqRel);
+            hub.refresh_active_flag();
+            hub.notify_frame_waiters();
+        }
+    }
+}
+
+/// RAII guard marking an active consumer of `page_state_debug` / `layouts_state_debug` /
+/// `slots_state_debug` (such as `StateApi.snapshot`, `StateApi.windows`, or `watch_snapshots`).
+pub struct StateDebugConsumerGuard {
+    hub: Arc<DevToolsHub>,
+}
+
+impl Drop for StateDebugConsumerGuard {
+    fn drop(&mut self) {
+        self.hub
+            .state_debug_consumers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Event-driven async wakeup subscription for UI pollers (`0 Hz` when idle).
+pub struct PollerWakeSubscription {
+    rx: flume::Receiver<()>,
+}
+
+impl PollerWakeSubscription {
+    /// Suspends asynchronously until a command, screenshot request, recording frame tick, or hub
+    /// shutdown wakes the poller. Returns `false` once the hub drops.
+    pub async fn recv_async(&self) -> bool {
+        self.rx.recv_async().await.is_ok()
+    }
+
+    /// Drains any coalesced wakeup token already buffered on this subscription.
+    #[inline]
+    pub fn try_drain(&self) {
+        while self.rx.try_recv().is_ok() {}
     }
 }
 
@@ -193,17 +255,30 @@ impl Drop for ActiveServerGuard {
     }
 }
 
-/// Panic-safe RAII guard popping the current node from the staging parent stack on drop.
+/// Panic-safe RAII guard popping the current node from the thread-local staging parent stack on drop.
 pub struct FrameNodeGuard<'a> {
-    hub: &'a DevToolsHub,
-    window_label: String,
+    hub_id: u64,
+    slot_idx: usize,
     pushed: bool,
+    _marker: std::marker::PhantomData<&'a DevToolsHub>,
+}
+
+impl FrameNodeGuard<'_> {
+    #[inline]
+    const fn noop() -> Self {
+        Self {
+            hub_id: 0,
+            slot_idx: 0,
+            pushed: false,
+            _marker: std::marker::PhantomData,
+        }
+    }
 }
 
 impl Drop for FrameNodeGuard<'_> {
     fn drop(&mut self) {
         if self.pushed {
-            self.hub.pop_node_scope(&self.window_label);
+            live_nodes::tls_pop_node_scope(self.hub_id, self.slot_idx);
         }
     }
 }
@@ -222,11 +297,14 @@ struct Subscriber {
 /// Shared DevTools hub bridging the running native app with JSON-RPC IPC inspection clients.
 pub struct DevToolsHub {
     self_ref: std::sync::Weak<DevToolsHub>,
+    instance_id: u64,
     build_id: u64,
     codemap: RwLock<CodeMapStore>,
     state: RwLock<HubState>,
     recorder: Mutex<RecorderStore>,
+    frame_encoder: FrameEncoderQueue,
     live_nodes: Mutex<LiveNodesStore>,
+    live_nodes_locks: AtomicU64,
     frame_sync: Condvar,
     #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
     frame_notify: Notify,
@@ -239,6 +317,8 @@ pub struct DevToolsHub {
     inspector_open_count: AtomicUsize,
     inspection_forced: AtomicBool,
     redact_sensitive: AtomicBool,
+    focused_input_masked: AtomicBool,
+    state_debug_consumers: AtomicUsize,
     exports: ExportCoordinator,
     recording_active: AtomicBool,
     overlay_active: AtomicBool,
@@ -248,9 +328,14 @@ pub struct DevToolsHub {
     commands: CommandDispatcher,
     focused_window: Mutex<Option<String>>,
     live_pollers: AtomicUsize,
+    poller_wakers: Mutex<Vec<flume::Sender<()>>>,
+    has_poller_wakers: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    recording_ticker_active: AtomicBool,
     screenshots: ScreenshotStore,
     #[cfg(not(target_arch = "wasm32"))]
     next_sub_id: AtomicU64,
+    live_subscriber_count: AtomicUsize,
     subscribers: Mutex<Vec<Subscriber>>,
 }
 
@@ -263,7 +348,12 @@ impl DevToolsHub {
         app_title: impl Into<String>,
         build_id: u64,
     ) -> Arc<Self> {
-        Self::new_inner(engine, app_title, build_id, serde_json::json!({}))
+        Self::new_inner(
+            engine,
+            app_title,
+            build_id,
+            serde_json::Value::Object(serde_json::Map::new()),
+        )
     }
 
     /// Creates a DevTools hub with an optional inline manifest JSON (used in unit/BDD tests).
@@ -272,8 +362,8 @@ impl DevToolsHub {
         app_title: impl Into<String>,
         manifest_json: &str,
     ) -> Arc<Self> {
-        let manifest =
-            serde_json::from_str(manifest_json).unwrap_or_else(|_| serde_json::json!({}));
+        let manifest = serde_json::from_str(manifest_json)
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
         Self::new_inner(engine, app_title, 0, manifest)
     }
 
@@ -283,16 +373,13 @@ impl DevToolsHub {
         build_id: u64,
         manifest: serde_json::Value,
     ) -> Arc<Self> {
-        let initial_router = RouterSnapshot::from_router(
-            &Router::new(Location::parse("/")),
-            None,
-            Vec::new(),
-            Vec::new(),
-        );
+        let instance_id = NEXT_HUB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let initial_router = RouterSnapshot::initial_root();
         let initial_route = initial_router.current_url.clone();
 
         Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
+            instance_id,
             build_id,
             codemap: RwLock::new(CodeMapStore {
                 codemap: None,
@@ -307,7 +394,10 @@ impl DevToolsHub {
                 page_state_debug: String::new(),
                 layouts_state_debug: String::new(),
                 slots_state_debug: String::new(),
-                actions: VecDeque::with_capacity(MAX_ACTION_LOG_ENTRIES),
+                lazy_state_provider: None,
+                lazy_state_generation: 0,
+                lazy_state_evaluated_gen: 0,
+                actions: VecDeque::new(),
                 next_action_seq: 1,
                 total_actions: 0,
                 total_duration_us: 0,
@@ -322,7 +412,9 @@ impl DevToolsHub {
                 layout_explain: false,
             }),
             recorder: Mutex::new(RecorderStore::new(initial_route)),
+            frame_encoder: FrameEncoderQueue::new(),
             live_nodes: Mutex::new(LiveNodesStore::default()),
+            live_nodes_locks: AtomicU64::new(0),
             frame_sync: Condvar::new(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
             frame_notify: Notify::new(),
@@ -335,6 +427,8 @@ impl DevToolsHub {
             inspector_open_count: AtomicUsize::new(0),
             inspection_forced: AtomicBool::new(false),
             redact_sensitive: AtomicBool::new(false),
+            focused_input_masked: AtomicBool::new(false),
+            state_debug_consumers: AtomicUsize::new(0),
             exports: ExportCoordinator::default(),
             recording_active: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
@@ -344,9 +438,14 @@ impl DevToolsHub {
             commands: CommandDispatcher::new(),
             focused_window: Mutex::new(None),
             live_pollers: AtomicUsize::new(0),
+            poller_wakers: Mutex::new(Vec::new()),
+            has_poller_wakers: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            recording_ticker_active: AtomicBool::new(false),
             screenshots: ScreenshotStore::new(),
             #[cfg(not(target_arch = "wasm32"))]
             next_sub_id: AtomicU64::new(1),
+            live_subscriber_count: AtomicUsize::new(0),
             subscribers: Mutex::new(Vec::new()),
         })
     }
@@ -432,6 +531,128 @@ impl DevToolsHub {
     pub fn set_redact_sensitive(&self, enabled: bool) {
         self.redact_sensitive.store(enabled, Ordering::Release);
     }
+
+    /// Marks whether the currently focused UI input is a masked/password field (`<Input secure>`).
+    ///
+    /// While `true`, recorder key-HUD badges and `.draki-trace.json` keyboard/text events redact
+    /// typed payloads to [`crate::recorder::REDACTED_SECRET_INPUT`] (`"••••"`).
+    #[inline]
+    pub fn set_focused_input_masked(&self, masked: bool) {
+        self.focused_input_masked.store(masked, Ordering::Release);
+    }
+
+    /// Returns `true` when the focused UI input is marked as a masked/password field.
+    #[inline]
+    pub fn is_focused_input_masked(&self) -> bool {
+        self.focused_input_masked.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when at least one active consumer (`StateApi.snapshot`, `StateApi.windows`,
+    /// `StateApi.watch_snapshots`, or an explicit [`StateDebugConsumerGuard`]) is reading
+    /// `{:#?}` state-debug strings.
+    #[inline]
+    pub fn has_state_debug_consumers(&self) -> bool {
+        self.state_debug_consumers.load(Ordering::Acquire) > 0
+    }
+
+    /// Registers an active consumer of state-debug strings; dropping the guard decrements the count.
+    pub fn register_state_debug_consumer(self: &Arc<Self>) -> StateDebugConsumerGuard {
+        self.state_debug_consumers.fetch_add(1, Ordering::AcqRel);
+        StateDebugConsumerGuard {
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Subscribes an event-driven UI poller wakeup channel (`0 Hz` when idle).
+    pub fn subscribe_poller_wake(&self) -> PollerWakeSubscription {
+        let (tx, rx) = flume::bounded(1);
+        {
+            let mut wakers = lock_or_recover(&self.poller_wakers);
+            wakers.retain(|w| !w.is_disconnected());
+            wakers.push(tx);
+            self.has_poller_wakers.store(true, Ordering::Release);
+        }
+        if self.has_pending_commands() || self.has_pending_screenshot_requests() {
+            self.notify_pollers();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_recording() {
+            self.ensure_recording_poller_ticker();
+        }
+        PollerWakeSubscription { rx }
+    }
+
+    /// Wakes all subscribed event-driven UI pollers non-blockingly.
+    pub fn notify_pollers(&self) {
+        if !self.has_poller_wakers.load(Ordering::Acquire) {
+            return;
+        }
+        let mut wakers = lock_or_recover(&self.poller_wakers);
+        wakers.retain(|tx| match tx.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => true,
+            Err(flume::TrySendError::Disconnected(())) => false,
+        });
+        self.has_poller_wakers
+            .store(!wakers.is_empty(), Ordering::Release);
+    }
+
+    /// Lazily spawns a background frame-pacing ticker while recording is active and at least one
+    /// event-driven UI poller subscription is attached.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ensure_recording_poller_ticker(&self) {
+        if !self.is_recording() || !self.has_poller_wakers.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .recording_ticker_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hub_weak = self.self_ref.clone();
+        let spawned = std::thread::Builder::new()
+            .name("draki-devtools-rec-pace".to_string())
+            .spawn(move || {
+                loop {
+                    let interval_ms = match hub_weak.upgrade() {
+                        Some(hub)
+                            if hub.is_recording()
+                                && hub.has_poller_wakers.load(Ordering::Acquire) =>
+                        {
+                            let fps = hub.recorder_fps().clamp(1, 60);
+                            (1000 / u64::from(fps)).max(16)
+                        }
+                        Some(hub) => {
+                            hub.recording_ticker_active.store(false, Ordering::Release);
+                            break;
+                        }
+                        None => break,
+                    };
+                    std::thread::sleep(Duration::from_millis(interval_ms));
+                    match hub_weak.upgrade() {
+                        Some(hub)
+                            if hub.is_recording()
+                                && hub.has_poller_wakers.load(Ordering::Acquire) =>
+                        {
+                            hub.notify_pollers();
+                        }
+                        Some(hub) => {
+                            hub.recording_ticker_active.store(false, Ordering::Release);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.recording_ticker_active.store(false, Ordering::Release);
+        }
+    }
+
+    /// No-op recording poller ticker stub on `wasm32` (browser animation frames drive capture).
+    #[cfg(target_arch = "wasm32")]
+    pub fn ensure_recording_poller_ticker(&self) {}
 
     /// Wakes both synchronous (`Condvar`) and asynchronous (`Notify`) frame waiters.
     fn notify_frame_waiters(&self) {
@@ -643,7 +864,14 @@ impl DevToolsHub {
     }
 
     fn lock_live_nodes(&self) -> MutexGuard<'_, LiveNodesStore> {
+        self.live_nodes_locks.fetch_add(1, Ordering::Relaxed);
         lock_or_recover(&self.live_nodes)
+    }
+
+    /// Total acquisitions of the live-nodes store mutex on this hub (used by perf budget tests).
+    #[inline]
+    pub fn live_nodes_lock_count(&self) -> u64 {
+        self.live_nodes_locks.load(Ordering::Relaxed)
     }
 
     fn lock_focused_window(&self) -> MutexGuard<'_, Option<String>> {
@@ -659,7 +887,7 @@ impl DevToolsHub {
         self.live_pollers.fetch_add(1, Ordering::AcqRel);
         self.refresh_active_flag();
         LivePollerGuard {
-            hub: Arc::clone(self),
+            hub: Arc::downgrade(self),
         }
     }
 
@@ -678,79 +906,99 @@ impl DevToolsHub {
         self.begin_frame_nodes_for(PRIMARY_WINDOW_LABEL, viewport_width, viewport_height);
     }
 
-    /// Starts a frame for `window_label` without clearing any other window's committed nodes.
+    /// Starts a frame for `window_label` in the thread-local [`FrameStagingBuffer`] with zero
+    /// mutex locks and zero heap allocations on steady-state frames.
     pub fn begin_frame_nodes_for(
         &self,
         window_label: &str,
         viewport_width: f32,
         viewport_height: f32,
     ) {
-        let label = normalize_window_label(window_label);
-        let mut store = self.lock_live_nodes();
-        store.staging_label = label.clone();
-        let entry = store.windows.entry(label).or_default();
-        entry.staging_viewport = sanitize_viewport(viewport_width, viewport_height);
-        entry.staging_nodes.clear();
-        entry.staging_parent_stack.clear();
+        live_nodes::tls_begin_frame(
+            self.instance_id,
+            window_label,
+            viewport_width,
+            viewport_height,
+        );
+    }
+
+    /// Stages a rendered node in the thread-local [`FrameStagingBuffer`] and pushes it onto the
+    /// thread-local parent stack with zero mutex locks and zero `window_label` clones.
+    #[inline]
+    pub fn push_staged_node(&self, node: StagedNodeBounds) -> FrameNodeGuard<'_> {
+        self.push_staged_node_for_window(None, node)
+    }
+
+    fn push_staged_node_for_window(
+        &self,
+        explicit_window: Option<&str>,
+        node: StagedNodeBounds,
+    ) -> FrameNodeGuard<'_> {
+        if !node.x.is_finite()
+            || !node.y.is_finite()
+            || !node.width.is_finite()
+            || !node.height.is_finite()
+        {
+            return FrameNodeGuard::noop();
+        }
+        match live_nodes::tls_push_node(
+            self.instance_id,
+            explicit_window,
+            node,
+            MAX_LIVE_NODES_PER_WINDOW,
+        ) {
+            Some(slot_idx) => FrameNodeGuard {
+                hub_id: self.instance_id,
+                slot_idx,
+                pushed: true,
+                _marker: std::marker::PhantomData,
+            },
+            None => FrameNodeGuard::noop(),
+        }
+    }
+
+    /// Stages a leaf rendered node in the thread-local [`FrameStagingBuffer`] without pushing onto
+    /// the parent stack (zero mutex locks, zero `window_label` clones).
+    #[inline]
+    pub fn record_staged_node(&self, node: StagedNodeBounds) {
+        self.record_staged_node_for_window(None, node);
+    }
+
+    fn record_staged_node_for_window(&self, explicit_window: Option<&str>, node: StagedNodeBounds) {
+        if !node.x.is_finite()
+            || !node.y.is_finite()
+            || !node.width.is_finite()
+            || !node.height.is_finite()
+        {
+            return;
+        }
+        live_nodes::tls_record_node(
+            self.instance_id,
+            explicit_window,
+            node,
+            MAX_LIVE_NODES_PER_WINDOW,
+        );
     }
 
     /// Records a rendered node in the current frame and pushes it onto the staging parent stack.
     ///
     /// Dropping the returned [`FrameNodeGuard`] pops this node from the parent stack (even on panic),
     /// capturing the exact runtime parent-child hierarchy across both Iced and GPUI.
-    pub fn push_node_bounds(&self, mut node: LiveNodeBounds) -> FrameNodeGuard<'_> {
+    pub fn push_node_bounds(&self, node: LiveNodeBounds) -> FrameNodeGuard<'_> {
         if !node.x.is_finite()
             || !node.y.is_finite()
             || !node.width.is_finite()
             || !node.height.is_finite()
         {
-            return FrameNodeGuard {
-                hub: self,
-                window_label: String::new(),
-                pushed: false,
-            };
+            return FrameNodeGuard::noop();
         }
-        let mut store = self.lock_live_nodes();
-        let staging_label = normalize_window_label(&store.staging_label);
-        let target_label = if node.window_label.trim().is_empty() {
-            staging_label
-        } else {
-            normalize_window_label(&node.window_label)
-        };
-        node.window_label = target_label.clone();
-        let entry = store.windows.entry(target_label.clone()).or_default();
-        if entry.staging_nodes.len() >= MAX_LIVE_NODES_PER_WINDOW {
-            return FrameNodeGuard {
-                hub: self,
-                window_label: String::new(),
-                pushed: false,
-            };
-        }
-        if node.parent_idx.is_none() {
-            node.parent_idx = entry
-                .staging_parent_stack
-                .last()
-                .copied()
-                .and_then(|idx| u32::try_from(idx).ok());
-        }
-        let idx = entry.staging_nodes.len();
-        entry.staging_nodes.push(node);
-        entry.staging_parent_stack.push(idx);
-        FrameNodeGuard {
-            hub: self,
-            window_label: target_label,
-            pushed: true,
-        }
+        let (raw_win, staged) = StagedNodeBounds::from_live_node_bounds(node);
+        let explicit_win =
+            (!raw_win.trim().is_empty()).then(|| normalize_window_label_str(&raw_win));
+        self.push_staged_node_for_window(explicit_win, staged)
     }
 
-    fn pop_node_scope(&self, window_label: &str) {
-        let mut store = self.lock_live_nodes();
-        if let Some(entry) = store.windows.get_mut(window_label) {
-            entry.staging_parent_stack.pop();
-        }
-    }
-
-    pub fn record_node_bounds(&self, mut node: LiveNodeBounds) {
+    pub fn record_node_bounds(&self, node: LiveNodeBounds) {
         if !node.x.is_finite()
             || !node.y.is_finite()
             || !node.width.is_finite()
@@ -758,43 +1006,27 @@ impl DevToolsHub {
         {
             return;
         }
-        let mut store = self.lock_live_nodes();
-        let staging_label = normalize_window_label(&store.staging_label);
-        let target_label = if node.window_label.trim().is_empty() {
-            staging_label
-        } else {
-            normalize_window_label(&node.window_label)
-        };
-        node.window_label = target_label.clone();
-        let entry = store.windows.entry(target_label).or_default();
-        if entry.staging_nodes.len() >= MAX_LIVE_NODES_PER_WINDOW {
-            return;
-        }
-        if node.parent_idx.is_none() {
-            node.parent_idx = entry
-                .staging_parent_stack
-                .last()
-                .copied()
-                .and_then(|idx| u32::try_from(idx).ok());
-        }
-        entry.staging_nodes.push(node);
+        let (raw_win, staged) = StagedNodeBounds::from_live_node_bounds(node);
+        let explicit_win =
+            (!raw_win.trim().is_empty()).then(|| normalize_window_label_str(&raw_win));
+        self.record_staged_node_for_window(explicit_win, staged);
     }
 
     pub fn commit_frame_nodes(&self) {
         {
             let mut store = self.lock_live_nodes();
-            let label = normalize_window_label(&store.staging_label);
-            store.commit_window_frame(&label);
+            live_nodes::tls_commit_into_store(self.instance_id, None, &mut store);
         }
         self.notify_frame_waiters();
     }
 
-    /// Commits only `window_label`'s staged nodes into the merged `/api/nodes` snapshot.
+    /// Commits only `window_label`'s thread-local staged nodes into the merged `/api/nodes`
+    /// snapshot while acquiring `lock_live_nodes()` **once** and preserving `Vec` capacity.
     pub fn commit_frame_nodes_for(&self, window_label: &str) {
-        let label = normalize_window_label(window_label);
+        let label = normalize_window_label_str(window_label);
         {
             let mut store = self.lock_live_nodes();
-            store.commit_window_frame(&label);
+            live_nodes::tls_commit_into_store(self.instance_id, Some(label), &mut store);
         }
         self.notify_frame_waiters();
     }
@@ -840,6 +1072,35 @@ impl DevToolsHub {
         entry.route = info.route;
         entry.visible = info.visible;
         entry.page_state_debug = info.page_state_debug;
+        entry.lazy_page_debug = None;
+        if viewport.0 > 0.0 || viewport.1 > 0.0 {
+            entry.viewport = viewport;
+        }
+    }
+
+    /// Updates live window metadata while deferring `{:#?}` page-state debug formatting until
+    /// [`Self::live_windows`] is actually read (capped to [`MAX_LAZY_STATE_DEBUG_BYTES`]).
+    pub fn upsert_window_info_lazy<F>(&self, mut info: LiveWindowInfo, page_debug_provider: F)
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        let label = normalize_window_label(&info.label);
+        info.label = label.clone();
+        let viewport = sanitize_viewport(info.viewport_width, info.viewport_height);
+        if info.focused {
+            self.set_focused_window_label(&label);
+        }
+        let mut store = self.lock_live_nodes();
+        let entry = store.windows.entry(label).or_default();
+        entry.meta_registered = true;
+        entry.title = info.title;
+        entry.route = info.route;
+        entry.visible = info.visible;
+        entry.lazy_page_generation = entry.lazy_page_generation.wrapping_add(1);
+        if entry.lazy_page_generation == entry.lazy_page_evaluated_gen {
+            entry.lazy_page_generation = entry.lazy_page_generation.wrapping_add(1);
+        }
+        entry.lazy_page_debug = Some(Arc::new(page_debug_provider));
         if viewport.0 > 0.0 || viewport.1 > 0.0 {
             entry.viewport = viewport;
         }
@@ -852,6 +1113,43 @@ impl DevToolsHub {
             let state = self.read_state();
             (state.app_title.clone(), state.router.current_url.clone())
         };
+        let pending_evals: Vec<(String, u64, LazyWindowDebugProvider)> = {
+            let store = self.lock_live_nodes();
+            store
+                .windows
+                .iter()
+                .filter_map(|(label, entry)| {
+                    if !entry.participating && !entry.meta_registered {
+                        return None;
+                    }
+                    let provider = entry.lazy_page_debug.as_ref()?;
+                    if entry.lazy_page_evaluated_gen == entry.lazy_page_generation {
+                        return None;
+                    }
+                    Some((
+                        label.clone(),
+                        entry.lazy_page_generation,
+                        Arc::clone(provider),
+                    ))
+                })
+                .collect()
+        };
+        if !pending_evals.is_empty() {
+            let evaluated: Vec<(String, u64, String)> = pending_evals
+                .into_iter()
+                .map(|(label, gen_id, provider)| (label, gen_id, cap_lazy_state_debug(provider())))
+                .collect();
+            let mut store = self.lock_live_nodes();
+            for (label, gen_id, formatted) in evaluated {
+                if let Some(entry) = store.windows.get_mut(&label)
+                    && entry.lazy_page_debug.is_some()
+                    && entry.lazy_page_generation == gen_id
+                {
+                    entry.page_state_debug = formatted;
+                    entry.lazy_page_evaluated_gen = gen_id;
+                }
+            }
+        }
         let store = self.lock_live_nodes();
         let mut windows = Vec::with_capacity(store.windows.len());
         for (label, entry) in &store.windows {
@@ -922,9 +1220,9 @@ impl DevToolsHub {
             return entry
                 .participating
                 .then(|| {
-                    select_node_by_id(&entry.committed_nodes, needle, target_uid)
-                        .cloned()
-                        .map(|n| enrich_live_node(n, codemap.as_deref()))
+                    select_staged_node_by_id(&entry.committed_nodes, needle, target_uid).map(|n| {
+                        enrich_live_node(n.to_live_node_bounds(&explicit), codemap.as_deref())
+                    })
                 })
                 .flatten();
         }
@@ -932,26 +1230,32 @@ impl DevToolsHub {
         if let Some(ref focused_label) = focused
             && let Some(entry) = store.windows.get(focused_label)
             && entry.participating
-            && let Some(node) = select_node_by_id(&entry.committed_nodes, needle, target_uid)
+            && let Some(node) = select_staged_node_by_id(&entry.committed_nodes, needle, target_uid)
         {
-            return Some(enrich_live_node(node.clone(), codemap.as_deref()));
+            return Some(enrich_live_node(
+                node.to_live_node_bounds(focused_label),
+                codemap.as_deref(),
+            ));
         }
 
-        let mut best: Option<(u64, &LiveNodeBounds)> = None;
-        for entry in store.windows.values() {
+        let mut best: Option<(u64, &str, &StagedNodeBounds)> = None;
+        for (win_label, entry) in &store.windows {
             if !entry.participating {
                 continue;
             }
-            if let Some(node) = select_node_by_id(&entry.committed_nodes, needle, target_uid) {
+            if let Some(node) = select_staged_node_by_id(&entry.committed_nodes, needle, target_uid)
+            {
                 let replace = best
                     .as_ref()
-                    .is_none_or(|(seq, _)| entry.commit_seq >= *seq);
+                    .is_none_or(|(seq, _, _)| entry.commit_seq >= *seq);
                 if replace {
-                    best = Some((entry.commit_seq, node));
+                    best = Some((entry.commit_seq, win_label.as_str(), node));
                 }
             }
         }
-        best.map(|(_, node)| enrich_live_node(node.clone(), codemap.as_deref()))
+        best.map(|(_, win_label, node)| {
+            enrich_live_node(node.to_live_node_bounds(win_label), codemap.as_deref())
+        })
     }
 
     /// Resolves the owning window label and logical center `(x, y)` of `test_id` for clicking.
@@ -1033,7 +1337,9 @@ impl DevToolsHub {
         }
 
         let reply_rx = if self.has_live_poller() && (window_known || explicit.is_none()) {
-            Some(self.screenshots.enqueue_request(target.clone()))
+            let rx = self.screenshots.enqueue_request(target.clone());
+            self.notify_pollers();
+            Some(rx)
         } else {
             None
         };
@@ -1052,6 +1358,7 @@ impl DevToolsHub {
         &self,
         plan: &ScreenshotPlan,
     ) -> Result<Vec<u8>, ScreenshotRequestError> {
+        self.flush_pending_recorder_frames();
         let target = &plan.target;
         if let Some(png) = self.screenshots.get_window_png(target) {
             return Ok(png);
@@ -1193,7 +1500,11 @@ impl DevToolsHub {
                     frame_seq: entry.frame_seq,
                     viewport_width: entry.viewport.0,
                     viewport_height: entry.viewport.1,
-                    nodes: entry.committed_nodes.clone(),
+                    nodes: entry
+                        .committed_nodes
+                        .iter()
+                        .map(|n| n.to_live_node_bounds(&label))
+                        .collect(),
                 },
                 Some(entry) => LiveNodesSnapshot {
                     build_id: self.build_id,
@@ -1265,7 +1576,11 @@ impl DevToolsHub {
                     entry.viewport.0,
                     entry.viewport.1,
                     entry.frame_seq,
-                    entry.committed_nodes.clone(),
+                    entry
+                        .committed_nodes
+                        .iter()
+                        .map(|n| n.to_live_node_bounds(label))
+                        .collect(),
                 )]
             } else {
                 let mut windows: Vec<(&str, &WindowFrameNodes)> = store
@@ -1281,12 +1596,16 @@ impl DevToolsHub {
                 });
                 windows
                     .into_iter()
-                    .map(|(_, entry)| {
+                    .map(|(label, entry)| {
                         (
                             entry.viewport.0,
                             entry.viewport.1,
                             entry.frame_seq,
-                            entry.committed_nodes.clone(),
+                            entry
+                                .committed_nodes
+                                .iter()
+                                .map(|n| n.to_live_node_bounds(label))
+                                .collect(),
                         )
                     })
                     .collect()
@@ -1370,7 +1689,9 @@ impl DevToolsHub {
     pub fn update_state(&self, page_debug: String, layouts_debug: String, slots_debug: String) {
         let changed = {
             let mut state = self.write_state();
-            if state.page_state_debug == page_debug
+            let had_lazy = state.lazy_state_provider.take().is_some();
+            if !had_lazy
+                && state.page_state_debug == page_debug
                 && state.layouts_state_debug == layouts_debug
                 && state.slots_state_debug == slots_debug
             {
@@ -1384,6 +1705,54 @@ impl DevToolsHub {
         };
         if changed {
             self.notify_subscribers();
+        }
+    }
+
+    /// Registers a generation-gated lazy `{:#?}` state-debug provider.
+    ///
+    /// Normal UI dispatches incur **zero** debug formatting when no `StateApi.snapshot` /
+    /// `StateApi.watch_snapshots` consumer reads the snapshot. When read, `provider` executes at
+    /// most once per generation and caps each string to [`MAX_LAZY_STATE_DEBUG_BYTES`] (`64 KiB`).
+    pub fn update_state_lazy<F>(&self, provider: F)
+    where
+        F: Fn() -> (String, String, String) + Send + Sync + 'static,
+    {
+        {
+            let mut state = self.write_state();
+            state.lazy_state_generation = state.lazy_state_generation.wrapping_add(1);
+            if state.lazy_state_generation == state.lazy_state_evaluated_gen {
+                state.lazy_state_generation = state.lazy_state_generation.wrapping_add(1);
+            }
+            state.lazy_state_provider = Some(Arc::new(provider));
+        }
+        if self.live_subscriber_count.load(Ordering::Acquire) > 0 {
+            self.notify_subscribers();
+        }
+    }
+
+    fn ensure_lazy_state_evaluated(&self) {
+        let pending = {
+            let state = self.read_state();
+            match &state.lazy_state_provider {
+                Some(provider) if state.lazy_state_evaluated_gen != state.lazy_state_generation => {
+                    Some((Arc::clone(provider), state.lazy_state_generation))
+                }
+                _ => None,
+            }
+        };
+        let Some((provider, gen_id)) = pending else {
+            return;
+        };
+        let (raw_page, raw_layouts, raw_slots) = provider();
+        let page = cap_lazy_state_debug(raw_page);
+        let layouts = cap_lazy_state_debug(raw_layouts);
+        let slots = cap_lazy_state_debug(raw_slots);
+        let mut state = self.write_state();
+        if state.lazy_state_provider.is_some() && state.lazy_state_generation == gen_id {
+            state.page_state_debug = page;
+            state.layouts_state_debug = layouts;
+            state.slots_state_debug = slots;
+            state.lazy_state_evaluated_gen = gen_id;
         }
     }
 
@@ -1445,15 +1814,12 @@ impl DevToolsHub {
     }
 
     /// Enqueues `cmd` onto the bounded host channel first, commits shadow state only on success,
-    /// and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as `ControlApi.*`
-    /// methods with `sync.await_frame = true`) can deterministically wait for the post-drain frame.
-    ///
-    /// Returns [`CommandDispatchError::QueueFull`] or [`CommandDispatchError::QueueClosed`] with
-    /// zero shadow-state mutation if the command cannot be delivered to the UI engine.
-    pub fn apply_command_tracked(
+    /// wakes subscribed UI pollers/subscribers, and returns `(cmd_id, frame_seq_before)` without
+    /// materializing an eager [`DevToolsSnapshot`].
+    pub fn dispatch_command_tracked(
         &self,
         cmd: DevToolsCommand,
-    ) -> Result<(DevToolsSnapshot, u64, u64), CommandDispatchError> {
+    ) -> Result<(u64, u64), CommandDispatchError> {
         let seq_before = self.frame_seq();
         let export_request = match &cmd {
             DevToolsCommand::RecordExport {
@@ -1474,9 +1840,23 @@ impl DevToolsHub {
             self.execute_record_export_command(format, path, draw_cursor);
         }
 
-        let snap = self.snapshot();
+        self.notify_pollers();
         self.notify_subscribers();
-        Ok((snap, cmd_id, seq_before))
+        Ok((cmd_id, seq_before))
+    }
+
+    /// Enqueues `cmd` onto the bounded host channel first, commits shadow state only on success,
+    /// and returns `(snapshot, cmd_id, frame_seq_before)` so callers (such as `ControlApi.*`
+    /// methods with `sync.await_frame = true`) can deterministically wait for the post-drain frame.
+    ///
+    /// Returns [`CommandDispatchError::QueueFull`] or [`CommandDispatchError::QueueClosed`] with
+    /// zero shadow-state mutation if the command cannot be delivered to the UI engine.
+    pub fn apply_command_tracked(
+        &self,
+        cmd: DevToolsCommand,
+    ) -> Result<(DevToolsSnapshot, u64, u64), CommandDispatchError> {
+        let (cmd_id, seq_before) = self.dispatch_command_tracked(cmd)?;
+        Ok((self.snapshot(), cmd_id, seq_before))
     }
 
     /// Closes the host command channel and drops any undrained commands, causing subsequent
@@ -1484,6 +1864,7 @@ impl DevToolsHub {
     /// [`CommandDispatchError::QueueClosed`].
     pub fn close_command_channel(&self) {
         self.commands.close();
+        self.notify_pollers();
         self.notify_frame_waiters();
     }
 
@@ -2056,17 +2437,23 @@ impl DevToolsHub {
 
     fn start_recording_inner(&self, config: RecorderConfig) {
         crate::compositor::warm_ffmpeg_availability_async();
-        let mut rec = self.lock_recorder();
         let show_overlay = config.show_overlay;
-        rec.start(config);
+        {
+            let mut rec = self.lock_recorder();
+            rec.start(config);
+        }
         self.recording_session_id.fetch_add(1, Ordering::AcqRel);
         self.recording_active.store(true, Ordering::Release);
         self.overlay_active.store(show_overlay, Ordering::Release);
         self.refresh_active_flag();
         self.bump_visual_generation();
+        self.notify_pollers();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ensure_recording_poller_ticker();
     }
 
     pub fn stop_recording(&self) -> DrakiTraceBundle {
+        self.flush_pending_recorder_frames();
         self.stop_recording_inner();
         let bundle = self.export_trace_bundle();
         self.notify_subscribers();
@@ -2074,14 +2461,19 @@ impl DevToolsHub {
     }
 
     fn stop_recording_inner(&self) {
-        let mut rec = self.lock_recorder();
-        rec.stop();
+        self.flush_pending_recorder_frames();
+        {
+            let mut rec = self.lock_recorder();
+            rec.stop();
+        }
         self.recording_active.store(false, Ordering::Release);
         self.refresh_active_flag();
         self.bump_visual_generation();
+        self.notify_pollers();
     }
 
     pub(crate) fn stop_and_clear_recording(&self) {
+        self.flush_pending_recorder_frames();
         {
             let mut rec = self.lock_recorder();
             rec.stop();
@@ -2090,6 +2482,7 @@ impl DevToolsHub {
             self.refresh_active_flag();
             self.bump_visual_generation();
         }
+        self.notify_pollers();
         self.notify_subscribers();
     }
 
@@ -2099,6 +2492,7 @@ impl DevToolsHub {
     }
 
     fn clear_recording_inner(&self) {
+        self.flush_pending_recorder_frames();
         self.lock_recorder().clear();
     }
 
@@ -2108,11 +2502,14 @@ impl DevToolsHub {
     }
 
     fn set_pointer_overlay_inner(&self, enabled: bool) {
-        let mut rec = self.lock_recorder();
-        rec.set_overlay_enabled(enabled);
+        {
+            let mut rec = self.lock_recorder();
+            rec.set_overlay_enabled(enabled);
+        }
         self.overlay_active.store(enabled, Ordering::Release);
         self.refresh_active_flag();
         self.bump_visual_generation();
+        self.notify_pollers();
     }
 
     pub fn is_recording(&self) -> bool {
@@ -2207,6 +2604,61 @@ impl DevToolsHub {
         }
     }
 
+    /// Offloads HiDPI RGBA downsampling, PNG compression, and Base64 encoding onto the lazy
+    /// background frame-encoder queue so native UI threads never block on PNG compression.
+    pub fn record_frame_rgba_scaled_off_thread(
+        &self,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        rgba: Vec<u8>,
+    ) {
+        if !self.is_recording() {
+            return;
+        }
+        let session_id = self.recording_session_id();
+        let active_label = self
+            .focused_window_label()
+            .unwrap_or_else(|| PRIMARY_WINDOW_LABEL.to_string());
+        self.frame_encoder.submit_rgba_scaled(
+            self,
+            session_id,
+            active_label,
+            width,
+            height,
+            scale_factor,
+            rgba,
+        );
+    }
+
+    /// Flushes any in-flight off-thread recorder frames (zero-cost no-op when none are queued).
+    #[inline]
+    pub fn flush_pending_recorder_frames(&self) {
+        self.frame_encoder.flush();
+    }
+
+    pub(crate) fn push_encoded_recorder_frame_for_session(
+        &self,
+        session_id: u64,
+        width: u32,
+        height: u32,
+        png_base64: String,
+    ) {
+        if !self.is_recording() || self.recording_session_id() != session_id {
+            return;
+        }
+        let should_notify = {
+            let mut rec = self.lock_recorder();
+            if self.recording_session_id() != session_id {
+                return;
+            }
+            rec.push_frame(width, height, png_base64)
+        };
+        if should_notify {
+            self.notify_subscribers();
+        }
+    }
+
     pub fn record_frame_png(&self, width: u32, height: u32, png_bytes: &[u8]) {
         if !self.is_recording() || width == 0 || height == 0 || png_bytes.is_empty() {
             return;
@@ -2230,6 +2682,7 @@ impl DevToolsHub {
     }
 
     pub fn recorder_status(&self) -> RecorderStatusSnapshot {
+        self.flush_pending_recorder_frames();
         // Read cached ffmpeg status without blocking GUI render threads on subprocess execution.
         let ffmpeg_available = match crate::compositor::cached_ffmpeg_available() {
             Some(available) => available,
@@ -2242,6 +2695,7 @@ impl DevToolsHub {
     }
 
     pub fn export_trace_bundle(&self) -> DrakiTraceBundle {
+        self.flush_pending_recorder_frames();
         let (engine, app_title, actions) = {
             let state = self.read_state();
             (
@@ -2462,6 +2916,7 @@ impl DevToolsHub {
     }
 
     pub fn snapshot(&self) -> DevToolsSnapshot {
+        self.ensure_lazy_state_evaluated();
         // Clone hub fields under a narrow read lock before reading global runtime registries.
         let (
             engine,
@@ -2647,35 +3102,50 @@ impl DevToolsHub {
             subs.remove(0);
         }
         subs.push(Subscriber { id, tx });
+        self.live_subscriber_count
+            .store(subs.len(), Ordering::Release);
         (id, rx)
     }
 
     /// Returns the number of live (connected) snapshot subscribers.
     pub fn active_subscribers(&self) -> usize {
-        self.lock_subscribers()
-            .iter()
-            .filter(|sub| !sub.tx.is_disconnected())
-            .count()
+        if self.live_subscriber_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let mut subs = self.lock_subscribers();
+        subs.retain(|sub| !sub.tx.is_disconnected());
+        let len = subs.len();
+        self.live_subscriber_count.store(len, Ordering::Release);
+        len
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn unsubscribe(&self, id: u64) {
-        self.lock_subscribers().retain(|sub| sub.id != id);
+        let mut subs = self.lock_subscribers();
+        subs.retain(|sub| sub.id != id && !sub.tx.is_disconnected());
+        self.live_subscriber_count
+            .store(subs.len(), Ordering::Release);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn close_subscribers(&self) {
         self.lock_subscribers().clear();
+        self.live_subscriber_count.store(0, Ordering::Release);
     }
 
     fn notify_subscribers(&self) {
-        self.lock_subscribers()
-            .retain(|sub| match sub.tx.try_send(()) {
-                Ok(()) | Err(flume::TrySendError::Full(())) => true,
-                Err(flume::TrySendError::Disconnected(())) => false,
-            });
+        if self.live_subscriber_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut subs = self.lock_subscribers();
+        subs.retain(|sub| match sub.tx.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => true,
+            Err(flume::TrySendError::Disconnected(())) => false,
+        });
+        self.live_subscriber_count
+            .store(subs.len(), Ordering::Release);
     }
 }
 
@@ -2789,6 +3259,12 @@ fn write_export_bundle(
 
 impl Drop for DevToolsHub {
     fn drop(&mut self) {
+        live_nodes::tls_evict_hub(self.instance_id);
+        self.has_poller_wakers.store(false, Ordering::Release);
+        match self.poller_wakers.get_mut() {
+            Ok(wakers) => wakers.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
         self.exports.shutdown_nonblocking();
         let registered = match self.chart_debug_registered.get_mut() {
             Ok(flag) => flag,

@@ -11,8 +11,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use draki_runtime::ChartOverride;
-use tokio::sync::{Semaphore, oneshot};
-use xidl_jsonrpc::{Error as RpcError, ErrorCode, PeerInfo, Server as RpcServer};
+use tokio::sync::{Notify, Semaphore, oneshot};
+use xidl_jsonrpc::{
+    Error as RpcError, ErrorCode, Listener, PeerInfo, Server as RpcServer, Stream, TransportOptions,
+};
 
 use crate::export::ExportCancelToken;
 use crate::hub::{
@@ -58,9 +60,9 @@ const MAX_AWAIT_FRAME_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(150);
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
-const SERVER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(750);
+const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(100);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+const SERVER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(850);
 const DEFAULT_WATCH_INSPECT_INTERVAL_MS: u32 = 250;
 const MIN_WATCH_INSPECT_INTERVAL_MS: u32 = 50;
 const MAX_WATCH_INSPECT_INTERVAL_MS: u32 = 10_000;
@@ -330,10 +332,25 @@ fn run_rpc_runtime(
     runtime.block_on(async move {
         let endpoint_slot: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
         let max_frame_len = resolve_max_frame_len(|key| std::env::var(key).ok());
+        let (raw_listener, bound_endpoint) = match TransportOptions::new()
+            .with_max_frame_len(max_frame_len)
+            .bind(&requested_endpoint)
+            .await
+        {
+            Ok(bound) => bound.into_parts(),
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
+        let _ = endpoint_slot.set(bound_endpoint.clone());
+        let closable_listener = ClosableListener::new(raw_listener, bound_endpoint.clone());
+        let shutdown_listener = closable_listener.clone();
+
         let state_service = StateService {
             hub: Arc::clone(&hub),
             endpoint: Arc::clone(&endpoint_slot),
-            fallback_endpoint: requested_endpoint.clone(),
+            fallback_endpoint: bound_endpoint.clone(),
             mode,
             max_frame_len,
             screenshot_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
@@ -341,7 +358,7 @@ fn run_rpc_runtime(
         };
 
         let mut builder = RpcServer::builder()
-            .with_endpoint(&requested_endpoint)
+            .with_listener(closable_listener.clone())
             .with_max_connections(MAX_CONCURRENT_CONNECTIONS)
             .with_max_frame_len(max_frame_len)
             .with_read_timeout(SERVER_READ_TIMEOUT)
@@ -360,24 +377,28 @@ fn run_rpc_runtime(
         let server = match builder.build().await {
             Ok(srv) => srv,
             Err(err) => {
+                closable_listener.close();
+                drain_cancelled_transport_io().await;
                 let _ = ready_tx.send(Err(rpc_error_to_io(err)));
                 return;
             }
         };
 
-        let bound_endpoint = server
-            .endpoint()
-            .map(str::to_string)
-            .unwrap_or(requested_endpoint);
-        let _ = endpoint_slot.set(bound_endpoint.clone());
         let endpoint_for_log = bound_endpoint.clone();
         if ready_tx.send(Ok(bound_endpoint)).is_err() {
+            drop(server);
+            closable_listener.close();
+            drain_cancelled_transport_io().await;
             return;
         }
 
         if let Err(err) = server
             .serve_with_shutdown(async move {
                 let _ = shutdown_rx.await;
+                // Drop the underlying OS listener (`UnixListener` / `NamedPipeServer` /
+                // `TcpListener`) immediately before session draining so kernel-level accepts stop
+                // at T=0ms of shutdown.
+                shutdown_listener.close();
             })
             .await
         {
@@ -385,11 +406,86 @@ fn run_rpc_runtime(
                 "[draki-devtools] warning: JSON-RPC transport on {endpoint_for_log} terminated with error: {err}"
             );
         }
+        closable_listener.close();
+        drain_cancelled_transport_io().await;
     });
 
     // Never allow wedged `spawn_blocking` tasks to block Tokio runtime Drop indefinitely.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     let _ = stopped_tx.try_send(());
+}
+
+/// Listener wrapper that releases the underlying OS transport handle immediately on shutdown so
+/// kernel-level accepts stop before active JSON-RPC sessions finish draining.
+#[derive(Clone)]
+struct ClosableListener {
+    inner: Arc<std::sync::Mutex<Option<Arc<dyn Listener>>>>,
+    closed: Arc<Notify>,
+    endpoint: String,
+}
+
+impl ClosableListener {
+    fn new(listener: Box<dyn Listener>, endpoint: String) -> Self {
+        let inner: Arc<dyn Listener> = Arc::from(listener);
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(Some(inner))),
+            closed: Arc::new(Notify::new()),
+            endpoint,
+        }
+    }
+
+    fn close(&self) {
+        let taken = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
+        self.closed.notify_waiters();
+    }
+}
+
+#[async_trait::async_trait]
+impl Listener for ClosableListener {
+    async fn accept(&self) -> io::Result<(Box<dyn Stream + Unpin + Send + 'static>, PeerInfo)> {
+        let notified = self.closed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let listener = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(guard.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "devtools listener closed")
+            })?)
+        };
+
+        tokio::select! {
+            biased;
+            _ = &mut notified => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "devtools listener closed",
+            )),
+            res = listener.accept() => res,
+        }
+    }
+
+    fn endpoint(&self) -> Option<String> {
+        Some(self.endpoint.clone())
+    }
+}
+
+/// Drives the Tokio I/O reactor after dropping transport listeners and aborted session streams so
+/// cancelled overlapped IOCP operations (`CancelIoEx` on Windows named pipes) dequeue their
+/// completion packets and run `CloseHandle` before `runtime.block_on` exits — even when a wedged
+/// `spawn_blocking` task keeps the runtime's `mio` selector handle alive past `shutdown_timeout`.
+async fn drain_cancelled_transport_io() {
+    #[cfg(windows)]
+    {
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::task::yield_now().await;
+    }
 }
 
 fn allow_peer(peer: &PeerInfo) -> bool {
@@ -558,6 +654,7 @@ struct StateService {
 
 impl StateService {
     fn snapshot_dto(&self) -> SnapshotDto {
+        let _consumer = self.hub.register_state_debug_consumer();
         let mut dto = snapshot_to_dto(self.hub.snapshot());
         if self.hub.redact_sensitive() {
             redact_snapshot_dto(&mut dto);
@@ -634,6 +731,7 @@ impl StateApi for StateService {
     }
 
     async fn windows<'a>(&'a self) -> Result<LiveWindowsSnapshotDto, RpcError> {
+        let _consumer = self.hub.register_state_debug_consumer();
         let mut dto = windows_to_dto(self.hub.live_windows());
         if self.hub.redact_sensitive() {
             redact_windows_dto(&mut dto);
@@ -745,7 +843,9 @@ impl StateApi for StateService {
     ) -> Result<xidl_jsonrpc::stream::BoxStream<'a, StateApiWatchSnapshotsResult>, RpcError> {
         let hub = Arc::clone(&self.hub);
         let (sub_id, notify_rx) = hub.subscribe();
+        let state_consumer = hub.register_state_debug_consumer();
         let stream = xidl_jsonrpc::async_stream::try_stream! {
+            let _state_consumer = state_consumer;
             let _guard = SubscriptionGuard {
                 hub: Arc::clone(&hub),
                 sub_id,
@@ -879,18 +979,16 @@ impl ControlService {
             .unwrap_or(DEFAULT_AWAIT_FRAME_TIMEOUT_MS)
             .clamp(MIN_AWAIT_FRAME_TIMEOUT_MS, MAX_AWAIT_FRAME_TIMEOUT_MS);
 
-        let (snap, cmd_id, seq_before) = self
+        let (cmd_id, seq_before) = self
             .hub
-            .apply_command_tracked(cmd)
+            .dispatch_command_tracked(cmd)
             .map_err(command_dispatch_error_to_rpc)?;
-        if !await_frame {
-            return Ok(snapshot_to_dto(snap));
+        if await_frame {
+            let _ = self
+                .hub
+                .wait_for_command_frame_async(cmd_id, seq_before, Duration::from_millis(timeout_ms))
+                .await;
         }
-
-        let _ = self
-            .hub
-            .wait_for_command_frame_async(cmd_id, seq_before, Duration::from_millis(timeout_ms))
-            .await;
         Ok(snapshot_to_dto(self.hub.snapshot()))
     }
 }

@@ -1,14 +1,16 @@
 //! GPUI DevTools bridge: live HTTP/WebSocket session, in-memory hub for the native GPUI
 //! inspector, O(1) TSX node metadata lookup, live style overrides, and command mapping.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draki_devtools::{
-    CapabilityMode, CodeMap, DevToolsCommand, DevToolsHub, DevToolsInputEvent, DevToolsSession,
-    DevToolsSnapshot, LiveNodeBounds, PointerButton, parse_hex_rgba, parse_pointer_button,
-    parse_uid_from_node_id,
+    CapabilityMode, CodeMap, CompactLoopKey, DevToolsCommand, DevToolsHub, DevToolsInputEvent,
+    DevToolsSession, DevToolsSnapshot, PointerButton, StagedNodeBounds, parse_hex_rgba,
+    parse_pointer_button, parse_uid_from_node_id,
 };
 use draki_runtime::{Location, PRIMARY_WINDOW_LABEL, RouterMessage, ThemeMessage};
 use gpui::{
@@ -188,9 +190,47 @@ impl Drop for SharedDevToolsLease {
         if std::thread::panicking() {
             return;
         }
+        let still_alive = SHARED_LEASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .is_some();
+        if !still_alive {
+            HAS_MATERIALIZED_LEASE.store(false, Ordering::Release);
+        }
         if let Some(slots) = ACTIVE_DEVTOOLS.get() {
             let mut guard = slots.write().unwrap_or_else(|e| e.into_inner());
             guard.retain(|entry| !Arc::ptr_eq(&entry.hub, &self.active_hub));
+        }
+    }
+}
+
+enum InlineTitle {
+    Inline { len: u8, buf: [u8; 63] },
+    Heap(Box<str>),
+}
+
+impl InlineTitle {
+    fn new(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 63 {
+            let mut buf = [0u8; 63];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default()
+            }
+            Self::Heap(s) => s,
         }
     }
 }
@@ -199,8 +239,13 @@ static ACTIVE_DEVTOOLS: OnceLock<RwLock<Vec<ActiveDevToolsSlot>>> = OnceLock::ne
 static SHARED_HTTP_HUB: Mutex<Weak<DevToolsHub>> = Mutex::new(Weak::new());
 static SHARED_CAPTURER: Mutex<Weak<crate::recorder::GpuiFrameCapturer>> = Mutex::new(Weak::new());
 static SHARED_LEASE: Mutex<Weak<SharedDevToolsLease>> = Mutex::new(Weak::new());
+static DORMANT_LEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DORMANT_BUILD_ID: AtomicU64 = AtomicU64::new(0);
+static HAS_MATERIALIZED_LEASE: AtomicBool = AtomicBool::new(false);
+static EMPTY_NODE_INDEX: OnceLock<Arc<HashMap<String, NodeDebugMeta>>> = OnceLock::new();
 
 fn register_shared_lease(lease: &Arc<SharedDevToolsLease>) {
+    HAS_MATERIALIZED_LEASE.store(true, Ordering::Release);
     let mut guard = SHARED_LEASE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Arc::downgrade(lease);
 }
@@ -214,7 +259,7 @@ fn shared_lease() -> Option<Arc<SharedDevToolsLease>> {
 
 /// Returns `true` when a process-wide shared GPUI DevTools lease is currently alive.
 pub fn has_shared_lease() -> bool {
-    shared_lease().is_some()
+    DORMANT_LEASE_COUNT.load(Ordering::Acquire) > 0 || shared_lease().is_some()
 }
 
 /// Remembers the process-wide HTTP DevTools hub so secondary windows can share it.
@@ -554,12 +599,23 @@ pub fn resolve_node_meta_from_id_path<'a>(
 }
 
 /// GPUI application DevTools controller owning an optional live JSON-RPC IPC [`DevToolsSession`],
-/// an in-memory [`DevToolsHub`] registered for the native GPUI Inspector, and a lazy background
-/// window frame capturer for test recording.
+/// a lazily-materialized [`DevToolsHub`] registered for the native GPUI Inspector, and a lazy
+/// background window frame capturer for test recording.
 pub struct GpuiDevTools {
-    lease: Arc<SharedDevToolsLease>,
-    node_index: Arc<HashMap<String, NodeDebugMeta>>,
+    title: InlineTitle,
+    build_id: Option<u64>,
+    lease: OnceLock<Arc<SharedDevToolsLease>>,
+    node_index: OnceLock<Arc<HashMap<String, NodeDebugMeta>>>,
     owns_hub: bool,
+    claims_dormant_lease: AtomicBool,
+}
+
+impl Drop for GpuiDevTools {
+    fn drop(&mut self) {
+        if self.claims_dormant_lease.swap(false, Ordering::AcqRel) {
+            DORMANT_LEASE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl GpuiDevTools {
@@ -568,6 +624,7 @@ impl GpuiDevTools {
         active_hub: Arc<DevToolsHub>,
         app_title: &str,
     ) -> Self {
+        let build_id = active_hub.build_id();
         let node_index = Arc::new(build_node_debug_index(&active_hub));
         register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
         register_shared_http_hub(&active_hub);
@@ -578,10 +635,17 @@ impl GpuiDevTools {
             capturer: OnceLock::new(),
         });
         register_shared_lease(&lease);
+        let lease_cell = OnceLock::new();
+        let _ = lease_cell.set(lease);
+        let index_cell = OnceLock::new();
+        let _ = index_cell.set(node_index);
         Self {
-            lease,
-            node_index,
+            title: InlineTitle::new(app_title),
+            build_id: Some(build_id),
+            lease: lease_cell,
+            node_index: index_cell,
             owns_hub: true,
+            claims_dormant_lease: AtomicBool::new(false),
         }
     }
 
@@ -597,17 +661,78 @@ impl GpuiDevTools {
         Self::from_hub_and_session(session, active_hub, app_title)
     }
 
-    /// Constructs a dormant [`GpuiDevTools`] identified by `build_id` without consulting
-    /// process environment variables, performing zero sidecar disk I/O and zero capturer startup.
+    /// Constructs a truly zero-heap-allocation dormant [`GpuiDevTools`] identified by `build_id`
+    /// (for `app_title.len() <= 63`) without consulting environment variables, allocating a
+    /// [`DevToolsHub`], touching sidecar disk I/O, or starting a capturer.
     pub fn dormant_with_build_id(app_title: &str, build_id: u64) -> Self {
-        let active_hub = DevToolsHub::with_build_id("gpui", app_title, build_id);
-        Self::from_hub_and_session(None, active_hub, app_title)
+        DORMANT_BUILD_ID.store(build_id, Ordering::Release);
+        DORMANT_LEASE_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self {
+            title: InlineTitle::new(app_title),
+            build_id: Some(build_id),
+            lease: OnceLock::new(),
+            node_index: OnceLock::new(),
+            owns_hub: true,
+            claims_dormant_lease: AtomicBool::new(true),
+        }
+    }
+
+    /// Returns `true` when the underlying [`DevToolsHub`] has already been materialized.
+    #[inline]
+    pub fn is_hub_materialized(&self) -> bool {
+        self.lease.get().is_some()
+    }
+
+    fn ensure_lease(&self) -> &Arc<SharedDevToolsLease> {
+        self.lease.get_or_init(|| {
+            if let Some(existing) = shared_lease() {
+                return existing;
+            }
+            let build_id = self
+                .build_id
+                .unwrap_or_else(|| DORMANT_BUILD_ID.load(Ordering::Acquire));
+            let active_hub = shared_http_hub().unwrap_or_else(|| {
+                DevToolsHub::with_build_id("gpui", self.title.as_str(), build_id)
+            });
+            let node_index = active_node_index()
+                .unwrap_or_else(|| Arc::new(build_node_debug_index(&active_hub)));
+            register_active_hub_with_index(Arc::clone(&active_hub), Arc::clone(&node_index));
+            register_shared_http_hub(&active_hub);
+            let _ = self.node_index.set(node_index);
+            let capturer = OnceLock::new();
+            if let Some(existing) = shared_capturer() {
+                let _ = capturer.set(existing);
+            }
+            let created = Arc::new(SharedDevToolsLease {
+                session: None,
+                active_hub,
+                initial_title: self.title.as_str().to_string(),
+                capturer,
+            });
+            register_shared_lease(&created);
+            created
+        })
+    }
+
+    #[inline]
+    fn active_lease(&self) -> Option<&Arc<SharedDevToolsLease>> {
+        if let Some(lease) = self.lease.get() {
+            return Some(lease);
+        }
+        if !HAS_MATERIALIZED_LEASE.load(Ordering::Acquire) {
+            return None;
+        }
+        if shared_lease().is_some() {
+            Some(self.ensure_lease())
+        } else {
+            None
+        }
     }
 
     /// Initializes GPUI DevTools with a compact deterministic `build_id` (zero embedded manifest).
-    /// Starts dormant (`hub().is_active() == false`) with zero sidecar disk I/O and zero capturer
-    /// initialization unless `DRAKI_DEVTOOLS` / `DRAKI_DEVTOOLS_ENDPOINT` or recording/overlay
-    /// toggles start an active [`DevToolsSession`].
+    /// Starts dormant (`is_hub_materialized() == false`) with zero `DevToolsHub` allocation, zero
+    /// sidecar disk I/O, and zero capturer initialization unless `DRAKI_DEVTOOLS` /
+    /// `DRAKI_DEVTOOLS_ENDPOINT` or an explicit inspector/hub consumer activates DevTools.
     pub fn with_build_id(app_title: &str, build_id: u64) -> Self {
         match DevToolsSession::start_from_env_with_build_id("gpui", app_title, build_id) {
             Some(sess) => {
@@ -638,6 +763,19 @@ impl GpuiDevTools {
 
     /// Attaches a secondary window to the process-wide shared DevTools lease using `build_id`.
     pub fn attach_shared_with_build_id(app_title: &str, build_id: u64) -> Self {
+        if !HAS_MATERIALIZED_LEASE.load(Ordering::Acquire)
+            && DORMANT_LEASE_COUNT.load(Ordering::Acquire) > 0
+        {
+            DORMANT_LEASE_COUNT.fetch_add(1, Ordering::AcqRel);
+            return Self {
+                title: InlineTitle::new(app_title),
+                build_id: Some(build_id),
+                lease: OnceLock::new(),
+                node_index: OnceLock::new(),
+                owns_hub: false,
+                claims_dormant_lease: AtomicBool::new(true),
+            };
+        }
         let lease = shared_lease().unwrap_or_else(|| {
             let active_hub = shared_http_hub()
                 .unwrap_or_else(|| DevToolsHub::with_build_id("gpui", app_title, build_id));
@@ -645,19 +783,28 @@ impl GpuiDevTools {
             if let Some(existing) = shared_capturer() {
                 let _ = capturer.set(existing);
             }
-            Arc::new(SharedDevToolsLease {
+            let created = Arc::new(SharedDevToolsLease {
                 session: None,
                 active_hub,
                 initial_title: app_title.to_string(),
                 capturer,
-            })
+            });
+            register_shared_lease(&created);
+            created
         });
         let node_index = active_node_index()
             .unwrap_or_else(|| Arc::new(build_node_debug_index(&lease.active_hub)));
+        let lease_cell = OnceLock::new();
+        let _ = lease_cell.set(lease);
+        let index_cell = OnceLock::new();
+        let _ = index_cell.set(node_index);
         Self {
-            lease,
-            node_index,
+            title: InlineTitle::new(app_title),
+            build_id: Some(build_id),
+            lease: lease_cell,
+            node_index: index_cell,
             owns_hub: false,
+            claims_dormant_lease: AtomicBool::new(false),
         }
     }
 
@@ -696,19 +843,28 @@ impl GpuiDevTools {
             if let Some(existing) = shared_capturer() {
                 let _ = capturer.set(existing);
             }
-            Arc::new(SharedDevToolsLease {
+            let created = Arc::new(SharedDevToolsLease {
                 session: None,
                 active_hub,
                 initial_title: app_title.to_string(),
                 capturer,
-            })
+            });
+            register_shared_lease(&created);
+            created
         });
         let node_index = active_node_index()
             .unwrap_or_else(|| Arc::new(build_node_debug_index(&lease.active_hub)));
+        let lease_cell = OnceLock::new();
+        let _ = lease_cell.set(lease);
+        let index_cell = OnceLock::new();
+        let _ = index_cell.set(node_index);
         Self {
-            lease,
-            node_index,
+            title: InlineTitle::new(app_title),
+            build_id: None,
+            lease: lease_cell,
+            node_index: index_cell,
             owns_hub: false,
+            claims_dormant_lease: AtomicBool::new(false),
         }
     }
 
@@ -718,7 +874,10 @@ impl GpuiDevTools {
         if window.is_window_active() {
             return true;
         }
-        let live = self.lease.active_hub.live_windows();
+        let Some(lease) = self.active_lease() else {
+            return window_label == PRIMARY_WINDOW_LABEL;
+        };
+        let live = lease.active_hub.live_windows();
         if let Some(ref focused) = live.focused_window
             && live.windows.iter().any(|w| w.label == *focused)
         {
@@ -736,10 +895,13 @@ impl GpuiDevTools {
     /// Synchronizes the background window frame capturer with the current recording state and
     /// active window title, skipping capturer initialization when recording is inactive.
     pub fn sync_recorder(&self, window_title: &str) {
-        if !self.lease.active_hub.is_recording() && self.lease.capturer.get().is_none() {
+        let Some(lease) = self.active_lease() else {
+            return;
+        };
+        if !lease.active_hub.is_recording() && lease.capturer.get().is_none() {
             return;
         }
-        let capturer = self.lease.capturer();
+        let capturer = lease.capturer();
         capturer.set_window_title(window_title);
         capturer.sync();
     }
@@ -752,10 +914,13 @@ impl GpuiDevTools {
         window_label: &str,
         window_title: &str,
     ) {
-        if !self.lease.active_hub.is_recording() && self.lease.capturer.get().is_none() {
+        let Some(lease) = self.active_lease() else {
+            return;
+        };
+        if !lease.active_hub.is_recording() && lease.capturer.get().is_none() {
             return;
         }
-        let capturer = self.lease.capturer();
+        let capturer = lease.capturer();
         if self.should_capture_window(window, window_label) {
             capturer.update_capture_target_from_window(window, window_label, window_title);
         }
@@ -766,13 +931,16 @@ impl GpuiDevTools {
     /// when `devtools-capture` is enabled on macOS/Windows and recording is active, and pumps
     /// occluded frames on all 3 OSes.
     pub fn capture_gpu_frame_if_due(&self, window: &mut Window) -> bool {
-        if !self.lease.active_hub.is_recording()
-            && !self.lease.active_hub.is_overlay_enabled()
-            && self.lease.capturer.get().is_none()
+        let Some(lease) = self.active_lease() else {
+            return false;
+        };
+        if !lease.active_hub.is_recording()
+            && !lease.active_hub.is_overlay_enabled()
+            && lease.capturer.get().is_none()
         {
             return false;
         }
-        self.lease.capturer().capture_window_frame_if_due(window)
+        lease.capturer().capture_window_frame_if_due(window)
     }
 
     /// Multi-window counterpart to [`Self::capture_gpu_frame_if_due`]: captures frames from
@@ -783,79 +951,78 @@ impl GpuiDevTools {
         window: &mut Window,
         window_label: &str,
     ) -> bool {
-        if !self.lease.active_hub.is_recording()
-            && !self.lease.active_hub.is_overlay_enabled()
-            && self.lease.capturer.get().is_none()
+        let Some(lease) = self.active_lease() else {
+            return false;
+        };
+        if !lease.active_hub.is_recording()
+            && !lease.active_hub.is_overlay_enabled()
+            && lease.capturer.get().is_none()
         {
             return false;
         }
         if !self.should_capture_window(window, window_label) {
             return false;
         }
-        self.lease
+        lease
             .capturer()
             .capture_window_frame_for_label_if_due(window, window_label)
     }
 
     /// Drains and fulfills any pending on-demand `StateApi.screenshot` requests targeting
-    /// `window_label` using GPU capture on macOS/Windows or backend capture on Linux.
+    /// `window_label`, offloading RGBA downsampling + PNG encoding off the GPUI UI thread.
     pub fn fulfill_screenshot_requests(
         &self,
         window: &Window,
         window_label: &str,
         window_title: &str,
     ) {
-        if !self.lease.active_hub.has_pending_screenshot_requests() {
+        let Some(lease) = self.active_lease() else {
+            return;
+        };
+        if !lease.active_hub.has_pending_screenshot_requests() {
             return;
         }
-        let requests = self
-            .lease
+        let requests = lease
             .active_hub
             .drain_screenshot_requests_for_window(window_label);
         if requests.is_empty() {
             return;
         }
-        let result =
-            self.lease
-                .capturer()
-                .capture_window_png_now(window, window_label, window_title);
-        if let Ok(ref png) = result {
-            self.lease
-                .active_hub
-                .set_window_screenshot_png(window_label, png.clone());
-        }
-        for req in requests {
-            req.respond(result.clone());
-        }
+        lease
+            .capturer()
+            .capture_window_png_async(window, window_label, window_title, requests);
     }
 
     /// Returns the shared [`DevToolsHub`] used by both the JSON-RPC IPC server and the native GPUI Inspector.
     #[inline]
     pub fn hub(&self) -> &Arc<DevToolsHub> {
-        &self.lease.active_hub
+        &self.ensure_lease().active_hub
     }
 
     /// Returns `true` when the embedded JSON-RPC IPC server is running.
     #[inline]
     pub fn is_server_active(&self) -> bool {
-        self.lease.session.is_some()
+        self.active_lease()
+            .is_some_and(|lease| lease.session.is_some())
     }
 
     /// Returns `true` when background DevTools polling should run (active JSON-RPC server,
     /// active hub consumer such as an open GPUI Inspector / recording / overlay, or pending
-    /// screenshot request). Stays `false` while dormant even when `inspector` is compiled in.
+    /// screenshot request). Stays `false` while dormant without allocating [`DevToolsHub`].
     #[inline]
     pub fn should_poll(&self) -> bool {
-        self.lease.session.is_some()
-            || self.lease.active_hub.is_active()
-            || self.lease.active_hub.has_pending_screenshot_requests()
+        self.active_lease().is_some_and(|lease| {
+            lease.session.is_some()
+                || lease.active_hub.is_active()
+                || lease.active_hub.has_pending_screenshot_requests()
+        })
     }
 
     /// Returns the running JSON-RPC IPC [`DevToolsSession`] if DevTools is active.
     #[inline]
     pub fn session(&self) -> Option<&DevToolsSession> {
         if self.owns_hub {
-            self.lease.session.as_ref()
+            self.active_lease().and_then(|lease| lease.session.as_ref())
         } else {
             None
         }
@@ -863,20 +1030,34 @@ impl GpuiDevTools {
 
     /// Returns the local JSON-RPC IPC endpoint URI of the embedded DevTools server, if started.
     pub fn endpoint(&self) -> Option<&str> {
-        self.lease.session.as_ref().map(DevToolsSession::endpoint)
+        self.active_lease()
+            .and_then(|lease| lease.session.as_ref())
+            .map(DevToolsSession::endpoint)
     }
 
     /// Looks up static TSX debug metadata by Draki node ID in O(1).
     pub fn node_meta(&self, node_id: &str) -> Option<&NodeDebugMeta> {
-        self.node_index
-            .get(node_id)
-            .or_else(|| self.node_index.get(normalize_debug_node_id(node_id)))
+        let idx = self.node_index();
+        if idx.is_empty() {
+            return None;
+        }
+        idx.get(node_id)
+            .or_else(|| idx.get(normalize_debug_node_id(node_id)))
     }
 
     /// Returns the full O(1) node debug metadata map.
     #[inline]
     pub fn node_index(&self) -> &Arc<HashMap<String, NodeDebugMeta>> {
-        &self.node_index
+        if let Some(idx) = self.node_index.get() {
+            return idx;
+        }
+        if let Some(lease) = self.active_lease() {
+            return self.node_index.get_or_init(|| {
+                active_node_index()
+                    .unwrap_or_else(|| Arc::new(build_node_debug_index(&lease.active_hub)))
+            });
+        }
+        EMPTY_NODE_INDEX.get_or_init(|| Arc::new(HashMap::new()))
     }
 }
 
@@ -1095,7 +1276,7 @@ fn track_node_slow(
     TrackedBoundsElement {
         child: Some(child),
         uid: spec.uid,
-        loop_key,
+        loop_key: loop_key.map(CompactLoopKey::from),
         node_id: None,
         test_id: spec.test_id,
         tag: Some(spec.tag),
@@ -1224,7 +1405,7 @@ impl Element for FrameBoundsScopeElement {
 struct TrackedBoundsElement {
     child: Option<AnyElement>,
     uid: u32,
-    loop_key: Option<String>,
+    loop_key: Option<CompactLoopKey>,
     node_id: Option<&'static str>,
     test_id: Option<&'static str>,
     tag: Option<&'static str>,
@@ -1289,15 +1470,14 @@ impl Element for TrackedBoundsElement {
         let Some(child) = child.as_mut() else {
             return;
         };
-        let _node_guard = self.hub.push_node_bounds(LiveNodeBounds {
+        let _node_guard = self.hub.push_staged_node(StagedNodeBounds {
             uid: self.uid,
             loop_key: self.loop_key.clone(),
             parent_idx: None,
-            node_id: self.node_id.map(str::to_string).unwrap_or_default(),
-            test_id: self.test_id.map(str::to_string),
-            tag: self.tag.map(str::to_string),
-            text: self.text.clone(),
-            window_label: String::new(),
+            node_id: self.node_id.map(Cow::Borrowed),
+            test_id: self.test_id.map(Cow::Borrowed),
+            tag: self.tag.map(Cow::Borrowed),
+            text: self.text.take().map(Cow::Owned),
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
@@ -1394,7 +1574,7 @@ pub fn map_command(cmd: DevToolsCommand) -> GpuiDevToolsAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use draki_devtools::{LiveNodesSnapshot, StyleOverride};
+    use draki_devtools::{LiveNodeBounds, LiveNodesSnapshot, StyleOverride};
     use gpui::{AbsoluteLength, DefiniteLength, InteractiveElement as _, Rgba, Visibility, div};
 
     static GLOBAL_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1406,6 +1586,9 @@ mod tests {
         *SHARED_HTTP_HUB.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
         *SHARED_CAPTURER.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
         *SHARED_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
+        DORMANT_LEASE_COUNT.store(0, Ordering::Release);
+        DORMANT_BUILD_ID.store(0, Ordering::Release);
+        HAS_MATERIALIZED_LEASE.store(false, Ordering::Release);
     }
 
     impl ActiveHubGuard {
@@ -1976,12 +2159,12 @@ mod tests {
             assert!(secondary.session().is_none());
             assert!(Arc::ptr_eq(secondary.hub(), primary.hub()));
             assert!(
-                primary.lease.capturer.get().is_none(),
+                primary.ensure_lease().capturer.get().is_none(),
                 "capturer must stay uninitialized until recording or screenshot capture runs"
             );
             assert!(Arc::ptr_eq(
-                secondary.lease.capturer(),
-                primary.lease.capturer()
+                secondary.ensure_lease().capturer(),
+                primary.ensure_lease().capturer()
             ));
         }
 
@@ -2175,18 +2358,28 @@ mod tests {
         let _guard = ActiveHubGuard::acquire();
         assert!(!has_shared_lease());
 
-        // Dormant instance (no IPC server) skips codemap I/O, skips capturer init, and does not poll.
+        // Dormant instance (no IPC server) does not allocate a DevToolsHub, skips codemap I/O,
+        // skips capturer init, and does not poll.
         let dt = GpuiDevTools::dormant_with_build_id("Dormant App", 0x9988_7766);
         assert!(has_shared_lease());
+        assert!(!dt.is_hub_materialized());
         assert!(!dt.is_server_active());
-        assert!(!dt.hub().is_active());
         assert!(!dt.should_poll());
-        assert!(dt.lease.capturer.get().is_none());
-        assert!(matches!(dt.hub().codemap_status(), CodeMapStatus::None));
-
-        // Idle sync_recorder must NOT initialize capturer while not recording.
+        assert!(dt.session().is_none());
+        assert!(dt.endpoint().is_none());
+        assert!(dt.node_meta("page:Home#1").is_none());
+        // Idle sync_recorder must NOT materialize DevToolsHub or capturer while dormant.
         dt.sync_recorder("Dormant App");
-        assert!(dt.lease.capturer.get().is_none());
+        assert!(!dt.is_hub_materialized());
+
+        // Accessing hub() lazily materializes the dormant hub while keeping it inactive.
+        assert!(!dt.hub().is_active());
+        assert!(dt.is_hub_materialized());
+        assert!(!dt.should_poll());
+        assert!(dt.ensure_lease().capturer.get().is_none());
+        assert!(matches!(dt.hub().codemap_status(), CodeMapStatus::None));
+        dt.sync_recorder("Dormant App");
+        assert!(dt.ensure_lease().capturer.get().is_none());
 
         // Opening the in-app inspector activates polling; dropping the guard returns to dormant.
         let inspector_guard = dt.hub().register_inspector_active();

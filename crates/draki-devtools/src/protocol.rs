@@ -1,5 +1,6 @@
 //! Wire protocol types shared between the DevTools hub, JSON-RPC IPC server, and Web bridge.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use draki_runtime::{
@@ -27,6 +28,22 @@ pub struct RouterSnapshot {
 }
 
 impl RouterSnapshot {
+    pub(crate) fn initial_root() -> Self {
+        Self {
+            current_url: "/".to_string(),
+            pathname: "/".to_string(),
+            query: BTreeMap::new(),
+            hash: None,
+            matched_route: None,
+            history: vec!["/".to_string()],
+            cursor: 0,
+            can_go_back: false,
+            can_go_forward: false,
+            active_layouts: Vec::new(),
+            active_slots: Vec::new(),
+        }
+    }
+
     pub fn from_router(
         router: &Router,
         matched_route: Option<String>,
@@ -253,6 +270,170 @@ pub fn parse_pointer_button(raw: Option<&str>) -> PointerButton {
         Some("middle") => PointerButton::Middle,
         Some("other") => PointerButton::Other,
         _ => PointerButton::Left,
+    }
+}
+
+/// Inline-optimized loop key avoiding heap allocations for static literals, integer indices,
+/// and short keys (`<= 22` UTF-8 bytes).
+#[derive(Debug, Clone)]
+pub enum CompactLoopKey {
+    Static(&'static str),
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(Box<str>),
+}
+
+impl CompactLoopKey {
+    pub const MAX_INLINE_BYTES: usize = 22;
+
+    #[inline]
+    pub const fn from_static(s: &'static str) -> Self {
+        Self::Static(s)
+    }
+
+    #[inline]
+    pub fn from_str_inline(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= Self::MAX_INLINE_BYTES {
+            let mut buf = [0u8; Self::MAX_INLINE_BYTES];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    /// Formats a `usize` loop index directly into the inline buffer with zero heap allocations.
+    #[inline]
+    pub fn from_usize(mut n: usize) -> Self {
+        let mut buf = [0u8; Self::MAX_INLINE_BYTES];
+        if n == 0 {
+            buf[0] = b'0';
+            return Self::Inline { len: 1, buf };
+        }
+        let mut tmp = [0u8; 20];
+        let mut pos = tmp.len();
+        while n > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        let len = tmp.len() - pos;
+        buf[..len].copy_from_slice(&tmp[pos..]);
+        Self::Inline {
+            len: len as u8,
+            buf,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Inline { len, buf } => {
+                // SAFETY: `buf[..len]` was copied from valid UTF-8 (`&str`) or ASCII decimal digits.
+                unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) }
+            }
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+impl PartialEq for CompactLoopKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CompactLoopKey {}
+
+impl AsRef<str> for CompactLoopKey {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for CompactLoopKey {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_inline(s)
+    }
+}
+
+impl From<String> for CompactLoopKey {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.len() <= Self::MAX_INLINE_BYTES {
+            Self::from_str_inline(&s)
+        } else {
+            Self::Heap(s.into_boxed_str())
+        }
+    }
+}
+
+/// Zero-lock, zero-`window_label`-clone per-frame staged node record written into a thread-local
+/// staging buffer during `paint()` / `draw()` and materialized into [`LiveNodeBounds`] lazily.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedNodeBounds {
+    pub uid: u32,
+    pub loop_key: Option<CompactLoopKey>,
+    pub parent_idx: Option<u32>,
+    pub node_id: Option<Cow<'static, str>>,
+    pub test_id: Option<Cow<'static, str>>,
+    pub tag: Option<Cow<'static, str>>,
+    pub text: Option<Cow<'static, str>>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub clip_children: bool,
+}
+
+impl StagedNodeBounds {
+    /// Materializes a wire-compatible [`LiveNodeBounds`] by attaching `window_label`.
+    pub fn to_live_node_bounds(&self, window_label: &str) -> LiveNodeBounds {
+        LiveNodeBounds {
+            uid: self.uid,
+            loop_key: self.loop_key.as_ref().map(|k| k.as_str().to_string()),
+            parent_idx: self.parent_idx,
+            node_id: self
+                .node_id
+                .as_deref()
+                .map_or_else(String::new, str::to_string),
+            test_id: self.test_id.as_deref().map(str::to_string),
+            tag: self.tag.as_deref().map(str::to_string),
+            text: self.text.as_deref().map(str::to_string),
+            window_label: window_label.to_string(),
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            clip_children: self.clip_children,
+        }
+    }
+
+    /// Moves an existing [`LiveNodeBounds`] into `(window_label, StagedNodeBounds)`.
+    pub fn from_live_node_bounds(node: LiveNodeBounds) -> (String, Self) {
+        let node_id = (!node.node_id.is_empty()).then_some(Cow::Owned(node.node_id));
+        (
+            node.window_label,
+            Self {
+                uid: node.uid,
+                loop_key: node.loop_key.map(CompactLoopKey::from),
+                parent_idx: node.parent_idx,
+                node_id,
+                test_id: node.test_id.map(Cow::Owned),
+                tag: node.tag.map(Cow::Owned),
+                text: node.text.map(Cow::Owned),
+                x: node.x,
+                y: node.y,
+                width: node.width,
+                height: node.height,
+                clip_children: node.clip_children,
+            },
+        )
     }
 }
 

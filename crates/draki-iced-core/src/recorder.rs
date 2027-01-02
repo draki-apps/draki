@@ -60,12 +60,14 @@ const COLOR_HUD_TEXT: iced::Color = iced::Color::from_rgb(
     0xfc as f32 / 255.0,
 );
 
-/// Tracks the latest cursor position and active keyboard modifiers across Iced runtime events
-/// so mouse button clicks, wheel scrolls, and key presses carry complete context.
+/// Tracks the latest cursor position, active keyboard modifiers, and focused secure-input state
+/// across Iced runtime events so mouse clicks, wheel scrolls, and key presses carry complete
+/// context while redacting password keystrokes.
 #[derive(Debug, Default, Clone)]
 pub struct IcedInputTracker {
     last_cursor: (f32, f32),
     modifiers: iced::keyboard::Modifiers,
+    focused_input_masked: bool,
 }
 
 impl IcedInputTracker {
@@ -79,6 +81,18 @@ impl IcedInputTracker {
 
     pub fn modifiers(&self) -> iced::keyboard::Modifiers {
         self.modifiers
+    }
+
+    /// Marks whether a masked (`<Input secure>`) field currently holds focus.
+    #[inline]
+    pub fn set_focused_input_masked(&mut self, masked: bool) {
+        self.focused_input_masked = masked;
+    }
+
+    /// Returns `true` when a masked (`<Input secure>`) field currently holds focus.
+    #[inline]
+    pub fn is_focused_input_masked(&self) -> bool {
+        self.focused_input_masked
     }
 }
 
@@ -192,15 +206,43 @@ pub fn record_iced_event(
             tracker.modifiers = *modifiers;
             false
         }
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        }) => {
             // Trust the key event. An empty modifier set is authoritative, not a missing update.
             tracker.modifiers = *modifiers;
             let effective_modifiers = *modifiers;
             if !active {
                 return false;
             }
+            let masked = tracker.focused_input_masked || hub.is_focused_input_masked();
             if let Some(label) = format_iced_key(key) {
-                hub.record_key_down(label, format_modifiers(effective_modifiers));
+                let mods = format_modifiers(effective_modifiers);
+                if masked {
+                    if let Some((redacted_key, redacted_mods)) =
+                        draki_devtools::redact_masked_key_event(
+                            &label,
+                            &mods,
+                            text.as_ref().map(|s| s.as_str()),
+                        )
+                    {
+                        hub.record_key_down(redacted_key, redacted_mods);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    hub.record_key_down(label, mods);
+                    true
+                }
+            } else if masked && text.as_ref().is_some_and(|s| !s.is_empty()) {
+                hub.record_key_down(
+                    draki_devtools::REDACTED_SECRET_INPUT.to_string(),
+                    Vec::new(),
+                );
                 true
             } else {
                 false
@@ -210,9 +252,19 @@ pub fn record_iced_event(
             if !hub.is_recording() {
                 return false;
             }
+            let masked = tracker.focused_input_masked || hub.is_focused_input_masked();
             if let Some(label) = format_iced_key(key) {
-                hub.record_key_up(label);
-                true
+                if masked {
+                    if let Some(redacted) = draki_devtools::redact_masked_key_up(&label) {
+                        hub.record_key_up(redacted);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    hub.record_key_up(label);
+                    true
+                }
             } else {
                 false
             }
@@ -658,16 +710,24 @@ pub fn encode_screenshot_png(shot: &iced::window::Screenshot) -> Result<Vec<u8>,
     draki_devtools::encode_rgba_to_png(w, h, &rgba)
 }
 
-/// Encodes and appends an [`iced::window::Screenshot`] RGBA framebuffer into `hub`,
-/// downsampling HiDPI captures to logical viewport dimensions so recorded pointer coordinates
-/// align 1:1 with video pixels across Retina macOS and scaled Windows displays.
+/// Offloads HiDPI RGBA downsampling, PNG compression, and Base64 encoding of an
+/// [`iced::window::Screenshot`] onto `hub`'s background FIFO frame encoder so the Iced UI
+/// thread never blocks during video recording.
 pub fn record_screenshot(shot: &iced::window::Screenshot, hub: &DevToolsHub) {
-    let (w, h, rgba) = logical_screenshot_rgba(shot);
-    hub.record_frame_rgba(w, h, &rgba);
+    if !hub.is_recording() {
+        return;
+    }
+    hub.record_frame_rgba_scaled_off_thread(
+        shot.size.width,
+        shot.size.height,
+        shot.scale_factor,
+        shot.rgba.to_vec(),
+    );
 }
 
-/// Fulfills pending on-demand `GET /api/screenshot` requests targeting `window_label` using a
-/// single zero-permission GPU framebuffer capture via [`iced::window::screenshot`].
+/// Fulfills pending on-demand `StateApi.screenshot` requests targeting `window_label` using a
+/// single zero-permission GPU framebuffer capture via [`iced::window::screenshot`] and
+/// off-thread PNG encoding on `hub.export_coordinator()`.
 pub fn fulfill_screenshot_requests_task<M: Send + 'static>(
     window_id: Option<iced::window::Id>,
     requests: Vec<PendingScreenshotRequest>,
@@ -685,17 +745,51 @@ pub fn fulfill_screenshot_requests_task<M: Send + 'static>(
         return iced::Task::none();
     };
     let reqs = Arc::new(std::sync::Mutex::new(Some(requests)));
-    iced::window::screenshot(id).map(move |shot| {
-        let encoded = encode_screenshot_png(&shot);
-        if let Ok(ref png) = encoded {
-            hub.set_window_screenshot_png(&window_label, png.clone());
-        }
-        if let Some(pending) = reqs.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            for req in pending {
-                req.respond(encoded.clone());
+    iced::window::screenshot(id).then(move |shot| {
+        let (done_tx, done_rx) = iced::futures::channel::oneshot::channel::<()>();
+        let payload = Arc::new(std::sync::Mutex::new(Some((shot, done_tx))));
+        let worker_payload = Arc::clone(&payload);
+        let worker_reqs = Arc::clone(&reqs);
+        let worker_hub = Arc::clone(&hub);
+        let worker_label = window_label.clone();
+        let submitted = hub
+            .export_coordinator()
+            .submit_queued(None, move |_cancel| {
+                if let Some((shot, done_tx)) = worker_payload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let encoded = encode_screenshot_png(&shot);
+                    if let Ok(ref png) = encoded {
+                        worker_hub.set_window_screenshot_png(&worker_label, png.clone());
+                    }
+                    if let Some(pending) =
+                        worker_reqs.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        for req in pending {
+                            req.respond(encoded.clone());
+                        }
+                    }
+                    let _ = done_tx.send(());
+                }
+                Ok(())
+            });
+        if submitted.is_err()
+            && let Some((shot, done_tx)) = payload.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let encoded = encode_screenshot_png(&shot);
+            if let Ok(ref png) = encoded {
+                hub.set_window_screenshot_png(&window_label, png.clone());
             }
+            if let Some(pending) = reqs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                for req in pending {
+                    req.respond(encoded.clone());
+                }
+            }
+            let _ = done_tx.send(());
         }
-        map_noop()
+        iced::Task::perform(done_rx, move |_| map_noop())
     })
 }
 
@@ -2625,5 +2719,92 @@ mod tests {
         );
         assert_eq!(fail_task.units(), 0);
         assert!(waiter.join().expect("waiter thread").is_err());
+    }
+
+    #[test]
+    fn record_iced_event_redacts_secret_password_keystrokes_when_masked_input_is_focused() {
+        use draki_devtools::REDACTED_SECRET_INPUT;
+
+        let hub = DevToolsHub::new("iced", "Password Redaction Unit", "{}");
+        hub.start_recording(RecorderConfig {
+            fps: 30,
+            show_overlay: true,
+            ..Default::default()
+        });
+
+        let mut tracker = IcedInputTracker::new();
+        tracker.set_focused_input_masked(true);
+        assert!(tracker.is_focused_input_masked());
+
+        // Modifier-only Shift press is suppressed so password capitalization is never leaked.
+        assert!(!record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Named(Named::Shift),
+                iced::keyboard::Modifiers::SHIFT,
+            ),
+            &hub,
+        ));
+
+        // Typing `s3cr3t-pw` + Space + Cmd+V + Backspace redacts all characters and modifiers.
+        for ch in ["s", "3", "c", "r", "3", "t", "-", "p", "w"] {
+            assert!(record_iced_event(
+                &mut tracker,
+                &key_pressed_event(
+                    iced::keyboard::Key::Character(ch.into()),
+                    iced::keyboard::Modifiers::NONE,
+                ),
+                &hub,
+            ));
+            assert!(record_iced_event(
+                &mut tracker,
+                &key_released_event(iced::keyboard::Key::Character(ch.into())),
+                &hub,
+            ));
+        }
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Named(Named::Space),
+                iced::keyboard::Modifiers::NONE,
+            ),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Character("v".into()),
+                iced::keyboard::Modifiers::LOGO,
+            ),
+            &hub,
+        ));
+        assert!(record_iced_event(
+            &mut tracker,
+            &key_pressed_event(
+                iced::keyboard::Key::Named(Named::Enter),
+                iced::keyboard::Modifiers::NONE,
+            ),
+            &hub,
+        ));
+
+        let overlay = hub.live_pointer_overlay();
+        let hud_labels: Vec<&str> = overlay
+            .recent_keys
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect();
+        assert_eq!(hud_labels, vec![REDACTED_SECRET_INPUT, "Enter"]);
+
+        let trace = hub.export_trace_bundle();
+        let trace_json = trace.to_json_string().expect("trace json");
+        assert!(!trace_json.contains("s3cr3t"));
+        assert!(trace.events.iter().any(|ev| matches!(
+            &ev.event,
+            RecordedInputKind::KeyDown { key, modifiers } if key == REDACTED_SECRET_INPUT && modifiers.is_empty()
+        )));
+        assert!(trace.events.iter().any(|ev| matches!(
+            &ev.event,
+            RecordedInputKind::KeyDown { key, .. } if key == "Enter"
+        )));
     }
 }

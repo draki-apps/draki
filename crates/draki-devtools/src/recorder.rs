@@ -25,6 +25,9 @@ pub const DEFAULT_MAX_EVENTS: usize = 20_000;
 pub const MAX_RECORDER_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Replacement text used when redacting typed key labels in release `read_only` traces.
 pub const REDACTED_KEY_LABEL: &str = "[redacted]";
+/// Replacement text used when redacting keystrokes or `InsertText` payloads while a masked
+/// (`<Input secure>`) field has keyboard focus.
+pub const REDACTED_SECRET_INPUT: &str = "••••";
 /// Minimum interval between stored `PointerMove` events in the trace log.
 pub const POINTER_MOVE_THROTTLE_MS: u64 = 12;
 /// Lifetime of pointer trail samples in milliseconds.
@@ -224,6 +227,11 @@ pub struct DrakiTraceBundle {
 }
 
 impl DrakiTraceBundle {
+    /// Serializes this trace bundle to a compact JSON string.
+    pub fn to_json_string(&self) -> io::Result<String> {
+        serde_json::to_string(self).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec(self)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -344,7 +352,18 @@ pub fn build_overlay_at_time(events: &[RecordedInputEvent], t_ms: u64) -> LivePo
                 if age_ms <= KEY_BADGE_LIFETIME_MS {
                     let label = format_key_badge(key, modifiers);
                     if !label.is_empty() {
-                        push_bounded(&mut recent_keys, KeyBadge { label, age_ms }, MAX_LIVE_KEYS);
+                        if label == REDACTED_SECRET_INPUT
+                            && let Some(back) = recent_keys.back_mut()
+                            && back.label == REDACTED_SECRET_INPUT
+                        {
+                            back.age_ms = age_ms;
+                        } else {
+                            push_bounded(
+                                &mut recent_keys,
+                                KeyBadge { label, age_ms },
+                                MAX_LIVE_KEYS,
+                            );
+                        }
                     }
                 }
             }
@@ -879,11 +898,18 @@ impl RecorderStore {
         self.prune_live(now);
         let label = format_key_badge(&key, &modifiers);
         if !label.is_empty() {
-            push_bounded(
-                &mut self.live_keys,
-                TimedKey { label, at: now },
-                MAX_LIVE_KEYS,
-            );
+            if label == REDACTED_SECRET_INPUT
+                && let Some(back) = self.live_keys.back_mut()
+                && back.label == REDACTED_SECRET_INPUT
+            {
+                back.at = now;
+            } else {
+                push_bounded(
+                    &mut self.live_keys,
+                    TimedKey { label, at: now },
+                    MAX_LIVE_KEYS,
+                );
+            }
         }
         if self.recording {
             self.push_event(RecordedInputKind::KeyDown { key, modifiers }, None);
@@ -1122,6 +1148,73 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn is_modifier_only_key(trimmed: &str) -> bool {
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "shift"
+            | "shiftleft"
+            | "shiftright"
+            | "ctrl"
+            | "control"
+            | "controlleft"
+            | "controlright"
+            | "alt"
+            | "opt"
+            | "option"
+            | "altleft"
+            | "altright"
+            | "cmd"
+            | "command"
+            | "meta"
+            | "super"
+            | "win"
+            | "logo"
+            | "platform"
+            | "fn"
+            | "function"
+            | "capslock"
+            | "caps_lock"
+    )
+}
+
+/// Redacts a `KeyDown` / `InsertText` payload when a masked (`<Input secure>`) field has focus.
+///
+/// Suppresses bare modifier-only presses (`Shift`, `Ctrl`, `Alt`, `Cmd`, `Fn`) so password
+/// capitalization or chord structure is never leaked, preserves non-secret form navigation keys
+/// (`Enter`, `Tab`, `Escape` without chord modifiers), and replaces every typed character,
+/// shifted symbol, space, backspace/delete, paste chord, or multi-character `InsertText` payload
+/// with [`REDACTED_SECRET_INPUT`] (`"••••"`) and an empty modifier list.
+pub fn redact_masked_key_event(
+    key: &str,
+    modifiers: &[String],
+    text: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return text
+            .is_some_and(|s| !s.is_empty())
+            .then(|| (REDACTED_SECRET_INPUT.to_string(), Vec::new()));
+    }
+    if is_modifier_only_key(trimmed) {
+        return None;
+    }
+    if modifiers.is_empty()
+        && (trimmed.eq_ignore_ascii_case("enter")
+            || trimmed.eq_ignore_ascii_case("return")
+            || trimmed.eq_ignore_ascii_case("tab")
+            || trimmed.eq_ignore_ascii_case("escape")
+            || trimmed.eq_ignore_ascii_case("esc"))
+    {
+        return Some((trimmed.to_string(), Vec::new()));
+    }
+    Some((REDACTED_SECRET_INPUT.to_string(), Vec::new()))
+}
+
+/// Redacts a `KeyUp` label when a masked (`<Input secure>`) field has focus.
+pub fn redact_masked_key_up(key: &str) -> Option<String> {
+    redact_masked_key_event(key, &[], None).map(|(k, _)| k)
 }
 
 pub(crate) fn format_key_badge(key: &str, modifiers: &[String]) -> String {
