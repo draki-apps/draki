@@ -7,7 +7,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::pose::{MotionPose, MotionVelocity};
+use crate::pose::{MIN_SCALE, MotionPose, MotionVelocity};
 
 /// Maximum single-step delta (seconds) to avoid extreme jumps after system sleep/suspend.
 const MAX_STEP_DT: f32 = 0.25;
@@ -65,6 +65,7 @@ impl SpringParams {
 
     /// Advances a single scalar channel from `(pos, vel)` toward `target` over `dt` seconds,
     /// returning `(next_pos, next_vel, settled)`.
+    #[inline]
     pub fn step_scalar(
         self,
         pos: f32,
@@ -73,7 +74,7 @@ impl SpringParams {
         dt: f32,
         tol: ChannelTolerance,
     ) -> (f32, f32, bool) {
-        PoseStepper::new(self, sanitize_step_dt(dt)).step(pos, target, vel, tol)
+        PoseStepper::new(self, sanitize_step_dt(dt)).step(pos, target, vel, sanitize_tol(tol))
     }
 
     /// Evaluates the closed-form pose at absolute `elapsed` seconds starting from `from` with
@@ -103,6 +104,7 @@ impl SpringParams {
 
     /// Advances all channels of `current` toward `target`, preserving per-channel velocities.
     /// Returns `(next_pose, next_velocity, all_settled)`.
+    #[inline]
     pub fn step_pose(
         self,
         current: MotionPose,
@@ -113,6 +115,7 @@ impl SpringParams {
         self.advance_pose_unclamped(current, target, vel, sanitize_step_dt(dt))
     }
 
+    #[inline]
     fn advance_pose_unclamped(
         self,
         current: MotionPose,
@@ -120,46 +123,110 @@ impl SpringParams {
         vel: MotionVelocity,
         dt: f32,
     ) -> (MotionPose, MotionVelocity, bool) {
-        let px_tol = ChannelTolerance::new(self.rest_delta, self.rest_speed);
+        let rest_delta = if self.rest_delta.is_finite() {
+            self.rest_delta.max(1e-5)
+        } else {
+            0.08
+        };
+        let rest_speed = if self.rest_speed.is_finite() {
+            self.rest_speed.max(1e-4)
+        } else {
+            0.4
+        };
+        let px_tol = ChannelTolerance::new(rest_delta, rest_speed);
         let unit_tol = ChannelTolerance::new(
-            (self.rest_delta * 0.005).min(0.001),
-            (self.rest_speed * 0.01).min(0.01),
+            (rest_delta * 0.005).clamp(1e-6, 0.001),
+            (rest_speed * 0.01).clamp(1e-5, 0.01),
         );
         let mut stepper = PoseStepper::new(self, dt);
 
         let (x, vx, sx) = stepper.step(current.x, target.x, vel.x, px_tol);
         let (y, vy, sy) = stepper.step(current.y, target.y, vel.y, px_tol);
-        let (scale_x, vsx, ssx) =
-            stepper.step(current.scale_x, target.scale_x, vel.scale_x, unit_tol);
-        let (scale_y, vsy, ssy) =
-            stepper.step(current.scale_y, target.scale_y, vel.scale_y, unit_tol);
+
+        let target_sx = if target.scale_x.is_finite() {
+            target.scale_x.max(MIN_SCALE)
+        } else {
+            MIN_SCALE
+        };
+        let (scale_x, vsx, ssx) = clamp_bounded_step(
+            stepper.step(current.scale_x, target_sx, vel.scale_x, unit_tol),
+            target_sx,
+            unit_tol,
+            MIN_SCALE,
+            f32::INFINITY,
+        );
+        let target_sy = if target.scale_y.is_finite() {
+            target.scale_y.max(MIN_SCALE)
+        } else {
+            MIN_SCALE
+        };
+        let (scale_y, vsy, ssy) = clamp_bounded_step(
+            stepper.step(current.scale_y, target_sy, vel.scale_y, unit_tol),
+            target_sy,
+            unit_tol,
+            MIN_SCALE,
+            f32::INFINITY,
+        );
         let (rotate, vr, sr) = stepper.step(current.rotate, target.rotate, vel.rotate, px_tol);
-        let (opacity, vop, sop) =
-            stepper.step(current.opacity, target.opacity, vel.opacity, unit_tol);
+
+        let target_op = if target.opacity.is_finite() {
+            target.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (opacity, vop, sop) = clamp_bounded_step(
+            stepper.step(current.opacity, target_op, vel.opacity, unit_tol),
+            target_op,
+            unit_tol,
+            0.0,
+            1.0,
+        );
 
         let (width, vw, sw) = match (current.width, target.width) {
             (Some(cw), Some(tw)) => {
-                let (nw, nvw, done) = stepper.step(cw, tw, vel.width, px_tol);
-                (Some(nw.max(0.0)), nvw, done)
+                let target_w = if tw.is_finite() { tw.max(0.0) } else { 0.0 };
+                let (nw, nvw, done) = clamp_bounded_step(
+                    stepper.step(cw, target_w, vel.width, px_tol),
+                    target_w,
+                    px_tol,
+                    0.0,
+                    f32::INFINITY,
+                );
+                (Some(nw), nvw, done)
             }
-            (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
+            (_, t_opt) => (
+                t_opt.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }),
+                0.0,
+                true,
+            ),
         };
 
         let (height, vh, sh) = match (current.height, target.height) {
             (Some(ch), Some(th)) => {
-                let (nh, nvh, done) = stepper.step(ch, th, vel.height, px_tol);
-                (Some(nh.max(0.0)), nvh, done)
+                let target_h = if th.is_finite() { th.max(0.0) } else { 0.0 };
+                let (nh, nvh, done) = clamp_bounded_step(
+                    stepper.step(ch, target_h, vel.height, px_tol),
+                    target_h,
+                    px_tol,
+                    0.0,
+                    f32::INFINITY,
+                );
+                (Some(nh), nvh, done)
             }
-            (_, t_opt) => (t_opt.map(|v| v.max(0.0)), 0.0, true),
+            (_, t_opt) => (
+                t_opt.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }),
+                0.0,
+                true,
+            ),
         };
 
         let next_pose = MotionPose {
             x,
             y,
-            scale_x: scale_x.max(0.001),
-            scale_y: scale_y.max(0.001),
+            scale_x,
+            scale_y,
             rotate,
-            opacity: opacity.clamp(0.0, 1.0),
+            opacity,
             width,
             height,
         };
@@ -234,15 +301,10 @@ impl DecayParams {
             let safe_pos = if pos.is_finite() { pos } else { 0.0 };
             return (safe_pos, 0.0, true);
         }
-        let dt = if dt.is_finite() {
-            dt.clamp(0.0, MAX_STEP_DT)
-        } else if dt.is_infinite() && dt.is_sign_positive() {
-            MAX_STEP_DT
-        } else {
-            0.0
-        };
+        let dt = sanitize_step_dt(dt);
         let tau = self.time_constant.max(1e-3);
-        if vel.abs() <= self.rest_speed {
+        let rest_speed = self.rest_speed.max(1e-4);
+        if vel.abs() <= rest_speed {
             return (pos, 0.0, true);
         }
         if dt <= 0.0 {
@@ -254,7 +316,9 @@ impl DecayParams {
         let (Some(next_pos), Some(next_vel)) = (finite_f32(next_pos), finite_f32(next_vel)) else {
             return (pos, 0.0, true);
         };
-        if next_vel.abs() <= self.rest_speed {
+        if next_vel.abs() <= rest_speed
+            || (next_pos.to_bits() == pos.to_bits() && next_vel.to_bits() == vel.to_bits())
+        {
             (next_pos, 0.0, true)
         } else {
             (next_pos, next_vel, false)
@@ -272,7 +336,7 @@ impl DecayParams {
 }
 
 #[inline]
-fn sanitize_step_dt(dt: f32) -> f32 {
+pub(crate) fn sanitize_step_dt(dt: f32) -> f32 {
     if dt.is_finite() {
         dt.clamp(0.0, MAX_STEP_DT)
     } else if dt.is_infinite() && dt.is_sign_positive() {
@@ -291,36 +355,93 @@ fn finite_f32(v: f64) -> Option<f32> {
     }
 }
 
-struct PoseStepper {
+#[inline(always)]
+fn sanitize_tol(tol: ChannelTolerance) -> ChannelTolerance {
+    ChannelTolerance {
+        pos_eps: if tol.pos_eps.is_finite() {
+            tol.pos_eps.max(1e-6)
+        } else {
+            0.08
+        },
+        vel_eps: if tol.vel_eps.is_finite() {
+            tol.vel_eps.max(1e-5)
+        } else {
+            0.4
+        },
+    }
+}
+
+#[inline(always)]
+pub(crate) fn clamp_bounded_step(
+    (pos, vel, settled): (f32, f32, bool),
+    target: f32,
+    tol: ChannelTolerance,
+    min_bound: f32,
+    max_bound: f32,
+) -> (f32, f32, bool) {
+    if settled && pos >= min_bound && pos <= max_bound {
+        return (pos, 0.0, true);
+    }
+    if !settled && pos > min_bound && pos < max_bound {
+        return (pos, vel, false);
+    }
+    let bounded_pos = pos.clamp(min_bound, max_bound);
+    if settled {
+        return (bounded_pos, 0.0, true);
+    }
+    let bounded_vel = if pos <= min_bound {
+        vel.max(0.0)
+    } else {
+        vel.min(0.0)
+    };
+    let pos_eps = tol.pos_eps.max(target.abs() * (4.0 * f32::EPSILON));
+    if (bounded_pos - target).abs() <= pos_eps && bounded_vel.abs() <= tol.vel_eps {
+        (target, 0.0, true)
+    } else {
+        (bounded_pos, bounded_vel, false)
+    }
+}
+
+pub(crate) struct PoseStepper {
     params: SpringParams,
     dt: f32,
+    params_valid: bool,
     kernel: Option<SpringKernel>,
 }
 
 impl PoseStepper {
-    #[inline]
-    const fn new(params: SpringParams, dt: f32) -> Self {
+    #[inline(always)]
+    pub(crate) fn new(params: SpringParams, dt: f32) -> Self {
+        let params_valid = params.stiffness.is_finite()
+            && params.damping.is_finite()
+            && params.mass.is_finite()
+            && params.stiffness > 0.0
+            && params.damping > 0.0
+            && params.mass > 0.0;
         Self {
             params,
             dt,
+            params_valid,
             kernel: None,
         }
     }
 
-    #[inline]
-    fn step(&mut self, pos: f32, target: f32, vel: f32, tol: ChannelTolerance) -> (f32, f32, bool) {
-        if !pos.is_finite()
-            || !target.is_finite()
-            || !vel.is_finite()
-            || !self.params.stiffness.is_finite()
-            || !self.params.damping.is_finite()
-            || !self.params.mass.is_finite()
-        {
+    /// Steps a single channel assuming `tol.pos_eps >= 1e-6` and `tol.vel_eps >= 1e-5` are finite.
+    #[inline(always)]
+    pub(crate) fn step(
+        &mut self,
+        pos: f32,
+        target: f32,
+        vel: f32,
+        tol: ChannelTolerance,
+    ) -> (f32, f32, bool) {
+        if !self.params_valid || !pos.is_finite() || !target.is_finite() || !vel.is_finite() {
             let safe_target = if target.is_finite() { target } else { 0.0 };
             return (safe_target, 0.0, true);
         }
+        let pos_eps = f64::from(tol.pos_eps.max(target.abs() * (4.0 * f32::EPSILON)));
         let x0 = f64::from(pos) - f64::from(target);
-        if x0.abs() <= f64::from(tol.pos_eps) && f64::from(vel).abs() <= f64::from(tol.vel_eps) {
+        if x0.abs() <= pos_eps && f64::from(vel).abs() <= f64::from(tol.vel_eps) {
             return (target, 0.0, true);
         }
         if self.dt <= 0.0 {
@@ -346,7 +467,9 @@ impl PoseStepper {
             return (target, 0.0, true);
         };
 
-        if x.abs() <= f64::from(tol.pos_eps) && v.abs() <= tol.vel_eps {
+        if (x.abs() <= pos_eps && v.abs() <= tol.vel_eps)
+            || (next_pos.to_bits() == pos.to_bits() && v.to_bits() == vel.to_bits())
+        {
             (target, 0.0, true)
         } else {
             (next_pos, v, false)
@@ -430,8 +553,16 @@ impl SpringKernel {
             }
             let r1 = (w0 * w0) / r2;
             let denom = r1 - r2;
-            if !r1.is_finite() || !denom.is_finite() || denom.abs() < 1e-12 {
+            if !r1.is_finite() || !denom.is_finite() {
                 return Self::Zero;
+            }
+            if denom.abs() < 1e-12 {
+                let exp = (-w0 * dt).exp();
+                return if exp == 0.0 {
+                    Self::Zero
+                } else {
+                    Self::Critical { w0, dt, exp }
+                };
             }
             let e1 = (r1 * dt).exp();
             let e2 = (r2 * dt).exp();

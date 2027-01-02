@@ -209,7 +209,13 @@ fn main() {
     let spring_base = MotionController::new(spring_cfg, true);
     run_bench("motion_tick_spring", 10_000, 21, &mut || {
         let mut ctrl = spring_base.clone();
-        ctrl.tick(black_box(spring_cfg), black_box(1.0 / 60.0))
+        ctrl.tick(black_box(spring_cfg), black_box(1.0 / 120.0))
+    });
+
+    let mut settled_ctrl = MotionController::new(spring_cfg, true);
+    while settled_ctrl.tick(spring_cfg, 1.0 / 120.0) {}
+    run_bench("motion_tick_settled_idle_120hz", 10_000, 21, &mut || {
+        settled_ctrl.tick(black_box(spring_cfg), black_box(1.0 / 120.0))
     });
 
     let tween_cfg = MotionConfig {

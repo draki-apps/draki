@@ -4,6 +4,8 @@
 pub const POSE_EPS: f32 = 1e-4;
 /// Epsilon used for layout dimension (width/height) comparisons in logical pixels.
 pub const SIZE_EPS: f32 = 0.05;
+/// Lower physical bound on animated scale factors to prevent singular affine matrices.
+pub(crate) const MIN_SCALE: f32 = 0.001;
 
 /// Complete multi-channel visual & layout pose evaluated by [`crate::MotionController`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,15 +102,61 @@ impl MotionPose {
     /// Note: `t` may overshoot outside `0.0..=1.0` (e.g., back/spring curves); opacity and
     /// layout dimensions are clamped to safe physical bounds (`opacity` in `0..=1`, sizes >= `0`).
     pub fn lerp(self, other: Self, t: f32) -> Self {
+        if !t.is_finite() {
+            let end = if t.is_infinite() && t.is_sign_positive() {
+                other
+            } else {
+                self
+            };
+            return end.sanitized();
+        }
+        if t == 1.0 && other.all_channels_finite() {
+            return Self {
+                x: other.x,
+                y: other.y,
+                scale_x: other.scale_x.max(MIN_SCALE),
+                scale_y: other.scale_y.max(MIN_SCALE),
+                rotate: other.rotate,
+                opacity: clamp_unit_nan_safe(other.opacity),
+                width: lerp_opt_nonneg(self.width, other.width, 1.0),
+                height: lerp_opt_nonneg(self.height, other.height, 1.0),
+            };
+        }
         Self {
             x: lerp_f32(self.x, other.x, t),
             y: lerp_f32(self.y, other.y, t),
-            scale_x: lerp_f32(self.scale_x, other.scale_x, t).max(0.001),
-            scale_y: lerp_f32(self.scale_y, other.scale_y, t).max(0.001),
+            scale_x: lerp_f32(self.scale_x, other.scale_x, t).max(MIN_SCALE),
+            scale_y: lerp_f32(self.scale_y, other.scale_y, t).max(MIN_SCALE),
             rotate: lerp_f32(self.rotate, other.rotate, t),
-            opacity: lerp_f32(self.opacity, other.opacity, t).clamp(0.0, 1.0),
+            opacity: clamp_unit_nan_safe(lerp_f32(self.opacity, other.opacity, t)),
             width: lerp_opt_nonneg(self.width, other.width, t),
             height: lerp_opt_nonneg(self.height, other.height, t),
+        }
+    }
+
+    #[inline]
+    fn all_channels_finite(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.scale_x.is_finite()
+            && self.scale_y.is_finite()
+            && self.rotate.is_finite()
+            && self.opacity.is_finite()
+            && self.width.is_none_or(f32::is_finite)
+            && self.height.is_none_or(f32::is_finite)
+    }
+
+    #[inline]
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            x: sanitize_channel(self.x, 0.0),
+            y: sanitize_channel(self.y, 0.0),
+            scale_x: sanitize_channel(self.scale_x, 1.0).max(MIN_SCALE),
+            scale_y: sanitize_channel(self.scale_y, 1.0).max(MIN_SCALE),
+            rotate: sanitize_channel(self.rotate, 0.0),
+            opacity: clamp_unit_nan_safe(self.opacity),
+            width: self.width.map(|w| w.max(0.0)),
+            height: self.height.map(|h| h.max(0.0)),
         }
     }
 
@@ -165,12 +213,28 @@ impl MotionVelocity {
     }
 }
 
-#[inline]
+#[inline(always)]
+fn clamp_unit_nan_safe(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else if v.is_infinite() && v.is_sign_positive() {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn sanitize_channel(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline(always)]
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-#[inline]
+#[inline(always)]
 fn lerp_opt_nonneg(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
     match (a, b) {
         (Some(va), Some(vb)) => Some(lerp_f32(va, vb, t).max(0.0)),

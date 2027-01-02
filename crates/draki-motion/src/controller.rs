@@ -1,7 +1,23 @@
 //! Engine-agnostic animation controller state machine driving both Iced and GPUI adapters.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Upper bound on a single frame delta so a hitch cannot skip an entire tween.
 const MAX_FRAME_DT: f32 = 1.0;
+
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when global `prefers-reduced-motion` immediate settling is enabled.
+#[inline]
+pub fn is_reduced_motion() -> bool {
+    REDUCED_MOTION.load(Ordering::Acquire)
+}
+
+/// Enables or disables process-wide `prefers-reduced-motion` immediate settling.
+#[inline]
+pub fn set_reduced_motion(enabled: bool) {
+    REDUCED_MOTION.store(enabled, Ordering::Release);
+}
 
 use crate::curve::{LINEAR_CURVE, sample_curve, sample_track};
 use crate::layout::{LayoutDelta, LayoutRect, LayoutTracker};
@@ -138,6 +154,7 @@ pub struct MotionController {
     interactive_override: bool,
     suppress_finite_repeat: bool,
     use_keyframes: bool,
+    reduced_motion: bool,
     phase: MotionPhase,
     layout_tracker: LayoutTracker,
 }
@@ -145,8 +162,9 @@ pub struct MotionController {
 impl MotionController {
     /// Constructs a new controller synchronized with the initial `active_when` state.
     pub fn new(config: MotionConfig, active_when: bool) -> Self {
+        let reduced = is_reduced_motion();
         let (start_pose, target_pose, phase) = if active_when {
-            if config.skip_initial_enter {
+            if config.skip_initial_enter || reduced {
                 (config.animate, config.animate, MotionPhase::Active)
             } else {
                 (config.initial, config.animate, MotionPhase::Entering)
@@ -157,10 +175,12 @@ impl MotionController {
             let inactive = config.inactive_pose();
             (inactive, inactive, MotionPhase::Exited)
         };
-        let use_keyframes = config.keyframes.is_some() && active_when;
-        let animating = !start_pose.approx_eq(target_pose)
-            || (active_when && config.repeat != 0)
-            || use_keyframes;
+        let use_keyframes = config.keyframes.is_some() && active_when && !reduced;
+        let animating = !reduced
+            && (!start_pose.approx_eq(target_pose)
+                || (active_when && config.repeat != 0)
+                || use_keyframes);
+        let initial_current = if animating { start_pose } else { target_pose };
         let resolved_phase = if !active_when {
             MotionPhase::Exited
         } else if animating {
@@ -172,10 +192,14 @@ impl MotionController {
         let mut ctrl = Self {
             from: start_pose,
             to: target_pose,
-            current: start_pose,
+            current: initial_current,
             velocity: MotionVelocity::ZERO,
             accumulated_secs: 0.0,
-            delay: if active_when { config.delay } else { 0.0 },
+            delay: if active_when && !reduced {
+                sanitize_delay(config.delay)
+            } else {
+                0.0
+            },
             completed_repeats: 0,
             last_replay_epoch: draki_runtime::anim_debug::anim_replay_epoch(),
             last_scrub: None,
@@ -186,9 +210,14 @@ impl MotionController {
             interactive_override: false,
             suppress_finite_repeat: false,
             use_keyframes,
+            reduced_motion: false,
             phase: resolved_phase,
             layout_tracker: LayoutTracker::new(),
         };
+
+        if reduced {
+            ctrl.snap_to_settled(config);
+        }
 
         if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
             let (pose, _) = ctrl.evaluate_elapsed(config, scrub);
@@ -196,6 +225,22 @@ impl MotionController {
             ctrl.last_scrub = Some(scrub);
         }
         ctrl
+    }
+
+    /// Returns `true` when either per-controller or global reduced motion is active.
+    #[inline]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion || is_reduced_motion()
+    }
+
+    /// Overrides per-controller reduced motion; immediately settles any active transition when enabled.
+    pub fn set_reduced_motion(&mut self, config: MotionConfig, reduced: bool) -> bool {
+        self.reduced_motion = reduced;
+        if self.reduced_motion() && (self.animating || self.layout_tracker.is_animating()) {
+            self.snap_to_settled(config);
+            return true;
+        }
+        false
     }
 
     /// Returns the current interpolated pose (without FLIP layout delta).
@@ -355,6 +400,28 @@ impl MotionController {
             self.suppress_finite_repeat = false;
         }
 
+        if self.reduced_motion() {
+            let target_phase = self.settled_phase();
+            let changed = !self.current.approx_eq(next_target)
+                || !self.to.approx_eq(next_target)
+                || self.phase != target_phase
+                || self.animating
+                || self.layout_tracker.is_animating();
+            self.from = next_target;
+            self.to = next_target;
+            self.current = next_target;
+            self.velocity = MotionVelocity::ZERO;
+            self.accumulated_secs = 0.0;
+            self.delay = 0.0;
+            self.completed_repeats = 0;
+            self.last_scrub = None;
+            self.animating = false;
+            self.use_keyframes = false;
+            self.phase = target_phase;
+            self.layout_tracker.snap_to_identity();
+            return changed;
+        }
+
         if !self.to.approx_eq(next_target) {
             // If reopening from Exited with distinct `initial` vs `exit`, start from `initial`
             // only if not already mid-flight.
@@ -367,7 +434,12 @@ impl MotionController {
             self.accumulated_secs = 0.0;
             self.delay = 0.0;
             self.completed_repeats = 0;
+            self.last_scrub = None;
             self.animating = !self.current.approx_eq(next_target) || !self.velocity.is_settled(0.1);
+            if !self.animating {
+                self.current = next_target;
+                self.velocity = MotionVelocity::ZERO;
+            }
             self.phase = if !self.active_when {
                 if self.animating {
                     MotionPhase::Exiting
@@ -385,6 +457,57 @@ impl MotionController {
         } else {
             false
         }
+    }
+
+    #[inline]
+    fn settled_phase(&self) -> MotionPhase {
+        if !self.active_when {
+            MotionPhase::Exited
+        } else if self.interactive_override {
+            MotionPhase::Interactive
+        } else {
+            MotionPhase::Active
+        }
+    }
+
+    fn settled_target_pose(&self, config: MotionConfig) -> MotionPose {
+        if !self.active_when {
+            return config.inactive_pose();
+        }
+        if self.interactive_override {
+            return self.to;
+        }
+        let eff_repeat = self.effective_repeat(config);
+        if let Some(track) = config.keyframes
+            && eff_repeat >= 0
+        {
+            let final_t = if config.reverse && (eff_repeat % 2 == 1) {
+                0.0
+            } else {
+                1.0
+            };
+            return sample_track(track, final_t);
+        }
+        if eff_repeat > 0 && config.reverse && (eff_repeat % 2 == 1) {
+            config.initial
+        } else {
+            config.animate
+        }
+    }
+
+    fn snap_to_settled(&mut self, config: MotionConfig) {
+        let settled_pose = self.settled_target_pose(config);
+        self.from = settled_pose;
+        self.to = settled_pose;
+        self.current = settled_pose;
+        self.velocity = MotionVelocity::ZERO;
+        self.accumulated_secs = 0.0;
+        self.delay = 0.0;
+        self.completed_repeats = 0;
+        self.animating = false;
+        self.use_keyframes = false;
+        self.phase = self.settled_phase();
+        self.layout_tracker.snap_to_identity();
     }
 
     fn sample_tween_pose(&self, config: MotionConfig, curve: &[f32; 65], dir_t: f32) -> MotionPose {
@@ -408,10 +531,11 @@ impl MotionController {
             };
         }
         let elapsed = elapsed.max(0.0);
-        if elapsed < self.delay {
+        let delay = sanitize_delay(self.delay);
+        if elapsed < delay {
             return (self.from, true);
         }
-        let active_secs = elapsed - self.delay;
+        let active_secs = elapsed - delay;
 
         match config.driver {
             TransitionDriver::Spring(spring) => {
@@ -457,11 +581,7 @@ impl MotionController {
         } else {
             0.001
         };
-        let delay = if self.delay.is_finite() {
-            self.delay.max(0.0)
-        } else {
-            0.0
-        };
+        let delay = sanitize_delay(self.delay);
         if self.accumulated_secs <= delay {
             return;
         }
@@ -535,62 +655,39 @@ impl MotionController {
     pub fn tick(&mut self, config: MotionConfig, raw_dt_secs: f32) -> bool {
         let replay_epoch = draki_runtime::anim_debug::anim_replay_epoch();
         if replay_epoch != self.last_replay_epoch {
-            self.last_replay_epoch = replay_epoch;
-            let target = if self.active_when {
-                config.animate
-            } else {
-                config.inactive_pose()
-            };
-            self.from = config.initial;
-            self.to = target;
-            self.current = config.initial;
-            self.velocity = MotionVelocity::ZERO;
-            self.accumulated_secs = 0.0;
-            self.delay = config.delay;
-            self.completed_repeats = 0;
-            self.interactive_override = false;
-            self.suppress_finite_repeat = false;
-            self.use_keyframes = config.keyframes.is_some() && self.active_when;
-            self.animating =
-                !config.initial.approx_eq(target) || config.repeat != 0 || self.use_keyframes;
-            self.phase = if !self.active_when {
-                if self.animating {
-                    MotionPhase::Exiting
-                } else {
-                    MotionPhase::Exited
-                }
-            } else if self.animating {
-                MotionPhase::Entering
-            } else {
-                MotionPhase::Active
-            };
-
-            if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
-                let (pose, _) = self.evaluate_elapsed(config, scrub);
-                self.current = pose;
-                self.last_scrub = Some(scrub);
-                return false;
-            }
-            self.last_scrub = None;
-            if draki_runtime::anim_debug::is_anim_paused() {
-                return false;
-            }
-            return self.is_animating();
+            return self.handle_replay(config, replay_epoch);
         }
 
         if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
-            let (pose, _) = self.evaluate_elapsed(config, scrub);
-            self.current = pose;
-            self.last_scrub = Some(scrub);
+            if self.last_scrub.map(f32::to_bits) != Some(scrub.to_bits()) {
+                let (pose, _) = self.evaluate_elapsed(config, scrub);
+                self.current = pose;
+                self.last_scrub = Some(scrub);
+            }
             return false;
         }
 
-        if self.last_scrub.take().is_some() && !self.animating {
-            let (pose, _) = self.evaluate_elapsed(config, self.accumulated_secs);
-            self.current = pose;
+        if self.last_scrub.is_some() {
+            self.last_scrub = None;
+            if !self.animating {
+                let (pose, _) = self.evaluate_elapsed(config, self.accumulated_secs);
+                self.current = pose;
+            }
         }
 
         if draki_runtime::anim_debug::is_anim_paused() {
+            return false;
+        }
+
+        if self.reduced_motion() {
+            if self.animating || self.layout_tracker.is_animating() {
+                self.snap_to_settled(config);
+            }
+            return false;
+        }
+
+        // Settled/idle fast path: 0 heap allocations, 0 float math, 0 cache-line writes.
+        if !self.animating && !self.layout_tracker.is_animating() {
             return false;
         }
 
@@ -602,14 +699,20 @@ impl MotionController {
             return layout_running;
         }
 
-        if self.accumulated_secs.is_finite() && scaled_dt.is_finite() {
-            self.accumulated_secs += scaled_dt;
+        let delay = sanitize_delay(self.delay);
+        let prev_accumulated = if self.accumulated_secs.is_finite() {
+            self.accumulated_secs
         } else {
-            self.accumulated_secs = 0.0;
-        }
+            0.0
+        };
+        self.accumulated_secs = if scaled_dt.is_finite() {
+            prev_accumulated + scaled_dt
+        } else {
+            prev_accumulated
+        };
         self.wrap_infinite_clock(config);
 
-        if self.accumulated_secs < self.delay {
+        if self.accumulated_secs < delay {
             return true;
         }
 
@@ -617,30 +720,30 @@ impl MotionController {
             TransitionDriver::Spring(spring)
                 if !self.use_keyframes || self.interactive_override =>
             {
-                // Only advance the portion of scaled_dt that occurred after delay expired.
-                let active_dt = (self.accumulated_secs - self.delay).min(scaled_dt);
+                let active_dt = if prev_accumulated < delay {
+                    (self.accumulated_secs - delay).clamp(0.0, scaled_dt)
+                } else {
+                    scaled_dt
+                };
                 let (next_pose, next_vel, settled) =
                     spring.step_pose(self.current, self.to, self.velocity, active_dt);
                 self.current = next_pose;
                 self.velocity = next_vel;
+                let eff_repeat = self.effective_repeat(config);
                 if settled
-                    && config.repeat != 0
-                    && self.active_when
-                    && !self.interactive_override
-                    && (config.repeat < 0 || self.completed_repeats < config.repeat)
+                    && eff_repeat != 0
+                    && (eff_repeat < 0 || self.completed_repeats < eff_repeat)
                 {
-                    // Infinite repeats must not overflow `completed_repeats`.
-                    if config.repeat > 0 {
+                    if eff_repeat > 0 {
                         self.completed_repeats = self.completed_repeats.saturating_add(1);
                     }
                     if config.reverse {
                         std::mem::swap(&mut self.from, &mut self.to);
                     } else {
-                        // Keep the original endpoints and replay from `from`.
-                        // Assigning `from = to` here froze every repeat after the first.
                         self.current = self.from;
                     }
                     self.velocity = MotionVelocity::ZERO;
+                    self.accumulated_secs = delay;
                     true
                 } else {
                     !settled
@@ -656,16 +759,80 @@ impl MotionController {
         if !still_running {
             self.animating = false;
             self.velocity = MotionVelocity::ZERO;
-            self.phase = if !self.active_when {
-                MotionPhase::Exited
-            } else if self.interactive_override {
-                MotionPhase::Interactive
-            } else {
-                MotionPhase::Active
-            };
+            self.phase = self.settled_phase();
         }
 
         still_running || layout_running
+    }
+
+    fn handle_replay(&mut self, config: MotionConfig, replay_epoch: u64) -> bool {
+        self.last_replay_epoch = replay_epoch;
+        if self.reduced_motion() {
+            self.interactive_override = false;
+            self.suppress_finite_repeat = false;
+            self.snap_to_settled(config);
+            if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
+                let (pose, _) = self.evaluate_elapsed(config, scrub);
+                self.current = pose;
+                self.last_scrub = Some(scrub);
+            } else {
+                self.last_scrub = None;
+            }
+            return false;
+        }
+
+        let target = if self.active_when {
+            config.animate
+        } else {
+            config.inactive_pose()
+        };
+        self.from = config.initial;
+        self.to = target;
+        self.current = config.initial;
+        self.velocity = MotionVelocity::ZERO;
+        self.accumulated_secs = 0.0;
+        self.delay = sanitize_delay(config.delay);
+        self.completed_repeats = 0;
+        self.interactive_override = false;
+        self.suppress_finite_repeat = false;
+        self.use_keyframes = config.keyframes.is_some() && self.active_when;
+        self.animating =
+            !config.initial.approx_eq(target) || config.repeat != 0 || self.use_keyframes;
+        if !self.animating {
+            self.current = target;
+        }
+        self.phase = if !self.active_when {
+            if self.animating {
+                MotionPhase::Exiting
+            } else {
+                MotionPhase::Exited
+            }
+        } else if self.animating {
+            MotionPhase::Entering
+        } else {
+            MotionPhase::Active
+        };
+
+        if let Some(scrub) = draki_runtime::anim_debug::anim_scrub_secs() {
+            let (pose, _) = self.evaluate_elapsed(config, scrub);
+            self.current = pose;
+            self.last_scrub = Some(scrub);
+            return false;
+        }
+        self.last_scrub = None;
+        if draki_runtime::anim_debug::is_anim_paused() {
+            return false;
+        }
+        self.is_animating()
+    }
+}
+
+#[inline]
+fn sanitize_delay(delay: f32) -> f32 {
+    if delay.is_finite() {
+        delay.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -705,7 +872,7 @@ fn scaled_frame_dt(raw_dt_secs: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     struct AnimDebugGuard {
         _guard: MutexGuard<'static, ()>,
@@ -713,15 +880,16 @@ mod tests {
 
     impl AnimDebugGuard {
         fn lock() -> Self {
-            static LOCK: Mutex<()> = Mutex::new(());
-            let guard = LOCK.lock().expect("anim test lock mutex poisoned");
+            let guard = draki_runtime::sync::lock_or_recover(&crate::UNIT_TEST_LOCK);
             draki_runtime::anim_debug::reset_anim_debug();
+            set_reduced_motion(false);
             Self { _guard: guard }
         }
     }
 
     impl Drop for AnimDebugGuard {
         fn drop(&mut self) {
+            set_reduced_motion(false);
             draki_runtime::anim_debug::reset_anim_debug();
         }
     }

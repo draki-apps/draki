@@ -9,7 +9,7 @@ use draki_motion::layout::MAX_SHARED_LAYOUT_ENTRIES;
 use draki_motion::{
     LINEAR_CURVE, LayoutRect, LayoutTracker, MotionConfig, MotionController, MotionPhase,
     MotionPose, MotionVelocity, SharedLayoutRegistry, SpringParams, TransitionDriver,
-    spring_from_bounce,
+    set_reduced_motion, spring_from_bounce,
 };
 
 struct CountingAlloc;
@@ -93,12 +93,14 @@ impl GlobalMotionGuard {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         SharedLayoutRegistry::clear();
         draki_runtime::anim_debug::reset_anim_debug();
+        set_reduced_motion(false);
         Self { _guard: guard }
     }
 }
 
 impl Drop for GlobalMotionGuard {
     fn drop(&mut self) {
+        set_reduced_motion(false);
         SharedLayoutRegistry::clear();
         draki_runtime::anim_debug::reset_anim_debug();
     }
@@ -232,6 +234,24 @@ fn spring_evaluate_pose_at_scrub_zero_alloc_and_o1() {
             "evaluate_pose_at(0.30) must not clamp at MAX_STEP_DT (0.25)"
         );
     }
+
+    // Unsettled ultra-long-period spring (w0 = 1e-6 rad/s, zeta = 1.0) at t = 500_000s
+    // (2,000,000x MAX_STEP_DT): proves true closed-form O(1) evaluation without early-settle loop exit.
+    let glacial = SpringParams::new(1.0, 2.0e6, 1.0e12);
+    let ((glacial_pose, glacial_done), glacial_allocs) = allocs_during(|| {
+        glacial.evaluate_pose_at(black_box(from), black_box(to), black_box(500_000.0))
+    });
+    let expected_glacial_x = 240.0 * (1.0 - 1.5 * (-0.5_f32).exp());
+    assert!(
+        !glacial_done,
+        "glacial spring at w0*t = 0.5 must still be unsettled"
+    );
+    assert!(
+        (glacial_pose.x - expected_glacial_x).abs() < 1e-2,
+        "expected closed-form x={expected_glacial_x}, got {}",
+        glacial_pose.x
+    );
+    assert_eq!(glacial_allocs, 0);
 }
 
 #[test]
@@ -381,5 +401,242 @@ fn shared_layout_eviction_correctness_at_capacity() {
     assert_eq!(
         lookup_allocs, 0,
         "SharedLayoutRegistry::last / NaN guard allocated {lookup_allocs}x"
+    );
+}
+
+#[test]
+fn steady_state_120hz_and_240hz_tick_and_settled_idle_zero_alloc() {
+    static KEYFRAME_TRACK: [MotionPose; 65] = {
+        let mut arr = [MotionPose::IDENTITY; 65];
+        let mut i = 0;
+        while i < 65 {
+            let t = i as f32 / 64.0;
+            arr[i].x = t * 96.0;
+            // Non-linear parabolic arc peaking at y = -40.0 at t = 0.5 and returning to 0.0 at t = 1.0,
+            // distinguishing keyframe track sampling from endpoint-to-endpoint linear tweening.
+            arr[i].y = -40.0 * 4.0 * t * (1.0 - t);
+            arr[i].opacity = t;
+            i += 1;
+        }
+        arr
+    };
+
+    let _g = GlobalMotionGuard::lock();
+
+    let spring_cfg = MotionConfig {
+        initial: MotionPose {
+            x: -32.0,
+            y: 16.0,
+            scale_x: 0.9,
+            scale_y: 0.9,
+            rotate: -8.0,
+            opacity: 0.0,
+            width: Some(48.0),
+            height: Some(36.0),
+        },
+        animate: MotionPose {
+            x: 120.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotate: 0.0,
+            opacity: 1.0,
+            width: Some(224.0),
+            height: Some(72.0),
+        },
+        exit: Some(MotionPose {
+            opacity: 0.0,
+            width: Some(0.0),
+            height: Some(0.0),
+            ..MotionPose::IDENTITY
+        }),
+        while_hover: Some(MotionPose {
+            x: 124.0,
+            scale_x: 1.04,
+            scale_y: 1.04,
+            width: Some(228.0),
+            height: Some(72.0),
+            ..MotionPose::IDENTITY
+        }),
+        while_tap: Some(MotionPose {
+            x: 120.0,
+            scale_x: 0.97,
+            scale_y: 0.97,
+            width: Some(220.0),
+            height: Some(72.0),
+            ..MotionPose::IDENTITY
+        }),
+        driver: TransitionDriver::Spring(SpringParams::SNAPPY),
+        unmount_on_exit: true,
+        layout: true,
+        ..MotionConfig::default()
+    };
+
+    let tween_cfg = MotionConfig {
+        initial: MotionPose::transform(0.0, 20.0, 0.92),
+        animate: MotionPose::transform(80.0, 0.0, 1.0),
+        driver: TransitionDriver::Tween {
+            duration: 0.3,
+            curve: &LINEAR_CURVE,
+        },
+        ..MotionConfig::default()
+    };
+
+    let keyframe_cfg = MotionConfig {
+        initial: KEYFRAME_TRACK[0],
+        animate: KEYFRAME_TRACK[64],
+        driver: TransitionDriver::Tween {
+            duration: 0.25,
+            curve: &LINEAR_CURVE,
+        },
+        keyframes: Some(&KEYFRAME_TRACK),
+        ..MotionConfig::default()
+    };
+
+    for dt in [1.0_f32 / 120.0, 1.0_f32 / 240.0] {
+        let mut spring_ctrl = MotionController::new(spring_cfg, true);
+        let mut tween_ctrl = MotionController::new(tween_cfg, true);
+        let mut kf_ctrl = MotionController::new(keyframe_cfg, true);
+
+        let rect_a = LayoutRect::new(16.0, 24.0, 180.0, 48.0);
+        let rect_b = LayoutRect::new(96.0, 40.0, 224.0, 48.0);
+        assert!(!spring_ctrl.observe_layout(spring_cfg, rect_a));
+
+        let ((active_settled, kf_min_y), active_allocs) = allocs_during(|| {
+            assert!(spring_ctrl.observe_layout(black_box(spring_cfg), black_box(rect_b)));
+            let mut min_y = 0.0_f32;
+
+            for step in 0..480 {
+                if step == 12 {
+                    assert!(spring_ctrl.set_hovered(black_box(spring_cfg), true));
+                } else if step == 20 {
+                    assert!(spring_ctrl.set_pressed(black_box(spring_cfg), true));
+                } else if step == 28 {
+                    assert!(spring_ctrl.clear_pointer(black_box(spring_cfg)));
+                }
+                let s_run = spring_ctrl.tick(black_box(spring_cfg), black_box(dt));
+                let t_run = tween_ctrl.tick(black_box(tween_cfg), black_box(dt));
+                let k_run = kf_ctrl.tick(black_box(keyframe_cfg), black_box(dt));
+                min_y = min_y.min(kf_ctrl.current_pose().y);
+                if !s_run && !t_run && !k_run {
+                    return (true, min_y);
+                }
+            }
+            (false, min_y)
+        });
+
+        assert!(
+            active_settled,
+            "controllers failed to settle within 480 frames at dt={dt}"
+        );
+        assert!(
+            kf_min_y <= -39.0,
+            "keyframe track parabolic mid-flight arc was not sampled (min_y={kf_min_y})"
+        );
+        assert_eq!(
+            active_allocs, 0,
+            "active 120Hz/240Hz tick + retarget + FLIP loop allocated {active_allocs}x at dt={dt}"
+        );
+        assert!(!spring_ctrl.is_animating());
+        assert!(spring_ctrl.current_pose().approx_eq(spring_cfg.animate));
+        assert!(spring_ctrl.layout_delta().is_identity());
+        assert_eq!(spring_ctrl.velocity(), MotionVelocity::ZERO);
+        assert!(tween_ctrl.current_pose().approx_eq(tween_cfg.animate));
+        assert!(kf_ctrl.current_pose().approx_eq(KEYFRAME_TRACK[64]));
+
+        let (any_idle_dirty, idle_allocs) = allocs_during(|| {
+            let mut dirty = false;
+            for _ in 0..500 {
+                dirty |= spring_ctrl.observe_layout(black_box(spring_cfg), black_box(rect_b));
+                dirty |= spring_ctrl.tick(black_box(spring_cfg), black_box(dt));
+                dirty |= tween_ctrl.tick(black_box(tween_cfg), black_box(dt));
+                dirty |= kf_ctrl.tick(black_box(keyframe_cfg), black_box(dt));
+            }
+            dirty
+        });
+
+        assert!(
+            !any_idle_dirty,
+            "settled controllers must never request redraws during idle checks at dt={dt}"
+        );
+        assert_eq!(
+            idle_allocs, 0,
+            "settled idle 120Hz/240Hz checks allocated {idle_allocs}x at dt={dt}"
+        );
+    }
+}
+
+#[test]
+fn shared_layout_existing_key_update_and_reduced_motion_zero_alloc() {
+    let _g = GlobalMotionGuard::lock();
+
+    let id = "steady-dragged-shared-pill";
+    let seed = LayoutRect::new(0.0, 12.0, 96.0, 32.0);
+    assert_eq!(SharedLayoutRegistry::record(id, seed), None);
+
+    let (last_seen, shared_allocs) = allocs_during(|| {
+        let mut prev = None;
+        for frame in 1..=240 {
+            let next = LayoutRect::new(frame as f32 * 1.5, 12.0, 96.0, 32.0);
+            prev = SharedLayoutRegistry::record(black_box(id), black_box(next));
+            let _ = black_box(SharedLayoutRegistry::last(black_box(id)));
+        }
+        prev
+    });
+
+    assert_eq!(
+        last_seen,
+        Some(LayoutRect::new(239.0 * 1.5, 12.0, 96.0, 32.0))
+    );
+    assert_eq!(
+        shared_allocs, 0,
+        "updating existing SharedLayoutRegistry entry at 240Hz allocated {shared_allocs}x"
+    );
+
+    let cfg = MotionConfig {
+        initial: MotionPose::transform(-40.0, 0.0, 0.85),
+        animate: MotionPose::transform(0.0, 0.0, 1.0),
+        exit: Some(MotionPose::transform(40.0, 0.0, 0.85)),
+        while_hover: Some(MotionPose::transform(0.0, -2.0, 1.03)),
+        driver: TransitionDriver::Spring(SpringParams::BOUNCY),
+        unmount_on_exit: true,
+        layout: true,
+        ..MotionConfig::default()
+    };
+
+    set_reduced_motion(true);
+    let r_a = LayoutRect::new(0.0, 0.0, 120.0, 36.0);
+    let r_b = LayoutRect::new(80.0, 16.0, 160.0, 36.0);
+    let ((hovered_pose, final_pose, final_phase, mounted, any_tick), reduced_allocs) =
+        allocs_during(|| {
+            let mut ctrl = MotionController::new(black_box(cfg), true);
+            let mut running = ctrl.tick(black_box(cfg), black_box(1.0 / 120.0));
+            running |= ctrl.observe_layout(black_box(cfg), black_box(r_a));
+            running |= ctrl.observe_layout(black_box(cfg), black_box(r_b));
+            assert!(ctrl.set_hovered(black_box(cfg), true));
+            let hovered_pose = ctrl.current_pose();
+            running |= ctrl.tick(black_box(cfg), black_box(1.0 / 120.0));
+            assert!(ctrl.set_active_when(black_box(cfg), false));
+            running |= ctrl.tick(black_box(cfg), black_box(1.0 / 120.0));
+            (
+                hovered_pose,
+                ctrl.current_pose(),
+                ctrl.phase(),
+                ctrl.is_mounted(cfg),
+                running,
+            )
+        });
+
+    assert!(hovered_pose.approx_eq(cfg.while_hover.unwrap()));
+    assert!(final_pose.approx_eq(cfg.exit.unwrap()));
+    assert_eq!(final_phase, MotionPhase::Exited);
+    assert!(!mounted);
+    assert!(
+        !any_tick,
+        "reduced-motion ticks/FLIP must never schedule frames"
+    );
+    assert_eq!(
+        reduced_allocs, 0,
+        "reduced-motion lifecycle & ticks allocated {reduced_allocs}x"
     );
 }

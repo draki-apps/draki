@@ -18,9 +18,7 @@ struct MotionGlobalGuard {
 
 impl MotionGlobalGuard {
     fn lock() -> Self {
-        let lock = MOTION_GLOBAL_LOCK
-            .lock()
-            .expect("MOTION_GLOBAL_LOCK mutex poisoned");
+        let lock = MOTION_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         Self::reset_globals();
         Self { _lock: lock }
     }
@@ -28,6 +26,7 @@ impl MotionGlobalGuard {
     fn reset_globals() {
         SharedLayoutRegistry::clear();
         draki_runtime::anim_debug::reset_anim_debug();
+        draki_motion::set_reduced_motion(false);
     }
 }
 
@@ -61,10 +60,16 @@ struct InteractiveDebugOutputs {
     tap_triggered: bool,
     tap_pose: MotionPose,
     expected_tap: MotionPose,
+    release_to_hover: bool,
+    release_hover_pose: MotionPose,
+    hover_while_pressed_changed: bool,
+    pose_after_hover_while_pressed: MotionPose,
     clear_triggered: bool,
     cleared_pose: MotionPose,
     delay_mid_active: bool,
     delay_mid_pose: MotionPose,
+    delay_peak_x: f32,
+    delay_high_excursions: usize,
     delay_settled: bool,
     delay_final_pose: MotionPose,
     delay_expected_initial: MotionPose,
@@ -126,6 +131,8 @@ struct MotionWorld {
     sidebar_cfg: Option<MotionConfig>,
     initial_mount_width: Option<f32>,
     initial_mount_animating: bool,
+    retarget_width_at_turn: f32,
+    retarget_width_first_step: f32,
     retarget_vel_before: f32,
     retarget_vel_after: f32,
     retarget_final_width: Option<f32>,
@@ -134,6 +141,14 @@ struct MotionWorld {
 }
 
 impl MotionWorld {
+    fn acquire_clean_globals(&mut self) {
+        if self.global_guard.is_none() {
+            self.global_guard = Some(MotionGlobalGuard::lock());
+        } else {
+            MotionGlobalGuard::reset_globals();
+        }
+    }
+
     fn execute(&mut self, step: &Step) {
         match step.text.as_str() {
             "underdamped, critically damped, and overdamped SpringParams including spring_from_bounce conversions" =>
@@ -284,7 +299,10 @@ impl MotionWorld {
                 self.quad_curve = Some(curve);
                 let a = MotionPose::transform(0.0, 10.0, 1.0);
                 let b = MotionPose::transform(64.0, -54.0, 2.0);
-                self.pose_track = Some(std::array::from_fn(|i| a.lerp(b, i as f32 / 64.0)));
+                self.pose_track = Some(std::array::from_fn(|i| {
+                    let t = i as f32 / 64.0;
+                    a.lerp(b, t * t)
+                }));
                 self.curve_outputs = None;
             }
             "sample_curve, sample_track, and evaluate_cubic_bezier are sampled at interior and out-of-range inputs" =>
@@ -312,10 +330,10 @@ impl MotionWorld {
                     curve_expected_mid: 0.5 * (quad_curve[16] + quad_curve[17]),
                     track_low: sample_track(track, -0.25),
                     track_high: sample_track(track, 1.25),
-                    track_mid: sample_track(track, 0.5 / 64.0),
+                    track_mid: sample_track(track, 16.5 / 64.0),
                     track_expected_low: track[0],
                     track_expected_high: track[64],
-                    track_expected_mid: track[0].lerp(track[64], 0.5 / 64.0),
+                    track_expected_mid: track[16].lerp(track[17], 0.5),
                     bezier_low: evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, -0.2),
                     bezier_high: evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, 1.2),
                     bezier_linear: evaluate_cubic_bezier(0.25, 0.25, 0.75, 0.75, 0.37),
@@ -342,7 +360,7 @@ impl MotionWorld {
                 }
             }
             "a cleared SharedLayoutRegistry with recorded tab pill bounds (10, 20, 80, 32)" => {
-                self.global_guard = Some(MotionGlobalGuard::lock());
+                self.acquire_clean_globals();
                 let id = "bdd-shared-tab-pill";
                 self.layout_id = Some(id);
                 SharedLayoutRegistry::record(id, LayoutRect::new(10.0, 20.0, 80.0, 32.0));
@@ -384,7 +402,7 @@ impl MotionWorld {
                 assert!(tracker.delta().scale_x.is_finite());
             }
             "a sidebar spring MotionConfig animating width from 48.0 to 224.0" => {
-                self.global_guard = Some(MotionGlobalGuard::lock());
+                self.acquire_clean_globals();
                 self.sidebar_cfg = Some(MotionConfig {
                     initial: MotionPose {
                         width: Some(48.0),
@@ -410,9 +428,12 @@ impl MotionWorld {
                 for _ in 0..8 {
                     ctrl.tick(cfg, 1.0 / 60.0);
                 }
+                self.retarget_width_at_turn = ctrl.current_pose().width.expect("width");
                 self.retarget_vel_before = ctrl.velocity().width;
                 assert!(ctrl.set_active_when(cfg, false));
                 self.retarget_vel_after = ctrl.velocity().width;
+                assert!(ctrl.tick(cfg, 1.0 / 240.0));
+                self.retarget_width_first_step = ctrl.current_pose().width.expect("width");
 
                 for _ in 0..240 {
                     if !ctrl.tick(cfg, 1.0 / 60.0) {
@@ -430,12 +451,18 @@ impl MotionWorld {
             {
                 assert!(self.retarget_vel_before > 50.0);
                 assert!((self.retarget_vel_after - self.retarget_vel_before).abs() < 1e-4);
+                assert!(
+                    self.retarget_width_first_step > self.retarget_width_at_turn,
+                    "outward momentum must carry width past {} on first step, got {}",
+                    self.retarget_width_at_turn,
+                    self.retarget_width_first_step
+                );
                 assert_eq!(self.retarget_final_width, Some(48.0));
                 assert_eq!(self.retarget_final_phase, Some(MotionPhase::Exited));
             }
             "interactive, delayed-repeat, and unmount_on_exit MotionConfig definitions with reset anim_debug" =>
             {
-                self.global_guard = Some(MotionGlobalGuard::lock());
+                self.acquire_clean_globals();
                 self.interactive_debug = None;
             }
             "hover/tap transitions, delayed finite reverse repeats, exit unmounting, and anim_debug pause/scale/scrub/replay are exercised" =>
@@ -461,9 +488,17 @@ impl MotionWorld {
                 let tap_triggered = btn.set_pressed(btn_cfg, true);
                 btn.tick(btn_cfg, 0.2);
                 let tap_pose = btn.current_pose();
+                let release_to_hover = btn.set_pressed(btn_cfg, false);
+                btn.tick(btn_cfg, 0.2);
+                let release_hover_pose = btn.current_pose();
                 let clear_triggered = btn.clear_pointer(btn_cfg);
                 btn.tick(btn_cfg, 0.2);
                 let cleared_pose = btn.current_pose();
+                assert!(btn.set_pressed(btn_cfg, true));
+                btn.tick(btn_cfg, 0.2);
+                let hover_while_pressed_changed = btn.set_hovered(btn_cfg, true);
+                btn.tick(btn_cfg, 0.2);
+                let pose_after_hover_while_pressed = btn.current_pose();
 
                 // 2. Delay + finite reverse repeat
                 let rep_cfg = MotionConfig {
@@ -476,11 +511,23 @@ impl MotionWorld {
                     ..MotionConfig::default()
                 };
                 let mut rep = MotionController::new(rep_cfg, true);
-                let delay_mid_active = rep.tick(rep_cfg, 0.05);
+                let delay_mid_active = rep.tick(rep_cfg, 0.05) && rep.tick(rep_cfg, 0.04);
                 let delay_mid_pose = rep.current_pose();
+                let mut delay_peak_x = delay_mid_pose.x;
+                let mut delay_high_excursions = 0usize;
+                let mut in_high_zone = false;
                 let mut delay_settled = false;
                 for _ in 0..400 {
-                    if !rep.tick(rep_cfg, 1.0 / 60.0) {
+                    let running = rep.tick(rep_cfg, 1.0 / 60.0);
+                    let x = rep.current_pose().x;
+                    delay_peak_x = delay_peak_x.max(x);
+                    if !in_high_zone && x > 95.0 {
+                        delay_high_excursions += 1;
+                        in_high_zone = true;
+                    } else if in_high_zone && x < 10.0 {
+                        in_high_zone = false;
+                    }
+                    if !running {
                         delay_settled = true;
                         break;
                     }
@@ -548,10 +595,16 @@ impl MotionWorld {
                     tap_triggered,
                     tap_pose,
                     expected_tap,
+                    release_to_hover,
+                    release_hover_pose,
+                    hover_while_pressed_changed,
+                    pose_after_hover_while_pressed,
                     clear_triggered,
                     cleared_pose,
                     delay_mid_active,
                     delay_mid_pose,
+                    delay_peak_x,
+                    delay_high_excursions,
                     delay_settled,
                     delay_final_pose,
                     delay_expected_initial: rep_cfg.initial,
@@ -581,6 +634,13 @@ impl MotionWorld {
                 assert!(out.hover_pose.approx_eq(out.expected_hover));
                 assert!(out.tap_triggered);
                 assert!(out.tap_pose.approx_eq(out.expected_tap));
+                assert!(out.release_to_hover);
+                assert!(out.release_hover_pose.approx_eq(out.expected_hover));
+                assert!(!out.hover_while_pressed_changed);
+                assert!(
+                    out.pose_after_hover_while_pressed
+                        .approx_eq(out.expected_tap)
+                );
                 assert!(out.clear_triggered);
                 assert!(out.cleared_pose.approx_eq(MotionPose::IDENTITY));
             }
@@ -592,6 +652,15 @@ impl MotionWorld {
                     .expect("interactive/debug executed");
                 assert!(out.delay_mid_active);
                 assert!(out.delay_mid_pose.approx_eq(out.delay_expected_initial));
+                assert!(
+                    out.delay_peak_x >= 99.9,
+                    "expected outward leg to reach animate.x=100.0, peak was {}",
+                    out.delay_peak_x
+                );
+                assert_eq!(
+                    out.delay_high_excursions, 1,
+                    "repeat=1 with reverse=true must visit the animate endpoint exactly once"
+                );
                 assert!(out.delay_settled);
                 assert!(out.delay_final_pose.approx_eq(out.delay_expected_initial));
             }

@@ -1,11 +1,13 @@
 //! FLIP (First-Last-Invert-Play) layout & shared-element (`layoutId`) transition tracking.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use draki_runtime::sync::lock_or_recover;
 
-use crate::spring::{ChannelTolerance, SpringParams};
+use crate::spring::{
+    ChannelTolerance, PoseStepper, SpringParams, clamp_bounded_step, sanitize_step_dt,
+};
 
 /// Engine-agnostic logical pixel rectangle reported by layout passes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -80,60 +82,141 @@ impl LayoutDelta {
 /// When full, recording a new key evicts the least-recently-updated entry.
 pub const MAX_SHARED_LAYOUT_ENTRIES: usize = 1024;
 
-#[derive(Debug, Clone, Copy)]
-struct SharedLayoutEntry {
-    rect: LayoutRect,
-    seq: u64,
+const NONE: usize = usize::MAX;
+
+#[derive(Debug, Clone)]
+enum LayoutSlot {
+    Occupied {
+        key: Arc<str>,
+        rect: LayoutRect,
+        prev: usize,
+        next: usize,
+    },
+    Free {
+        next_free: usize,
+    },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SharedLayoutStore {
-    next_seq: u64,
-    entries: HashMap<Arc<str>, SharedLayoutEntry>,
-    by_seq: BTreeMap<u64, Arc<str>>,
+    entries: HashMap<Arc<str>, usize>,
+    slots: Vec<LayoutSlot>,
+    head: usize,
+    tail: usize,
+    free_head: usize,
+}
+
+impl Default for SharedLayoutStore {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            slots: Vec::new(),
+            head: NONE,
+            tail: NONE,
+            free_head: NONE,
+        }
+    }
 }
 
 impl SharedLayoutStore {
     fn clear(&mut self) {
         self.entries.clear();
-        self.by_seq.clear();
-        self.next_seq = 0;
+        self.slots.clear();
+        self.head = NONE;
+        self.tail = NONE;
+        self.free_head = NONE;
     }
 
-    fn remove(&mut self, layout_id: &str) -> bool {
-        let Some(removed) = self.entries.remove(layout_id) else {
-            return false;
-        };
-        self.by_seq.remove(&removed.seq);
-        true
-    }
-
-    fn alloc_seq(&mut self) -> u64 {
-        if let Some(next) = self.next_seq.checked_add(1) {
-            self.next_seq = next;
-            return next;
+    #[inline]
+    fn last(&self, layout_id: &str) -> Option<LayoutRect> {
+        let &idx = self.entries.get(layout_id)?;
+        match &self.slots[idx] {
+            LayoutSlot::Occupied { rect, .. } => Some(*rect),
+            LayoutSlot::Free { .. } => None,
         }
-        self.compact_sequences();
-        self.next_seq += 1;
-        self.next_seq
     }
 
-    fn compact_sequences(&mut self) {
-        let mut ordered: Vec<(u64, Arc<str>)> = self
-            .entries
-            .iter()
-            .map(|(k, entry)| (entry.seq, Arc::clone(k)))
-            .collect();
-        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        self.by_seq.clear();
-        for (idx, (_, key)) in ordered.into_iter().enumerate() {
-            let new_seq = (idx as u64) + 1;
-            if let Some(entry) = self.entries.get_mut(&key) {
-                entry.seq = new_seq;
-                self.by_seq.insert(new_seq, key);
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match &mut self.slots[idx] {
+            LayoutSlot::Occupied { prev, next, .. } => {
+                let p = *prev;
+                let n = *next;
+                *prev = NONE;
+                *next = NONE;
+                (p, n)
             }
+            LayoutSlot::Free { .. } => return,
+        };
+        if prev != NONE {
+            if let LayoutSlot::Occupied { next: p_next, .. } = &mut self.slots[prev] {
+                *p_next = next;
+            }
+        } else {
+            self.head = next;
         }
-        self.next_seq = self.entries.len() as u64;
+        if next != NONE {
+            if let LayoutSlot::Occupied { prev: n_prev, .. } = &mut self.slots[next] {
+                *n_prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let LayoutSlot::Occupied { prev, next, .. } = &mut self.slots[idx] {
+            *prev = old_tail;
+            *next = NONE;
+        }
+        if old_tail != NONE {
+            if let LayoutSlot::Occupied { next, .. } = &mut self.slots[old_tail] {
+                *next = idx;
+            }
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: usize) {
+        if self.tail == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
+    }
+
+    fn free_slot(&mut self, idx: usize) -> Option<Arc<str>> {
+        let old = std::mem::replace(
+            &mut self.slots[idx],
+            LayoutSlot::Free {
+                next_free: self.free_head,
+            },
+        );
+        self.free_head = idx;
+        match old {
+            LayoutSlot::Occupied { key, .. } => Some(key),
+            LayoutSlot::Free { .. } => None,
+        }
+    }
+
+    fn remove(&mut self, layout_id: &str) -> Option<Arc<str>> {
+        let idx = self.entries.remove(layout_id)?;
+        self.unlink(idx);
+        self.free_slot(idx)
+    }
+
+    fn pop_lru(&mut self) -> Option<Arc<str>> {
+        if self.head == NONE {
+            return None;
+        }
+        let oldest_idx = self.head;
+        self.unlink(oldest_idx);
+        let key = self.free_slot(oldest_idx)?;
+        self.entries.remove(key.as_ref());
+        Some(key)
     }
 
     fn record(
@@ -141,37 +224,52 @@ impl SharedLayoutStore {
         layout_id: &str,
         rect: LayoutRect,
         max_entries: usize,
-    ) -> Option<LayoutRect> {
+    ) -> (Option<LayoutRect>, Option<Arc<str>>) {
         if max_entries == 0 {
             self.clear();
-            return None;
+            return (None, None);
         }
 
-        let seq = self.alloc_seq();
-        if let Some(existing) = self.entries.get_mut(layout_id) {
-            let prev_rect = existing.rect;
-            let prev_seq = existing.seq;
-            existing.rect = rect;
-            existing.seq = seq;
-            let key = self
-                .by_seq
-                .remove(&prev_seq)
-                .unwrap_or_else(|| Arc::from(layout_id));
-            self.by_seq.insert(seq, key);
-            return Some(prev_rect);
+        if let Some(&idx) = self.entries.get(layout_id)
+            && let LayoutSlot::Occupied {
+                rect: slot_rect, ..
+            } = &mut self.slots[idx]
+        {
+            let prev_rect = std::mem::replace(slot_rect, rect);
+            self.touch(idx);
+            return (Some(prev_rect), None);
         }
 
+        let mut evicted = None;
         while self.entries.len() >= max_entries {
-            let Some((_, oldest_key)) = self.by_seq.pop_first() else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
+            match self.pop_lru() {
+                Some(old_key) => evicted = Some(old_key),
+                None => break,
+            }
         }
 
         let key: Arc<str> = Arc::from(layout_id);
-        self.by_seq.insert(seq, Arc::clone(&key));
-        self.entries.insert(key, SharedLayoutEntry { rect, seq });
-        None
+        let new_slot = LayoutSlot::Occupied {
+            key: Arc::clone(&key),
+            rect,
+            prev: NONE,
+            next: NONE,
+        };
+        let idx = if self.free_head != NONE {
+            let reuse_idx = self.free_head;
+            if let LayoutSlot::Free { next_free } = self.slots[reuse_idx] {
+                self.free_head = next_free;
+            }
+            self.slots[reuse_idx] = new_slot;
+            reuse_idx
+        } else {
+            let push_idx = self.slots.len();
+            self.slots.push(new_slot);
+            push_idx
+        };
+        self.push_tail(idx);
+        self.entries.insert(key, idx);
+        (None, evicted)
     }
 }
 
@@ -197,15 +295,18 @@ impl SharedLayoutRegistry {
         if !rect.is_finite() {
             return None;
         }
-        let mut guard = lock_or_recover(Self::store());
-        guard.record(layout_id, rect, MAX_SHARED_LAYOUT_ENTRIES)
+        let (prev, _evicted) = {
+            let mut guard = lock_or_recover(Self::store());
+            guard.record(layout_id, rect, MAX_SHARED_LAYOUT_ENTRIES)
+        };
+        prev
     }
 
     /// Peeks the last known bounds for `layout_id` without modifying the registry.
     pub fn last(layout_id: &str) -> Option<LayoutRect> {
         let store = SHARED_BOUNDS.get()?;
         let guard = lock_or_recover(store);
-        guard.entries.get(layout_id).map(|entry| entry.rect)
+        guard.last(layout_id)
     }
 
     /// Removes the stored bounds for `layout_id`, returning `true` if an entry was removed.
@@ -213,8 +314,11 @@ impl SharedLayoutRegistry {
         let Some(store) = SHARED_BOUNDS.get() else {
             return false;
         };
-        let mut guard = lock_or_recover(store);
-        guard.remove(layout_id)
+        let removed_key = {
+            let mut guard = lock_or_recover(store);
+            guard.remove(layout_id)
+        };
+        removed_key.is_some()
     }
 
     /// Returns the number of currently stored `layout_id` entries.
@@ -234,8 +338,10 @@ impl SharedLayoutRegistry {
     /// Clears all stored entries (primarily for isolated tests or window resets).
     pub fn clear() {
         if let Some(store) = SHARED_BOUNDS.get() {
-            let mut guard = lock_or_recover(store);
-            guard.clear();
+            let _old = {
+                let mut guard = lock_or_recover(store);
+                std::mem::take(&mut *guard)
+            };
         }
     }
 }
@@ -273,13 +379,15 @@ impl LayoutTracker {
     }
 
     /// Observes the element's new layout rectangle; returns `true` if a new FLIP animation started.
+    #[inline]
     pub fn observe(&mut self, rect: LayoutRect, layout_id: Option<&str>) -> bool {
-        if !rect.is_finite() {
+        if !rect.is_finite() || self.last_rect == Some(rect) {
             return false;
         }
-        if self.last_rect == Some(rect) {
-            return false;
-        }
+        self.observe_changed(rect, layout_id)
+    }
+
+    fn observe_changed(&mut self, rect: LayoutRect, layout_id: Option<&str>) -> bool {
         let prev = match self.last_rect {
             Some(r) => Some(r),
             None => layout_id.and_then(SharedLayoutRegistry::last),
@@ -287,6 +395,11 @@ impl LayoutTracker {
         self.last_rect = Some(rect);
         if let Some(id) = layout_id {
             SharedLayoutRegistry::record(id, rect);
+        }
+
+        if crate::is_reduced_motion() {
+            self.snap_to_identity();
+            return false;
         }
 
         let Some(prev) = prev else {
@@ -323,25 +436,56 @@ impl LayoutTracker {
         if !self.animating {
             return false;
         }
+        if crate::is_reduced_motion() {
+            self.snap_to_identity();
+            return false;
+        }
         let px_tol = ChannelTolerance::new(0.08, 0.4);
         let scale_tol = ChannelTolerance::new(0.001, 0.01);
-        let (dx, vx, sdx) = spring.step_scalar(self.delta.dx, 0.0, self.vx, dt, px_tol);
-        let (dy, vy, sdy) = spring.step_scalar(self.delta.dy, 0.0, self.vy, dt, px_tol);
-        let (sx, vsx, ssx) = spring.step_scalar(self.delta.scale_x, 1.0, self.vsx, dt, scale_tol);
-        let (sy, vsy, ssy) = spring.step_scalar(self.delta.scale_y, 1.0, self.vsy, dt, scale_tol);
+        let mut stepper = PoseStepper::new(spring, sanitize_step_dt(dt));
+        let (dx, vx, sdx) = stepper.step(self.delta.dx, 0.0, self.vx, px_tol);
+        let (dy, vy, sdy) = stepper.step(self.delta.dy, 0.0, self.vy, px_tol);
+        let (sx, vsx, ssx) = clamp_bounded_step(
+            stepper.step(self.delta.scale_x, 1.0, self.vsx, scale_tol),
+            1.0,
+            scale_tol,
+            0.01,
+            f32::INFINITY,
+        );
+        let (sy, vsy, ssy) = clamp_bounded_step(
+            stepper.step(self.delta.scale_y, 1.0, self.vsy, scale_tol),
+            1.0,
+            scale_tol,
+            0.01,
+            f32::INFINITY,
+        );
+
+        if sdx && sdy && ssx && ssy {
+            self.snap_to_identity();
+            return false;
+        }
 
         self.delta = LayoutDelta {
             dx,
             dy,
-            scale_x: sx.max(0.01),
-            scale_y: sy.max(0.01),
+            scale_x: sx,
+            scale_y: sy,
         };
         self.vx = vx;
         self.vy = vy;
         self.vsx = vsx;
         self.vsy = vsy;
-        self.animating = !(sdx && sdy && ssx && ssy);
-        self.animating
+        true
+    }
+
+    #[inline]
+    pub(crate) fn snap_to_identity(&mut self) {
+        self.delta = LayoutDelta::IDENTITY;
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.vsx = 0.0;
+        self.vsy = 0.0;
+        self.animating = false;
     }
 
     #[inline]
@@ -366,8 +510,8 @@ mod tests {
 
     impl SharedLayoutGuard {
         fn lock() -> Self {
-            static LOCK: Mutex<()> = Mutex::new(());
-            let guard = lock_or_recover(&LOCK);
+            let guard = lock_or_recover(&crate::UNIT_TEST_LOCK);
+            crate::set_reduced_motion(false);
             SharedLayoutRegistry::clear();
             Self { _guard: guard }
         }
@@ -375,6 +519,7 @@ mod tests {
 
     impl Drop for SharedLayoutGuard {
         fn drop(&mut self) {
+            crate::set_reduced_motion(false);
             SharedLayoutRegistry::clear();
         }
     }
@@ -545,32 +690,29 @@ mod tests {
     }
 
     #[test]
-    fn shared_layout_store_handles_zero_capacity_and_sequence_compaction() {
+    fn shared_layout_store_handles_zero_capacity_and_slot_reuse() {
         let mut store = SharedLayoutStore::default();
         let rect_a = LayoutRect::new(1.0, 2.0, 10.0, 10.0);
         let rect_b = LayoutRect::new(3.0, 4.0, 20.0, 20.0);
         let rect_c = LayoutRect::new(5.0, 6.0, 30.0, 30.0);
 
         // Zero capacity clears any existing entries and declines insertion.
-        assert_eq!(store.record("a", rect_a, 2), None);
-        assert_eq!(store.record("b", rect_b, 0), None);
+        assert_eq!(store.record("a", rect_a, 2).0, None);
+        assert_eq!(store.record("b", rect_b, 0).0, None);
         assert!(store.entries.is_empty());
-        assert_eq!(store.next_seq, 0);
+        assert!(store.slots.is_empty());
 
-        // Force sequence counter to u64::MAX and verify compaction preserves recency order
-        // so the oldest entry ("a") is evicted rather than the newly inserted entry ("c").
-        assert_eq!(store.record("a", rect_a, 2), None);
-        assert_eq!(store.record("b", rect_b, 2), None);
-        store.entries.get_mut("a").expect("a").seq = u64::MAX - 1;
-        store.entries.get_mut("b").expect("b").seq = u64::MAX;
-        store.next_seq = u64::MAX;
+        // Refreshing "a" makes "b" the LRU entry so inserting "c" evicts "b" and reuses its slot.
+        assert_eq!(store.record("a", rect_a, 2).0, None);
+        assert_eq!(store.record("b", rect_b, 2).0, None);
+        assert_eq!(store.record("a", rect_b, 2).0, Some(rect_a));
 
-        assert_eq!(store.record("c", rect_c, 2), None);
+        assert_eq!(store.record("c", rect_c, 2).0, None);
         assert_eq!(store.entries.len(), 2);
-        assert!(!store.entries.contains_key("a"));
-        assert_eq!(store.entries.get("b").map(|e| e.rect), Some(rect_b));
-        assert_eq!(store.entries.get("c").map(|e| e.rect), Some(rect_c));
-        assert!(store.entries["b"].seq < store.entries["c"].seq);
+        assert_eq!(store.slots.len(), 2, "evicted slot must be reused in-place");
+        assert!(!store.entries.contains_key("b"));
+        assert_eq!(store.last("a"), Some(rect_b));
+        assert_eq!(store.last("c"), Some(rect_c));
     }
 
     #[test]
@@ -606,7 +748,7 @@ mod tests {
 
         let store = SharedLayoutRegistry::store();
         let join = std::thread::spawn(move || {
-            let _guard = store.lock().unwrap();
+            let _guard = lock_or_recover(store);
             panic!("simulated layout mutex holder panic");
         });
         assert!(join.join().is_err());
@@ -614,7 +756,7 @@ mod tests {
 
         assert_eq!(SharedLayoutRegistry::last("poison-survivor"), Some(seeded));
         assert_eq!(SharedLayoutRegistry::len(), 1);
-        let updated = LayoutRect::new(48.0, 24.0, 96.0, 36.0);
+        let updated = LayoutRect::new(48.0, 24.0, 96.0, 96.0);
         assert_eq!(
             SharedLayoutRegistry::record("poison-survivor", updated),
             Some(seeded)
