@@ -503,10 +503,10 @@ fn nested_codemap_files_and_dot_draki_dirs_are_skipped_across_macos_linux_window
     assert_eq!(
         zip_names,
         vec![
-            "Draki Sample/draki-sample.exe",
             "Draki Sample/assets/nested/icon.svg",
             "Draki Sample/assets/public.txt",
             "Draki Sample/assets/theme.draki.json",
+            "Draki Sample/draki-sample.exe",
         ]
     );
 
