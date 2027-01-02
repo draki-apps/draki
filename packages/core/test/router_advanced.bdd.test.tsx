@@ -112,6 +112,25 @@ async function ensureAppDir(world: RouterAdvancedWorld): Promise<string> {
   return world.rootDir;
 }
 
+const ROUTER_BOUNDARY_HANDLERS = {
+  Iced: {
+    setLoading:
+      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);\s*false\s*\}/,
+    setError:
+      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*self\.router\.set_error\(err\);\s*false\s*\}/,
+    clearError:
+      /RouterMessage::ClearError\s*=>\s*\{\s*self\.router\.clear_error\(\);\s*false\s*\}/,
+  },
+  GPUI: {
+    setLoading:
+      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*if self\.router\.is_loading\(\) != loading \{\s*self\.router\.set_loading\(loading\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
+    setError:
+      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*if self\.router\.error\(\) != err\.as_deref\(\) \{\s*self\.router\.set_error\(err\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
+    clearError:
+      /RouterMessage::ClearError\s*=>\s*\{\s*if self\.router\.error\(\)\.is_some\(\) \{\s*self\.router\.clear_error\(\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
+  },
+} as const;
+
 defineFeatureSuite<RouterAdvancedWorld>(
   featurePath,
   () => {
@@ -451,7 +470,7 @@ defineFeatureSuite<RouterAdvancedWorld>(
       ] as const) {
         assert.match(
           rs,
-          /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);/,
+          ROUTER_BOUNDARY_HANDLERS[engine].setLoading,
           `${engine}: missing RouterMessage::SetLoading handler`,
         );
       }
@@ -481,7 +500,7 @@ defineFeatureSuite<RouterAdvancedWorld>(
       ] as const) {
         assert.match(
           rs,
-          /RouterMessage::SetError\(err\)\s*=>\s*\{\s*self\.router\.set_error\(err\);/,
+          ROUTER_BOUNDARY_HANDLERS[engine].setError,
           `${engine}: missing RouterMessage::SetError handler`,
         );
       }
@@ -530,12 +549,12 @@ defineFeatureSuite<RouterAdvancedWorld>(
       ] as const) {
         assert.match(
           rs,
-          /RouterMessage::ClearError\s*=>\s*\{\s*self\.router\.clear_error\(\);/,
+          ROUTER_BOUNDARY_HANDLERS[engine].clearError,
           `${engine}: missing RouterMessage::ClearError handler`,
         );
         assert.match(
           rs,
-          /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);/,
+          ROUTER_BOUNDARY_HANDLERS[engine].setLoading,
           `${engine}: missing RouterMessage::SetLoading(false) handler`,
         );
       }

@@ -52,11 +52,28 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - name: Install Rust toolchain (for rustfmt syntax validation)
+      - name: Install Linux system dependencies (for GPUI/Iced clippy codegen checks)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev
+      - name: Install Rust toolchain (for rustfmt and clippy codegen checks)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ts-tests
+      - name: Pre-fetch Rust crates for virtual codegen clippy check
+        run: |
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ -f Cargo.lock ]; then
+            cargo fetch --locked --target "$HOST_TRIPLE" --manifest-path plugins/draki-plugin-virtual/Cargo.toml
+          else
+            cargo fetch --target "$HOST_TRIPLE" --manifest-path plugins/draki-plugin-virtual/Cargo.toml
+          fi
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
       - name: Verify workspace version alignment

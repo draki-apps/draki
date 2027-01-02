@@ -512,15 +512,51 @@ describe("@draki/virtual PERF-P2-1 GPUI uniform_list fast-path & scroll-sync cod
       ].join("\n");
 
       writeFileSync(join(scratchDir, "src/lib.rs"), libRs, "utf8");
-      const clippyRes = spawnSync(
-        "cargo",
-        ["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
-        {
-          cwd: scratchDir,
-          encoding: "utf8",
-          env: { ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_NET_OFFLINE: "true" },
-        },
-      );
+      const forceOffline =
+        process.env.CARGO_NET_OFFLINE === "true" || process.env.CARGO_NET_OFFLINE === "1";
+      const cargoEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        CARGO_TARGET_DIR: targetDir,
+      };
+      if (
+        process.platform === "linux" &&
+        !cargoEnv.RUST_FONTCONFIG_DLOPEN &&
+        spawnSync("pkg-config", ["--exists", "fontconfig"]).status !== 0
+      ) {
+        cargoEnv.RUST_FONTCONFIG_DLOPEN = "1";
+      }
+
+      const isCargoOfflineCacheError = (stderr: string): boolean =>
+        stderr.includes("offline mode (via `--offline`)") ||
+        stderr.includes("--offline was specified") ||
+        stderr.includes("can't make HTTP request in the offline mode");
+
+      const runClippy = (offline: boolean) =>
+        spawnSync(
+          "cargo",
+          [
+            "clippy",
+            ...(offline ? ["--offline"] : []),
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+          ],
+          {
+            cwd: scratchDir,
+            encoding: "utf8",
+            env: cargoEnv,
+          },
+        );
+
+      let clippyRes = runClippy(true);
+      if (
+        clippyRes.status !== 0 &&
+        !forceOffline &&
+        isCargoOfflineCacheError(clippyRes.stderr ?? "")
+      ) {
+        clippyRes = runClippy(false);
+      }
       assert.equal(
         clippyRes.status,
         0,
