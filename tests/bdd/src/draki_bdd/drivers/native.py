@@ -269,12 +269,14 @@ class NativeAppDriver(BaseAppDriver):
         timeout: float = 5.0,
     ) -> dict[str, Any]:
         """Wait for a journal entry with `plugin`/`op` (and optional `match` predicate)."""
+        expected_plugin = plugin.strip().replace("_", "-")
         deadline = time.monotonic() + timeout
         seen: list[dict[str, Any]] = []
         while True:
             seen = self.mock_io_journal()
             for entry in seen:
-                if entry.get("plugin") == plugin and entry.get("op") == op:
+                entry_plugin = str(entry.get("plugin") or "").strip().replace("_", "-")
+                if entry_plugin == expected_plugin and entry.get("op") == op:
                     if match is None or match(entry):
                         return entry
             if time.monotonic() >= deadline:

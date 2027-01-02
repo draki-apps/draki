@@ -167,3 +167,62 @@ fn bdd_core_contract_macros() {
     });
     assert_eq!(count, 2, "expected 2 @contract scenarios");
 }
+
+#[draki_enum]
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum r#type {
+    #[default]
+    r#match,
+    r#async,
+}
+
+#[draki_model]
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct r#struct {
+    #[r#draki(r#set)]
+    /// Interleaved doc comment between attributes and raw field identifier.
+    pub r#type: r#type,
+    #[draki(r#toggle)]
+    pub r#loop: bool,
+    #[draki(set)]
+    pub r#where: String,
+}
+
+#[draki_actions]
+impl r#struct {
+    #[r#draki(r#on_mount, r#then = "r#fn")]
+    /// Interleaved doc comment before raw action method.
+    pub fn r#match(&mut self) -> Result<String, String> {
+        self.r#loop = !self.r#loop;
+        Ok(format!("{:?}:{}", self.r#type, self.r#loop))
+    }
+
+    #[draki(r#on_plugin_event = "deep-link:opened")]
+    pub fn r#async(&mut self, url: String) {
+        self.r#where = url;
+    }
+
+    pub fn r#fn(&mut self, res: Result<String, String>) {
+        if let Ok(summary) = res {
+            self.r#where = summary;
+        }
+    }
+}
+
+#[test]
+fn contract_macros_compile_and_strip_raw_identifiers_and_interleaved_docs() {
+    let mut model = r#struct {
+        r#type: r#type::r#async,
+        r#loop: false,
+        r#where: String::new(),
+    };
+    model.r#async("/docs/intro".to_string());
+    assert_eq!(model.r#where, "/docs/intro");
+
+    let out = model.r#match();
+    model.r#fn(out);
+    assert!(model.r#loop);
+    assert_eq!(model.r#where, "async:true");
+}

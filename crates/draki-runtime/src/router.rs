@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Maximum redirect hops allowed during a single guarded navigation before declaring a redirect loop.
@@ -176,12 +176,198 @@ pub fn normalize_pathname(raw_path: &str) -> String {
     normalize_pathname_trimmed(trimmed)
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+#[inline]
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_with_filter<'a>(
+    input: &'a str,
+    keep_encoded: impl Fn(u8, &[u8]) -> bool,
+) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let first = (hi << 4) | lo;
+            if keep_encoded(first, &bytes[i + 3..]) {
+                out.push_str(&input[i..i + 3]);
+                i += 3;
+                continue;
+            }
+
+            let run_start = i;
+            raw_buf.clear();
+            raw_buf.push(first);
+            i += 3;
+
+            while i + 2 < bytes.len()
+                && bytes[i] == b'%'
+                && let (Some(nh), Some(nl)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                let next_byte = (nh << 4) | nl;
+                if keep_encoded(next_byte, &bytes[i + 3..]) {
+                    break;
+                }
+                raw_buf.push(next_byte);
+                i += 3;
+            }
+
+            let mut slice = raw_buf.as_slice();
+            let mut offset = 0usize;
+            while !slice.is_empty() {
+                match std::str::from_utf8(slice) {
+                    Ok(valid) => {
+                        out.push_str(valid);
+                        break;
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0 {
+                            let valid = std::str::from_utf8(&slice[..valid_len])
+                                .expect("valid_up_to guarantees valid UTF-8 prefix");
+                            out.push_str(valid);
+                        }
+                        let bad_len = err.error_len().unwrap_or(slice.len() - valid_len);
+                        let raw_src_start = run_start + (offset + valid_len) * 3;
+                        let raw_src_end = run_start + (offset + valid_len + bad_len) * 3;
+                        out.push_str(&input[raw_src_start..raw_src_end]);
+                        let advance = valid_len + bad_len;
+                        offset += advance;
+                        slice = &slice[advance..];
+                    }
+                }
+            }
+            continue;
+        }
+
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+
+        let lit_start = i;
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'%' {
+            i += 1;
+        }
+        out.push_str(&input[lit_start..i]);
+    }
+
+    Cow::Owned(out)
+}
+
+#[inline]
+fn percent_decode_query(input: &str) -> Cow<'_, str> {
+    percent_decode_with_filter(input, |_, _| false)
+}
+
+#[inline]
+fn keep_pathname_byte_encoded(byte: u8, rest: &[u8]) -> bool {
+    if byte <= 0x1f || byte == 0x7f || byte == b'/' || byte == b'\\' {
+        return true;
+    }
+    if byte == b'%' && rest.len() >= 2 {
+        let h1 = rest[0];
+        let h2 = rest[1].to_ascii_lowercase();
+        if (h1 == b'2' && (h2 == b'e' || h2 == b'f')) || (h1 == b'5' && h2 == b'c') {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_normalized_pathname(normalized: String) -> String {
+    if !normalized.as_bytes().contains(&b'%') {
+        return normalized;
+    }
+    let decoded = match percent_decode_with_filter(&normalized, keep_pathname_byte_encoded) {
+        Cow::Borrowed(_) => return normalized,
+        Cow::Owned(s) => s,
+    };
+    if is_canonical_pathname(&decoded) {
+        decoded
+    } else {
+        normalize_pathname(&decoded)
+    }
+}
+
+#[inline]
+fn needs_pathname_percent_encode(byte: u8) -> bool {
+    byte <= 0x1f || byte == 0x7f || matches!(byte, b' ' | b'%' | b'?' | b'#' | b'\\')
+}
+
+#[inline]
+fn needs_query_percent_encode(byte: u8) -> bool {
+    byte <= 0x1f || byte == 0x7f || matches!(byte, b' ' | b'%' | b'&' | b'=' | b'#')
+}
+
+#[inline]
+fn encoded_len_with(s: &str, pred: fn(u8) -> bool) -> usize {
+    let mut len = 0usize;
+    for &b in s.as_bytes() {
+        len += if pred(b) { 3 } else { 1 };
+    }
+    len
+}
+
+fn push_percent_encoded(out: &mut String, s: &str, pred: fn(u8) -> bool) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if pred(bytes[i]) {
+            let b = bytes[i];
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+            i += 1;
+        } else {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && !pred(bytes[i]) {
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+        }
+    }
+}
+
 /// Parsed URL location consisting of a normalized pathname, sorted query map, and optional hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
     pub pathname: String,
     pub query: BTreeMap<String, String>,
     pub hash: Option<String>,
+    bare_query_keys: BTreeSet<String>,
+}
+
+impl Default for Location {
+    fn default() -> Self {
+        Self {
+            pathname: "/".to_owned(),
+            query: BTreeMap::new(),
+            hash: None,
+            bare_query_keys: BTreeSet::new(),
+        }
+    }
 }
 
 impl Location {
@@ -195,8 +381,9 @@ impl Location {
             Some((left, right)) => (left, right),
             None => (before_hash, ""),
         };
-        let pathname = normalize_pathname(raw_path);
+        let pathname = decode_normalized_pathname(normalize_pathname(raw_path));
         let mut query = BTreeMap::new();
+        let mut bare_query_keys = BTreeSet::new();
         if !raw_query.is_empty() {
             for pair in raw_query.split('&') {
                 if pair.is_empty() {
@@ -204,10 +391,15 @@ impl Location {
                 }
                 match pair.split_once('=') {
                     Some((k, v)) => {
-                        query.insert(k.to_string(), v.to_string());
+                        let decoded_k = percent_decode_query(k).into_owned();
+                        let decoded_v = percent_decode_query(v).into_owned();
+                        bare_query_keys.remove(&decoded_k);
+                        query.insert(decoded_k, decoded_v);
                     }
                     None => {
-                        query.insert(pair.to_string(), String::new());
+                        let decoded_k = percent_decode_query(pair).into_owned();
+                        bare_query_keys.insert(decoded_k.clone());
+                        query.insert(decoded_k, String::new());
                     }
                 }
             }
@@ -216,12 +408,17 @@ impl Location {
             pathname,
             query,
             hash,
+            bare_query_keys,
         }
     }
 
     fn normalized(mut self) -> Self {
         if !is_canonical_pathname(&self.pathname) {
             self.pathname = normalize_pathname(&self.pathname);
+        }
+        if !self.bare_query_keys.is_empty() {
+            self.bare_query_keys
+                .retain(|k| self.query.get(k).is_some_and(String::is_empty));
         }
         self
     }
@@ -249,8 +446,14 @@ impl Location {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
+    #[inline]
+    fn is_bare_empty_query_entry(&self, key: &str, value: &str) -> bool {
+        value.is_empty() && self.bare_query_keys.contains(key)
+    }
+
     pub fn to_url(&self) -> String {
         let path = normalize_pathname_cow(&self.pathname);
+        let encoded_path_len = encoded_len_with(&path, needs_pathname_percent_encode);
         let query_len = if self.query.is_empty() {
             0
         } else {
@@ -258,26 +461,37 @@ impl Location {
                 + self
                     .query
                     .iter()
-                    .map(|(k, v)| k.len() + if v.is_empty() { 0 } else { 1 + v.len() })
+                    .map(|(k, v)| {
+                        let k_len = encoded_len_with(k, needs_query_percent_encode);
+                        if self.is_bare_empty_query_entry(k, v) {
+                            k_len
+                        } else {
+                            k_len + 1 + encoded_len_with(v, needs_query_percent_encode)
+                        }
+                    })
                     .sum::<usize>()
         };
         let hash_len = self.hash.as_ref().map_or(0, |h| 1 + h.len());
-        if query_len == 0 && hash_len == 0 {
+        if query_len == 0 && hash_len == 0 && encoded_path_len == path.len() {
             return path.into_owned();
         }
 
-        let mut out = String::with_capacity(path.len() + query_len + hash_len);
-        out.push_str(&path);
+        let mut out = String::with_capacity(encoded_path_len + query_len + hash_len);
+        if encoded_path_len == path.len() {
+            out.push_str(&path);
+        } else {
+            push_percent_encoded(&mut out, &path, needs_pathname_percent_encode);
+        }
         if !self.query.is_empty() {
             out.push('?');
             for (idx, (k, v)) in self.query.iter().enumerate() {
                 if idx > 0 {
                     out.push('&');
                 }
-                out.push_str(k);
-                if !v.is_empty() {
+                push_percent_encoded(&mut out, k, needs_query_percent_encode);
+                if !self.is_bare_empty_query_entry(k, v) {
                     out.push('=');
-                    out.push_str(v);
+                    push_percent_encoded(&mut out, v, needs_query_percent_encode);
                 }
             }
         }
@@ -1272,6 +1486,7 @@ mod tests {
                 pathname: "/".to_string(),
                 query: BTreeMap::new(),
                 hash: Some("only-hash".to_string()),
+                ..Location::default()
             }
         );
 
@@ -1300,6 +1515,7 @@ mod tests {
             pathname: " /public/%2e%2e\\admin//panel\n ".to_string(),
             query: BTreeMap::from([("tab".to_string(), "1".to_string())]),
             hash: Some("top".to_string()),
+            ..Location::default()
         };
         assert!(raw_literal.starts_with("/admin"));
         assert!(raw_literal.starts_with("admin"));
@@ -1309,12 +1525,14 @@ mod tests {
             pathname: "///public/../home//".to_string(),
             query: BTreeMap::new(),
             hash: None,
+            ..Location::default()
         });
         assert_eq!(raw_router.pathname(), "/home");
         assert!(raw_router.push(Location {
             pathname: "\\public\\..\\admin%2fusers".to_string(),
             query: BTreeMap::new(),
             hash: None,
+            ..Location::default()
         }));
         assert_eq!(raw_router.pathname(), "/admin/users");
         assert!(!raw_router.push(Location::parse("/public/../admin/users/")));
@@ -1322,6 +1540,7 @@ mod tests {
             pathname: "a/./b/%2e%2e/c".to_string(),
             query: BTreeMap::new(),
             hash: None,
+            ..Location::default()
         }));
         assert_eq!(raw_router.pathname(), "/a/c");
 
@@ -1334,6 +1553,7 @@ mod tests {
                         pathname: " /legacy/%2e%2e\\login// ".to_string(),
                         query: BTreeMap::new(),
                         hash: None,
+                        ..Location::default()
                     })
                 } else {
                     GuardDecision::Allow
@@ -1347,6 +1567,7 @@ mod tests {
                 pathname: "///public/../old".to_string(),
                 query: BTreeMap::new(),
                 hash: None,
+                ..Location::default()
             }),
             NavigationResult::Redirected {
                 from: Location::parse("/old"),
@@ -1375,6 +1596,7 @@ mod tests {
                     pathname: "///public/%2e%2e\\admin/secret".to_string(),
                     query: BTreeMap::new(),
                     hash: None,
+                    ..Location::default()
                 },
                 "/admin/secret",
             ),
@@ -1389,6 +1611,7 @@ mod tests {
                 pathname: expected_pathname.to_string(),
                 query: bypass_attempt.query.clone(),
                 hash: bypass_attempt.hash.clone(),
+                bare_query_keys: bypass_attempt.bare_query_keys.clone(),
             };
             let res = guarded.navigate_checked(bypass_attempt);
             assert_eq!(
@@ -1414,5 +1637,100 @@ mod tests {
             NavigationResult::Navigated(Location::parse("/administrator"))
         );
         assert_eq!(allowed_router.pathname(), "/administrator");
+    }
+
+    #[test]
+    fn location_percent_decodes_encodes_and_preserves_empty_query_values_across_roundtrips() {
+        // 1. Dynamic path segments & UTF-8 percent-decoding + DrakiRoute extraction.
+        let decoded_route = Location::parse(
+            "/settings/My%20Profile%20%26%20%E7%94%A8%E6%88%B7%231%3Fv%252?q=hello%20world#sec",
+        );
+        assert_eq!(
+            decoded_route.pathname(),
+            "/settings/My Profile & 用户#1?v%2"
+        );
+        assert!(is_canonical_pathname(decoded_route.pathname()));
+        assert_eq!(decoded_route.query("q"), Some("hello world"));
+        assert_eq!(decoded_route.hash(), Some("sec"));
+
+        let mut router = Router::new(decoded_route.clone());
+        assert_eq!(
+            router.current_route::<SampleRoute>(),
+            Some(SampleRoute::Settings("My Profile & 用户#1?v%2".to_string()))
+        );
+        let serialized = router.current().to_url();
+        assert_eq!(
+            serialized,
+            "/settings/My%20Profile%20&%20用户%231%3Fv%252?q=hello%20world#sec"
+        );
+        assert_eq!(Location::parse(&serialized), decoded_route);
+
+        // Encoded vs direct UTF-8 path segments normalize to the exact same Location.
+        assert_eq!(
+            Location::parse("/settings/%E7%94%A8%E6%88%B7"),
+            Location::parse("/settings/用户")
+        );
+
+        // 2. Query keys/values containing `&`, `=`, `#`, `%`, spaces, and UTF-8 roundtrip losslessly.
+        let complex_url = "/settings/general?empty=&expr=a%26b%3Dc%23d%20100%25&flag&k%20%26%3D%23%251=val%20%E2%9C%93#anchor";
+        let complex = Location::parse(complex_url);
+        assert_eq!(complex.query("empty"), Some(""));
+        assert_eq!(complex.query("flag"), Some(""));
+        assert_eq!(complex.query("expr"), Some("a&b=c#d 100%"));
+        assert_eq!(complex.query("k &=#%1"), Some("val ✓"));
+        assert_eq!(complex.hash(), Some("anchor"));
+        assert_eq!(
+            complex.to_url(),
+            "/settings/general?empty=&expr=a%26b%3Dc%23d%20100%25&flag&k%20%26%3D%23%251=val%20✓#anchor"
+        );
+        assert_eq!(Location::parse(&complex.to_url()), complex);
+
+        // 3. Explicit `?k=` preserves `=` in `to_url()` and remains distinct from bare `?k`.
+        let explicit_empty = Location::parse("/search?k=");
+        assert_eq!(explicit_empty.query("k"), Some(""));
+        assert_eq!(explicit_empty.to_url(), "/search?k=");
+        assert_eq!(Location::parse(&explicit_empty.to_url()), explicit_empty);
+
+        let bare_flag = Location::parse("/search?k");
+        assert_eq!(bare_flag.query("k"), Some(""));
+        assert_eq!(bare_flag.to_url(), "/search?k");
+        assert_ne!(explicit_empty, bare_flag);
+        assert!(router.replace(bare_flag));
+        assert_eq!(router.current().to_url(), "/search?k");
+        assert!(router.replace(explicit_empty));
+        assert_eq!(router.current().to_url(), "/search?k=");
+
+        // Programmatic `query.insert(k, "")` also preserves `=`.
+        let mut programmatic = Location::parse("/search");
+        programmatic
+            .query
+            .insert("filter".to_string(), String::new());
+        programmatic
+            .query
+            .insert("raw".to_string(), "x=1&y=2#frag 50%".to_string());
+        assert_eq!(
+            programmatic.to_url(),
+            "/search?filter=&raw=x%3D1%26y%3D2%23frag%2050%25"
+        );
+        assert_eq!(Location::parse(&programmatic.to_url()), programmatic);
+
+        // 4. Invalid `%`, incomplete `%2`, non-hex `%ZZ`, and invalid UTF-8 `%FF` never panic.
+        let malformed = Location::parse(
+            "/settings/100%&%2&%ZZ&%E7%94%A8%FF%E6%88%B7?bad=%&short=%2&hex=%ZZ&utf8=%E7%94%A8%FF%E6%88%B7&trunc=%E7%94",
+        );
+        assert_eq!(malformed.pathname(), "/settings/100%&%2&%ZZ&用%FF户");
+        assert!(is_canonical_pathname(malformed.pathname()));
+        assert_eq!(malformed.query("bad"), Some("%"));
+        assert_eq!(malformed.query("short"), Some("%2"));
+        assert_eq!(malformed.query("hex"), Some("%ZZ"));
+        assert_eq!(malformed.query("utf8"), Some("用%FF户"));
+        assert_eq!(malformed.query("trunc"), Some("%E7%94"));
+        assert_eq!(Location::parse(&malformed.to_url()), malformed);
+
+        // 5. Double-encoded traversal sequences never bypass canonical path guards.
+        let double_encoded = Location::parse("/public/%252e%252e/admin");
+        assert_eq!(double_encoded.pathname(), "/public/%252e%252e/admin");
+        assert!(is_canonical_pathname(double_encoded.pathname()));
+        assert!(!double_encoded.starts_with("/admin"));
     }
 }

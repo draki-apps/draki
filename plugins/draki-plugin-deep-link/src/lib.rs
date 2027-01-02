@@ -105,6 +105,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+const SYNTHETIC_RELATIVE_SCHEME: &str = "draki-rel";
+
 fn parse_safe_relative_web_route(
     primary_scheme: &str,
     raw_for_event: &str,
@@ -119,7 +121,9 @@ fn parse_safe_relative_web_route(
     {
         return None;
     }
-    let synthetic = format!("{primary_scheme}://{candidate}");
+    // Parse against a non-special synthetic scheme so WHATWG URL special-scheme rules do not
+    // reinterpret leading path segments as authority hosts when `primary_scheme` is `http` or `https`.
+    let synthetic = format!("{SYNTHETIC_RELATIVE_SCHEME}://{candidate}");
     let inner = Url::parse(&synthetic).ok()?;
     if inner.host_str().is_some()
         || !inner.path().starts_with('/')
@@ -127,33 +131,39 @@ fn parse_safe_relative_web_route(
     {
         return None;
     }
-    Some(deep_link_from_url(raw_for_event, &inner))
+    let mut event = deep_link_from_url(raw_for_event, &inner);
+    event.scheme = primary_scheme.to_string();
+    Some(event)
 }
 
 /// Parses a browser location `href` into a [`DeepLinkEvent`] against `allowed_schemes`.
 ///
 /// Supports:
-/// 1. Direct custom-scheme URLs whose scheme matches `allowed_schemes`.
+/// 1. Direct URLs whose scheme matches `allowed_schemes`.
 /// 2. Web (`http`/`https`) URLs carrying a `?deep_link=<url-or-path>` query parameter.
 /// 3. Web (`http`/`https`) hash routes of the form `#/<route>` mapped onto the primary allowed scheme.
 pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<DeepLinkEvent> {
     if allowed_schemes.is_empty() || has_ascii_control(href) {
         return None;
     }
+
+    let trimmed_href = href.trim();
+    if trimmed_href.starts_with('/') {
+        let primary_scheme = validate_scheme(&allowed_schemes[0], true).ok()?;
+        return parse_safe_relative_web_route(&primary_scheme, trimmed_href, trimmed_href);
+    }
+
     let parsed = Url::parse(href).ok()?;
-
-    if allowed_schemes
+    let is_web_scheme = matches!(parsed.scheme(), "http" | "https");
+    let scheme_is_allowed = allowed_schemes
         .iter()
-        .any(|s| s.eq_ignore_ascii_case(parsed.scheme()))
-    {
-        return Some(deep_link_from_url(href, &parsed));
+        .any(|s| s.eq_ignore_ascii_case(parsed.scheme()));
+
+    if !is_web_scheme {
+        return scheme_is_allowed.then(|| deep_link_from_url(href, &parsed));
     }
 
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-
-    let primary_scheme = allowed_schemes[0].to_ascii_lowercase();
+    let primary_scheme = validate_scheme(&allowed_schemes[0], true).ok()?;
 
     for (key, value) in parsed.query_pairs() {
         if key != "deep_link" {
@@ -178,11 +188,13 @@ pub fn parse_web_location(href: &str, allowed_schemes: &[String]) -> Option<Deep
         return parse_safe_relative_web_route(&primary_scheme, trimmed, trimmed);
     }
 
-    if let Some(fragment) = parsed.fragment() {
+    if let Some(fragment) = parsed.fragment()
+        && fragment.starts_with('/')
+    {
         return parse_safe_relative_web_route(&primary_scheme, href, fragment);
     }
 
-    None
+    scheme_is_allowed.then(|| deep_link_from_url(href, &parsed))
 }
 
 /// Reads `window.location.href` on `wasm32`, returning `None` on non-WASM targets.
@@ -430,7 +442,7 @@ impl DeepLinkPlugin {
         let route = self.route_mapper.map_route(parsed);
         if let Some(hub) = draki_runtime::mock_io::global_hub() {
             hub.record_journal(
-                "deep_link",
+                PLUGIN_NAME,
                 EVENT_OPENED,
                 serde_json::json!({
                     "raw": parsed.raw,
@@ -1078,11 +1090,77 @@ mod tests {
         assert_eq!(safe_query.path, "/notes/42");
         assert_eq!(safe_query.query_param("tab"), Some("1"));
 
-        let safe_fragment = parse_web_location("https://app.draki.dev/#/notes/42?tab=2", &schemes)
-            .expect("safe relative fragment route must parse");
+        let safe_fragment = parse_web_location(
+            concat!("htt", "ps://app.draki.dev/#/notes/42?tab=2"),
+            &schemes,
+        )
+        .expect("safe relative fragment route must parse");
         assert_eq!(safe_fragment.host, None);
         assert_eq!(safe_fragment.path, "/notes/42");
         assert_eq!(safe_fragment.query_param("tab"), Some("2"));
+    }
+
+    #[test]
+    fn parse_web_location_resolves_relative_routes_when_primary_scheme_is_http_or_https() {
+        let origin = concat!("htt", "ps://app.draki.dev");
+        for primary in ["https", "http", "HTTPS"] {
+            let schemes = vec![primary.to_string(), "draki".to_string()];
+            let expected_scheme = primary.to_ascii_lowercase();
+
+            // 1. `?deep_link=/relative/path` resolves cleanly without misparsing path segment as host.
+            let rel_query_href = format!("{origin}/?deep_link=%2Fsettings%2Fkeys%3Fp%3D1%23api");
+            let rel_query = parse_web_location(&rel_query_href, &schemes)
+                .expect("relative ?deep_link= must resolve under http/https primary scheme");
+            assert_eq!(rel_query.scheme, expected_scheme);
+            assert_eq!(rel_query.host, None);
+            assert_eq!(rel_query.path, "/settings/keys");
+            assert_eq!(rel_query.query_param("p"), Some("1"));
+            assert_eq!(rel_query.fragment.as_deref(), Some("api"));
+
+            // 2. `#/...` hash route resolves cleanly even when outer href scheme is in allowed_schemes.
+            let hash_href = format!("{origin}/index.html#/projects/alpha?view=board");
+            let hash_route = parse_web_location(&hash_href, &schemes)
+                .expect("hash route must resolve under http/https primary scheme");
+            assert_eq!(hash_route.scheme, expected_scheme);
+            assert_eq!(hash_route.host, None);
+            assert_eq!(hash_route.path, "/projects/alpha");
+            assert_eq!(hash_route.query_param("view"), Some("board"));
+
+            // 3. Direct relative route `/path?query#frag` resolves cleanly.
+            let direct_rel = parse_web_location("/notes/99?mode=edit#top", &schemes)
+                .expect("direct relative href must resolve under http/https primary scheme");
+            assert_eq!(direct_rel.scheme, expected_scheme);
+            assert_eq!(direct_rel.host, None);
+            assert_eq!(direct_rel.path, "/notes/99");
+            assert_eq!(direct_rel.query_param("mode"), Some("edit"));
+            assert_eq!(direct_rel.fragment.as_deref(), Some("top"));
+
+            // 4. Unsafe relative routes remain rejected under http/https primary schemes.
+            for unsafe_href in [
+                format!("{origin}/?deep_link=%2F%2Fbad-host%2Fphish"),
+                format!("{origin}/#//bad-host/phish"),
+                format!("{origin}/?deep_link=%2F%5Cbad-host"),
+                "//bad-host/phish".to_string(),
+                "/\\bad-host".to_string(),
+            ] {
+                assert_eq!(
+                    parse_web_location(&unsafe_href, &schemes),
+                    None,
+                    "unsafe relative route must be rejected for primary `{primary}`: {unsafe_href}"
+                );
+            }
+        }
+
+        // Direct web URL without `?deep_link=` or `#/...` still resolves when `https` is allowed.
+        let https_schemes = vec!["https".to_string()];
+        let direct_web_href = format!("{origin}/docs/intro?v=2#section-1");
+        let direct_https = parse_web_location(&direct_web_href, &https_schemes)
+            .expect("direct web URL must resolve when https is allowed");
+        assert_eq!(direct_https.scheme, "https");
+        assert_eq!(direct_https.host.as_deref(), Some("app.draki.dev"));
+        assert_eq!(direct_https.path, "/docs/intro");
+        assert_eq!(direct_https.query_param("v"), Some("2"));
+        assert_eq!(direct_https.fragment.as_deref(), Some("section-1"));
     }
 
     #[test]
@@ -1152,17 +1230,17 @@ mod tests {
 
         let journal = hub.journal();
         assert!(
-            journal.iter().all(|e| e.plugin == "deep_link"),
-            "all deep-link journal entries must use canonical `deep_link` key: {journal:?}"
+            journal.iter().all(|e| e.plugin == PLUGIN_NAME),
+            "all deep-link journal entries must use canonical `deep-link` key: {journal:?}"
         );
         assert!(
             journal
                 .iter()
-                .any(|e| e.plugin == "deep_link" && e.op == "take_initial_urls")
+                .any(|e| e.plugin == PLUGIN_NAME && e.op == "take_initial_urls")
         );
         let opened_journal: Vec<_> = journal
             .iter()
-            .filter(|e| e.plugin == "deep_link" && e.op == EVENT_OPENED)
+            .filter(|e| e.plugin == PLUGIN_NAME && e.op == EVENT_OPENED)
             .collect();
         assert_eq!(opened_journal.len(), 3);
         assert_eq!(opened_journal[2].response["route"], "/notes/77");

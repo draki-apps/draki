@@ -14,6 +14,7 @@
 //!    `"1"`, `"true"`, `"yes"`, or `"on"` (case-insensitive), or when `DRAKI_MOCK_IO_SEED`
 //!    is set and non-empty.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -270,6 +271,17 @@ fn init_hub_from_env() -> Option<Arc<MockIoHub>> {
     Some(Arc::new(hub))
 }
 
+/// Normalizes a plugin identifier to canonical kebab-case (e.g. `"secret_store"` -> `"secret-store"`,
+/// `"deep_link"` -> `"deep-link"`), borrowing `plugin` without allocating when already canonical.
+pub fn canonical_plugin_name(plugin: &str) -> Cow<'_, str> {
+    let trimmed = plugin.trim();
+    if trimmed.as_bytes().contains(&b'_') {
+        Cow::Owned(trimmed.replace('_', "-"))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
 /// Canonical monotonic journal record emitted for each mock IO operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MockIoJournalEntry {
@@ -278,6 +290,18 @@ pub struct MockIoJournalEntry {
     pub op: String,
     pub request: Value,
     pub response: Value,
+}
+
+impl MockIoJournalEntry {
+    /// Returns [`Self::plugin`] normalized to canonical kebab-case.
+    pub fn canonical_plugin(&self) -> Cow<'_, str> {
+        canonical_plugin_name(&self.plugin)
+    }
+
+    /// Returns `true` when [`Self::plugin`] matches `expected` under canonical kebab-case normalization.
+    pub fn matches_plugin(&self, expected: &str) -> bool {
+        self.canonical_plugin() == canonical_plugin_name(expected)
+    }
 }
 
 /// Deterministic clipboard state.
@@ -532,16 +556,20 @@ pub struct MockIoSeed {
     pub dialog: DialogMockState,
     pub notification: NotificationMockState,
     pub opener: OpenerMockState,
+    #[serde(alias = "secret-store")]
     pub secret_store: SecretStoreMockState,
     pub autostart: AutostartMockState,
     pub screenshot: ScreenshotMockState,
     pub i18n: I18nMockState,
     pub tray: TrayMockState,
     pub menu: MenuMockState,
+    #[serde(alias = "global-hotkey")]
     pub global_hotkey: GlobalHotkeyMockState,
+    #[serde(alias = "single-instance")]
     pub single_instance: SingleInstanceMockState,
     pub updater: UpdaterMockState,
     pub window: WindowMockState,
+    #[serde(alias = "deep-link")]
     pub deep_link: DeepLinkMockState,
     pub a11y: A11yMockState,
 }
@@ -549,7 +577,7 @@ pub struct MockIoSeed {
 /// Thread-safe, zero-OS-side-effect Mock IO hub shared across all Draki plugins.
 #[derive(Debug)]
 pub struct MockIoHub {
-    clipboard: Mutex<ClipboardMockState>,
+    clipboard: Mutex<Option<String>>,
     dialog: Mutex<DialogMockState>,
     notification: Mutex<NotificationMockState>,
     opener: Mutex<OpenerMockState>,
@@ -594,8 +622,13 @@ impl MockIoHub {
 
     /// Creates a [`MockIoHub`] initialized from `seed`.
     pub fn from_seed(seed: MockIoSeed) -> Self {
+        let initial_clipboard = if seed.clipboard.text.is_empty() {
+            None
+        } else {
+            Some(seed.clipboard.text)
+        };
         Self {
-            clipboard: Mutex::new(seed.clipboard),
+            clipboard: Mutex::new(initial_clipboard),
             dialog: Mutex::new(seed.dialog),
             notification: Mutex::new(seed.notification),
             opener: Mutex::new(seed.opener),
@@ -629,8 +662,19 @@ impl MockIoHub {
 
     /// Deserializes a [`MockIoSeed`] from JSON and builds a [`MockIoHub`].
     pub fn from_seed_json(json: &str) -> Result<Self, serde_json::Error> {
-        let seed: MockIoSeed = serde_json::from_str(json)?;
-        Ok(Self::from_seed(seed))
+        let raw: Value = serde_json::from_str(json)?;
+        let explicit_clipboard_text = raw
+            .get("clipboard")
+            .and_then(Value::as_object)
+            .and_then(|clip| clip.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let seed: MockIoSeed = serde_json::from_value(raw)?;
+        let hub = Self::from_seed(seed);
+        if let Some(explicit) = explicit_clipboard_text {
+            *lock_unpoisoned(&hub.clipboard) = Some(explicit);
+        }
+        Ok(hub)
     }
 
     /// Reads and deserializes a [`MockIoSeed`] from `path` and builds a [`MockIoHub`].
@@ -720,6 +764,17 @@ impl MockIoHub {
         lock_unpoisoned(&self.journal).clone()
     }
 
+    /// Returns all journal entries matching `plugin` under canonical kebab-case normalization
+    /// (matching e.g. both `"secret-store"` and `"secret_store"`, `"deep-link"` and `"deep_link"`).
+    pub fn journal_for_plugin(&self, plugin: &str) -> Vec<MockIoJournalEntry> {
+        let expected = canonical_plugin_name(plugin);
+        lock_unpoisoned(&self.journal)
+            .iter()
+            .filter(|entry| entry.canonical_plugin() == expected)
+            .cloned()
+            .collect()
+    }
+
     /// Clears the in-memory journal buffer. Sequence numbers remain strictly monotonic.
     pub fn clear_journal(&self) {
         lock_unpoisoned(&self.journal).clear();
@@ -729,16 +784,35 @@ impl MockIoHub {
     // Clipboard
     // -------------------------------------------------------------------------
 
-    /// Reads the mock clipboard text and journals the operation.
-    pub fn clipboard_read(&self) -> String {
-        let text = lock_unpoisoned(&self.clipboard).text.clone();
+    /// Reads the mock clipboard text as `Option<String>` (`None` when unset/cleared,
+    /// `Some("")` when an empty string was explicitly written) and journals the operation.
+    pub fn clipboard_read_text(&self) -> Option<String> {
+        let text = lock_unpoisoned(&self.clipboard).clone();
         self.record_journal("clipboard", "read", json!({}), json!({ "text": text }));
         text
     }
 
-    /// Writes `text` to the mock clipboard and journals the operation.
+    /// Reads the mock clipboard text (returning `""` when unset) and journals the operation.
+    pub fn clipboard_read(&self) -> String {
+        self.clipboard_read_text().unwrap_or_default()
+    }
+
+    /// Returns a non-journaling `Option<String>` view of the mock clipboard (`None` when
+    /// unset/cleared, `Some("")` when an empty string was explicitly written).
+    pub fn clipboard_peek_text(&self) -> Option<String> {
+        lock_unpoisoned(&self.clipboard).clone()
+    }
+
+    /// Returns `true` when text (including an explicit empty string `""`) is currently stored
+    /// in the mock clipboard.
+    pub fn clipboard_has_text(&self) -> bool {
+        lock_unpoisoned(&self.clipboard).is_some()
+    }
+
+    /// Writes `text` to the mock clipboard (preserving `Some("")` for empty strings)
+    /// and journals the operation.
     pub fn clipboard_write(&self, text: &str) {
-        lock_unpoisoned(&self.clipboard).text = text.to_string();
+        *lock_unpoisoned(&self.clipboard) = Some(text.to_string());
         self.record_journal(
             "clipboard",
             "write",
@@ -747,15 +821,17 @@ impl MockIoHub {
         );
     }
 
-    /// Clears the mock clipboard and journals the operation.
+    /// Clears the mock clipboard back to `None` and journals the operation.
     pub fn clipboard_clear(&self) {
-        lock_unpoisoned(&self.clipboard).text.clear();
+        *lock_unpoisoned(&self.clipboard) = None;
         self.record_journal("clipboard", "clear", json!({}), json!({ "ok": true }));
     }
 
     /// Returns a non-journaling snapshot of clipboard state.
     pub fn clipboard_snapshot(&self) -> ClipboardMockState {
-        lock_unpoisoned(&self.clipboard).clone()
+        ClipboardMockState {
+            text: lock_unpoisoned(&self.clipboard).clone().unwrap_or_default(),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1489,7 +1565,7 @@ impl MockIoHub {
     pub fn deep_link_take_initial_urls(&self) -> Vec<String> {
         let urls = std::mem::take(&mut lock_unpoisoned(&self.deep_link).initial_urls);
         self.record_journal(
-            "deep_link",
+            "deep-link",
             "take_initial_urls",
             json!({}),
             json!({ "urls": urls }),
@@ -2245,5 +2321,77 @@ mod tests {
         assert_eq!(hub.with_extensions(|map| map.len()), 1);
         hub.with_extensions_mut(|map| map.clear());
         assert!(hub.with_extensions(|map| map.is_empty()));
+    }
+
+    #[test]
+    fn clipboard_distinguishes_unset_none_from_explicit_empty_string() {
+        let hub = MockIoHub::new();
+        assert!(!hub.clipboard_has_text());
+        assert_eq!(hub.clipboard_peek_text(), None);
+        assert_eq!(hub.clipboard_read_text(), None);
+        assert_eq!(hub.clipboard_read(), "");
+
+        // Writing "" sets `Some("")`, distinct from unset `None`.
+        hub.clipboard_write("");
+        assert!(hub.clipboard_has_text());
+        assert_eq!(hub.clipboard_peek_text(), Some(String::new()));
+        assert_eq!(hub.clipboard_read_text(), Some(String::new()));
+        assert_eq!(hub.clipboard_read(), "");
+
+        // Clearing resets back to `None`.
+        hub.clipboard_clear();
+        assert!(!hub.clipboard_has_text());
+        assert_eq!(hub.clipboard_peek_text(), None);
+        assert_eq!(hub.clipboard_read_text(), None);
+
+        // Explicit JSON seed `{"clipboard":{"text":""}}` preserves `Some("")`,
+        // whereas omitted clipboard section starts as `None`.
+        let seeded_empty =
+            MockIoHub::from_seed_json(r#"{"clipboard":{"text":""}}"#).expect("valid seed");
+        assert!(seeded_empty.clipboard_has_text());
+        assert_eq!(seeded_empty.clipboard_read_text(), Some(String::new()));
+
+        let seeded_unset = MockIoHub::from_seed_json(r#"{}"#).expect("valid empty seed");
+        assert!(!seeded_unset.clipboard_has_text());
+        assert_eq!(seeded_unset.clipboard_read_text(), None);
+    }
+
+    #[test]
+    fn plugin_journal_names_and_kebab_case_seed_aliases_normalize_consistently() {
+        let hub = MockIoHub::from_seed_json(
+            r#"{
+                "secret-store": { "api_token": "kebab-secret" },
+                "deep-link": { "initial_urls": ["draki://open/1"] },
+                "global-hotkey": { "registered": ["CmdOrCtrl+J"] },
+                "single-instance": { "active_ids": ["dev.draki.kebab"] }
+            }"#,
+        )
+        .expect("kebab-case seed aliases must parse");
+
+        assert_eq!(
+            hub.secret_get("svc", "api_token").as_deref(),
+            Some("kebab-secret")
+        );
+        assert_eq!(hub.deep_link_take_initial_urls(), vec!["draki://open/1"]);
+        assert!(!hub.global_hotkey_register("CmdOrCtrl+J"));
+        assert!(!hub.single_instance_acquire("dev.draki.kebab"));
+
+        let journal = hub.journal();
+        let deep_link_entry = journal
+            .iter()
+            .find(|e| e.op == "take_initial_urls")
+            .expect("deep-link journal entry");
+        assert_eq!(deep_link_entry.plugin, "deep-link");
+        assert!(deep_link_entry.matches_plugin("deep-link"));
+        assert!(deep_link_entry.matches_plugin("deep_link"));
+
+        assert_eq!(hub.journal_for_plugin("secret-store").len(), 1);
+        assert_eq!(hub.journal_for_plugin("secret_store").len(), 1);
+        assert_eq!(hub.journal_for_plugin("deep-link").len(), 1);
+        assert_eq!(hub.journal_for_plugin("deep_link").len(), 1);
+        assert_eq!(hub.journal_for_plugin("global-hotkey").len(), 1);
+        assert_eq!(hub.journal_for_plugin("single-instance").len(), 1);
+        assert_eq!(canonical_plugin_name("secret_store"), "secret-store");
+        assert_eq!(canonical_plugin_name("deep-link"), "deep-link");
     }
 }

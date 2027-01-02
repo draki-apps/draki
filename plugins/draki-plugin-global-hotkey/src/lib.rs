@@ -6,6 +6,7 @@ mod shortcut;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError, SystemEvent, TargetPlatform,
 };
@@ -115,10 +116,7 @@ fn dispatch_registered_hotkey(
     listener: &dyn HotkeyListener,
     raw: RawHotkeyEvent,
 ) -> Option<HotkeyEvent> {
-    let entry = {
-        let guard = registry.lock().expect("hotkey registry mutex poisoned");
-        guard.get(&raw.native_id).cloned()
-    }?;
+    let entry = lock_or_recover(registry).get(&raw.native_id).cloned()?;
     let event = HotkeyEvent {
         id: entry.id,
         shortcut: entry.shortcut,
@@ -260,13 +258,7 @@ impl GlobalHotkeyPlugin {
 
         self.registration_order.remove(pos);
         self.configured.retain(|(cfg_id, _)| cfg_id != id);
-        {
-            let mut guard = self
-                .registered
-                .lock()
-                .expect("hotkey registry mutex poisoned");
-            guard.remove(&native_id);
-        }
+        lock_or_recover(&self.registered).remove(&native_id);
         Ok(())
     }
 
@@ -300,22 +292,14 @@ impl GlobalHotkeyPlugin {
         self.inline_guard.is_some()
     }
 
-    fn teardown(&mut self, is_drop: bool) {
+    fn teardown(&mut self) {
         self.inline_guard = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut pump) = self.pump.take() {
             pump.stop();
         }
         while let Some((_, native_id)) = self.registration_order.pop() {
-            {
-                match self.registered.lock() {
-                    Ok(mut guard) => {
-                        guard.remove(&native_id);
-                    }
-                    Err(_) if is_drop && std::thread::panicking() => {}
-                    Err(poisoned) => panic!("hotkey registry mutex poisoned: {poisoned}"),
-                }
-            }
+            lock_or_recover(&self.registered).remove(&native_id);
             let _ = self.backend.unregister(native_id);
         }
         self.failed.clear();
@@ -333,7 +317,7 @@ impl Default for GlobalHotkeyPlugin {
 
 impl Drop for GlobalHotkeyPlugin {
     fn drop(&mut self) {
-        self.teardown(true);
+        self.teardown();
     }
 }
 
@@ -395,10 +379,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
         }
 
         {
-            let mut guard = self
-                .registered
-                .lock()
-                .expect("hotkey registry mutex poisoned");
+            let mut guard = lock_or_recover(&self.registered);
             for (id, native_id, shortcut) in &registered_so_far {
                 guard.insert(
                     *native_id,
@@ -431,7 +412,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
                     return Ok(());
                 }
                 Err(err) => {
-                    self.teardown(false);
+                    self.teardown();
                     return Err(PluginError::InitFailed {
                         plugin: PLUGIN_NAME,
                         message: err.to_string(),
@@ -462,7 +443,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
                     Ok(())
                 }
                 Err(err) => {
-                    self.teardown(false);
+                    self.teardown();
                     Err(PluginError::InitFailed {
                         plugin: PLUGIN_NAME,
                         message: HotkeyError::RegistrationFailed {
@@ -496,10 +477,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
             return;
         };
         let native_id = {
-            let guard = self
-                .registered
-                .lock()
-                .expect("hotkey registry mutex poisoned");
+            let guard = lock_or_recover(&self.registered);
             guard
                 .iter()
                 .find_map(|(&native_id, entry)| (entry.id == target_id).then_some(native_id))
@@ -518,7 +496,7 @@ impl DrakiPlugin for GlobalHotkeyPlugin {
     }
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
-        self.teardown(false);
+        self.teardown();
     }
 }
 
@@ -1755,5 +1733,53 @@ mod tests {
             rx.try_recv().is_err(),
             "simulate_trigger must be a no-op when mock_io is inactive"
         );
+    }
+
+    #[test]
+    fn global_hotkey_plugin_recovers_from_poisoned_registered_mutex() {
+        let backend = Arc::new(WebHotkeyBackend::new());
+        let sc_a = Shortcut::parse_for_platform("Ctrl+A", TargetPlatform::Wasm).unwrap();
+        let sc_b = Shortcut::parse_for_platform("Ctrl+B", TargetPlatform::Wasm).unwrap();
+        let mut plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>);
+        plugin.register_shortcut("alpha", sc_a).unwrap();
+        plugin.register_shortcut("beta", sc_b).unwrap();
+
+        // Poison `plugin.registered` before boot and verify boot, dispatch, unregister, and drop recover.
+        let reg_poison = Arc::clone(&plugin.registered);
+        let _ = std::thread::spawn(move || {
+            let _guard = reg_poison.lock().unwrap();
+            panic!("intentional poison of GlobalHotkeyPlugin.registered");
+        })
+        .join();
+        assert!(plugin.registered.is_poisoned());
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "PoisonedHotkeyPlugin",
+            "dev.draki.poisonhotkey",
+            EngineKind::Gpui,
+            TargetPlatform::Wasm,
+            8,
+        );
+        let booted_ctx = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&booted_ctx);
+        host.on_boot(move |ctx| {
+            *slot.lock().unwrap() = Some(ctx.clone());
+            Ok(())
+        });
+        host.boot().unwrap();
+        let ctx = booted_ctx.lock().unwrap().take().unwrap();
+
+        plugin.on_boot(&ctx).expect("on_boot after poison");
+        assert!(
+            backend
+                .dispatch_key_event(KeyCode::KeyA, true, false, false, false)
+                .is_some()
+        );
+        plugin
+            .unregister_by_id("alpha")
+            .expect("unregister_by_id after poison");
+        drop(plugin);
+        assert!(backend.registered_shortcuts().is_empty());
     }
 }

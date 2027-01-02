@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use draki_runtime::mock_io::MockIoHub;
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{ALL_TARGETS, DESKTOP_TARGETS, EngineKind, NATIVE_GUI_ENGINES, TargetPlatform};
 #[cfg(not(target_arch = "wasm32"))]
 use tray_icon::menu as muda;
@@ -106,44 +107,25 @@ impl InMemoryTrayBackend {
     }
 
     pub fn is_active(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
-        guard.active
+        lock_or_recover(&self.state).active
     }
 
     pub fn create_count(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
-        guard.create_count
+        lock_or_recover(&self.state).create_count
     }
 
     pub fn tooltip(&self) -> Option<String> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
-        guard.tooltip.clone()
+        lock_or_recover(&self.state).tooltip.clone()
     }
 
     pub fn menu(&self) -> Vec<TrayMenuItem> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
-        guard.menu.clone()
+        lock_or_recover(&self.state).menu.clone()
     }
 
     /// Sends a synthetic [`TrayEvent`] through the active tray event channel.
     pub fn send_event(&self, event: TrayEvent) -> bool {
         let tx = {
-            let guard = self
-                .state
-                .lock()
-                .expect("in-memory tray backend mutex poisoned");
+            let guard = lock_or_recover(&self.state);
             if !guard.active {
                 return false;
             }
@@ -159,29 +141,22 @@ struct InMemoryTrayInstance {
 
 impl Drop for InMemoryTrayInstance {
     fn drop(&mut self) {
-        if let Some(mut guard) = lock_for_drop(&self.state, "in-memory tray backend") {
-            guard.active = false;
-            guard.event_tx = None;
-        }
+        let mut guard = lock_or_recover(&self.state);
+        guard.active = false;
+        guard.event_tx = None;
     }
 }
 
 impl TrayInstance for InMemoryTrayInstance {
     fn set_menu(&mut self, items: &[TrayMenuItem]) -> Result<(), TrayError> {
         crate::config::validate_menu(items)?;
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.menu = items.to_vec();
         Ok(())
     }
 
     fn set_tooltip(&mut self, tooltip: Option<&str>) -> Result<(), TrayError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory tray backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.tooltip = tooltip.map(ToOwned::to_owned);
         Ok(())
     }
@@ -192,10 +167,7 @@ impl TrayBackend for InMemoryTrayBackend {
         config.validate()?;
         let (tx, rx) = flume::bounded(IN_MEMORY_TRAY_CHANNEL_CAPACITY);
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("in-memory tray backend mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.active = true;
             guard.create_count += 1;
             guard.tooltip = config.tooltip.clone();
@@ -322,10 +294,7 @@ impl NativeTrayRouter {
         menu_item_ids: &HashSet<String>,
         tx: flume::Sender<TrayEvent>,
     ) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native tray router mutex poisoned");
+        let mut guard = lock_or_recover(&self.routes);
         guard
             .tray_routes
             .entry(tray_id)
@@ -341,9 +310,7 @@ impl NativeTrayRouter {
     }
 
     fn unregister(&self, handle_id: u64, tray_id: &str, menu_item_ids: &HashSet<String>) {
-        let Some(mut guard) = lock_for_drop(&self.routes, "native tray router") else {
-            return;
-        };
+        let mut guard = lock_or_recover(&self.routes);
         if let Some(entries) = guard.tray_routes.get_mut(tray_id) {
             entries.retain(|(id, _)| *id != handle_id);
             if entries.is_empty() {
@@ -367,10 +334,7 @@ impl NativeTrayRouter {
         new_item_ids: &HashSet<String>,
         tx: &flume::Sender<TrayEvent>,
     ) {
-        let mut guard = self
-            .routes
-            .lock()
-            .expect("native tray router mutex poisoned");
+        let mut guard = lock_or_recover(&self.routes);
         for item_id in old_item_ids {
             if let Some(entries) = guard.menu_routes.get_mut(item_id) {
                 entries.retain(|(id, _)| *id != handle_id);
@@ -391,10 +355,7 @@ impl NativeTrayRouter {
     fn add_tray_event_handler(&self, handler: TrayEventHandlerFn) -> u64 {
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed) + 1;
         {
-            let mut guard = self
-                .routes
-                .lock()
-                .expect("native tray router mutex poisoned");
+            let mut guard = lock_or_recover(&self.routes);
             guard.tray_handlers.push((id, handler));
         }
         id
@@ -402,9 +363,7 @@ impl NativeTrayRouter {
 
     fn remove_tray_event_handler(&self, handler_id: u64) {
         let _removed: Vec<TrayEventHandlerFn> = {
-            let Some(mut guard) = lock_for_drop(&self.routes, "native tray router") else {
-                return;
-            };
+            let mut guard = lock_or_recover(&self.routes);
             let mut removed = Vec::new();
             let mut idx = 0;
             while idx < guard.tray_handlers.len() {
@@ -429,10 +388,7 @@ impl NativeTrayRouter {
     fn dispatch_tray_event(&self, event: tray_icon::TrayIconEvent) -> bool {
         let tray_id = event.id().as_ref().to_owned();
         let (targets, handlers) = {
-            let guard = self
-                .routes
-                .lock()
-                .expect("native tray router mutex poisoned");
+            let guard = lock_or_recover(&self.routes);
             let targets = guard.tray_routes.get(&tray_id).cloned().unwrap_or_default();
             let handlers: Vec<TrayEventHandlerFn> = guard
                 .tray_handlers
@@ -461,10 +417,7 @@ impl NativeTrayRouter {
     fn dispatch_menu_event(&self, event: &muda::MenuEvent) -> bool {
         let item_id = event.id().as_ref();
         let targets = {
-            let guard = self
-                .routes
-                .lock()
-                .expect("native tray router mutex poisoned");
+            let guard = lock_or_recover(&self.routes);
             guard.menu_routes.get(item_id).cloned()
         };
         let Some(targets) = targets else {
@@ -539,28 +492,18 @@ struct DeferredDropQueue {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DeferredDropQueue {
-    fn lock_state(&self) -> Option<std::sync::MutexGuard<'_, DeferredDropState>> {
-        lock_for_drop(&self.state, "native tray deferred drop queue")
-    }
-
     fn record_owner(&self, handle_id: u64, owner_thread: ThreadId) {
-        let Some(mut guard) = self.lock_state() else {
-            return;
-        };
-        guard.owners.insert(handle_id, owner_thread);
+        lock_or_recover(&self.state)
+            .owners
+            .insert(handle_id, owner_thread);
     }
 
     fn remove_owner(&self, handle_id: u64) {
-        let Some(mut guard) = self.lock_state() else {
-            return;
-        };
-        guard.owners.remove(&handle_id);
+        lock_or_recover(&self.state).owners.remove(&handle_id);
     }
 
     fn enqueue_if_live(&self, owner_thread: ThreadId, handle_id: u64) -> bool {
-        let Some(mut guard) = self.lock_state() else {
-            return false;
-        };
+        let mut guard = lock_or_recover(&self.state);
         if guard.owners.get(&handle_id) != Some(&owner_thread) {
             return false;
         }
@@ -574,29 +517,16 @@ impl DeferredDropQueue {
     }
 
     fn take_for_thread(&self, thread_id: ThreadId) -> Vec<u64> {
-        let Some(mut guard) = self.lock_state() else {
-            return Vec::new();
-        };
-        guard.pending.remove(&thread_id).unwrap_or_default()
+        lock_or_recover(&self.state)
+            .pending
+            .remove(&thread_id)
+            .unwrap_or_default()
     }
 
     fn clear_thread(&self, thread_id: ThreadId) {
-        let Some(mut guard) = self.lock_state() else {
-            return;
-        };
+        let mut guard = lock_or_recover(&self.state);
         guard.owners.retain(|_, owner| *owner != thread_id);
         guard.pending.remove(&thread_id);
-    }
-}
-
-fn lock_for_drop<'a, T>(
-    mutex: &'a std::sync::Mutex<T>,
-    label: &str,
-) -> Option<std::sync::MutexGuard<'a, T>> {
-    match mutex.lock() {
-        Ok(guard) => Some(guard),
-        Err(_) if std::thread::panicking() => None,
-        Err(poisoned) => panic!("{label} mutex poisoned: {poisoned}"),
     }
 }
 
@@ -1240,5 +1170,93 @@ mod tests {
         assert!(!router.dispatch_menu_event(&muda::MenuEvent {
             id: muda::MenuId::new("quit"),
         }));
+    }
+
+    #[test]
+    fn tray_router_deferred_queue_and_in_memory_backend_recover_from_poisoned_locks() {
+        // 1. Poison NativeTrayRouter.routes and verify register/dispatch/replace/guard/unregister recover.
+        let router = Arc::new(NativeTrayRouter::default());
+        let router_poison = Arc::clone(&router);
+        let _ = std::thread::spawn(move || {
+            let _guard = router_poison.routes.lock().unwrap();
+            panic!("intentional poison of NativeTrayRouter.routes");
+        })
+        .join();
+        assert!(router.routes.is_poisoned());
+
+        let (tx, rx) = flume::bounded(8);
+        let initial_menu = HashSet::from(["open".to_string()]);
+        router.register(77, "poisoned-tray".to_string(), &initial_menu, tx.clone());
+        let handler_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&handler_hits);
+        let handler_guard = router.register_guard(Arc::new(move |_| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(router.dispatch_tray_event(make_click("poisoned-tray", MouseButton::Left)));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::LeftClick));
+        assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+
+        let updated_menu = HashSet::from(["quit".to_string()]);
+        router.replace_menu_items(77, &initial_menu, &updated_menu, &tx);
+        assert!(router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("quit"),
+        }));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(TrayEvent::MenuItemClicked {
+                id: "quit".to_string()
+            })
+        );
+        drop(handler_guard);
+        router.unregister(77, "poisoned-tray", &updated_menu);
+        assert!(!router.dispatch_tray_event(make_click("poisoned-tray", MouseButton::Left)));
+
+        // 2. Poison DeferredDropQueue.state and verify owner tracking & drain recover.
+        let queue = Arc::new(DeferredDropQueue::default());
+        let queue_poison = Arc::clone(&queue);
+        let _ = std::thread::spawn(move || {
+            let _guard = queue_poison.state.lock().unwrap();
+            panic!("intentional poison of DeferredDropQueue.state");
+        })
+        .join();
+        assert!(queue.state.is_poisoned());
+        let owner = std::thread::current().id();
+        queue.record_owner(99, owner);
+        assert!(queue.enqueue_if_live(owner, 99));
+        assert_eq!(queue.take_for_thread(owner), vec![99]);
+        queue.clear_thread(owner);
+
+        // 3. Poison InMemoryTrayBackend.state and verify create, updates, events, and Drop recover.
+        let backend = InMemoryTrayBackend::new();
+        let state_poison = Arc::clone(&backend.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_poison.lock().unwrap();
+            panic!("intentional poison of InMemoryTrayBackend.state");
+        })
+        .join();
+        assert!(backend.state.is_poisoned());
+
+        let cfg = TrayConfig::new("poison-test").with_tooltip("Initial");
+        let mut created = backend.create(&cfg).expect("create after poison");
+        assert!(backend.is_active());
+        assert_eq!(backend.create_count(), 1);
+        created
+            .instance
+            .set_tooltip(Some("Recovered"))
+            .expect("set_tooltip after poison");
+        assert_eq!(backend.tooltip().as_deref(), Some("Recovered"));
+        created
+            .instance
+            .set_menu(&[TrayMenuItem::Action {
+                id: "quit".to_string(),
+                label: "Quit".to_string(),
+                enabled: true,
+            }])
+            .expect("set_menu after poison");
+        assert_eq!(backend.menu().len(), 1);
+        assert!(backend.send_event(TrayEvent::LeftClick));
+        drop(created.instance);
+        assert!(!backend.is_active());
     }
 }

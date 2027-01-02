@@ -7,17 +7,9 @@ from typing import Any
 
 from behave import given, then
 
-_UNDERSCORE_JOURNAL_PLUGINS: dict[str, str] = {
-    "secret-store": "secret_store",
-    "global-hotkey": "global_hotkey",
-    "single-instance": "single_instance",
-}
-
-
 def resolve_journal_plugin(plugin: str, _op: str = "") -> str:
-    """Normalize plugin names to the canonical `plugin` field recorded in MockIoHub's journal."""
-    cleaned = plugin.strip()
-    return _UNDERSCORE_JOURNAL_PLUGINS.get(cleaned, cleaned)
+    """Normalize plugin names to canonical kebab-case matching `draki_runtime::mock_io::canonical_plugin_name`."""
+    return plugin.strip().replace("_", "-")
 
 
 def _serialize_entry(entry: dict[str, Any]) -> str:
@@ -68,7 +60,8 @@ def step_assert_mock_io_journal_redacted(
     matching = [
         entry
         for entry in context.app.mock_io_journal()
-        if entry.get("plugin") == canonical and entry.get("op") == op
+        if str(entry.get("plugin") or "").strip().replace("_", "-") == canonical
+        and entry.get("op") == op
     ]
     assert matching, f"Expected at least one journal entry for {canonical}.{op}"
     for entry in matching:
