@@ -76,26 +76,23 @@ pub struct DevOptions {
     pub record: RecordEnvConfig,
 }
 
-fn is_watched_asset_extension(ext_lower: &str) -> bool {
-    matches!(
-        ext_lower,
-        "svg"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "avif"
-            | "ico"
-            | "icns"
-            | "bmp"
-            | "ttf"
-            | "otf"
-            | "woff"
-            | "woff2"
-    )
+#[inline]
+fn is_watched_asset_extension(ext: &str) -> bool {
+    const ASSET_EXTS: &[&str] = &[
+        "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "icns", "bmp", "ttf", "otf",
+        "woff", "woff2",
+    ];
+    ASSET_EXTS.iter().any(|cand| ext.eq_ignore_ascii_case(cand))
 }
 
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
+#[inline]
 fn is_cargo_manifest_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -110,18 +107,19 @@ pub fn is_watched_source_path(path: &Path) -> bool {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return false;
         };
-        let ext_lower = ext.to_ascii_lowercase();
-        let is_code_or_cfg = matches!(
-            ext_lower.as_str(),
-            "tsx" | "ts" | "mdx" | "rs" | "css" | "json"
-        );
-        if !is_code_or_cfg && !is_watched_asset_extension(&ext_lower) {
+        let is_code_or_cfg = ext.eq_ignore_ascii_case("tsx")
+            || ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("mdx")
+            || ext.eq_ignore_ascii_case("rs")
+            || ext.eq_ignore_ascii_case("css")
+            || ext.eq_ignore_ascii_case("json");
+        if !is_code_or_cfg && !is_watched_asset_extension(ext) {
             return false;
         }
         if path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".draki-codemap.json"))
+            .is_some_and(|name| ends_with_ignore_ascii_case(name, ".draki-codemap.json"))
         {
             return false;
         }
@@ -601,6 +599,8 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
 
     println!("[draki dev] Watching for changes... (Press Ctrl+C to stop)");
 
+    let mut last_codegen_fp: Option<(PathBuf, Option<String>)> = None;
+
     while let Some(changed_paths) =
         wait_for_debounced_change_or_shutdown(&rx, DEBOUNCE_WINDOW, || {
             child.reap();
@@ -704,13 +704,17 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
         );
         let mut codegen_outputs_changed = false;
         if config_reloaded || needs_codegen_for_paths(&relevant_paths) {
-            let before_fp = fingerprint_codegen_outputs(&active_out_dir);
+            let before_fp = match last_codegen_fp.as_ref() {
+                Some((dir, fp)) if dir == &active_out_dir => fp.clone(),
+                _ => fingerprint_codegen_outputs(&active_out_dir),
+            };
             if let Err(err) = warm_runner.run_codegen_for_config(
                 &abs_config,
                 raw_config.as_ref(),
                 resolved_config.as_ref(),
                 true,
             ) {
+                last_codegen_fp = None;
                 if shutdown_signal::requested() {
                     break;
                 }
@@ -720,6 +724,7 @@ pub fn run_dev_loop(opts: &DevOptions) -> Result<()> {
             }
             let after_fp = fingerprint_codegen_outputs(&active_out_dir);
             codegen_outputs_changed = before_fp != after_fp;
+            last_codegen_fp = Some((active_out_dir.clone(), after_fp));
         }
 
         if shutdown_signal::requested() {
@@ -1332,6 +1337,9 @@ fn path_has_prefix_case_insensitive(path: &Path, prefix: &Path) -> bool {
 }
 
 fn is_under_ignored_dir(path: &Path, ignored_out_dirs: &[PathBuf]) -> bool {
+    if ignored_out_dirs.is_empty() {
+        return false;
+    }
     let clean = normalize_lexical_path(&strip_windows_verbatim_prefix(path.to_path_buf()));
     if ignored_out_dirs
         .iter()
@@ -1403,8 +1411,7 @@ fn is_direct_cargo_or_asset_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let ext_lower = ext.to_ascii_lowercase();
-    ext_lower == "rs" || is_watched_asset_extension(&ext_lower)
+    ext.eq_ignore_ascii_case("rs") || is_watched_asset_extension(ext)
 }
 
 fn needs_codegen_for_paths(relevant_paths: &[PathBuf]) -> bool {

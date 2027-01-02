@@ -458,3 +458,34 @@ fn lifecycle_dispatch_empty_listeners_zero_alloc() {
         "dispatch_event with on_event hook and empty listeners allocated {hook_allocs}x"
     );
 }
+
+#[test]
+fn chart_debug_inactive_zero_alloc() {
+    use draki_runtime::chart_debug::{
+        get_chart_override, is_chart_debug_active, live_charts, remove_live_chart,
+    };
+
+    let ((), allocs) = allocs_during(|| {
+        for _ in 0..64 {
+            assert!(!is_chart_debug_active());
+            assert!(get_chart_override(black_box("chart-1")).is_none());
+            assert!(live_charts().is_empty());
+            remove_live_chart(black_box("chart-1"));
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "inactive chart_debug fast path allocated {allocs}x"
+    );
+}
+
+#[test]
+fn location_parse_canonical_percent_encoded_single_alloc() {
+    // Previously allocated an intermediate normalized String before percent-decoding.
+    let (loc, allocs) = allocs_during(|| Location::parse(black_box("/settings/My%20Profile")));
+    assert_eq!(loc.pathname, "/settings/My Profile");
+    assert_eq!(
+        allocs, 1,
+        "Location::parse on canonical percent-encoded path allocated {allocs}x (expected 1)"
+    );
+}

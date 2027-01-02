@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -101,6 +101,7 @@ struct AppHandleInner {
     #[debug(skip)]
     tx: flume::Sender<AppCommand>,
     next_listener_id: AtomicU64,
+    has_listeners: AtomicBool,
     #[debug(skip)]
     listeners: Mutex<Vec<(ListenerId, Arc<dyn SystemEventListener>)>>,
 }
@@ -135,6 +136,7 @@ impl AppHandle {
                 close_policy: AtomicU8::new(ClosePolicy::QuitOnLastWindow.to_u8()),
                 tx,
                 next_listener_id: AtomicU64::new(1),
+                has_listeners: AtomicBool::new(false),
                 listeners: Mutex::new(Vec::new()),
             }),
         }
@@ -177,6 +179,7 @@ impl AppHandle {
         let id = ListenerId(self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed));
         let mut guard = lock_or_recover(&self.inner.listeners);
         guard.push((id, listener));
+        self.inner.has_listeners.store(true, Ordering::Release);
         id
     }
 
@@ -185,6 +188,9 @@ impl AppHandle {
         let mut guard = lock_or_recover(&self.inner.listeners);
         let before = guard.len();
         guard.retain(|(existing, _)| *existing != id);
+        self.inner
+            .has_listeners
+            .store(!guard.is_empty(), Ordering::Release);
         guard.len() != before
     }
 
@@ -310,6 +316,9 @@ impl AppHandle {
     }
 
     fn notify_listeners(&self, event: &SystemEvent) {
+        if !self.inner.has_listeners.load(Ordering::Acquire) {
+            return;
+        }
         let snapshot: Vec<Arc<dyn SystemEventListener>> = {
             let guard = lock_or_recover(&self.inner.listeners);
             if guard.is_empty() {

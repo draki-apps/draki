@@ -225,6 +225,7 @@ impl ChartOverrideRegistry {
 }
 
 static HAS_CHART_OVERRIDES: AtomicBool = AtomicBool::new(false);
+static HAS_LIVE_CHARTS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CHART_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
 const CHART_DEBUG_OVERRIDE_AUTO: u8 = 0;
 const CHART_DEBUG_OVERRIDE_INACTIVE: u8 = 1;
@@ -335,9 +336,13 @@ pub fn report_live_chart(snapshot: LiveChartSnapshot) {
         .write()
         .unwrap_or_else(|e| e.into_inner());
     reg.upsert(snapshot, MAX_LIVE_CHARTS);
+    HAS_LIVE_CHARTS.store(!reg.entries.is_empty(), Ordering::Release);
 }
 
 pub fn live_charts() -> Vec<LiveChartSnapshot> {
+    if !HAS_LIVE_CHARTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let reg = live_charts_store()
         .read()
         .unwrap_or_else(|e| e.into_inner());
@@ -347,10 +352,17 @@ pub fn live_charts() -> Vec<LiveChartSnapshot> {
 /// Removes a single live chart snapshot by `chart_id` (e.g. when a chart unmounts).
 /// Returns `true` if an entry was present and removed.
 pub fn remove_live_chart(chart_id: &str) -> bool {
+    if !HAS_LIVE_CHARTS.load(Ordering::Acquire) {
+        return false;
+    }
     let mut reg = live_charts_store()
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    reg.entries.remove(chart_id).is_some()
+    let removed = reg.entries.remove(chart_id).is_some();
+    if removed {
+        HAS_LIVE_CHARTS.store(!reg.entries.is_empty(), Ordering::Release);
+    }
+    removed
 }
 
 pub fn clear_live_charts() {
@@ -359,6 +371,7 @@ pub fn clear_live_charts() {
         .unwrap_or_else(|e| e.into_inner());
     reg.entries.clear();
     reg.next_seq = 0;
+    HAS_LIVE_CHARTS.store(false, Ordering::Release);
 }
 
 #[cfg(test)]

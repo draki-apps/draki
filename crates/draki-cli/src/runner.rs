@@ -622,6 +622,7 @@ struct WarmRunnerProcess {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    line_buf: String,
 }
 
 #[derive(Debug, Clone)]
@@ -865,6 +866,7 @@ impl WarmRunner {
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
+            line_buf: String::new(),
         });
         Ok(())
     }
@@ -892,12 +894,11 @@ impl WarmRunner {
             .context("failed to write NDJSON build request to warm TS runner")
             .map_err(WarmAttemptError::Transport)?;
 
-        let mut raw_line = String::new();
         loop {
-            raw_line.clear();
+            proc.line_buf.clear();
             let bytes_read = proc
                 .stdout
-                .read_line(&mut raw_line)
+                .read_line(&mut proc.line_buf)
                 .context("failed to read NDJSON response from warm TS runner")
                 .map_err(WarmAttemptError::Transport)?;
             if bytes_read == 0 {
@@ -909,12 +910,13 @@ impl WarmRunner {
                     "warm TS runner closed stdout unexpectedly{exit_detail}"
                 )));
             }
-            if !raw_line.trim().is_empty() {
+            if !proc.line_buf.trim().is_empty() {
                 break;
             }
         }
 
-        let resp = parse_warm_build_response(&raw_line).map_err(WarmAttemptError::Transport)?;
+        let resp =
+            parse_warm_build_response(&proc.line_buf).map_err(WarmAttemptError::Transport)?;
         if req.id.is_some() && resp.id != req.id {
             return Err(WarmAttemptError::Transport(anyhow::anyhow!(
                 "warm TS runner response id mismatch: expected {:?}, got {:?}",

@@ -212,6 +212,11 @@ fn percent_decode_with_filter<'a>(
                 i += 3;
                 continue;
             }
+            if first.is_ascii() {
+                out.push(first as char);
+                i += 3;
+                continue;
+            }
 
             let run_start = i;
             raw_buf.clear();
@@ -295,12 +300,12 @@ fn keep_pathname_byte_encoded(byte: u8, rest: &[u8]) -> bool {
     false
 }
 
-fn decode_normalized_pathname(normalized: String) -> String {
+fn decode_normalized_pathname(normalized: Cow<'_, str>) -> String {
     if !normalized.as_bytes().contains(&b'%') {
-        return normalized;
+        return normalized.into_owned();
     }
     let decoded = match percent_decode_with_filter(&normalized, keep_pathname_byte_encoded) {
-        Cow::Borrowed(_) => return normalized,
+        Cow::Borrowed(_) => return normalized.into_owned(),
         Cow::Owned(s) => s,
     };
     if is_canonical_pathname(&decoded) {
@@ -381,7 +386,7 @@ impl Location {
             Some((left, right)) => (left, right),
             None => (before_hash, ""),
         };
-        let pathname = decode_normalized_pathname(normalize_pathname(raw_path));
+        let pathname = decode_normalized_pathname(normalize_pathname_cow(raw_path));
         let mut query = BTreeMap::new();
         let mut bare_query_keys = BTreeSet::new();
         if !raw_query.is_empty() {
@@ -393,7 +398,9 @@ impl Location {
                     Some((k, v)) => {
                         let decoded_k = percent_decode_query(k).into_owned();
                         let decoded_v = percent_decode_query(v).into_owned();
-                        bare_query_keys.remove(&decoded_k);
+                        if !bare_query_keys.is_empty() {
+                            bare_query_keys.remove(&decoded_k);
+                        }
                         query.insert(decoded_k, decoded_v);
                     }
                     None => {
