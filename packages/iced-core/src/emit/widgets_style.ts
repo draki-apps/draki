@@ -29,6 +29,13 @@ interface DynamicAdaptiveStyleSpec {
   opacityStmt?: (opExpr: string) => string;
 }
 
+interface DisabledAdaptiveStyleSpec {
+  /** Native Iced `Status::Disabled` match expression, or omitted for controls without `Status::Disabled`. */
+  statusMatchExpr?: string;
+  /** True when the widget lacks native `Status::Disabled` dimming (`Slider`, `Select`, `Radio`). */
+  lacksNativeDisabledStatus?: boolean;
+}
+
 function collectDynamicAdaptiveLines(
   dyn: Record<string, IrValue> | undefined,
   ctx: EmitViewContext,
@@ -75,23 +82,8 @@ function buildAdaptiveStyleClosure(
   dynSpec?: DynamicAdaptiveStyleSpec,
   hoverMatchExpr?: string,
   internKind?: "INP",
+  disabledSpec?: DisabledAdaptiveStyleSpec,
 ): AdaptiveStyleEmission {
-  const lightLines = emitMutLines(node.props, node.tag);
-  const darkDiff = diffDarkProps(node.props, node.dark?.props);
-  const darkLines = darkDiff ? emitMutLines(darkDiff, node.tag) : [];
-  const staticHoverLines =
-    hasStatusParam && hoverMatchExpr && node.states?.hovered
-      ? emitMutLines(node.states.hovered, node.tag)
-      : [];
-
-  const lets: string[] = [];
-  const dataRules = ctx ? (node.data_styles ?? []) : [];
-  const dataConds = ctx && dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
-  const usedDataIndices = new Set<number>();
-  const dataLightStmts: string[] = [];
-  const dataDarkStmts: string[] = [];
-  const dataHoverStmts: string[] = [];
-
   const emitLinesWithOpacity = (
     props: Record<string, IrValue> | undefined,
   ): string[] => {
@@ -103,6 +95,35 @@ function buildAdaptiveStyleClosure(
     }
     return lines;
   };
+
+  const lightLines = emitLinesWithOpacity(node.props);
+  const darkDiff = diffDarkProps(node.props, node.dark?.props);
+  const darkLines = darkDiff ? emitLinesWithOpacity(darkDiff) : [];
+  const staticHoverLines =
+    hasStatusParam && hoverMatchExpr && node.states?.hovered
+      ? emitLinesWithOpacity(node.states.hovered)
+      : [];
+
+  const disabledProp = node.props.disabled;
+  const isStaticDisabled = disabledProp?.kind === "boolean" && disabledProp.value === true;
+  const isDynamicDisabled = Boolean(disabledProp && disabledProp.kind !== "boolean");
+  const hasDisabledProp = isStaticDisabled || isDynamicDisabled;
+
+  const explicitDisabledLight = emitLinesWithOpacity(node.states?.disabled);
+  const darkDisabledDiff = node.states?.disabled
+    ? diffDarkProps(node.states.disabled, node.dark?.states?.disabled)
+    : node.dark?.states?.disabled;
+  const explicitDisabledDark = emitLinesWithOpacity(darkDisabledDiff);
+  const hasExplicitDisabledStyles =
+    explicitDisabledLight.length > 0 || explicitDisabledDark.length > 0;
+
+  const lets: string[] = [];
+  const dataRules = ctx ? (node.data_styles ?? []) : [];
+  const dataConds = ctx && dataRules.length > 0 ? emitDataStyleConds(dataRules, ctx) : null;
+  const usedDataIndices = new Set<number>();
+  const dataLightStmts: string[] = [];
+  const dataDarkStmts: string[] = [];
+  const dataHoverStmts: string[] = [];
 
   if (dataConds) {
     for (let i = 0; i < dataRules.length; i++) {
@@ -155,13 +176,51 @@ function buildAdaptiveStyleClosure(
 
   const allDarkLines = [...darkLines, ...dataDarkStmts, ...dynDarkLines];
   const allHoverLines = [...staticHoverLines, ...dataHoverStmts, ...dynHoverLines];
+  const hasBaseCustomLines =
+    lightLines.length > 0 ||
+    dataLightStmts.length > 0 ||
+    allDarkLines.length > 0 ||
+    dynLines.length > 0;
+
+  let disabledStmts: string[] = [];
+  let disabledCond: string | undefined;
+  let capturesDisabledVar = false;
+  if (disabledSpec && dynSpec?.opacityStmt) {
+    if (disabledSpec.lacksNativeDisabledStatus) {
+      if (hasDisabledProp) {
+        disabledCond = isStaticDisabled ? "true" : "__draki_disabled";
+        capturesDisabledVar = isDynamicDisabled;
+        if (hasExplicitDisabledStyles) {
+          disabledStmts = [
+            ...explicitDisabledLight,
+            ...(explicitDisabledDark.length > 0
+              ? [emitGuardedStmts("theme.extended_palette().is_dark", explicitDisabledDark)]
+              : []),
+          ];
+        } else {
+          disabledStmts = [dynSpec.opacityStmt("0.5_f32")];
+        }
+      }
+    } else if (disabledSpec.statusMatchExpr) {
+      if (hasExplicitDisabledStyles) {
+        disabledCond = disabledSpec.statusMatchExpr;
+        disabledStmts = [
+          ...explicitDisabledLight,
+          ...(explicitDisabledDark.length > 0
+            ? [emitGuardedStmts("theme.extended_palette().is_dark", explicitDisabledDark)]
+            : []),
+        ];
+      } else if (hasDisabledProp && hasBaseCustomLines) {
+        disabledCond = disabledSpec.statusMatchExpr;
+        disabledStmts = [dynSpec.opacityStmt("0.5_f32")];
+      }
+    }
+  }
 
   if (
-    lightLines.length === 0 &&
-    dataLightStmts.length === 0 &&
-    allDarkLines.length === 0 &&
-    dynLines.length === 0 &&
-    allHoverLines.length === 0
+    !hasBaseCustomLines &&
+    allHoverLines.length === 0 &&
+    disabledStmts.length === 0
   ) {
     return { suffix: "", lets: [] };
   }
@@ -176,15 +235,26 @@ function buildAdaptiveStyleClosure(
   if (allDarkLines.length > 0) {
     bodyParts.push(emitGuardedStmts("theme.extended_palette().is_dark", allDarkLines));
   }
-  if (allHoverLines.length > 0 && hoverMatchExpr) {
-    bodyParts.push(emitGuardedStmts(hoverMatchExpr, allHoverLines));
+  if (allHoverLines.length > 0 && hoverMatchExpr && disabledCond !== "true") {
+    const effectiveHoverCond =
+      disabledCond && disabledSpec?.lacksNativeDisabledStatus
+        ? `!${disabledCond} && (${hoverMatchExpr})`
+        : hoverMatchExpr;
+    bodyParts.push(emitGuardedStmts(effectiveHoverCond, allHoverLines));
+  }
+  if (disabledStmts.length > 0 && disabledCond) {
+    if (disabledCond === "true") {
+      bodyParts.push(...disabledStmts);
+    } else {
+      bodyParts.push(emitGuardedStmts(disabledCond, disabledStmts));
+    }
   }
   bodyParts.push("style");
   const bodyStr = bodyParts.join(" ");
-  const movePrefix = lets.length > 0 ? "move " : "";
+  const movePrefix = lets.length > 0 || capturesDisabledVar ? "move " : "";
   const inlineClosure = `${movePrefix}|${params}| { ${bodyStr} }`;
   const styleArg =
-    lets.length === 0 && internKind === "INP" && ctx?.stylePool
+    movePrefix === "" && internKind === "INP" && ctx?.stylePool
       ? ctx.stylePool.internInputStyle(inlineClosure, bodyStr, true, hasStatusParam)
       : inlineClosure;
   return {
@@ -219,10 +289,45 @@ export function emitInputStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSty
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.value = style.value.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.value = style.value.scale_alpha(__op); style.placeholder = style.placeholder.scale_alpha(__op); style.icon = style.icon.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::text_input::Status::Hovered | iced::widget::text_input::Status::Focused { is_hovered: true })",
     "INP",
+    { statusMatchExpr: "matches!(status, iced::widget::text_input::Status::Disabled)" },
+  );
+}
+
+export function emitTextEditorStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveStyleEmission {
+  return buildAdaptiveStyleClosure(
+    node,
+    "iced::widget::text_editor::default(theme, status)",
+    true,
+    (props, tag) => {
+      const lines: string[] = [];
+      const bg = readColor(props, "bg", tag);
+      if (bg) lines.push(`style.background = ${emitColor(bg)}.into();`);
+      const color = readColor(props, "color", tag);
+      if (color) lines.push(`style.value = ${emitColor(color)};`);
+      const borderColor = readColor(props, "border_color", tag);
+      const borderWidth = readNumber(props, "border_width", tag);
+      const radius = readRadius(props, "radius", tag);
+      if (borderColor || borderWidth !== undefined || radius !== undefined) {
+        lines.push(`style.border = ${emitBorder(borderColor, borderWidth, radius, "style.border")};`);
+      }
+      return lines;
+    },
+    ctx,
+    {
+      bgStmt: (c) => `style.background = ${c}.into();`,
+      colorStmt: (c) => `style.value = ${c};`,
+      borderColorStmt: (c) => `style.border.color = ${c};`,
+      borderWidthStmt: (w) => `style.border.width = ${w};`,
+      radiusStmt: (r) => `style.border.radius = ${r}.into();`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.value = style.value.scale_alpha(__op); style.placeholder = style.placeholder.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
+    },
+    "matches!(status, iced::widget::text_editor::Status::Hovered)",
+    undefined,
+    { statusMatchExpr: "matches!(status, iced::widget::text_editor::Status::Disabled)" },
   );
 }
 
@@ -252,9 +357,11 @@ export function emitCheckboxStyle(node: IrNode, ctx?: EmitViewContext): Adaptive
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.border.color = style.border.color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.icon_color = style.icon_color.scale_alpha(__op); style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::checkbox::Status::Hovered { .. })",
+    undefined,
+    { statusMatchExpr: "matches!(status, iced::widget::checkbox::Status::Disabled { .. })" },
   );
 }
 
@@ -284,9 +391,11 @@ export function emitSwitchStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSt
       borderColorStmt: (c) => `style.background_border_color = ${c};`,
       borderWidthStmt: (w) => `style.background_border_width = ${w};`,
       radiusStmt: (r) => `style.border_radius = Some(${r}.into());`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.background_border_color = style.background_border_color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.foreground = style.foreground.scale_alpha(__op); style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.background_border_color = style.background_border_color.scale_alpha(__op); style.foreground_border_color = style.foreground_border_color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::toggler::Status::Hovered { .. })",
+    undefined,
+    { statusMatchExpr: "matches!(status, iced::widget::toggler::Status::Disabled { .. })" },
   );
 }
 
@@ -313,9 +422,11 @@ export function emitSliderStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSt
       colorStmt: (c) => `style.rail.backgrounds.0 = ${c}.into();`,
       borderColorStmt: (c) => `style.handle.border_color = ${c};`,
       borderWidthStmt: (w) => `style.handle.border_width = ${w};`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.handle.border_color = style.handle.border_color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.rail.backgrounds.0 = style.rail.backgrounds.0.scale_alpha(__op); style.rail.backgrounds.1 = style.rail.backgrounds.1.scale_alpha(__op); style.handle.background = style.handle.background.scale_alpha(__op); style.handle.border_color = style.handle.border_color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::slider::Status::Hovered)",
+    undefined,
+    { lacksNativeDisabledStatus: true },
   );
 }
 
@@ -410,9 +521,11 @@ export function emitSelectStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSt
       borderColorStmt: (c) => `style.border.color = ${c};`,
       borderWidthStmt: (w) => `style.border.width = ${w};`,
       radiusStmt: (r) => `style.border.radius = ${r}.into();`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.text_color = style.text_color.scale_alpha(__op); style.placeholder_color = style.placeholder_color.scale_alpha(__op); style.handle_color = style.handle_color.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::pick_list::Status::Hovered)",
+    undefined,
+    { lacksNativeDisabledStatus: true },
   );
 }
 
@@ -442,8 +555,10 @@ export function emitRadioStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSty
       colorStmt: (c) => `{ style.text_color = Some(${c}); style.dot_color = ${c}; }`,
       borderColorStmt: (c) => `style.border_color = ${c};`,
       borderWidthStmt: (w) => `style.border_width = ${w};`,
-      opacityStmt: (op) => `{ let __op = ${op}; style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.dot_color = style.dot_color.scale_alpha(__op); style.border_color = style.border_color.scale_alpha(__op); }`,
+      opacityStmt: (op) => `{ let __op = ${op}; style.background = style.background.scale_alpha(__op); style.text_color = style.text_color.map(|c| c.scale_alpha(__op)); style.dot_color = style.dot_color.scale_alpha(__op); style.border_color = style.border_color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::radio::Status::Hovered { .. })",
+    undefined,
+    { lacksNativeDisabledStatus: true },
   );
 }

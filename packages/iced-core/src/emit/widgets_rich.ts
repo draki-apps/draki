@@ -30,7 +30,10 @@ import {
   readNumber,
   readPadding,
   readString,
+  resolveCrossAxisLengths,
   statePathExpr,
+  wrapIcedCrossAxisFraction,
+  wrapIcedDisabledGuard,
 } from "./primitives.ts";
 import {
   appendCollectionChildren,
@@ -38,7 +41,7 @@ import {
   maybeOutlineIcedNode,
 } from "./widgets_basic.ts";
 import { emitImage, emitMotion, emitSvg } from "./widgets_media.ts";
-import { emitSliderStyle } from "./widgets_style.ts";
+import { emitSliderStyle, emitTextEditorStyle } from "./widgets_style.ts";
 
 export { emitImage, emitMotion, emitSvg };
 
@@ -47,7 +50,7 @@ export function emitTooltip(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const target = emitSingleOrColumnChildren(node.children, "Tooltip", ctx, emitNode);
+  const target = emitSingleOrColumnChildren(node.children, "Tooltip", { ...ctx, parentAxis: "column" }, emitNode);
   const contentProp = node.props.content;
   if (!contentProp) throw new StaticEvalError(`<Tooltip> requires a "content" prop.`);
   const tipExpr =
@@ -157,17 +160,22 @@ export function emitStackOverlay(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let expr = `iced::widget::Stack::new()${appendCollectionChildren(node.children, "Stack", ctx, emitNode)}`;
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  let expr = `iced::widget::Stack::new()${appendCollectionChildren(node.children, "Stack", childCtx, emitNode)}`;
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "Stack");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "Stack",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
-  const height = readLength(node.props, "height", "Stack");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
   const clip = readBool(node.props, "clip", "Stack");
   if (clip !== undefined) expr += `.clip(${clip})`;
-  return expr;
+  return wrapIcedCrossAxisFraction(expr, crossWidthRatio, crossHeightRatio);
 }
 
 export function emitGrid(
@@ -175,7 +183,8 @@ export function emitGrid(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let expr = `iced::widget::Grid::new()${appendCollectionChildren(node.children, "Grid", ctx, emitNode)}`;
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  let expr = `iced::widget::Grid::new()${appendCollectionChildren(node.children, "Grid", childCtx, emitNode)}`;
   const dyn = node.dynamic_styles;
   const columns = readNumber(node.props, "columns", "Grid");
   if (columns !== undefined) expr += `.columns(${Math.max(1, Math.trunc(columns))})`;
@@ -184,10 +193,10 @@ export function emitGrid(
   const spacing = readNumber(node.props, "spacing", "Grid");
   if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
   else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
-  const width = readLength(node.props, "width", "Grid");
+  const width = readLength(node.props, "width", "Grid", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicPixels(dyn.width, ctx)})`;
   else if (width && width.mode === "fixed") expr += `.width(${formatFloat(width.value)})`;
-  const height = readLength(node.props, "height", "Grid");
+  const height = readLength(node.props, "height", "Grid", ctx.parentAxis);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
   return expr;
@@ -198,19 +207,24 @@ export function emitPin(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let expr = `iced::widget::pin(${emitSingleOrColumnChildren(node.children, "Pin", ctx, emitNode)})`;
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  let expr = `iced::widget::pin(${emitSingleOrColumnChildren(node.children, "Pin", childCtx, emitNode)})`;
   const dyn = node.dynamic_styles;
   const x = readNumber(node.props, "x", "Pin");
   if (x !== undefined) expr += `.x(${formatFloat(x)})`;
   const y = readNumber(node.props, "y", "Pin");
   if (y !== undefined) expr += `.y(${formatFloat(y)})`;
-  const width = readLength(node.props, "width", "Pin");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "Pin",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
-  const height = readLength(node.props, "height", "Pin");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
-  return expr;
+  return wrapIcedCrossAxisFraction(expr, crossWidthRatio, crossHeightRatio);
 }
 
 export function emitVerticalSlider(node: IrNode, ctx: EmitViewContext): string {
@@ -221,17 +235,34 @@ export function emitVerticalSlider(node: IrNode, ctx: EmitViewContext): string {
   if (!onChange) {
     throw new StaticEvalError(`<VerticalSlider> requires an "onChange" message handler.`);
   }
-  const handler = emitPayloadMessageClosure(onChange, "VerticalSlider", "onChange", ctx);
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+  const noopMsg = ctx.mode.kind === "routed_page" ? "RouteEvent::Noop" : "AppMessage::Noop";
+  const handler = isStaticDisabled
+    ? `|_| ${noopMsg}`
+    : isDynamicDisabled
+      ? emitPayloadClosureWithDisabled(onChange, "VerticalSlider", "onChange", ctx, {
+          disabledVar: "__draki_disabled",
+        })
+      : emitPayloadMessageClosure(onChange, "VerticalSlider", "onChange", ctx);
   let expr = `iced::widget::vertical_slider(${formatFloat(min)}..=${formatFloat(max)}, ${valueExpr}, ${handler})`;
   const step = readNumber(node.props, "step", "VerticalSlider");
   if (step !== undefined) expr += `.step(${formatFloat(step)})`;
-  const width = readLength(node.props, "width", "VerticalSlider");
+  const width = readLength(node.props, "width", "VerticalSlider", ctx.parentAxis);
   if (width && width.mode === "fixed") expr += `.width(${formatFloat(width.value)})`;
-  const height = readLength(node.props, "height", "VerticalSlider");
+  const height = readLength(node.props, "height", "VerticalSlider", ctx.parentAxis);
   if (height) expr += `.height(${emitLength(height)})`;
   const sliderStyle = emitSliderStyle(node, ctx);
   expr += sliderStyle.suffix;
-  return wrapWithPreludeLets(expr, sliderStyle.lets);
+  const lets = [...sliderStyle.lets];
+  if (isStaticDisabled) {
+    expr = wrapIcedDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
+    lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapIcedDisabledGuard(expr, "__draki_disabled");
+  }
+  return wrapWithPreludeLets(expr, lets);
 }
 
 export function emitMouseArea(
@@ -239,7 +270,8 @@ export function emitMouseArea(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let expr = `iced::widget::mouse_area(${emitSingleOrColumnChildren(node.children, "MouseArea", ctx, emitNode)})`;
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  let expr = `iced::widget::mouse_area(${emitSingleOrColumnChildren(node.children, "MouseArea", childCtx, emitNode)})`;
   const handlers: Array<[string, string]> = [
     ["on_press", "on_press"],
     ["on_release", "on_release"],
@@ -330,14 +362,18 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
       `<TextEditor> requires a "content" prop bound to an iced::widget::text_editor::Content state field.`,
     );
   }
+  const disabled = node.props.disabled;
+  const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
+  const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
+
   let expr = `iced::widget::text_editor(&${statePathExpr(contentProp.path, ctx, contentProp.source)})`;
   if (node.props.placeholder) {
     expr += `.placeholder(${emitStringRefExpr(node.props.placeholder, ctx)})`;
   }
-  if (node.props.on_action) {
+  if (node.props.on_action && !isStaticDisabled && !isDynamicDisabled) {
     expr += `.on_action(${emitPayloadMessageClosure(node.props.on_action, "TextEditor", "onAction", ctx)})`;
   }
-  if (ctx.hasAnyShortcuts) {
+  if (ctx.hasAnyShortcuts && !isStaticDisabled) {
     // Iced 0.14 `TextEditor` handles `Binding::Unfocus` (Escape) without calling
     // `shell.capture_event()`, leaving `status == Ignored` while already clearing focus.
     // Wrapping `Binding::Unfocus` in `Binding::Sequence(vec![Binding::Unfocus])` triggers
@@ -352,7 +388,7 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   }
   const dyn = node.dynamic_styles;
   if (dyn?.width) expr += `.width(${emitDynamicPixels(dyn.width, ctx)})`;
-  const height = readLength(node.props, "height", "TextEditor");
+  const height = readLength(node.props, "height", "TextEditor", ctx.parentAxis);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
   if (dyn?.max_height) expr += `.max_height(${emitDynamicPixels(dyn.max_height, ctx)})`;
@@ -364,7 +400,20 @@ export function emitTextEditor(node: IrNode, ctx: EmitViewContext): string {
   else if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
   const fontExpr = emitFontStruct(node.props, "TextEditor");
   if (fontExpr) expr += `.font(${fontExpr})`;
-  return expr;
+  const editorStyle = emitTextEditorStyle(node, ctx);
+  expr += editorStyle.suffix;
+  if (node.props.on_action && isDynamicDisabled) {
+    const handler = emitPayloadMessageClosure(node.props.on_action, "TextEditor", "onAction", ctx);
+    expr = `{ let __draki_ed = ${expr}; if !__draki_disabled { __draki_ed.on_action(${handler}) } else { __draki_ed } }`;
+  }
+  const lets = [...editorStyle.lets];
+  if (isStaticDisabled) {
+    expr = wrapIcedDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
+    lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapIcedDisabledGuard(expr, "__draki_disabled");
+  }
+  return wrapWithPreludeLets(expr, lets);
 }
 
 export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
@@ -456,7 +505,7 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
     }
   }
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "ComboBox");
+  const width = readLength(node.props, "width", "ComboBox", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
   const padding = readPadding(node.props, "padding", "ComboBox");
@@ -466,8 +515,11 @@ export function emitComboBox(node: IrNode, ctx: EmitViewContext): string {
   if (ctx.trackComboBoxFocus) {
     expr = `__DrakiComboBoxFocus::new(${expr})`;
   }
+  if (isStaticDisabled) {
+    return wrapIcedDisabledGuard(expr, "true");
+  }
   if (isDynamicDisabled && disabled) {
-    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${expr} }`;
+    return `{ let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")}; ${wrapIcedDisabledGuard(expr, "__draki_disabled")} }`;
   }
   return expr;
 }

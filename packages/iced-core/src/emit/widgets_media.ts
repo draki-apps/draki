@@ -44,11 +44,11 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   let expr = `iced::widget::svg(${handleExpr})`;
   const dyn = node.dynamic_styles;
 
-  const width = readLength(node.props, "width", "Svg");
+  const width = readLength(node.props, "width", "Svg", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "Svg");
+  const height = readLength(node.props, "height", "Svg", ctx.parentAxis);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -294,10 +294,10 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
 
   let expr = `iced::widget::image(${handleExpr})`;
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "Image");
+  const width = readLength(node.props, "width", "Image", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
-  const height = readLength(node.props, "height", "Image");
+  const height = readLength(node.props, "height", "Image", ctx.parentAxis);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 

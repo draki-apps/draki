@@ -641,10 +641,12 @@ export function readLength(
   props: Record<string, IrValue>,
   key: string,
   tag: PrimitiveTag,
+  parentAxis?: "row" | "column",
 ): Extract<IrValue, { kind: "length" }> | undefined {
   const val = props[key];
   if (!val) {
-    if (key === "width" && props.flex?.kind === "number" && props.flex.value > 0) {
+    const flexAxis = parentAxis === "column" ? "height" : "width";
+    if (key === flexAxis && props.flex?.kind === "number" && props.flex.value > 0) {
       const portion = Math.max(1, Math.min(65535, Math.round(props.flex.value)));
       return portion === 1
         ? { kind: "length", mode: "fill" }
@@ -656,6 +658,198 @@ export function readLength(
     throw new StaticEvalError(`<${tag}> prop "${key}" expected length.`);
   }
   return val;
+}
+
+/**
+ * True when `len` represents a sub-100% CSS percentage / Tailwind fraction lowered via
+ * `PORTION_SCALE = 1000` (e.g. `w-1/2` -> 500, `w-1/3` -> 333, `w-2/3` -> 667) rather than
+ * an integer `flex-grow` portion (`2..=12`).
+ */
+export function isCssFractionPortion(
+  len: Extract<IrValue, { kind: "length" }> | undefined,
+): len is { kind: "length"; mode: "portion"; value: number } {
+  return Boolean(len && len.mode === "portion" && len.value > 12 && len.value < 1000);
+}
+
+export interface ResolvedCrossAxisLengths {
+  width: Extract<IrValue, { kind: "length" }> | undefined;
+  height: Extract<IrValue, { kind: "length" }> | undefined;
+  crossWidthRatio?: number;
+  crossHeightRatio?: number;
+}
+
+/**
+ * Resolves `width` and `height` for an Iced widget inside `parentAxis`.
+ * When a sub-100% CSS fraction (`w-1/2`, `h-1/2`, etc.) is placed on the **cross axis**
+ * (`width` inside a `"column"` parent, or `height` inside a `"row"` parent), Iced's
+ * `FillPortion` would otherwise resolve to 100% (`Fill`). In that case we emit `Fill`
+ * on the inner widget and scale its cross-axis layout limit via `wrapIcedCrossAxisFraction`.
+ */
+export function resolveCrossAxisLengths(
+  props: Record<string, IrValue>,
+  dyn: Record<string, IrValue> | undefined,
+  tag: PrimitiveTag,
+  parentAxis?: "row" | "column",
+): ResolvedCrossAxisLengths {
+  let width = readLength(props, "width", tag, parentAxis);
+  let height = readLength(props, "height", tag, parentAxis);
+  let crossWidthRatio: number | undefined;
+  let crossHeightRatio: number | undefined;
+  if (parentAxis === "column" && !dyn?.width && isCssFractionPortion(width)) {
+    crossWidthRatio = Number((width.value / 1000).toFixed(6));
+    width = { kind: "length", mode: "fill" };
+  }
+  if (parentAxis === "row" && !dyn?.height && isCssFractionPortion(height)) {
+    crossHeightRatio = Number((height.value / 1000).toFixed(6));
+    height = { kind: "length", mode: "fill" };
+  }
+  return {
+    width,
+    height,
+    ...(crossWidthRatio !== undefined ? { crossWidthRatio } : {}),
+    ...(crossHeightRatio !== undefined ? { crossHeightRatio } : {}),
+  };
+}
+
+export function wrapIcedCrossAxisFraction(
+  expr: string,
+  wRatio?: number,
+  hRatio?: number,
+): string {
+  if (wRatio === undefined && hRatio === undefined) return expr;
+  const wOpt = wRatio !== undefined ? `Some(${formatFloat(wRatio)})` : "None";
+  const hOpt = hRatio !== undefined ? `Some(${formatFloat(hRatio)})` : "None";
+  return `__draki_cross_frac(${expr}, ${wOpt}, ${hOpt})`;
+}
+
+export function emitIcedCrossAxisFracHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_cross_frac<'a, M: 'a>(child: impl Into<iced::Element<'a, M>>, w_ratio: Option<f32>, h_ratio: Option<f32>) -> iced::Element<'a, M> {",
+    "    struct __DrakiCrossFrac<'a, M> { child: iced::Element<'a, M>, w_ratio: Option<f32>, h_ratio: Option<f32> }",
+    "    impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for __DrakiCrossFrac<'_, M> {",
+    "        fn size(&self) -> iced::Size<iced::Length> {",
+    "            let mut s = self.child.as_widget().size();",
+    "            if self.w_ratio.is_some() { s.width = iced::Length::Shrink; }",
+    "            if self.h_ratio.is_some() { s.height = iced::Length::Shrink; }",
+    "            s",
+    "        }",
+    "        fn size_hint(&self) -> iced::Size<iced::Length> {",
+    "            let mut s = self.child.as_widget().size_hint();",
+    "            if self.w_ratio.is_some() { s.width = iced::Length::Shrink; }",
+    "            if self.h_ratio.is_some() { s.height = iced::Length::Shrink; }",
+    "            s",
+    "        }",
+    "        fn children(&self) -> Vec<iced::advanced::widget::Tree> { vec![iced::advanced::widget::Tree::new(&self.child)] }",
+    "        fn diff(&self, tree: &mut iced::advanced::widget::Tree) { tree.diff_children(std::slice::from_ref(&self.child)); }",
+    "        fn layout(&mut self, tree: &mut iced::advanced::widget::Tree, renderer: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {",
+    "            let max = limits.max();",
+    "            let mut child_limits = *limits;",
+    "            if let Some(wr) = self.w_ratio && max.width.is_finite() {",
+    "                child_limits = child_limits.width(iced::Length::Fixed((max.width * wr).max(0.0_f32)));",
+    "            }",
+    "            if let Some(hr) = self.h_ratio && max.height.is_finite() {",
+    "                child_limits = child_limits.height(iced::Length::Fixed((max.height * hr).max(0.0_f32)));",
+    "            }",
+    "            self.child.as_widget_mut().layout(&mut tree.children[0], renderer, &child_limits)",
+    "        }",
+    "        fn operate(&mut self, tree: &mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn iced::advanced::widget::Operation) {",
+    "            self.child.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);",
+    "        }",
+    "        fn update(&mut self, tree: &mut iced::advanced::widget::Tree, event: &iced::Event, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn iced::advanced::Clipboard, shell: &mut iced::advanced::Shell<'_, M>, viewport: &iced::Rectangle) {",
+    "            self.child.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);",
+    "        }",
+    "        fn mouse_interaction(&self, tree: &iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle, renderer: &iced::Renderer) -> iced::mouse::Interaction {",
+    "            self.child.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)",
+    "        }",
+    "        fn draw(&self, tree: &iced::advanced::widget::Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &iced::advanced::renderer::Style, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle) {",
+    "            self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);",
+    "        }",
+    "        fn overlay<'b>(&'b mut self, tree: &'b mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'b>, renderer: &iced::Renderer, viewport: &iced::Rectangle, translation: iced::Vector) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {",
+    "            self.child.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)",
+    "        }",
+    "    }",
+    "    iced::Element::new(__DrakiCrossFrac { child: child.into(), w_ratio, h_ratio })",
+    "}",
+  ];
+}
+
+/**
+ * Wraps an Iced form control so that when `disabled` evaluates to `true`:
+ * - `operate()` is skipped (excluding the control from `Tab` traversal, `focus_input`, and `focusable::count`),
+ * - pointer, keyboard, touch, and IME events are blocked (while letting mouse wheel scroll pass to parent `ScrollArea`),
+ * - `overlay()` returns `None` (immediately closing any open `Select` / `ComboBox` popup menu),
+ * - `mouse_interaction()` returns `Interaction::Idle` over bounds, and
+ * - transitioning `disabled` from `false` to `true` resets the child's widget `Tree` state (clearing focus/drag/open state).
+ */
+export function wrapIcedDisabledGuard(expr: string, disabledExpr: string): string {
+  return `__draki_disabled_guard(${expr}, ${disabledExpr})`;
+}
+
+export function emitIcedDisabledGuardHelper(): string[] {
+  return [
+    "#[allow(dead_code)]",
+    "fn __draki_disabled_guard<'a, M: 'a>(child: impl Into<iced::Element<'a, M>>, disabled: bool) -> iced::Element<'a, M> {",
+    "    #[derive(Default)]",
+    "    struct __DrakiDisabledState { was_disabled: bool }",
+    "    struct __DrakiDisabledGuard<'a, M> { child: iced::Element<'a, M>, disabled: bool }",
+    "    impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for __DrakiDisabledGuard<'_, M> {",
+    "        fn size(&self) -> iced::Size<iced::Length> { self.child.as_widget().size() }",
+    "        fn size_hint(&self) -> iced::Size<iced::Length> { self.child.as_widget().size_hint() }",
+    "        fn tag(&self) -> iced::advanced::widget::tree::Tag { iced::advanced::widget::tree::Tag::of::<__DrakiDisabledState>() }",
+    "        fn state(&self) -> iced::advanced::widget::tree::State { iced::advanced::widget::tree::State::new(__DrakiDisabledState { was_disabled: self.disabled }) }",
+    "        fn children(&self) -> Vec<iced::advanced::widget::Tree> { vec![iced::advanced::widget::Tree::new(&self.child)] }",
+    "        fn diff(&self, tree: &mut iced::advanced::widget::Tree) {",
+    "            let reset_children = {",
+    "                let st = tree.state.downcast_mut::<__DrakiDisabledState>();",
+    "                let reset = self.disabled && !st.was_disabled;",
+    "                st.was_disabled = self.disabled;",
+    "                reset",
+    "            };",
+    "            if reset_children {",
+    "                tree.children = vec![iced::advanced::widget::Tree::new(&self.child)];",
+    "            } else {",
+    "                tree.diff_children(std::slice::from_ref(&self.child));",
+    "            }",
+    "        }",
+    "        fn layout(&mut self, tree: &mut iced::advanced::widget::Tree, renderer: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {",
+    "            self.child.as_widget_mut().layout(&mut tree.children[0], renderer, limits)",
+    "        }",
+    "        fn operate(&mut self, tree: &mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn iced::advanced::widget::Operation) {",
+    "            if self.disabled { return; }",
+    "            self.child.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);",
+    "        }",
+    "        fn update(&mut self, tree: &mut iced::advanced::widget::Tree, event: &iced::Event, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn iced::advanced::Clipboard, shell: &mut iced::advanced::Shell<'_, M>, viewport: &iced::Rectangle) {",
+    "            if self.disabled {",
+    "                if matches!(event, iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_) | iced::Event::InputMethod(_)) {",
+    "                    if matches!(event, iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))) && cursor.is_over(layout.bounds()) {",
+    "                        shell.capture_event();",
+    "                    }",
+    "                    return;",
+    "                }",
+    "                self.child.as_widget_mut().update(&mut tree.children[0], event, layout, iced::mouse::Cursor::Unavailable, renderer, clipboard, shell, viewport);",
+    "                return;",
+    "            }",
+    "            self.child.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);",
+    "        }",
+    "        fn mouse_interaction(&self, tree: &iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle, renderer: &iced::Renderer) -> iced::mouse::Interaction {",
+    "            if self.disabled {",
+    "                return if cursor.is_over(layout.bounds()) { iced::mouse::Interaction::Idle } else { iced::mouse::Interaction::None };",
+    "            }",
+    "            self.child.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)",
+    "        }",
+    "        fn draw(&self, tree: &iced::advanced::widget::Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &iced::advanced::renderer::Style, layout: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, viewport: &iced::Rectangle) {",
+    "            let effective_cursor = if self.disabled { iced::mouse::Cursor::Unavailable } else { cursor };",
+    "            self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout, effective_cursor, viewport);",
+    "        }",
+    "        fn overlay<'b>(&'b mut self, tree: &'b mut iced::advanced::widget::Tree, layout: iced::advanced::Layout<'b>, renderer: &iced::Renderer, viewport: &iced::Rectangle, translation: iced::Vector) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {",
+    "            if self.disabled { return None; }",
+    "            self.child.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)",
+    "        }",
+    "    }",
+    "    iced::Element::new(__DrakiDisabledGuard { child: child.into(), disabled })",
+    "}",
+  ];
 }
 
 export function readPadding(

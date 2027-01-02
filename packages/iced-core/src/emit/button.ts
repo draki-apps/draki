@@ -31,11 +31,16 @@ import {
 import { emitNegatedBoolExpr, emitTextChildren, emitUnitMessageExpr } from "./messages.ts";
 import {
   diffDarkProps, emitBackgroundExpr, emitBorder, emitColor, emitFontStruct, emitGradient,
-  emitLength, emitPadding, emitRadius, emitShadow, escapeRustString, formatFloat,
-  formatIntOrFloat, readBool, readColor, readGradient, readLength, readNumber, readPadding,
-  readRadius, readShadow, readString,
+  emitHorizontalAlign, emitLength, emitPadding, emitRadius, emitShadow, emitTextAlign,
+  emitVerticalAlign, escapeRustString, formatFloat, formatIntOrFloat, readBool, readColor,
+  readGradient, readNumber, readPadding, readRadius, readShadow, readString,
+  resolveCrossAxisLengths, wrapIcedCrossAxisFraction,
 } from "./primitives.ts";
-import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
+import { appendCollectionChildren, emitSingleOrColumnChildren } from "./widgets_basic.ts";
+
+function emitButtonOpacityDimStyle(srcVar: string, opLit: string): string {
+  return `iced::widget::button::Style { background: ${srcVar}.background.map(|bg| bg.scale_alpha(${opLit})), text_color: ${srcVar}.text_color.scale_alpha(${opLit}), border: iced::Border { color: ${srcVar}.border.color.scale_alpha(${opLit}), ..${srcVar}.border }, ..${srcVar} }`;
+}
 
 function emitButtonStateOverride(
   tag: PrimitiveTag,
@@ -48,6 +53,7 @@ function emitButtonStateOverride(
   const borderWidth = readNumber(stateProps, "border_width", tag);
   const radius = readRadius(stateProps, "radius", tag);
   const shadow = readShadow(stateProps, "shadow", tag);
+  const opacity = readNumber(stateProps, "opacity", tag);
 
   const fields: string[] = [];
   const bgExpr = emitBackgroundExpr(bg, gradient);
@@ -57,6 +63,14 @@ function emitButtonStateOverride(
     fields.push(`border: ${emitBorder(borderColor, borderWidth, radius, "base.border")}`);
   }
   if (shadow) fields.push(`shadow: ${emitShadow(shadow)}`);
+
+  if (opacity !== undefined) {
+    const opLit = formatFloat(Math.max(0, Math.min(1, opacity)));
+    if (fields.length === 0) {
+      return emitButtonOpacityDimStyle("base", opLit);
+    }
+    return `{ let __s = iced::widget::button::Style { ${fields.join(", ")}, ..base }; ${emitButtonOpacityDimStyle("__s", opLit)} }`;
+  }
 
   if (fields.length === 0) return "base";
   return `iced::widget::button::Style { ${fields.join(", ")}, ..base }`;
@@ -72,6 +86,18 @@ function emitButtonLike(
     node.children.length > 0 &&
     node.children.every((c) => c.kind !== "node");
   const dyn = node.dynamic_styles;
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    node.tag,
+    ctx.parentAxis,
+  );
+  const hasNonShrinkW = Boolean(dyn?.width || (width && width.mode !== "shrink"));
+  const hasNonShrinkH = Boolean(dyn?.height || (height && height.mode !== "shrink"));
+  const alignX = readString(node.props, "align_x", node.tag);
+  const alignY = readString(node.props, "align_y", node.tag);
+  const dir = readString(node.props, "direction", node.tag);
+  const isCol = dir === "column" || dir === "col";
 
   let content: string;
   if (hasOnlyTextOrState) {
@@ -82,8 +108,48 @@ function emitButtonLike(
     else if (size !== undefined) content += `.size(${formatIntOrFloat(size)})`;
     const fontExpr = emitFontStruct(node.props, node.tag, ctx.stylePool);
     if (fontExpr) content += `.font(${fontExpr})`;
+    if (hasNonShrinkW) {
+      content += `.width(iced::Length::Fill).align_x(${alignX ? emitTextAlign(alignX, node.tag) : "iced::widget::text::Alignment::Center"})`;
+    }
+    if (hasNonShrinkH) {
+      content += `.height(iced::Length::Fill).align_y(${alignY ? emitVerticalAlign(alignY, node.tag) : "iced::alignment::Vertical::Center"})`;
+    }
+  } else if (node.children.length > 1) {
+    const childAxis: "row" | "column" = isCol ? "column" : "row";
+    const childCtx: EmitViewContext = { ...ctx, parentAxis: childAxis };
+    const spacing = readNumber(node.props, "spacing", node.tag);
+    if (isCol) {
+      content = `iced::widget::Column::new()${appendCollectionChildren(node.children, node.tag, childCtx, emitNode)}`;
+      if (dyn?.spacing) content += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+      else if (spacing !== undefined) content += `.spacing(${formatIntOrFloat(spacing)})`;
+      content += `.align_x(${alignX ? emitHorizontalAlign(alignX, node.tag) : "iced::alignment::Horizontal::Center"})`;
+    } else {
+      content = `iced::widget::Row::new()${appendCollectionChildren(node.children, node.tag, childCtx, emitNode)}`;
+      if (dyn?.spacing) content += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
+      else if (spacing !== undefined) content += `.spacing(${formatIntOrFloat(spacing)})`;
+      content += `.align_y(${alignY ? emitVerticalAlign(alignY, node.tag) : "iced::alignment::Vertical::Center"})`;
+    }
+    if (hasNonShrinkW || hasNonShrinkH) {
+      content = `iced::widget::container(${content})`;
+      if (hasNonShrinkW) {
+        content += `.width(iced::Length::Fill).align_x(${alignX ? emitHorizontalAlign(alignX, node.tag) : "iced::alignment::Horizontal::Center"})`;
+      }
+      if (hasNonShrinkH) {
+        content += `.height(iced::Length::Fill).align_y(${alignY ? emitVerticalAlign(alignY, node.tag) : "iced::alignment::Vertical::Center"})`;
+      }
+    }
   } else {
-    content = emitSingleOrColumnChildren(node.children, node.tag, ctx, emitNode);
+    const childCtx: EmitViewContext = { ...ctx, parentAxis: isCol ? "column" : "row" };
+    content = emitSingleOrColumnChildren(node.children, node.tag, childCtx, emitNode);
+    if (node.children.length > 0 && (hasNonShrinkW || hasNonShrinkH)) {
+      content = `iced::widget::container(${content})`;
+      if (hasNonShrinkW) {
+        content += `.width(iced::Length::Fill).align_x(${alignX ? emitHorizontalAlign(alignX, node.tag) : "iced::alignment::Horizontal::Center"})`;
+      }
+      if (hasNonShrinkH) {
+        content += `.height(iced::Length::Fill).align_y(${alignY ? emitVerticalAlign(alignY, node.tag) : "iced::alignment::Vertical::Center"})`;
+      }
+    }
   }
 
   let expr = `iced::widget::button(${content})`;
@@ -106,11 +172,9 @@ function emitButtonLike(
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
   else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
-  const width = readLength(node.props, "width", node.tag);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", node.tag);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -223,6 +287,16 @@ function emitButtonLike(
       armBody = `{ let mut s = ${staticArmBody}; ${armStmts.join(" ")} s }`;
     }
     compiledArms.push(`${statusMap[stateKey]} => ${armBody}`);
+  }
+  if (
+    hasBaseStyle &&
+    node.props.disabled !== undefined &&
+    !(node.props.disabled.kind === "boolean" && !node.props.disabled.value) &&
+    !compiledArms.some((arm) => arm.startsWith("iced::widget::button::Status::Disabled =>"))
+  ) {
+    compiledArms.push(
+      `iced::widget::button::Status::Disabled => ${emitButtonOpacityDimStyle("base", "0.5_f32")}`,
+    );
   }
 
   const hasBaseData = Boolean(baseData && baseData.stmts.length > 0);
@@ -444,7 +518,11 @@ function emitButtonLike(
     preludeLets.push(...dataConds.lets.filter((_, idx) => usedDataIndices.has(idx)));
   }
   preludeLets.push(...dynBox.lets, ...dynDarkBox.lets, ...dynHoverBox.lets);
-  return wrapWithPreludeLets(expr, preludeLets);
+  return wrapIcedCrossAxisFraction(
+    wrapWithPreludeLets(expr, preludeLets),
+    crossWidthRatio,
+    crossHeightRatio,
+  );
 }
 
 export function emitButton(

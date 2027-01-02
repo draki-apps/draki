@@ -7061,36 +7061,129 @@ describe("@draki/iced-core codegen", () => {
     const code = formatRustCode(generateAppRouterRs(tree, "/tmp/out"));
     assertValidRustSyntax(code);
 
-    // Static disabled: forbid crossing another `iced::widget::` call so each widget's own Noop is verified
-    assert.match(code, /iced::widget::slider\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
-    assert.match(code, /iced::widget::pick_list\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
-    assert.match(code, /iced::widget::radio\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop/);
-    assert.match(
-      code,
-      /__DrakiComboBoxFocus::new\(\s*iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?\|_\| __DrakiComboBoxMsg::Selected\(RouteEvent::Noop\)/,
-    );
-    assert.match(code, /\.on_input\(\|_\| __DrakiComboBoxMsg::Inner\(RouteEvent::Noop\)\)/);
+    const norm = (s: string): string =>
+      s
+        .replace(/\s+/g, " ")
+        .replace(/,\s*\)/g, ")")
+        .replace(/\|_\|\s*\{\s*([A-Za-z0-9_:()]+)\s*\}/g, "|_| $1");
+    const extractGuardCalls = (src: string): string[] => {
+      const out: string[] = [];
+      let pos = 0;
+      while (true) {
+        const idx = src.indexOf("__draki_disabled_guard(", pos);
+        if (idx < 0) break;
+        const openIdx = idx + "__draki_disabled_guard".length;
+        let depth = 0;
+        let endIdx = openIdx;
+        for (let i = openIdx; i < src.length; i++) {
+          if (src[i] === "(") depth++;
+          else if (src[i] === ")") {
+            depth--;
+            if (depth === 0) {
+              endIdx = i + 1;
+              break;
+            }
+          }
+        }
+        out.push(norm(src.slice(idx, endIdx)));
+        pos = endIdx;
+      }
+      return out;
+    };
 
-    // Dynamic disabled: let __draki_disabled = state.locked; move |v| if __draki_disabled { ... } else { ... }
-    assert.match(
-      code,
-      /let __draki_disabled = state\.locked;\s*iced::widget::slider\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetVol\(v\)\)\s*\}/,
+    assert.match(code, /fn __draki_disabled_guard<'a, M: 'a>/);
+    const guardBlocks = extractGuardCalls(code);
+    assert.equal(guardBlocks.length, 11);
+    const hasGuard = (prefix: string, substrs: string[], disabledArg: string): boolean =>
+      guardBlocks.some(
+        (blk) =>
+          (blk.startsWith(`__draki_disabled_guard(${prefix}`) ||
+            blk.startsWith(`__draki_disabled_guard( ${prefix}`)) &&
+          substrs.every((sub) => blk.includes(sub)) &&
+          blk.endsWith(`, ${disabledArg})`),
+      );
+
+    // Static disabled: verify both Noop handler AND `__draki_disabled_guard(..., true)` per widget block
+    assert.ok(
+      hasGuard("iced::widget::slider(", ["|_| RouteEvent::Noop"], "true"),
+      "expected static disabled Slider wrapped in __draki_disabled_guard(..., true)",
     );
-    assert.match(
-      code,
-      /let __draki_disabled = state\.locked;\s*iced::widget::pick_list\(\s*&?\["a", "b"\][\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\.to_string\(\)\)\)\s*\}/,
+    assert.ok(
+      hasGuard("iced::widget::pick_list(", ["|_| RouteEvent::Noop"], "true"),
+      "expected static disabled Select wrapped in __draki_disabled_guard(..., true)",
     );
-    assert.match(
-      code,
-      /let __draki_disabled = state\.locked;\s*iced::widget::pick_list\(\s*&state\.opts\[\.\.\][\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\)\)\s*\}/,
+    assert.ok(
+      hasGuard("iced::widget::radio(", ["|_| RouteEvent::Noop"], "true"),
+      "expected static disabled Radio wrapped in __draki_disabled_guard(..., true)",
     );
-    assert.match(
-      code,
-      /let __draki_disabled = state\.locked;\s*iced::widget::radio\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetChoice\(v\.to_string\(\)\)\)\s*\}/,
+    assert.ok(
+      hasGuard(
+        "__DrakiComboBoxFocus::new(",
+        [
+          "iced::widget::combo_box(",
+          "__DrakiComboBoxMsg::Selected(RouteEvent::Noop)",
+          ".on_input(|_|",
+          "__DrakiComboBoxMsg::Inner(RouteEvent::Noop)",
+        ],
+        "true",
+      ),
+      "expected static disabled ComboBox wrapped in __draki_disabled_guard(..., true)",
     );
-    assert.match(
-      code,
-      /let __draki_disabled = state\.locked;\s*__DrakiComboBoxFocus::new\(\s*iced::widget::combo_box\([\s\S]*?move \|v\|\s*\{?\s*if __draki_disabled \{\s*__DrakiComboBoxMsg::Selected\(\s*RouteEvent::Noop,?\s*\)\s*\} else \{\s*__DrakiComboBoxMsg::Selected\(\s*RouteEvent::Local\(\s*page_home::Message::SetComboVal\(v\),?\s*\),?\s*\)\s*\}[\s\S]*?\.on_input\(move \|v\|\s*\{?\s*if __draki_disabled \{\s*__DrakiComboBoxMsg::Inner\(\s*RouteEvent::Noop,?\s*\)\s*\} else \{\s*__DrakiComboBoxMsg::Inner\(\s*RouteEvent::Local\(\s*page_home::Message::SetComboQuery\(v\),?\s*\),?\s*\)\s*\}/,
+
+    // Dynamic disabled: verify Noop/Message branch AND `, __draki_disabled)` arg per widget block
+    assert.ok(
+      hasGuard(
+        "iced::widget::slider(",
+        [
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetVol(v)) }",
+        ],
+        "__draki_disabled",
+      ),
+      "expected dynamic disabled Slider wrapped in __draki_disabled_guard(..., __draki_disabled)",
+    );
+    assert.ok(
+      hasGuard(
+        "iced::widget::pick_list(",
+        [
+          '["a", "b"]',
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetChoice(v.to_string())) }",
+        ],
+        "__draki_disabled",
+      ),
+      "expected dynamic disabled static-options Select wrapped in __draki_disabled_guard(..., __draki_disabled)",
+    );
+    assert.ok(
+      hasGuard(
+        "iced::widget::pick_list(",
+        [
+          "&state.opts[..]",
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetChoice(v)) }",
+        ],
+        "__draki_disabled",
+      ),
+      "expected dynamic disabled dynamic-options Select wrapped in __draki_disabled_guard(..., __draki_disabled)",
+    );
+    assert.ok(
+      hasGuard(
+        "iced::widget::radio(",
+        [
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetChoice(v.to_string())) }",
+        ],
+        "__draki_disabled",
+      ),
+      "expected dynamic disabled Radio wrapped in __draki_disabled_guard(..., __draki_disabled)",
+    );
+    assert.ok(
+      hasGuard(
+        "__DrakiComboBoxFocus::new(",
+        [
+          "iced::widget::combo_box(",
+          "if __draki_disabled { __DrakiComboBoxMsg::Selected(RouteEvent::Noop) } else { __DrakiComboBoxMsg::Selected(RouteEvent::Local( page_home::Message::SetComboVal(v))) }",
+          "if __draki_disabled { __DrakiComboBoxMsg::Inner(RouteEvent::Noop) } else { __DrakiComboBoxMsg::Inner(RouteEvent::Local( page_home::Message::SetComboQuery(v))) }",
+        ],
+        "__draki_disabled",
+      ),
+      "expected dynamic disabled ComboBox wrapped in __draki_disabled_guard(..., __draki_disabled)",
     );
 
     // Non-shortcut ComboBox path (trackComboBoxFocus === false) emits direct RouteEvent::Noop without __DrakiComboBoxFocus
@@ -7129,20 +7222,37 @@ describe("@draki/iced-core codegen", () => {
     const plainComboCode = emitSinglePageApp(evalPlainCombo);
     assertValidRustSyntax(plainComboCode);
     assert.doesNotMatch(plainComboCode, /__DrakiComboBoxFocus/);
-    assert.match(
-      plainComboCode,
-      /iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?\|_\| RouteEvent::Noop(?:(?!iced::widget::)[\s\S])*?\.on_input\(\|_\| RouteEvent::Noop\)/,
+    const plainBlocks = extractGuardCalls(plainComboCode);
+    assert.equal(plainBlocks.length, 2);
+    assert.ok(
+      plainBlocks[0]!.includes("iced::widget::combo_box(") &&
+        plainBlocks[0]!.includes("|_| RouteEvent::Noop") &&
+        plainBlocks[0]!.includes(".on_input(|_| RouteEvent::Noop)") &&
+        plainBlocks[0]!.endsWith(", true)"),
     );
-    assert.match(
-      plainComboCode,
-      /let __draki_disabled = state\.locked;\s*iced::widget::combo_box\((?:(?!iced::widget::)[\s\S])*?if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetComboVal\(v\)\)\s*\}(?:(?!iced::widget::)[\s\S])*?\.on_input\(move \|v\|\s*\{?\s*if __draki_disabled \{\s*RouteEvent::Noop\s*\} else \{\s*RouteEvent::Local\(page_home::Message::SetComboQuery\(v\)\)\s*\}/,
+    assert.ok(
+      plainBlocks[1]!.includes("iced::widget::combo_box(") &&
+        plainBlocks[1]!.includes(
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetComboVal(v)) }",
+        ) &&
+        plainBlocks[1]!.includes(
+          "if __draki_disabled { RouteEvent::Noop } else { RouteEvent::Local(page_home::Message::SetComboQuery(v)) }",
+        ) &&
+        plainBlocks[1]!.endsWith(", __draki_disabled)"),
     );
 
-    // Layout mode emits AppMessage::Noop
-    assert.match(code, /view_layout_root[\s\S]*?\|_\| AppMessage::Noop/);
-    assert.match(
-      code,
-      /view_layout_root[\s\S]*?let __draki_disabled = state\.layout_locked;[\s\S]*?if __draki_disabled \{\s*AppMessage::Noop\s*\}/,
+    // Layout mode emits AppMessage::Noop + __draki_disabled_guard for both static and dynamic Sliders
+    assert.ok(
+      hasGuard("iced::widget::slider(", ["|_| AppMessage::Noop"], "true"),
+      "expected layout static disabled Slider wrapped in __draki_disabled_guard(..., true)",
+    );
+    assert.ok(
+      hasGuard(
+        "iced::widget::slider(",
+        ["if __draki_disabled { AppMessage::Noop }"],
+        "__draki_disabled",
+      ),
+      "expected layout dynamic disabled Slider wrapped in __draki_disabled_guard(..., __draki_disabled)",
     );
   });
 

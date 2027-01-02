@@ -110,6 +110,8 @@ export interface EmitViewContext {
   inLocalScope?: boolean;
   /** Current linear single-child wrapper nesting depth within the active Rust function. */
   inlineChainDepth?: number;
+  /** Enclosing flex container main axis (`"row"` inside `<Row>`/`<Button>`, `"column"` inside `<Column>`/`<Container>`). */
+  parentAxis?: "row" | "column";
 }
 
 /** Returns whether loop variable `varName` is owned (by value) vs borrowed (`&T`) in `ctx`. */

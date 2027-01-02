@@ -306,12 +306,36 @@ describe("Draki workspace-wide BDD coverage completeness audit", () => {
       featureTags("tests/bdd/features/18_multi_window_devtools.feature").includes("@multi-window"),
       "Expected tests/bdd/features/18_multi_window_devtools.feature to carry @multi-window tag",
     );
+    for (const rel of [
+      ...showcaseFeatures,
+      ...collectFeatureFiles("tests/bdd/multi-window/features"),
+    ]) {
+      const parsed = parseGherkinFeature(readFileSync(join(REPO_ROOT, rel), "utf8"));
+      assert.ok(
+        parsed.scenarios.length > 0 &&
+          parsed.scenarios.every((s) => s.tags.includes("@iced") || s.tags.includes("@gpui")),
+        `Every scenario in live E2E feature ${rel} must carry @iced and/or @gpui so run_bdd.py executes it in CI`,
+      );
+      assert.ok(
+        !parsed.tags.includes("@headless") &&
+          parsed.scenarios.every((s) => !s.tags.includes("@headless")),
+        `Live E2E feature ${rel} must not mix @headless with @showcase/@multi-window`,
+      );
+    }
+    const wave2Tags = featureTags("tests/bdd/features/21_form_focus_and_layout_parity.feature");
+    assert.ok(
+      wave2Tags.includes("@showcase") && wave2Tags.includes("@iced") && wave2Tags.includes("@gpui"),
+      "Expected tests/bdd/features/21_form_focus_and_layout_parity.feature to carry @showcase @iced @gpui tags",
+    );
     const allFeatureFiles = [
       ...showcaseFeatures,
       ...headlessFeatures,
       ...collectFeatureFiles("tests/bdd/multi-window/features"),
     ];
-    assert.ok(allFeatureFiles.length >= 38, `Expected >= 40 feature files, found ${allFeatureFiles.length}`);
+    assert.ok(
+      allFeatureFiles.length >= 39,
+      `Expected >= 39 feature files, found ${allFeatureFiles.length}`,
+    );
 
     let totalScenarios = 0;
     for (const rel of allFeatureFiles) {

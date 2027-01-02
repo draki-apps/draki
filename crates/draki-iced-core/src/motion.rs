@@ -173,12 +173,105 @@ pub fn should_mount_unmount_on_exit(key: &str, active_when: bool) -> bool {
     if active_when {
         return true;
     }
+    if is_reduced_motion_enabled()
+        && !draki_runtime::anim_debug::is_anim_paused()
+        && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+    {
+        return false;
+    }
     ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow().contains(key))
 }
 
 #[cfg(test)]
 pub(crate) fn reset_active_unmount_motions_for_test() {
     ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().clear());
+}
+
+static REDUCED_MOTION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Overrides reduced-motion behavior for `<Motion>` transitions (`None` falls back to `DRAKI_REDUCE_MOTION`).
+pub fn set_reduced_motion_override(enabled: Option<bool>) {
+    let code = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    REDUCED_MOTION_OVERRIDE.store(code, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when reduced-motion is active via [`set_reduced_motion_override`] or `DRAKI_REDUCE_MOTION`.
+pub fn is_reduced_motion_enabled() -> bool {
+    match REDUCED_MOTION_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENV_REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV_REDUCED.get_or_init(|| {
+        std::env::var("DRAKI_REDUCE_MOTION")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn resolve_effective_config(config: MotionConfig) -> (MotionConfig, bool) {
+    if is_reduced_motion_enabled() && config.repeat >= 0 {
+        return (
+            MotionConfig {
+                driver: TransitionDriver::Tween {
+                    duration: 0.0,
+                    curve: &LINEAR_CURVE,
+                },
+                delay: 0.0,
+                repeat: 0,
+                skip_initial_enter: true,
+                keyframes: None,
+                ..config
+            },
+            true,
+        );
+    }
+    let instant_zero = config.delay <= 0.0
+        && config.repeat == 0
+        && matches!(config.driver, TransitionDriver::Tween { duration, .. } if duration <= 0.0);
+    (config, instant_zero)
+}
+
+#[inline]
+fn is_subtree_operable(controller: &MotionController, config: MotionConfig) -> bool {
+    if !controller.is_mounted(config) || !controller.is_interactive(config) {
+        return false;
+    }
+    if controller.current_pose().is_collapsed_or_hidden()
+        && (!controller.is_animating() || config.animate.is_collapsed_or_hidden())
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Default)]
+struct UnfocusChildrenOp {
+    unfocused_any: bool,
+}
+
+impl iced::advanced::widget::Operation for UnfocusChildrenOp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&iced::advanced::widget::Id>,
+        _bounds: iced::Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            state.unfocus();
+            self.unfocused_any = true;
+        }
+    }
 }
 
 /// Backwards-compatible alias for [`MotionPose`].
@@ -218,23 +311,35 @@ pub struct DrakiMotionState {
 }
 
 impl DrakiMotionState {
-    fn new(config: MotionConfig, active_when: bool) -> Self {
+    fn new(raw_config: MotionConfig, active_when: bool) -> Self {
+        let (config, instant) = resolve_effective_config(raw_config);
+        let mut controller = MotionController::new(config, active_when);
+        if instant
+            && !draki_runtime::anim_debug::is_anim_paused()
+            && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+        {
+            let _ = controller.tick(config, f32::INFINITY);
+        }
         Self {
-            controller: MotionController::new(config, active_when),
+            controller,
             last_tick: None,
             pending_retarget: false,
             unmount_reg: UnmountRegistration::default(),
         }
     }
 
-    fn tick(&mut self, config: MotionConfig, now: iced::time::Instant) -> (bool, bool) {
+    fn tick(&mut self, raw_config: MotionConfig, now: iced::time::Instant) -> (bool, bool) {
+        let (config, instant) = resolve_effective_config(raw_config);
         let prev_pose = self.controller.current_pose();
         let prev_mounted = self.controller.is_mounted(config);
 
-        let dt = self
-            .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.0);
+        let dt = if instant {
+            f32::INFINITY
+        } else {
+            self.last_tick
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or(0.0)
+        };
         let still_running = self.controller.tick(config, dt);
         self.last_tick = if still_running { Some(now) } else { None };
 
@@ -381,15 +486,20 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
+        let (eff_cfg, instant) = resolve_effective_config(self.config);
         let state = tree.state.downcast_mut::<DrakiMotionState>();
-        if state
-            .controller
-            .set_active_when(self.config, self.active_when)
-        {
-            state.pending_retarget = true;
+        if state.controller.set_active_when(eff_cfg, self.active_when) {
+            if instant
+                && !draki_runtime::anim_debug::is_anim_paused()
+                && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+            {
+                let _ = state.controller.tick(eff_cfg, f32::INFINITY);
+            } else {
+                state.pending_retarget = true;
+            }
         }
-        let mounted = state.controller.is_mounted(self.config);
-        if self.config.unmount_on_exit {
+        let mounted = state.controller.is_mounted(eff_cfg);
+        if eff_cfg.unmount_on_exit {
             let _ = state.unmount_reg.sync(self.unmount_key.as_deref(), mounted);
         } else {
             let _ = state.unmount_reg.sync(None, false);
@@ -454,8 +564,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         renderer: &iced::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        let (eff_cfg, _) = resolve_effective_config(self.config);
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config) {
+        if !is_subtree_operable(&state.controller, eff_cfg) {
             return;
         }
         let child_layout = layout.children().next().unwrap_or(layout);
@@ -478,6 +589,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         shell: &mut iced::advanced::Shell<'_, Message>,
         viewport: &iced::Rectangle,
     ) {
+        let (eff_cfg, instant) = resolve_effective_config(self.config);
         let state = tree.state.downcast_mut::<DrakiMotionState>();
         let bounds = layout.bounds();
         let now = match event {
@@ -485,9 +597,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             _ => iced::time::Instant::now(),
         };
 
-        if self.config.layout || self.config.layout_id.is_some() {
+        if !instant && (eff_cfg.layout || eff_cfg.layout_id.is_some()) {
             let rect = LayoutRect::new(bounds.x, bounds.y, bounds.width, bounds.height);
-            if state.controller.observe_layout(self.config, rect) {
+            if state.controller.observe_layout(eff_cfg, rect) {
                 if state.last_tick.is_none() {
                     state.last_tick = Some(now);
                 }
@@ -495,11 +607,16 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             }
         }
 
-        let when_changed = state
-            .controller
-            .set_active_when(self.config, self.active_when)
-            || std::mem::take(&mut state.pending_retarget);
-        let (redraw_when, relayout_when) = state.sync_retarget(when_changed, self.config, now);
+        let controller_when_changed = state.controller.set_active_when(eff_cfg, self.active_when);
+        if controller_when_changed
+            && instant
+            && !draki_runtime::anim_debug::is_anim_paused()
+            && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+        {
+            let _ = state.controller.tick(eff_cfg, f32::INFINITY);
+        }
+        let when_changed = controller_when_changed || std::mem::take(&mut state.pending_retarget);
+        let (redraw_when, relayout_when) = state.sync_retarget(when_changed, eff_cfg, now);
         if redraw_when || (state.controller.is_animating() && state.last_tick.is_none()) {
             if state.last_tick.is_none() {
                 state.last_tick = Some(now);
@@ -513,10 +630,10 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         match event {
             iced::Event::Window(iced::window::Event::RedrawRequested(redraw_now)) => {
                 let (still_running, layout_changed) = state.tick(self.config, *redraw_now);
-                let unmounted_now = if self.config.unmount_on_exit {
+                let unmounted_now = if eff_cfg.unmount_on_exit {
                     state.unmount_reg.sync(
                         self.unmount_key.as_deref(),
-                        state.controller.is_mounted(self.config),
+                        state.controller.is_mounted(eff_cfg),
                     )
                 } else {
                     state.unmount_reg.sync(None, false)
@@ -528,28 +645,35 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
                     shell.request_redraw();
                 }
             }
-            iced::Event::Mouse(mouse_event) if state.controller.is_interactive(self.config) => {
+            iced::Event::Mouse(mouse_event) if is_subtree_operable(&state.controller, eff_cfg) => {
                 let mut changed = false;
                 match mouse_event {
                     iced::mouse::Event::CursorMoved { .. } => {
                         changed = state
                             .controller
-                            .set_hovered(self.config, cursor.is_over(bounds));
+                            .set_hovered(eff_cfg, cursor.is_over(bounds));
                     }
                     iced::mouse::Event::CursorLeft => {
-                        changed = state.controller.clear_pointer(self.config);
+                        changed = state.controller.clear_pointer(eff_cfg);
                     }
                     iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)
                         if cursor.is_over(bounds) =>
                     {
-                        changed = state.controller.set_pressed(self.config, true);
+                        changed = state.controller.set_pressed(eff_cfg, true);
                     }
                     iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left) => {
-                        changed = state.controller.set_pressed(self.config, false);
+                        changed = state.controller.set_pressed(eff_cfg, false);
                     }
                     _ => {}
                 }
-                let (redraw, relayout) = state.sync_retarget(changed, self.config, now);
+                if changed
+                    && instant
+                    && !draki_runtime::anim_debug::is_anim_paused()
+                    && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+                {
+                    let _ = state.controller.tick(eff_cfg, f32::INFINITY);
+                }
+                let (redraw, relayout) = state.sync_retarget(changed, eff_cfg, now);
                 if redraw {
                     shell.request_redraw();
                 }
@@ -560,17 +684,43 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             _ => {}
         }
 
-        if !state.controller.is_mounted(self.config) {
+        let child_layout = layout.children().next().unwrap_or(layout);
+        if !state.controller.is_mounted(eff_cfg) {
+            let mut unfocus = UnfocusChildrenOp::default();
+            self.child.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                &mut unfocus,
+            );
+            if unfocus.unfocused_any {
+                shell.request_redraw();
+            }
             return;
         }
 
-        let interactive = state.controller.is_interactive(self.config);
+        let interactive = is_subtree_operable(&state.controller, eff_cfg);
+        if !interactive {
+            let mut unfocus = UnfocusChildrenOp::default();
+            self.child.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                &mut unfocus,
+            );
+            if unfocus.unfocused_any {
+                shell.request_redraw();
+            }
+        }
         // Block user input while exiting/hidden, but always forward frame ticks and window
         // lifecycle events to mounted children so nested `<Motion>` animations never stall.
         if !interactive
             && matches!(
                 event,
-                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+                iced::Event::Mouse(_)
+                    | iced::Event::Keyboard(_)
+                    | iced::Event::Touch(_)
+                    | iced::Event::InputMethod(_)
             )
         {
             return;
@@ -583,8 +733,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
 
         let pose = state.controller.current_pose();
         let flip = state.controller.layout_delta();
-        let child_layout = layout.children().next().unwrap_or(layout);
-        let clipped_vp = if self.config.should_clip() {
+        let clipped_vp = if eff_cfg.should_clip() {
             viewport
                 .intersection(&bounds)
                 .unwrap_or(iced::Rectangle::with_size(iced::Size::ZERO))
@@ -627,14 +776,13 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         viewport: &iced::Rectangle,
         renderer: &iced::Renderer,
     ) -> iced::mouse::Interaction {
+        let (eff_cfg, _) = resolve_effective_config(self.config);
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config)
-            || !state.controller.is_interactive(self.config)
-        {
+        if !is_subtree_operable(&state.controller, eff_cfg) {
             return iced::mouse::Interaction::None;
         }
         let bounds = layout.bounds();
-        if self.config.should_clip() && !cursor.is_over(bounds) {
+        if eff_cfg.should_clip() && !cursor.is_over(bounds) {
             return iced::mouse::Interaction::None;
         }
         let pose = state.controller.current_pose();
@@ -671,8 +819,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         cursor: iced::mouse::Cursor,
         viewport: &iced::Rectangle,
     ) {
+        let (eff_cfg, _) = resolve_effective_config(self.config);
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config) {
+        if !state.controller.is_mounted(eff_cfg) {
             return;
         }
 
@@ -718,7 +867,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             }
         };
 
-        if self.config.should_clip() {
+        if eff_cfg.should_clip() {
             if let Some(clipped) = viewport.intersection(&bounds) {
                 iced::advanced::Renderer::with_layer(renderer, clipped, |renderer| {
                     draw_inner(renderer, &clipped);
@@ -737,10 +886,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         viewport: &iced::Rectangle,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, Message, iced::Theme, iced::Renderer>> {
+        let (eff_cfg, _) = resolve_effective_config(self.config);
         let state = tree.state.downcast_ref::<DrakiMotionState>();
-        if !state.controller.is_mounted(self.config)
-            || !state.controller.is_interactive(self.config)
-        {
+        if !is_subtree_operable(&state.controller, eff_cfg) {
             return None;
         }
         let pose = state.controller.current_pose();
@@ -1583,5 +1731,340 @@ mod tests {
         ));
         drop(live_regs);
         ACTIVE_UNMOUNT_MOTIONS.with(|store| assert_eq!(store.borrow().len(), 0));
+    }
+
+    struct ReducedMotionResetGuard;
+
+    impl Drop for ReducedMotionResetGuard {
+        fn drop(&mut self) {
+            set_reduced_motion_override(None);
+            reset_active_unmount_motions_for_test();
+        }
+    }
+
+    #[test]
+    fn operate_skips_hidden_exiting_and_unmounted_children_and_unfocuses_on_hide() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, Operation, Outcome, focusable};
+        use iced::advanced::widget::{Id, Tree};
+        use iced::advanced::{Layout, Shell};
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _rm_guard = ReducedMotionResetGuard;
+        set_reduced_motion_override(Some(false));
+
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::DEFAULT_FONT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless tiny-skia renderer");
+
+        let count_focusable = |el: &mut iced::Element<'_, String>,
+                               tree: &mut Tree,
+                               node: &iced::advanced::layout::Node| {
+            let mut op = focusable::count();
+            el.as_widget_mut().operate(
+                tree,
+                Layout::new(node),
+                &renderer,
+                &mut operation::black_box(&mut op),
+            );
+            match Operation::finish(&op) {
+                Outcome::Some(summary) => summary,
+                _ => panic!("expected focusable::count outcome"),
+            }
+        };
+
+        let modal_cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                opacity: 1.0,
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                opacity: 0.0,
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Tween {
+                duration: 0.2,
+                curve: &LINEAR_CURVE,
+            },
+            unmount_on_exit: false,
+            ..MotionConfig::default()
+        };
+
+        let make_modal = |open: bool| -> iced::Element<'static, String> {
+            let input = iced::widget::text_input("Search", "")
+                .id(Id::new("modal-input"))
+                .on_input(|s| s);
+            DrakiMotion::new(input, modal_cfg, open).into()
+        };
+
+        let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 120.0));
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size());
+        let mut clipboard = iced::advanced::clipboard::Null;
+
+        // 1. Mounted with `when = false` (hidden, non-unmountOnExit): `operate` must skip child!
+        let mut closed_el = make_modal(false);
+        let mut tree = Tree::new(&closed_el);
+        let closed_node = closed_el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut closed_el, &mut tree, &closed_node).total,
+            0
+        );
+
+        // 2. Flip `when = true`: even on frame 0 (`Entering` toward visible target), `focus("modal-input")` works!
+        let mut open_el = make_modal(true);
+        tree.diff(open_el.as_widget());
+        let open_node = open_el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut open_el, &mut tree, &open_node).total,
+            1
+        );
+
+        let mut focus_op = focusable::focus(Id::new("modal-input"));
+        open_el.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&open_node),
+            &renderer,
+            &mut focus_op,
+        );
+        assert_eq!(
+            count_focusable(&mut open_el, &mut tree, &open_node).focused,
+            Some(0)
+        );
+
+        // Settle entrance animation.
+        let t0 = iced::time::Instant::now();
+        let mut msgs = Vec::new();
+        for ms in [0u64, 250] {
+            let mut shell = Shell::new(&mut msgs);
+            open_el.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    t0 + Duration::from_millis(ms),
+                )),
+                Layout::new(&open_node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+        }
+
+        // 3. Flip `when = false`: `operate` immediately skips child during exit AND `update` unfocuses child!
+        let mut closing_el = make_modal(false);
+        tree.diff(closing_el.as_widget());
+        let closing_node = closing_el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut closing_el, &mut tree, &closing_node).total,
+            0
+        );
+
+        let mut shell = Shell::new(&mut msgs);
+        closing_el.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                t0 + Duration::from_millis(300),
+            )),
+            Layout::new(&closing_node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport,
+        );
+        drop(shell);
+
+        // Keyboard input while exiting/hidden must not mutate the child text_input.
+        let key_ev = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Character("x".into()),
+            modified_key: iced::keyboard::Key::Character("x".into()),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyX),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        });
+        let mut key_shell = Shell::new(&mut msgs);
+        closing_el.as_widget_mut().update(
+            &mut tree,
+            &key_ev,
+            Layout::new(&closing_node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut key_shell,
+            &viewport,
+        );
+        drop(key_shell);
+        assert!(msgs.is_empty(), "exiting motion must block keyboard input");
+
+        // Reopen without focusing again: internal `text_input` focus was cleared when hidden!
+        let mut reopened_el = make_modal(true);
+        tree.diff(reopened_el.as_widget());
+        let reopened_node = reopened_el
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let reopened_summary = count_focusable(&mut reopened_el, &mut tree, &reopened_node);
+        assert_eq!(reopened_summary.total, 1);
+        assert_eq!(reopened_summary.focused, None);
+
+        // 4. Also exercise `unmount_on_exit: true` through full exit -> `!is_mounted`:
+        let unmount_cfg = MotionConfig {
+            unmount_on_exit: true,
+            ..modal_cfg
+        };
+        let make_unmount_modal = |open: bool| -> iced::Element<'static, String> {
+            let input = iced::widget::text_input("Search", "")
+                .id(Id::new("unmount-modal-input"))
+                .on_input(|s| s);
+            DrakiMotion::new(input, unmount_cfg, open).into()
+        };
+        let mut um_open = make_unmount_modal(true);
+        let mut um_tree = Tree::new(&um_open);
+        let um_open_node = um_open
+            .as_widget_mut()
+            .layout(&mut um_tree, &renderer, &limits);
+        for ms in [0u64, 250] {
+            let mut sh = Shell::new(&mut msgs);
+            um_open.as_widget_mut().update(
+                &mut um_tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    t0 + Duration::from_millis(ms),
+                )),
+                Layout::new(&um_open_node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut sh,
+                &viewport,
+            );
+        }
+        let mut focus_um = focusable::focus(Id::new("unmount-modal-input"));
+        um_open.as_widget_mut().operate(
+            &mut um_tree,
+            Layout::new(&um_open_node),
+            &renderer,
+            &mut focus_um,
+        );
+        assert_eq!(
+            count_focusable(&mut um_open, &mut um_tree, &um_open_node).focused,
+            Some(0)
+        );
+
+        // Under instant reduced motion, flipping `when = false` unmounts immediately and clears focus.
+        set_reduced_motion_override(Some(true));
+        let mut um_closed = make_unmount_modal(false);
+        um_tree.diff(um_closed.as_widget());
+        let um_closed_node = um_closed
+            .as_widget_mut()
+            .layout(&mut um_tree, &renderer, &limits);
+        assert_eq!(um_closed_node.size(), iced::Size::ZERO);
+        assert_eq!(
+            count_focusable(&mut um_closed, &mut um_tree, &um_closed_node).total,
+            0
+        );
+        let mut sh = Shell::new(&mut msgs);
+        um_closed.as_widget_mut().update(
+            &mut um_tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                t0 + Duration::from_millis(500),
+            )),
+            Layout::new(&um_closed_node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut sh,
+            &viewport,
+        );
+        drop(sh);
+        let mut um_reopen = make_unmount_modal(true);
+        um_tree.diff(um_reopen.as_widget());
+        let um_reopen_node = um_reopen
+            .as_widget_mut()
+            .layout(&mut um_tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut um_reopen, &mut um_tree, &um_reopen_node).focused,
+            None
+        );
+    }
+
+    #[test]
+    fn reduced_motion_override_snaps_finite_transitions_and_fast_unmounts_exit_keys() {
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _rm_guard = ReducedMotionResetGuard;
+        reset_active_unmount_motions_for_test();
+        set_reduced_motion_override(Some(true));
+        assert!(is_reduced_motion_enabled());
+
+        let cfg = MotionConfig {
+            initial: MotionPose {
+                opacity: 0.0,
+                height: Some(0.0),
+                ..MotionPose::IDENTITY
+            },
+            animate: MotionPose {
+                opacity: 1.0,
+                height: Some(64.0),
+                ..MotionPose::IDENTITY
+            },
+            exit: Some(MotionPose {
+                opacity: 0.0,
+                height: Some(0.0),
+                ..MotionPose::IDENTITY
+            }),
+            driver: TransitionDriver::Spring(SpringParams::SNAPPY),
+            delay: 0.25,
+            unmount_on_exit: true,
+            ..MotionConfig::default()
+        };
+
+        let mut st = DrakiMotionState::new(cfg, true);
+        assert!(!st.controller.is_animating());
+        assert_eq!(st.controller.current_pose().height, Some(64.0));
+        assert!(st.controller.is_mounted(cfg));
+
+        let mut reg = UnmountRegistration::default();
+        let _ = reg.sync(Some("rm-toast"), true);
+        assert!(should_mount_unmount_on_exit("rm-toast", true));
+        assert!(
+            !should_mount_unmount_on_exit("rm-toast", false),
+            "reduced motion must omit inactive unmount_on_exit elements immediately"
+        );
+        draki_runtime::anim_debug::set_anim_paused(true);
+        assert!(
+            should_mount_unmount_on_exit("rm-toast", false),
+            "paused anim_debug must keep active unmount_on_exit motion mounted even under reduced motion"
+        );
+        draki_runtime::anim_debug::reset_anim_debug();
+
+        let changed = st
+            .controller
+            .set_active_when(resolve_effective_config(cfg).0, false);
+        assert!(changed);
+        let (running, layout_changed) = st.tick(cfg, iced::time::Instant::now());
+        assert!(!running);
+        assert!(layout_changed);
+        assert!(!st.controller.is_mounted(cfg));
+
+        // Ambient infinite repeat (`repeat = -1`) is preserved.
+        let infinite_cfg = MotionConfig {
+            repeat: -1,
+            unmount_on_exit: false,
+            ..cfg
+        };
+        assert!(!resolve_effective_config(infinite_cfg).1);
     }
 }

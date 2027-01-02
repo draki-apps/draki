@@ -46,8 +46,9 @@ import {
 import {
   assertIdent, colorsEqual, emitColor, emitFontStruct, emitHorizontalAlign, emitLength,
   emitPadding, emitTextAlign, emitTextWrapping, emitVerticalAlign,
-  escapeRustString, formatFloat, formatIntOrFloat, getLoopVarInfo, loopItemExpr, readBool,
-  readColor, readLength, readNumber, readPadding, readString,
+  escapeRustString, formatFloat, formatIntOrFloat, getLoopVarInfo, isCssFractionPortion,
+  loopItemExpr, readBool, readColor, readLength, readNumber, readPadding, readString,
+  resolveCrossAxisLengths, wrapIcedCrossAxisFraction,
 } from "./primitives.ts";
 import {
   emitInput, emitProgress, emitRadio, emitSelect, emitSlider, emitToggleControl,
@@ -208,6 +209,12 @@ function emitSingleOrColumnChildrenInline(
   if (children.length === 0) return "iced::widget::Space::new()";
   if (children.length === 1) {
     const only = children[0]!;
+    if (parentTag !== "Show" && parentTag !== "Motion") {
+      const unmountOpt = tryEmitUnmountOnExitMotionOpt(only, parentTag, ctx, emitNode);
+      if (unmountOpt) {
+        return `match ${unmountOpt} { Some(__draki_el) => __draki_el, None => iced::Element::from(iced::widget::Space::new()) }`;
+      }
+    }
     if (
       only.kind === "node" &&
       ctx.outliner &&
@@ -217,12 +224,13 @@ function emitSingleOrColumnChildrenInline(
     }
     return emitChildAsWidget(only, parentTag, nextOutlineChainCtx(ctx), emitNode);
   }
+  const colCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
   if (ctx.outliner) {
-    return `iced::widget::Column::new()${appendCollectionChildren(children, parentTag, ctx, emitNode)}`;
+    return `iced::widget::Column::new()${appendCollectionChildren(children, parentTag, colCtx, emitNode)}`;
   }
   let expr = "iced::widget::Column::new()";
   for (const child of children) {
-    expr += `.push(${emitChildAsWidget(child, parentTag, ctx, emitNode)})`;
+    expr += `.push(${emitChildAsWidget(child, parentTag, colCtx, emitNode)})`;
   }
   return expr;
 }
@@ -1057,16 +1065,51 @@ export function emitShowStandalone(
   return `if ${cond} { iced::Element::from(${thenExpr}) } else { iced::widget::Space::new().into() }`;
 }
 
+function computePartialMainAxisFractionRemainder(
+  children: readonly IrChild[],
+  axis: "row" | "column",
+): number | undefined {
+  const axisKey = axis === "column" ? "height" : "width";
+  let totalCssPortion = 0;
+  for (const child of children) {
+    if (child.kind !== "node") continue;
+    if (child.node.tag === "For" || child.node.tag === "Show" || child.node.tag === "Slot") {
+      return undefined;
+    }
+    const len = readLength(child.node.props, axisKey, child.node.tag, axis);
+    if (!len) continue;
+    if (len.mode === "fill") return undefined;
+    if (len.mode === "portion") {
+      if (!isCssFractionPortion(len)) return undefined;
+      totalCssPortion += len.value;
+    }
+  }
+  if (totalCssPortion > 0 && totalCssPortion < 995) {
+    return 1000 - totalCssPortion;
+  }
+  return undefined;
+}
+
 export function emitStack(
   node: IrNode,
   kind: "Column" | "Row",
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  let expr = `iced::widget::${kind}::new()${appendCollectionChildren(node.children, kind, ctx, emitNode)}`;
+  const axis: "row" | "column" = kind === "Row" ? "row" : "column";
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: axis };
   const dyn = node.dynamic_styles;
-
   const spacing = readNumber(node.props, "spacing", kind);
+  let expr = `iced::widget::${kind}::new()${appendCollectionChildren(node.children, kind, childCtx, emitNode)}`;
+  const partialRemainder =
+    spacing === undefined && !dyn?.spacing
+      ? computePartialMainAxisFractionRemainder(node.children, axis)
+      : undefined;
+  if (partialRemainder !== undefined) {
+    const mainMethod = axis === "column" ? "height" : "width";
+    expr += `.push(iced::widget::Space::new().${mainMethod}(iced::Length::FillPortion(${partialRemainder})))`;
+  }
+
   if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
   else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
 
@@ -1074,11 +1117,15 @@ export function emitStack(
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
   else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
-  const width = readLength(node.props, "width", kind);
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    kind,
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", kind);
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -1111,7 +1158,7 @@ export function emitStack(
     if (wrapMaxH) expr += `.max_height(${emitDynamicPixels(wrapMaxH, ctx)})`;
   }
 
-  return expr;
+  return wrapIcedCrossAxisFraction(expr, crossWidthRatio, crossHeightRatio);
 }
 
 export function emitText(node: IrNode, ctx: EmitViewContext): string {
@@ -1258,11 +1305,15 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     expr += `.color(${emitColor(color)})`;
   }
 
-  const width = readLength(node.props, "width", "Text");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "Text",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "Text");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -1272,7 +1323,11 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   const alignY = readString(node.props, "align_y", "Text");
   if (alignY) expr += `.align_y(${emitVerticalAlign(alignY, "Text")})`;
 
-  return wrapWithPreludeLets(expr, preludeLets);
+  return wrapIcedCrossAxisFraction(
+    wrapWithPreludeLets(expr, preludeLets),
+    crossWidthRatio,
+    crossHeightRatio,
+  );
 }
 
 function wrapScrollDisabledGuard(expr: string, disabledExpr: string): string {
@@ -1322,16 +1377,17 @@ export function emitScrollArea(
   emitNode: NodeEmitter,
 ): string {
   const dyn = node.dynamic_styles;
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
   const spacing = readNumber(node.props, "spacing", "ScrollArea");
   const padding = readPadding(node.props, "padding", "ScrollArea");
   const hasSpacing = Boolean(dyn?.spacing || spacing !== undefined);
   let content: string;
   if (hasSpacing && node.children.length > 0) {
-    content = `iced::widget::Column::new()${appendCollectionChildren(node.children, "ScrollArea", ctx, emitNode)}`;
+    content = `iced::widget::Column::new()${appendCollectionChildren(node.children, "ScrollArea", childCtx, emitNode)}`;
     if (dyn?.spacing) content += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
     else if (spacing !== undefined) content += `.spacing(${formatIntOrFloat(spacing)})`;
   } else {
-    content = emitSingleOrColumnChildren(node.children, "ScrollArea", ctx, emitNode);
+    content = emitSingleOrColumnChildren(node.children, "ScrollArea", childCtx, emitNode);
   }
   if (dyn?.padding) {
     content = `iced::widget::container(${content}).padding(${emitDynamicPixels(dyn.padding, ctx)})`;
@@ -1367,10 +1423,14 @@ export function emitScrollArea(
       : emitPayloadMessageClosure(onScroll, "ScrollArea", "onScroll", ctx, argExpr, "vp");
     expr += `.on_scroll(${handler})`;
   }
-  const width = readLength(node.props, "width", "ScrollArea");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "ScrollArea",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
-  const height = readLength(node.props, "height", "ScrollArea");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
   const scrollStyle = emitScrollAreaStyle(node, ctx);
@@ -1383,14 +1443,18 @@ export function emitScrollArea(
     lets.unshift(`let __draki_scroll_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
     expr = wrapScrollDisabledGuard(expr, "__draki_scroll_disabled");
   }
-  return wrapWithPreludeLets(expr, lets);
+  return wrapIcedCrossAxisFraction(
+    wrapWithPreludeLets(expr, lets),
+    crossWidthRatio,
+    crossHeightRatio,
+  );
 }
 
 export function emitSpacer(node: IrNode, ctx?: EmitViewContext): string {
   let expr = "iced::widget::Space::new()";
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "Spacer");
-  const height = readLength(node.props, "height", "Spacer");
+  const width = readLength(node.props, "width", "Spacer", ctx?.parentAxis);
+  const height = readLength(node.props, "height", "Spacer", ctx?.parentAxis);
   if (!width && !height && !dyn?.width && !dyn?.height) {
     expr += ".width(iced::Length::Fill)";
   } else {

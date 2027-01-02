@@ -99,6 +99,12 @@ pub fn should_mount_unmount_on_exit(id: &ElementId, active_when: bool, window: &
     if active_when {
         return true;
     }
+    if is_reduced_motion_enabled()
+        && !draki_runtime::anim_debug::is_anim_paused()
+        && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+    {
+        return false;
+    }
     let key = (window.window_handle().window_id(), id.clone());
     ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow().contains(&key))
 }
@@ -111,6 +117,70 @@ pub fn prune_unmount_motions_for_window(window_id: WindowId) -> usize {
 #[cfg(test)]
 pub(crate) fn reset_active_unmount_motions_for_test() {
     ACTIVE_UNMOUNT_MOTIONS.with(|store| store.borrow_mut().clear());
+}
+
+static REDUCED_MOTION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Overrides reduced-motion behavior for `<Motion>` transitions (`None` falls back to `DRAKI_REDUCE_MOTION`).
+pub fn set_reduced_motion_override(enabled: Option<bool>) {
+    let code = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    REDUCED_MOTION_OVERRIDE.store(code, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when reduced-motion is active via [`set_reduced_motion_override`] or `DRAKI_REDUCE_MOTION`.
+pub fn is_reduced_motion_enabled() -> bool {
+    match REDUCED_MOTION_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENV_REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV_REDUCED.get_or_init(|| {
+        std::env::var("DRAKI_REDUCE_MOTION")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn resolve_effective_config(config: MotionConfig) -> (MotionConfig, bool) {
+    if is_reduced_motion_enabled() && config.repeat >= 0 {
+        return (
+            MotionConfig {
+                driver: TransitionDriver::Tween {
+                    duration: 0.0,
+                    curve: &LINEAR_CURVE,
+                },
+                delay: 0.0,
+                repeat: 0,
+                skip_initial_enter: true,
+                keyframes: None,
+                ..config
+            },
+            true,
+        );
+    }
+    let instant_zero = config.delay <= 0.0
+        && config.repeat == 0
+        && matches!(config.driver, TransitionDriver::Tween { duration, .. } if duration <= 0.0);
+    (config, instant_zero)
+}
+
+#[inline]
+fn is_subtree_operable(controller: &MotionController, config: MotionConfig) -> bool {
+    if !controller.is_mounted(config) || !controller.is_interactive(config) {
+        return false;
+    }
+    if controller.current_pose().is_collapsed_or_hidden()
+        && (!controller.is_animating() || config.animate.is_collapsed_or_hidden())
+    {
+        return false;
+    }
+    true
 }
 
 /// Backwards-compatible alias for [`MotionPose`].
@@ -137,19 +207,31 @@ impl Drop for GpuiMotionState {
 }
 
 impl GpuiMotionState {
-    fn new(config: MotionConfig, active_when: bool) -> Self {
+    fn new(raw_config: MotionConfig, active_when: bool) -> Self {
+        let (config, instant) = resolve_effective_config(raw_config);
+        let mut controller = MotionController::new(config, active_when);
+        if instant
+            && !draki_runtime::anim_debug::is_anim_paused()
+            && draki_runtime::anim_debug::anim_scrub_secs().is_none()
+        {
+            let _ = controller.tick(config, f32::INFINITY);
+        }
         Self {
-            controller: MotionController::new(config, active_when),
+            controller,
             last_tick: None,
             registered_unmount_key: None,
         }
     }
 
-    fn tick(&mut self, config: MotionConfig, now: Instant) -> bool {
-        let dt = self
-            .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.0);
+    fn tick(&mut self, raw_config: MotionConfig, now: Instant) -> bool {
+        let (config, instant) = resolve_effective_config(raw_config);
+        let dt = if instant {
+            f32::INFINITY
+        } else {
+            self.last_tick
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or(0.0)
+        };
         let running = self.controller.tick(config, dt);
         self.last_tick = if running { Some(now) } else { None };
         running
@@ -173,6 +255,7 @@ pub struct DrakiMotion {
     active_when: bool,
     fill_width: bool,
     fill_height: bool,
+    flex_grow: Option<f32>,
 }
 
 impl DrakiMotion {
@@ -189,6 +272,7 @@ impl DrakiMotion {
             active_when,
             fill_width: false,
             fill_height: false,
+            flex_grow: None,
         }
     }
 
@@ -203,6 +287,13 @@ impl DrakiMotion {
     /// and height is not directly driven by [`MotionPose::height`].
     pub fn fill_height(mut self, fill: bool) -> Self {
         self.fill_height = fill;
+        self
+    }
+
+    /// Propagates main-axis flex grow sizing (`flex_grow(grow).flex_basis(px(0.0))`) when the
+    /// wrapped child specifies `flex` and the parent main axis is not animated.
+    pub fn flex_grow(mut self, grow: f32) -> Self {
+        self.flex_grow = Some(grow);
         self
     }
 }
@@ -235,29 +326,30 @@ impl Element for DrakiMotion {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let config = self.config;
+        let raw_config = self.config;
+        let (eff_cfg, _) = resolve_effective_config(raw_config);
         let active_when = self.active_when;
         let now = Instant::now();
 
         let state_rc = if let Some(gid) = global_id {
             window.with_element_state(gid, |prev: Option<Rc<RefCell<GpuiMotionState>>>, _win| {
                 let rc = prev.unwrap_or_else(|| {
-                    Rc::new(RefCell::new(GpuiMotionState::new(config, active_when)))
+                    Rc::new(RefCell::new(GpuiMotionState::new(raw_config, active_when)))
                 });
                 (Rc::clone(&rc), rc)
             })
         } else {
-            Rc::new(RefCell::new(GpuiMotionState::new(config, active_when)))
+            Rc::new(RefCell::new(GpuiMotionState::new(raw_config, active_when)))
         };
 
         let (pose, flip, mounted, interactive, still_running, unmount_transition) = {
             let mut st = state_rc.borrow_mut();
-            let when_changed = st.controller.set_active_when(config, active_when);
+            let when_changed = st.controller.set_active_when(eff_cfg, active_when);
             st.prepare_retarget(when_changed, now);
-            let running = st.tick(config, now);
-            let mounted = st.controller.is_mounted(config);
+            let running = st.tick(raw_config, now);
+            let mounted = st.controller.is_mounted(eff_cfg);
             let window_id = window.window_handle().window_id();
-            let unmount_transition = if config.unmount_on_exit {
+            let unmount_transition = if eff_cfg.unmount_on_exit {
                 if mounted {
                     let needs_register = st
                         .registered_unmount_key
@@ -284,7 +376,7 @@ impl Element for DrakiMotion {
                 st.controller.current_pose(),
                 st.controller.layout_delta(),
                 mounted,
-                st.controller.is_interactive(config),
+                is_subtree_operable(&st.controller, eff_cfg),
                 running || st.controller.is_animating(),
                 unmount_transition,
             )
@@ -318,8 +410,11 @@ impl Element for DrakiMotion {
                 .into_any_element()
         } else {
             let mut box_el = div().flex().flex_col();
-            if config.should_clip() {
+            if eff_cfg.should_clip() {
                 box_el = box_el.overflow_hidden();
+            }
+            if let Some(grow) = self.flex_grow {
+                box_el = box_el.flex_grow(grow).flex_basis(px(0.0));
             }
             if let Some(w) = pose.width {
                 let clamped = px(w.max(0.0));
@@ -389,7 +484,8 @@ impl Element for DrakiMotion {
             return;
         }
 
-        if self.config.layout || self.config.layout_id.is_some() {
+        let (eff_cfg, instant) = resolve_effective_config(self.config);
+        if !instant && (eff_cfg.layout || eff_cfg.layout_id.is_some()) {
             let rect = LayoutRect::new(
                 f32::from(bounds.origin.x),
                 f32::from(bounds.origin.y),
@@ -398,7 +494,7 @@ impl Element for DrakiMotion {
             );
             let started = {
                 let mut st = layout_state.state_rc.borrow_mut();
-                let obs = st.controller.observe_layout(self.config, rect);
+                let obs = st.controller.observe_layout(eff_cfg, rect);
                 if obs && st.last_tick.is_none() {
                     st.last_tick = Some(Instant::now());
                 }
@@ -443,10 +539,11 @@ impl Element for DrakiMotion {
             return;
         }
 
+        let raw_config = self.config;
+        let (eff_cfg, instant) = resolve_effective_config(raw_config);
         if layout_state.interactive
-            && (self.config.while_hover.is_some() || self.config.while_tap.is_some())
+            && (eff_cfg.while_hover.is_some() || eff_cfg.while_tap.is_some())
         {
-            let config = self.config;
             let state_move = Rc::clone(&layout_state.state_rc);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
                 if phase != gpui::DispatchPhase::Bubble {
@@ -455,15 +552,19 @@ impl Element for DrakiMotion {
                 let is_over = bounds.contains(&ev.position);
                 let changed = {
                     let mut st = state_move.borrow_mut();
-                    let c = st.controller.set_hovered(config, is_over);
-                    st.prepare_retarget(c, Instant::now())
+                    let now = Instant::now();
+                    let c = st.controller.set_hovered(eff_cfg, is_over);
+                    if c && instant {
+                        let _ = st.tick(raw_config, now);
+                    }
+                    st.prepare_retarget(c, now)
                 };
                 if changed {
                     window.refresh();
                 }
             });
 
-            if self.config.while_tap.is_some() {
+            if eff_cfg.while_tap.is_some() {
                 let state_down = Rc::clone(&layout_state.state_rc);
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _cx| {
                     if phase != gpui::DispatchPhase::Bubble || ev.button != MouseButton::Left {
@@ -472,8 +573,12 @@ impl Element for DrakiMotion {
                     if bounds.contains(&ev.position) {
                         let changed = {
                             let mut st = state_down.borrow_mut();
-                            let c = st.controller.set_pressed(config, true);
-                            st.prepare_retarget(c, Instant::now())
+                            let now = Instant::now();
+                            let c = st.controller.set_pressed(eff_cfg, true);
+                            if c && instant {
+                                let _ = st.tick(raw_config, now);
+                            }
+                            st.prepare_retarget(c, now)
                         };
                         if changed {
                             window.refresh();
@@ -488,8 +593,12 @@ impl Element for DrakiMotion {
                     }
                     let changed = {
                         let mut st = state_up.borrow_mut();
-                        let c = st.controller.set_pressed(config, false);
-                        st.prepare_retarget(c, Instant::now())
+                        let now = Instant::now();
+                        let c = st.controller.set_pressed(eff_cfg, false);
+                        if c && instant {
+                            let _ = st.tick(raw_config, now);
+                        }
+                        st.prepare_retarget(c, now)
                     };
                     if changed {
                         window.refresh();
@@ -936,6 +1045,225 @@ mod tests {
                 win2_id,
                 ElementId::Integer(MAX_ACTIVE_UNMOUNT_MOTIONS as u64)
             )));
+        });
+
+        reset_active_unmount_motions_for_test();
+    }
+
+    struct ReducedMotionResetGuard;
+
+    impl Drop for ReducedMotionResetGuard {
+        fn drop(&mut self) {
+            set_reduced_motion_override(None);
+            reset_active_unmount_motions_for_test();
+        }
+    }
+
+    #[test]
+    fn gpui_reduced_motion_snaps_immediately_and_flex_grow_expands_along_main_axis() {
+        use gpui::{Context, Render, TestAppContext, canvas};
+
+        let _anim_guard = crate::test_support::AnimDebugGuard::lock();
+        let _rm_guard = ReducedMotionResetGuard;
+        reset_active_unmount_motions_for_test();
+        set_reduced_motion_override(Some(true));
+        assert!(is_reduced_motion_enabled());
+
+        struct FlexAndReducedMotionApp {
+            show_toast: bool,
+            flex_w: Rc<RefCell<Option<f32>>>,
+            second_y: Rc<RefCell<Option<f32>>>,
+        }
+
+        impl Render for FlexAndReducedMotionApp {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let toast_cfg = MotionConfig {
+                    initial: MotionPose {
+                        opacity: 0.0,
+                        height: Some(0.0),
+                        ..MotionPose::IDENTITY
+                    },
+                    animate: MotionPose {
+                        opacity: 1.0,
+                        height: Some(40.0),
+                        ..MotionPose::IDENTITY
+                    },
+                    exit: Some(MotionPose {
+                        opacity: 0.0,
+                        height: Some(0.0),
+                        ..MotionPose::IDENTITY
+                    }),
+                    driver: TransitionDriver::Spring(SpringParams::SNAPPY),
+                    delay: 0.3,
+                    clip: true,
+                    unmount_on_exit: true,
+                    ..MotionConfig::default()
+                };
+                let toast_id = ElementId::from("rm-gpui-toast");
+                let toast_el = should_mount_unmount_on_exit(&toast_id, self.show_toast, window)
+                    .then(|| {
+                        DrakiMotion::new(
+                            toast_id,
+                            div().w(px(100.0)).h(px(40.0)),
+                            toast_cfg,
+                            self.show_toast,
+                        )
+                        .into_any_element()
+                    });
+
+                let probe_w = Rc::clone(&self.flex_w);
+                let flex_motion = DrakiMotion::new(
+                    "flex-grow-motion",
+                    div().w_full().h(px(20.0)).child(
+                        canvas(
+                            move |bounds, _w, _cx| {
+                                *probe_w.borrow_mut() = Some(f32::from(bounds.size.width));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .w_full()
+                        .h(px(20.0)),
+                    ),
+                    MotionConfig::default(),
+                    true,
+                )
+                .fill_width(true)
+                .flex_grow(1.0);
+
+                let probe_y = Rc::clone(&self.second_y);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .w(px(300.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .w(px(300.0))
+                            .h(px(20.0))
+                            .child(div().w(px(100.0)).h(px(20.0)))
+                            .child(flex_motion),
+                    )
+                    .children(toast_el)
+                    .child(
+                        div().w(px(100.0)).h(px(20.0)).child(
+                            canvas(
+                                move |bounds, _w, _cx| {
+                                    *probe_y.borrow_mut() = Some(f32::from(bounds.origin.y));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .w(px(100.0))
+                            .h(px(20.0)),
+                        ),
+                    )
+            }
+        }
+
+        let flex_w = Rc::new(RefCell::new(None));
+        let second_y = Rc::new(RefCell::new(None));
+        let mut cx = TestAppContext::single();
+        let (view, visual_cx) = cx.add_window_view(|_, _| FlexAndReducedMotionApp {
+            show_toast: true,
+            flex_w: Rc::clone(&flex_w),
+            second_y: Rc::clone(&second_y),
+        });
+        visual_cx.run_until_parked();
+
+        // 1. `.flex_grow(1.0)` inside a 300px row next to a 100px sibling fills the remaining 200px!
+        let measured_w = flex_w.borrow().expect("flex motion child painted");
+        assert!(
+            (measured_w - 200.0).abs() < 0.5,
+            "expected flex_grow(1.0) DrakiMotion to occupy 200px, got {measured_w}"
+        );
+
+        // 2. Under reduced motion, enter settles on the very first frame (no sleep/extra tick): y == 20 + 16 + 40 + 16 = 92.
+        let y_open = second_y.borrow().expect("second row painted while open");
+        assert!(
+            (y_open - 92.0).abs() < 0.5,
+            "expected instant reduced-motion enter height 40 (y=92), got {y_open}"
+        );
+
+        // 3. Flipping `show_toast = false` unmounts on the VERY SAME render pass (zero 1-frame phantom gap): y == 36.
+        visual_cx.update(|_, app| {
+            view.update(app, |this, cx| {
+                this.show_toast = false;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        let y_closed = second_y
+            .borrow()
+            .expect("second row painted after instant close");
+        assert!(
+            (y_closed - 36.0).abs() < 0.5,
+            "expected instant reduced-motion unmount with zero phantom gap (y=36), got {y_closed}"
+        );
+
+        // 4. Vertical `flex_grow(2.0)` inside a 120px `flex_col` next to a 30px fixed sibling fills 90px:
+        let col_flex_h = Rc::new(RefCell::new(None));
+        let probe_col_h = Rc::clone(&col_flex_h);
+        struct ColFlexProbe(Rc<RefCell<Option<f32>>>);
+        impl Render for ColFlexProbe {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let h_ref = Rc::clone(&self.0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(80.0))
+                    .h(px(120.0))
+                    .child(div().w_full().h(px(30.0)))
+                    .child(
+                        DrakiMotion::new(
+                            "col-flex-grow-motion",
+                            div().w_full().h_full().child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        *h_ref.borrow_mut() = Some(f32::from(bounds.size.height));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .w_full()
+                                .h_full(),
+                            ),
+                            MotionConfig::default(),
+                            true,
+                        )
+                        .fill_width(true)
+                        .flex_grow(2.0),
+                    )
+            }
+        }
+        let (_col_view, col_cx) = cx.add_window_view(|_, _| ColFlexProbe(probe_col_h));
+        col_cx.run_until_parked();
+        let measured_h = col_flex_h
+            .borrow()
+            .expect("column flex_grow motion painted");
+        assert!(
+            (measured_h - 90.0).abs() < 0.5,
+            "expected vertical flex_grow(2.0) DrakiMotion to occupy 90px in 120px column, got {measured_h}"
+        );
+
+        // 5. Ambient infinite repeat (`repeat = -1`) is preserved even under reduced motion,
+        //    and `anim_debug` pause retains tracked unmount keys when inspecting animations.
+        let infinite_cfg = MotionConfig {
+            repeat: -1,
+            ..MotionConfig::default()
+        };
+        assert!(!resolve_effective_config(infinite_cfg).1);
+
+        col_cx.update(|window, _| {
+            let wid = window.window_handle().window_id();
+            let eid = ElementId::from("rm-paused-toast");
+            ACTIVE_UNMOUNT_MOTIONS.with(|s| s.borrow_mut().insert((wid, eid.clone())));
+            draki_runtime::anim_debug::set_anim_paused(true);
+            assert!(
+                should_mount_unmount_on_exit(&eid, false, window),
+                "paused anim_debug must keep tracked unmount_on_exit element mounted under reduced motion"
+            );
+            draki_runtime::anim_debug::reset_anim_debug();
+            assert!(!should_mount_unmount_on_exit(&eid, false, window));
         });
 
         reset_active_unmount_motions_for_test();

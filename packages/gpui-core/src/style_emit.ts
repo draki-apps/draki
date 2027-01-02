@@ -54,7 +54,8 @@ function emitLengthChain(
   if (len.mode === "fill") return axis === "w" ? ".w_full()" : ".h_full()";
   if (len.mode === "shrink") return axis === "w" ? ".w_auto()" : ".h_auto()";
   if (len.mode === "portion") {
-    return `.flex_grow(${formatFloat(len.value)}).flex_basis(gpui::px(0.0_f32))`;
+    const ratio = Math.max(0, Math.min(1, len.value / 1000));
+    return `.${axis}(gpui::relative(${formatFloat(Number(ratio.toFixed(6)))}))`;
   }
   return `.${axis}(gpui::px(${formatFloat(len.value)}))`;
 }

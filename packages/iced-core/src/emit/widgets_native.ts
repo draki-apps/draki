@@ -22,7 +22,7 @@ export function emitOpaque(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const child = emitSingleOrColumnChildren(node.children, "Opaque", ctx, emitNode);
+  const child = emitSingleOrColumnChildren(node.children, "Opaque", { ...ctx, parentAxis: "column" }, emitNode);
   return `iced::widget::opaque(${child})`;
 }
 
@@ -31,7 +31,7 @@ export function emitFloat(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
-  const child = emitSingleOrColumnChildren(node.children, "Float", ctx, emitNode);
+  const child = emitSingleOrColumnChildren(node.children, "Float", { ...ctx, parentAxis: "column" }, emitNode);
   let expr = `iced::widget::float(${child})`;
   const dyn = node.dynamic_styles;
   const lets: string[] = [];
@@ -109,7 +109,7 @@ export function emitTable(
 
   let expr = `iced::widget::table([${colExprs.join(", ")}], ${rowsExpr})`;
 
-  const width = readLength(node.props, "width", "Table");
+  const width = readLength(node.props, "width", "Table", ctx.parentAxis);
   if (width) expr += `.width(${emitLength(width)})`;
 
   const padding = readPadding(node.props, "padding", "Table");
@@ -178,10 +178,10 @@ export function emitPaneGrid(
   const spacing = readNumber(node.props, "spacing", "PaneGrid");
   if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
 
-  const width = readLength(node.props, "width", "PaneGrid");
+  const width = readLength(node.props, "width", "PaneGrid", ctx.parentAxis);
   if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "PaneGrid");
+  const height = readLength(node.props, "height", "PaneGrid", ctx.parentAxis);
   if (height) expr += `.height(${emitLength(height)})`;
 
   const onResize = node.props.on_resize;

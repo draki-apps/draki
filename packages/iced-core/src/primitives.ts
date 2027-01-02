@@ -2,6 +2,7 @@ import {
   definePrimitive,
   type AllowedStyleIrProps,
   type BaseStyleSugarProps,
+  type BoolInput,
   type EventHandler,
   type NumInput,
 } from "@draki/core";
@@ -49,6 +50,7 @@ const VERTICAL_SLIDER_ALLOWED_PROPS = [
   "max",
   "step",
   "value",
+  "disabled",
   "on_change",
   "width",
   "height",
@@ -68,6 +70,7 @@ export interface VerticalSliderProps
   max?: number;
   step?: number;
   value: NumInput;
+  disabled?: BoolInput;
   onChange?: EventHandler;
 }
 

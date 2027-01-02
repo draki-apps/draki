@@ -43,6 +43,8 @@ import {
   readRadius,
   readShadow,
   readString,
+  resolveCrossAxisLengths,
+  wrapIcedCrossAxisFraction,
 } from "./primitives.ts";
 import { emitSingleOrColumnChildren } from "./widgets_basic.ts";
 
@@ -114,7 +116,8 @@ function emitHoverInteractiveContainer(
   const dyn = node.dynamic_styles;
   const dynDark = node.dynamic_dark_styles;
   const dynHover = node.dynamic_states?.hovered;
-  let innerContent = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  let innerContent = emitSingleOrColumnChildren(node.children, "Container", childCtx, emitNode);
 
   const alignX = readString(node.props, "align_x", "Container");
   const alignY = readString(node.props, "align_y", "Container");
@@ -136,11 +139,15 @@ function emitHoverInteractiveContainer(
   else if (padding) expr += `.padding(${emitPadding(padding)})`;
   else expr += ".padding(0)";
 
-  const width = readLength(node.props, "width", "Container");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "Container",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "Container");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -305,7 +312,11 @@ function emitHoverInteractiveContainer(
   }
   preludeLets.push(...dynBox.lets, ...dynDarkBox.lets, ...dynHoverBox.lets);
   const finalExpr = wrapWithPreludeLets(expr, preludeLets);
-  return wrapPerSideBorders(finalExpr, node, ctx);
+  return wrapIcedCrossAxisFraction(
+    wrapPerSideBorders(finalExpr, node, ctx, width),
+    crossWidthRatio,
+    crossHeightRatio,
+  );
 }
 
 export function emitContainer(
@@ -316,7 +327,8 @@ export function emitContainer(
   if (hasBoxVisualDynamicProps(node.dynamic_states?.hovered)) {
     return emitHoverInteractiveContainer(node, ctx, emitNode);
   }
-  const content = emitSingleOrColumnChildren(node.children, "Container", ctx, emitNode);
+  const childCtx: EmitViewContext = { ...ctx, parentAxis: "column" };
+  const content = emitSingleOrColumnChildren(node.children, "Container", childCtx, emitNode);
   let expr = `iced::widget::container(${content})`;
   const dyn = node.dynamic_styles;
   const dynDark = node.dynamic_dark_styles;
@@ -325,11 +337,15 @@ export function emitContainer(
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
   else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
-  const width = readLength(node.props, "width", "Container");
+  const { width, height, crossWidthRatio, crossHeightRatio } = resolveCrossAxisLengths(
+    node.props,
+    dyn,
+    "Container",
+    ctx.parentAxis,
+  );
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "Container");
   if (dyn?.height) expr += `.height(${emitDynamicFixedLength(dyn.height, ctx)})`;
   else if (height) expr += `.height(${emitLength(height)})`;
 
@@ -589,7 +605,11 @@ export function emitContainer(
   }
   preludeLets.push(...dynBox.lets, ...dynDarkBox.lets);
   const finalExpr = wrapWithPreludeLets(expr, preludeLets);
-  return wrapPerSideBorders(finalExpr, node, ctx);
+  return wrapIcedCrossAxisFraction(
+    wrapPerSideBorders(finalExpr, node, ctx, width),
+    crossWidthRatio,
+    crossHeightRatio,
+  );
 }
 
 function emitPerSideBarStyle(node: IrNode, ctx: EmitViewContext): string {
@@ -617,7 +637,12 @@ function emitPerSideBarStyle(node: IrNode, ctx: EmitViewContext): string {
   return `.style(${arg})`;
 }
 
-function wrapPerSideBorders(innerExpr: string, node: IrNode, ctx: EmitViewContext): string {
+function wrapPerSideBorders(
+  innerExpr: string,
+  node: IrNode,
+  ctx: EmitViewContext,
+  resolvedWidth?: Extract<IrValue, { kind: "length" }>,
+): string {
   if (readNumber(node.props, "border_width", "Container") !== undefined) {
     return innerExpr;
   }
@@ -630,7 +655,7 @@ function wrapPerSideBorders(innerExpr: string, node: IrNode, ctx: EmitViewContex
   }
 
   const barStyle = emitPerSideBarStyle(node, ctx);
-  const width = readLength(node.props, "width", "Container");
+  const width = resolvedWidth ?? readLength(node.props, "width", "Container", ctx.parentAxis);
   let out = innerExpr;
 
   if (bLeft > 0 || bRight > 0) {

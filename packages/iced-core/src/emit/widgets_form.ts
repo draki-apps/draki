@@ -27,6 +27,7 @@ import {
   readPadding,
   readString,
   statePathExpr,
+  wrapIcedDisabledGuard,
 } from "./primitives.ts";
 import {
   emitCheckboxStyle,
@@ -119,14 +120,17 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   const value = emitStringRefExpr(node.props.value, ctx, `""`);
   let expr = `iced::widget::text_input(${placeholder}, ${value})`;
 
-  const explicitId = readString(node.props, "id", "Input");
-  const focusId = explicitId ?? (ctx.devtools ? node.debug?.testId : undefined);
-  if (focusId) expr += `.id(iced::widget::Id::new(${escapeRustString(focusId)}))`;
-
   const disabled = node.props.disabled;
   const isStaticDisabled = disabled?.kind === "boolean" && disabled.value;
   const isDynamicDisabled = Boolean(disabled && disabled.kind !== "boolean");
-  const negatedDisabled = isDynamicDisabled && disabled ? emitNegatedBoolExpr(disabled, ctx, "disabled") : undefined;
+  const negatedDisabled =
+    isDynamicDisabled && disabled ? "!__draki_disabled" : undefined;
+
+  const explicitId = readString(node.props, "id", "Input");
+  const focusId = explicitId ?? (ctx.devtools ? node.debug?.testId : undefined);
+  if (focusId && !isStaticDisabled && !isDynamicDisabled) {
+    expr += `.id(iced::widget::Id::new(${escapeRustString(focusId)}))`;
+  }
 
   const onChange = node.props.on_change;
   if (onChange) {
@@ -161,7 +165,7 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   if (dyn?.padding) expr += `.padding(${emitDynamicPixels(dyn.padding, ctx)})`;
   else if (padding) expr += `.padding(${emitPadding(padding)})`;
 
-  const width = readLength(node.props, "width", "Input");
+  const width = readLength(node.props, "width", "Input", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
@@ -176,8 +180,11 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
 
   const inputStyle = emitInputStyle(node, ctx);
   expr += inputStyle.suffix;
-  const wrappedExpr = wrapWithPreludeLets(expr, [...dataTypo.lets, ...inputStyle.lets]);
+  if (focusId && isDynamicDisabled) {
+    expr = `{ let __draki_in = ${expr}; if !__draki_disabled { __draki_in.id(iced::widget::Id::new(${escapeRustString(focusId)})) } else { __draki_in } }`;
+  }
 
+  let outExpr = expr;
   if (node.props.on_focus || node.props.on_blur) {
     const onFocusExpr = node.props.on_focus
       ? emitUnitMessageExpr(node.props.on_focus, "Input", "onFocus", ctx)
@@ -185,9 +192,16 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
     const onBlurExpr = node.props.on_blur
       ? emitUnitMessageExpr(node.props.on_blur, "Input", "onBlur", ctx)
       : null;
-    return wrapInputFocusObserver(wrappedExpr, onFocusExpr, onBlurExpr);
+    outExpr = wrapInputFocusObserver(outExpr, onFocusExpr, onBlurExpr);
   }
-  return wrappedExpr;
+  const lets = [...dataTypo.lets, ...inputStyle.lets];
+  if (isStaticDisabled) {
+    outExpr = wrapIcedDisabledGuard(outExpr, "true");
+  } else if (isDynamicDisabled && disabled) {
+    lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    outExpr = wrapIcedDisabledGuard(outExpr, "__draki_disabled");
+  }
+  return wrapWithPreludeLets(outExpr, lets);
 }
 
 export function emitToggleControl(
@@ -221,7 +235,7 @@ export function emitToggleControl(
   if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
   else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
 
-  const width = readLength(node.props, "width", kind);
+  const width = readLength(node.props, "width", kind, ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
@@ -259,19 +273,22 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   const step = readNumber(node.props, "step", "Slider");
   if (step !== undefined) expr += `.step(${formatFloat(step)})`;
 
-  const width = readLength(node.props, "width", "Slider");
+  const width = readLength(node.props, "width", "Slider", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
 
-  const height = readLength(node.props, "height", "Slider");
+  const height = readLength(node.props, "height", "Slider", ctx.parentAxis);
   if (dyn?.height) expr += `.height(${emitDynamicPixels(dyn.height, ctx)})`;
   else if (height && height.mode === "fixed") expr += `.height(${formatFloat(height.value)})`;
 
   const sliderStyle = emitSliderStyle(node, ctx);
   expr += sliderStyle.suffix;
   const lets = [...sliderStyle.lets];
-  if (isDynamicDisabled && disabled) {
+  if (isStaticDisabled) {
+    expr = wrapIcedDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
     lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapIcedDisabledGuard(expr, "__draki_disabled");
   }
   return wrapWithPreludeLets(expr, lets);
 }
@@ -283,7 +300,7 @@ export function emitProgress(node: IrNode, ctx: EmitViewContext): string {
   let expr = `iced::widget::progress_bar(${formatFloat(min)}..=${formatFloat(max)}, ${valueExpr})`;
 
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "Progress");
+  const width = readLength(node.props, "width", "Progress", ctx.parentAxis);
   if (dyn?.width) expr += `.length(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.length(${emitLength(width)})`;
 
@@ -361,7 +378,7 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
     expr += `.placeholder(${emitStringRefExpr(node.props.placeholder, ctx)})`;
   }
   const dyn = node.dynamic_styles;
-  const width = readLength(node.props, "width", "Select");
+  const width = readLength(node.props, "width", "Select", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
   const padding = readPadding(node.props, "padding", "Select");
@@ -370,8 +387,11 @@ export function emitSelect(node: IrNode, ctx: EmitViewContext): string {
   const selectStyle = emitSelectStyle(node, ctx);
   expr += selectStyle.suffix;
   const lets = [...selectStyle.lets];
-  if (isDynamicDisabled && disabled) {
+  if (isStaticDisabled) {
+    expr = wrapIcedDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
     lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapIcedDisabledGuard(expr, "__draki_disabled");
   }
   return wrapWithPreludeLets(expr, lets);
 }
@@ -439,14 +459,17 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   const spacing = readNumber(node.props, "spacing", "Radio");
   if (dyn?.spacing) expr += `.spacing(${emitDynamicPixels(dyn.spacing, ctx)})`;
   else if (spacing !== undefined) expr += `.spacing(${formatIntOrFloat(spacing)})`;
-  const width = readLength(node.props, "width", "Radio");
+  const width = readLength(node.props, "width", "Radio", ctx.parentAxis);
   if (dyn?.width) expr += `.width(${emitDynamicFixedLength(dyn.width, ctx)})`;
   else if (width) expr += `.width(${emitLength(width)})`;
   const radioStyle = emitRadioStyle(node, ctx);
   expr += radioStyle.suffix;
   const lets = [...radioStyle.lets];
-  if (isDynamicDisabled && disabled) {
+  if (isStaticDisabled) {
+    expr = wrapIcedDisabledGuard(expr, "true");
+  } else if (isDynamicDisabled && disabled) {
     lets.unshift(`let __draki_disabled = ${emitBoolExpr(disabled, ctx, "disabled")};`);
+    expr = wrapIcedDisabledGuard(expr, "__draki_disabled");
   }
   return wrapWithPreludeLets(expr, lets);
 }

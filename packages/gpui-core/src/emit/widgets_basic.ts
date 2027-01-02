@@ -69,6 +69,14 @@ import {
   nextOutlineChainCtx,
 } from "./outline.ts";
 
+function withGpuiParentAxis(ctx: EmitViewContext, axis: "row" | "column"): EmitViewContext {
+  return { ...ctx, parentAxis: axis };
+}
+
+function getGpuiParentAxis(ctx: EmitViewContext): "row" | "column" | undefined {
+  return ctx.parentAxis;
+}
+
 export function maybeOutlineGpuiNode(
   node: IrNode,
   ctx: EmitViewContext,
@@ -114,7 +122,7 @@ function emitSingleOrColElementInline(
     return emitChildElement(only, parentTag, nextOutlineChainCtx(ctx), emitNode);
   }
   let expr = "gpui::div().flex().flex_col()";
-  expr += appendGpuiChildren(children, parentTag, ctx, emitNode);
+  expr += appendGpuiChildren(children, parentTag, withGpuiParentAxis(ctx, "column"), emitNode);
   return `${expr}.into_any_element()`;
 }
 
@@ -814,7 +822,7 @@ export function emitContainer(
   emitNode: NodeEmitter,
 ): string {
   let base = `${emitDevToolsDivExpr(node, ctx)}.flex().flex_col()`;
-  base += appendGpuiChildren(node.children, "Container", ctx, emitNode);
+  base += appendGpuiChildren(node.children, "Container", withGpuiParentAxis(ctx, "column"), emitNode);
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "container", hoverable: true })}.into_any_element()`;
 }
 
@@ -824,11 +832,12 @@ export function emitFlexStack(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
+  const axis: "row" | "column" = direction === "Column" ? "column" : "row";
   const dirMethod = direction === "Column" ? ".flex_col()" : ".flex_row()";
   let base = `${emitDevToolsDivExpr(node, ctx)}.flex()${dirMethod}`;
-  base += appendGpuiChildren(node.children, direction, ctx, emitNode);
+  base += appendGpuiChildren(node.children, direction, withGpuiParentAxis(ctx, axis), emitNode);
   return `${applyGpuiStyles(base, node, ctx, {
-    axisMode: direction === "Column" ? "column" : "row",
+    axisMode: axis,
     hoverable: true,
   })}.into_any_element()`;
 }
@@ -848,25 +857,27 @@ function emitStackOverlayShowSuffix(
   if (showHasOptionalPath(show)) {
     return `.children((${emitShowOptionExpr(show, ctx, emitNode)}).map(|__el| ${wrapStackOverlayItem("__el")}))`;
   }
-  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const chain = unwindShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeShowArmThreshold(show, chain, ctx);
   let expr = arms
     .map(
       (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))} }`,
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode, armThreshold))} }`,
     )
     .join(" ");
   if (terminalFallback) {
-    const elseEl = wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode));
+    const elseEl = wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode, armThreshold));
     expr += ` else { ${elseEl} }`;
     return `.child(${expr})`;
   }
   if (arms.length === 1) {
-    return `.children(if ${arms[0]!.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arms[0]!.children, "Show", ctx, emitNode))}) } else { None })`;
+    return `.children(if ${arms[0]!.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arms[0]!.children, "Show", ctx, emitNode, armThreshold))}) } else { None })`;
   }
   let optExpr = arms
     .map(
       (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))}) }`,
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { Some(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode, armThreshold))}) }`,
     )
     .join(" ");
   optExpr += " else { None }";
@@ -885,15 +896,17 @@ function emitStackOverlayShowPushStmt(
   if (showHasOptionalPath(show)) {
     return `if let Some(__el) = ${emitShowOptionExpr(show, ctx, emitNode)} { ${vecVar}.push(${wrapStackOverlayItem("__el")}); }`;
   }
-  const { arms, terminalFallback } = unwindShowChain(show, ctx);
+  const chain = unwindShowChain(show, ctx);
+  const { arms, terminalFallback } = chain;
+  const armThreshold = computeShowArmThreshold(show, chain, ctx);
   let stmt = arms
     .map(
       (arm, idx) =>
-        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode))}); }`,
+        `${idx === 0 ? "if" : "else if"} ${arm.cond} { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiSingleOrCol(arm.children, "Show", ctx, emitNode, armThreshold))}); }`,
     )
     .join(" ");
   if (terminalFallback) {
-    stmt += ` else { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode))}); }`;
+    stmt += ` else { ${vecVar}.push(${wrapStackOverlayItem(maybeOutlineGpuiNode(terminalFallback, ctx, emitNode, armThreshold))}); }`;
   }
   return stmt;
 }
@@ -903,6 +916,7 @@ export function emitStackOverlay(
   ctx: EmitViewContext,
   emitNode: NodeEmitter,
 ): string {
+  const childCtx = withGpuiParentAxis(ctx, "column");
   let base = `${emitDevToolsDivExpr(node, ctx)}.relative().flex().flex_col()`;
   const useVec =
     Boolean(ctx.outliner && !ctx.inAppCx && !ctx.tooltipCaptures) &&
@@ -912,14 +926,18 @@ export function emitStackOverlay(
     for (let i = 0; i < node.children.length; i++) {
       const child = node.children[i]!;
       if (i === 0) {
-        stmts.push(emitGpuiChildPushStmt(child, "Stack", ctx, emitNode, "__draki_ch", true));
+        stmts.push(emitGpuiChildPushStmt(child, "Stack", childCtx, emitNode, "__draki_ch", true));
       } else if (child.kind === "node" && child.node.tag === "Show") {
-        stmts.push(emitStackOverlayShowPushStmt(child.node, ctx, emitNode, "__draki_ch"));
+        stmts.push(emitStackOverlayShowPushStmt(child.node, childCtx, emitNode, "__draki_ch"));
+      } else if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
+        stmts.push(
+          `if let Some(__el) = ${maybeOutlineGpuiMotionOption(child.node, childCtx, emitNode)} { __draki_ch.push(${wrapStackOverlayItem("__el")}); }`,
+        );
       } else {
         const inner =
           child.kind === "node"
-            ? maybeOutlineGpuiNode(child.node, ctx, emitNode)
-            : emitChildElement(child, "Stack", ctx, emitNode);
+            ? maybeOutlineGpuiNode(child.node, childCtx, emitNode)
+            : emitChildElement(child, "Stack", childCtx, emitNode);
         stmts.push(
           `__draki_ch.push(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}).into_any_element());`,
         );
@@ -930,14 +948,16 @@ export function emitStackOverlay(
     for (let i = 0; i < node.children.length; i++) {
       const child = node.children[i]!;
       if (i === 0) {
-        base += appendGpuiChildren([child], "Stack", ctx, emitNode);
+        base += appendGpuiChildren([child], "Stack", childCtx, emitNode);
       } else if (child.kind === "node" && child.node.tag === "Show") {
-        base += emitStackOverlayShowSuffix(child.node, ctx, emitNode);
+        base += emitStackOverlayShowSuffix(child.node, childCtx, emitNode);
+      } else if (child.kind === "node" && isUnmountOnExitMotion(child.node)) {
+        base += `.children((${maybeOutlineGpuiMotionOption(child.node, childCtx, emitNode)}).map(|__el| ${wrapStackOverlayItem("__el")}))`;
       } else {
         const inner =
           child.kind === "node"
-            ? maybeOutlineGpuiNode(child.node, ctx, emitNode)
-            : emitChildElement(child, "Stack", ctx, emitNode);
+            ? maybeOutlineGpuiNode(child.node, childCtx, emitNode)
+            : emitChildElement(child, "Stack", childCtx, emitNode);
         base += `.child(gpui::div().absolute().inset_0().flex().flex_col().child(${inner}))`;
       }
     }
@@ -1076,7 +1096,7 @@ export function emitScrollArea(
     base += ".overflow_y_scroll()";
   }
   base += ".flex().flex_col()";
-  base += appendGpuiChildren(node.children, "ScrollArea", ctx, emitNode);
+  base += appendGpuiChildren(node.children, "ScrollArea", withGpuiParentAxis(ctx, "column"), emitNode);
   let styled = applyGpuiStyles(base, node, ctx, { axisMode: "column", hoverable: true });
 
   const onScroll = node.props.on_scroll;
@@ -1214,17 +1234,20 @@ export function emitButton(
   const disabledExpr = disabledVal ? emitBoolExpr(disabledVal, ctx, "disabled") : undefined;
   const isStaticDisabled = disabledVal?.kind === "boolean" && disabledVal.value === true;
 
-  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center()`;
+  const dir = readString(node.props, "direction", "Button");
+  const isCol = dir === "column" || dir === "col";
+  const axis: "row" | "column" = isCol ? "column" : "row";
+  let base = `gpui::div().id(${idExpr}).flex()${isCol ? ".flex_col()" : ".flex_row()"}.items_center().justify_center()`;
   if (!isStaticDisabled) {
     base += disabledExpr
       ? `.when(!(${disabledExpr}), |d| d.cursor_pointer())`
       : ".cursor_pointer()";
   }
-  base += emitButtonContent(node.children, "Button", ctx, emitNode);
+  base += emitButtonContent(node.children, "Button", withGpuiParentAxis(ctx, axis), emitNode);
 
   const styled = applyGpuiStyles(base, node, ctx, {
     interactive: !isStaticDisabled,
-    axisMode: "row",
+    axisMode: axis,
     disabledExpr,
   });
 
@@ -1270,10 +1293,13 @@ export function emitLink(
     throw new StaticEvalError(`<Link> requires href, back, or forward.`);
   }
 
+  const dir = readString(node.props, "direction", "Link");
+  const isCol = dir === "column" || dir === "col";
+  const axis: "row" | "column" = isCol ? "column" : "row";
   const idExpr = allocElementIdExpr("link", undefined, ctx, node.debug?.uid);
-  let base = `gpui::div().id(${idExpr}).flex().flex_row().items_center().justify_center().cursor_pointer()`;
-  base += emitButtonContent(node.children, "Link", ctx, emitNode);
-  const styled = applyGpuiStyles(base, node, ctx, { interactive: true, axisMode: "row" });
+  let base = `gpui::div().id(${idExpr}).flex()${isCol ? ".flex_col()" : ".flex_row()"}.items_center().justify_center().cursor_pointer()`;
+  base += emitButtonContent(node.children, "Link", withGpuiParentAxis(ctx, axis), emitNode);
+  const styled = applyGpuiStyles(base, node, ctx, { interactive: true, axisMode: axis });
   return `${styled}.on_click(${emitGpuiClickClosure(routerMsgExpr)}).into_any_element()`;
 }
 
@@ -1385,9 +1411,20 @@ function buildMotionExprParts(
     onlyChild?.props.height?.kind === "length" &&
     onlyChild.props.height.mode === "fill";
 
+  const parentAxis = getGpuiParentAxis(ctx);
+  const childFlex =
+    onlyChild?.props.flex?.kind === "number" && onlyChild.props.flex.value > 0
+      ? onlyChild.props.flex.value
+      : undefined;
+  const canFlexMain =
+    childFlex !== undefined && (parentAxis === "row" ? !animatesW : !animatesH);
+
   let fillSuffix = "";
   if (childFillW) fillSuffix += ".fill_width(true)";
   if (childFillH) fillSuffix += ".fill_height(true)";
+  if (canFlexMain && childFlex !== undefined) {
+    fillSuffix += `.flex_grow(${formatFloat(childFlex)})`;
+  }
 
   return { idExpr, inner, configExpr, activeWhenExpr, fillSuffix };
 }
