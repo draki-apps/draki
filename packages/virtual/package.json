@@ -1,6 +1,6 @@
 {
   "name": "@draki/virtual",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Headless 100k+ item O(1)/O(log N) virtual list, grid, masonry, and table engine for Draki (Iced + GPUI)",
   "type": "module",
   "license": "MIT",
