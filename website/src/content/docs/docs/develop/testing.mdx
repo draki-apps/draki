@@ -1,6 +1,6 @@
 ---
 title: Testing, MockIoHub & Benchmarks
-description: Verify Draki apps across GUI-free Rust contract tests, TypeScript lowering tests, deterministic MockIoHub plugin harnesses, 3-OS dual-engine BDD video suites, zero-allocation performance gates, and CI headless stress suites.
+description: Verify Draki apps across GUI-free Rust contract tests, TypeScript lowering tests, deterministic MockIoHub plugin harnesses, 3-OS dual-engine BDD video suites, 120Hz zero-allocation performance gates, and CI headless stress suites.
 ---
 
 Because Draki separates compile-time view lowering from GUI-free Rust contracts and routes OS side effects through a deterministic runtime mock layer, you can test both pure business logic and full cross-engine desktop interactions reproducibly.
@@ -105,13 +105,13 @@ Draki maintains **23 executable Gherkin scenarios** under `tests/bdd/features/` 
 
 ## 5. Anti-Regression Performance Gates & Benchmarks
 
-Draki enforces deterministic zero-allocation and compiler throughput gates in CI alongside standalone benchmark suites:
+Draki enforces deterministic 120Hz zero-allocation and compiler throughput gates in CI alongside standalone benchmark suites:
 
 ```bash
 # 1. Release-mode counting-allocator gates + incremental write & codegen perf assertions
 pnpm test:perf
 
-# 2. Pure-Rust microbenchmarks (ops, runtime, motion, chart, virtual)
+# 2. Pure-Rust microbenchmarks (ops, runtime, motion, chart, virtual, devtools)
 pnpm bench:rust
 
 # 3. TypeScript compiler pipeline & incremental mtime benchmark suite
@@ -119,9 +119,12 @@ pnpm bench:ts
 pnpm exec tsx scripts/bench-compiler.mjs --quick --filter incremental --json
 ```
 
-- **`pnpm test:perf`**:
-  - Runs release-mode counting-allocator suites verifying zero heap allocations in `draki-ops` (`zero_alloc_ci` for ASCII/Unicode `str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`) and strict per-frame allocation budgets (`perf_alloc_budget`) across `draki-runtime`, `draki-motion`, `draki-chart`, `draki-plugin-virtual`, and `draki-gpui-core`.
+- **120Hz Active DevTools & Runtime Budgets (`pnpm test:perf`)**:
+  - Verifies **zero steady-state heap allocations** and **`< 31 µs/frame` @ 800 tracked live nodes** when `DevToolsHub` is active, alongside **`0 Hz` idle polling** (`iced::Subscription::none()`) when Iced DevTools/recorders are inactive.
+  - Verifies zero heap allocations in `draki-ops` (`zero_alloc_ci` for ASCII/Unicode `str_contains_ci`, `str_eq_ci`, `str_starts_with_ci`) and strict per-frame allocation budgets (`perf_alloc_budget`) across `draki-runtime`, `draki-motion`, `draki-chart`, `draki-plugin-virtual` (including `O(visible)` `gpui::uniform_list` fast-path eligibility), and `draki-gpui-core`.
   - Runs TypeScript incremental mtime preservation (`incremental_write.test.ts`) and GPUI/Iced codegen outlining & zero-copy operator tests (`perf_codegen*.test.ts`).
+- **GPUI WASM Bundle Size Optimization (`pnpm build:wasm-examples`)**:
+  - Combines `[profile.wasm-release]` (`opt-level = "z"`, fat LTO, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`) with `wasm-opt -Oz`, shrinking the 3 live interactive GPUI web demos by **`-49.3%` raw / `-31.6%` gzip** (`77.4 MB → 39.2 MB`).
 - **`pnpm bench:rust`**: Runs zero-dependency `cargo bench` suites (`ops_bench`, `runtime_bench`, `motion_bench`, `chart_bench`, `virtual_bench`).
 - **`pnpm bench:ts` (`scripts/bench-compiler.mjs`)**: Measures Tailwind v4 cold init & 500-node token resolution, 50 KiB static/dynamic source guards, 500-node style transforms, 12-file MDX/Shiki cold/warm prep & highlighting, GPUI/Iced showcase codegen, and `build.incrementalMtime` (verifying unchanged builds preserve `src/generated/mod.rs` `mtime` with `mtimeDeltaMs === 0`).
 

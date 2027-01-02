@@ -1,6 +1,6 @@
 ---
 title: Desktop Installers & Updater
-description: Package Draki apps into macOS .app/.app.tar.gz/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, externalize large assets with bundle.inlineAssetMaxBytes, and deliver streaming FastCDC differential updates.
+description: Package Draki apps into macOS .app/.app.tar.gz/.dmg, Linux .deb/.rpm/.AppImage, Windows .zip/NSIS/MSI, externalize large assets with bundle.inlineAssetMaxBytes, and deliver updater-plus 0.8.1 FastCDC differential updates via streaming NativeUpdateInstaller.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -85,15 +85,17 @@ Continuous DEFLATE compression cascades a single early-byte edit across the enti
    - **Linux `.deb`, `.rpm` (reordered CPIO payload) & `.AppDir.tar.gz`**: `/usr/share/**` static resources before `/usr/bin/<bin>`
    - **Windows `.zip`**: bundled resources before `<Product>/<bin>.exe` (with per-entry `RsyncableDeflateWriter` enabling intra-executable chunk resynchronization)
 
-## Streaming Baseline Differential Updates (`updater-plus`)
+## `updater-plus 0.8.1` FastCDC Differential Updates & Streaming `NativeUpdateInstaller`
 
-Pass `--updater` (or `"bundle.updater.enabled": true`) to emit `update-manifest.json` alongside compressed `updater-plus` FastCDC `<artifact>.blockmap` files, `aws-lc-rs` SHA-256 digests, and optional Ed25519 signatures (`DRAKI_SIGNING_PRIVATE_KEY` or `bundle.updater.signing.privateKey`) signing both the artifact (`signature`) and the canonical `draki-update-manifest-v1` platform entry (`manifest_signature`).
+Pass `--updater` (or `"bundle.updater.enabled": true`) to emit `update-manifest.json` alongside compressed `updater-plus 0.8.1` FastCDC `<artifact>.blockmap` files, `aws-lc-rs` SHA-256 digests, and optional Ed25519 signatures (`DRAKI_SIGNING_PRIVATE_KEY` or `bundle.updater.signing.privateKey`) signing both the artifact (`signature`) and the canonical `draki-update-manifest-v1` platform entry (`manifest_signature`).
 
-At runtime, `draki-plugin-updater` performs **streaming file-backed differential reconstruction** without `2×` full-artifact RAM spikes:
+At runtime, `draki-plugin-updater` pairs **streaming 64 KiB file-backed differential reconstruction** with the symlink-hardened **`NativeUpdateInstaller`** (`updater_plus::PlatformInstaller` `0.8.1`, enabled via the `native-installer` feature) without `2×` full-artifact RAM spikes:
 
 ```rust
 use std::sync::Arc;
-use draki_plugin_updater::{DummyUpdateListener, UpdateCheckResult, UpdaterConfig, UpdaterEngine};
+use draki_plugin_updater::{
+    DummyUpdateListener, NativeUpdateInstaller, UpdateCheckResult, UpdaterConfig, UpdaterEngine,
+};
 
 let config = UpdaterConfig::new("0.3.0", "https://updates.example.com/aarch64-apple-darwin/latest.json")?
     .with_verifying_key(ed25519_pubkey_bytes)
@@ -101,9 +103,15 @@ let config = UpdaterConfig::new("0.3.0", "https://updates.example.com/aarch64-ap
     .with_max_range_gap(64 * 1024)          // coalesce adjacent HTTP ranges within 64 KiB
     .with_full_download_threshold(0.85);    // fall back to full download if delta >= 85%
 
+let installer = Arc::new(
+    NativeUpdateInstaller::new("DrakiMark", "/Applications/DrakiMark.app")
+        .with_bundle_type("app")
+        .with_restart_after_install(true),
+);
+
 let updater = UpdaterEngine::new(config, transport, installer, Arc::new(DummyUpdateListener));
 if let UpdateCheckResult::Available(update) = updater.check_for_update()? {
-    // Reuses cached baseline in baseline_cache_dir via streaming 64 KiB file I/O
+    // Reconstructs verified artifact via 64 KiB file I/O and streams straight into NativeUpdateInstaller
     let summary = updater.download_and_install_differential_file(&update, None)?;
     println!(
         "differential={} downloaded={} reused={}",
@@ -113,6 +121,10 @@ if let UpdateCheckResult::Available(update) = updater.check_for_update()? {
 ```
 
 - **Streaming 64 KiB File I/O (`reconstruct_artifact_limited`)**: Copies unchanged FastCDC spans from the local baseline `File` and merges coalesced HTTP `ByteRange` slices straight into an unlinked temporary `File`, enforcing `max_artifact_bytes` (default `512 MiB`) before writing.
+- **Symlink-Hardened `NativeUpdateInstaller` (`updater-plus 0.8.1`)**:
+  - Rejects symlinked `extract_path` targets upfront via `symlink_metadata` before invoking platform installers.
+  - Streams verified `File` artifacts in bounded 64 KiB chunks into a `0700`-isolated temporary staging directory (`0600` staged package file) without buffering archives in RAM, then rewinds the verified `File` so baseline cache promotion succeeds atomically after install.
+  - Enforces `updater-plus 0.8.1`'s `archive_guard` bundle-boundary checks, APFS case-insensitive symlink-hop defense on `.zip` / `.app.tar.gz` archives, `setuid` bit stripping (`0o755`), Windows Authenticode options (`with_windows_config`), and atomic `.app` swaps.
 - **Hardened Baseline Cache (`store_baseline_package` / `load_baseline_package`)**: Stores verified packages atomically (`0700` dir / `0600` files on Unix, symlink-rejected) alongside a `.meta.json` SHA-256 sidecar, re-verifies streaming SHA-256 on load, and prunes older baselines for the same target platform.
 - **Transparent Full-Download Fallback**: If no baseline is cached, the transport lacks byte-range support, the delta ratio reaches `full_download_threshold` (`0.85`), or blockmap verification fails, `UpdaterEngine` transparently falls back to a cryptographically verified full artifact download.
 

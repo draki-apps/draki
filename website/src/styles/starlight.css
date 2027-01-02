@@ -78,9 +78,17 @@ header.header {
 }
 
 .sl-markdown-content table {
-  display: table;
+  display: block;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
   font-size: 0.9rem;
+}
+
+@media (min-width: 64rem) {
+  .sl-markdown-content table {
+    display: table;
+  }
 }
 
 .sl-markdown-content th {
@@ -91,6 +99,7 @@ header.header {
 .sl-markdown-content code:not(pre code) {
   border-radius: 0.35rem;
   border: 1px solid var(--sl-color-hairline);
+  overflow-wrap: anywhere;
 }
 
 :root[data-theme="dark"] .sidebar-content a[aria-current="page"],

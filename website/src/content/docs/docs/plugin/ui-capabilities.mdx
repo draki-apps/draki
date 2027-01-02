@@ -1,25 +1,34 @@
 ---
 title: UI Capability Plugins & MDX
-description: Cross-engine UI capability packages for virtualization, drag-and-drop, accessibility, localization, and compile-time MDX with Shiki syntax highlighting.
+description: Cross-engine UI capability packages for 120Hz gpui::uniform_list virtualization, drag-and-drop, accessibility, external locales/ i18n with RTL & parity validation, and compile-time MDX.
 ---
 
 | npm Package | Rust Crate | Engines | Capabilities |
 | :--- | :--- | :--- | :--- |
-| `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced` | Runtime-windowed `VirtualList`, `VirtualGrid`, `VirtualTable`, `useVirtualizer`, auto-measurement (`measureItems`), dynamic viewport tracking, sticky headers |
+| `@draki/virtual` | `draki-plugin-virtual` | `gpui`, `iced` | 120Hz `O(visible)` `gpui::uniform_list` fast path + auto-measured (`measureItems`) `VirtualList`, `VirtualGrid`, `VirtualTable`, sticky headers |
 | `@draki/dnd` | `draki-plugin-dnd` | `gpui`, `iced` | Compiler plugin + cross-engine drag sources, drop zones, sortable lists |
 | `@draki/a11y` | `draki-plugin-a11y` | `gpui`, `iced` | AccessKit accessibility tree, focus traps, WCAG contrast auditor |
-| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced` | External `locales/*.json`/`.yml`/`.toml` catalogs (`defineI18n`, `loadLocalesDir`, `include_locales!`), Rust-bound `useI18n`, BCP-47 locale negotiation |
+| `@draki/i18n` | `draki-plugin-i18n` | `gpui`, `iced` | External `locales/*.json`/`.yml`/`.toml` (`defineI18n`, `include_locales!`), BCP-47/POSIX negotiation, reactive RTL auto-direction, placeholder parity validation |
 | `@draki/mdx` | *(compile-time)* | `gpui`, `iced` | Lower `.mdx` pages into native widgets with Shiki themes & Prose typography |
 
-## Runtime Virtualization & Auto-Measurement (`@draki/virtual`)
+## 120Hz `gpui::uniform_list` & Auto-Measured Virtualization (`@draki/virtual`)
 
-`@draki/virtual` pairs a compile-time compiler plugin with `draki-plugin-virtual`'s native engine adapters for **Iced** and **GPUI** so dynamic lists with thousands of variable-height rows only instantiate widgets for the visible window plus `overscan`.
+`@draki/virtual` pairs a compile-time compiler plugin with `draki-plugin-virtual`'s native engine adapters for **GPUI** and **Iced** so dynamic lists with 100,000+ rows only instantiate widgets for the visible window plus `overscan`.
 
 ```tsx
 import { Container, Text } from "@draki/core";
 import { VirtualList, useVirtualizer } from "@draki/virtual";
 
-const list = useVirtualizer({
+// Fixed-size single-lane list -> automatically dispatches to 120Hz O(visible) gpui::uniform_list
+const fastFeed = useVirtualizer({
+  id: "telemetry-log",
+  count: model.logs.len(),
+  estimateSize: 36,
+  overscan: 6,
+});
+
+// Variable-height list -> uses runtime MeasuredSizeCache auto-measurement
+const measuredFeed = useVirtualizer({
   id: "activity-feed",
   count: model.entries.len(),
   estimateSize: 56,
@@ -28,16 +37,10 @@ const list = useVirtualizer({
   throttleScroll: true,
 });
 
-<VirtualList
-  virtualizer={list}
-  items={model.entries}
-  measureItems={true}
-  onMeasureItem={actions.recordItemHeight}
-  height="100%"
->
-  {(item, index) => (
-    <Container class="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800">
-      <Text>{item.title}</Text>
+<VirtualList virtualizer={fastFeed} items={model.logs} height="100%">
+  {(row) => (
+    <Container class="h-9 px-4 flex items-center border-b border-zinc-200 dark:border-zinc-800">
+      <Text>{row.summary}</Text>
     </Container>
   )}
 </VirtualList>
@@ -45,10 +48,11 @@ const list = useVirtualizer({
 
 ### Key Runtime Capabilities
 
-- **Automatic Per-Item Measurement (`measureItems={true}`)**: renders each visible item, measures its real main-axis extent at runtime across Iced and GPUI, and feeds updates into `MeasuredSizeCache` with `0.5px` epsilon deduplication (`ITEM_MEASURE_EPSILON`) to prevent layout feedback loops.
-- **Dynamic Viewport Tracking**: when `viewportSize` (or a numeric `height` / `width`) is omitted, `@draki/virtual` allocates reactive viewport state automatically—tracking live Iced viewport bounds and GPUI scroll bounds.
-- **Scroll Window-Change Throttling (`throttleScroll`)**: avoids redundant view rebuilds while scrolling inside the same visible slice window.
-- **Explicit & Cached Sizes (`measuredSizes`, `onMeasureItem`)**: pass pre-measured sizes or persist measurements across sessions, and programmatically jump via `list.scrollToIndex(idx, { align: "center" })` or `list.resetMeasurements()`.
+- **120Hz `O(visible)` `gpui::uniform_list` Fast Path (`is_gpui_uniform_list_eligible`)**: On GPUI, uniform single-lane `<VirtualList>` views without variable measurement, multi-lane grids, sticky headers, or custom inter-item spacer padding automatically dispatch to GPUI's native `gpui::uniform_list`—bypassing Taffy flexbox container and spacer nodes completely for `O(visible)` 120Hz scrolling. Whenever `measureItems`, `lanes > 1`, `gap`, `padding`, or `stickyIndices` are active, `draki-plugin-virtual` falls back seamlessly to the general spacer virtualizer with identical scroll sync.
+- **Automatic Per-Item Measurement (`measureItems={true}`)**: Renders each visible item, measures its real main-axis extent at runtime across Iced and GPUI, and feeds updates into `MeasuredSizeCache` with `0.5px` epsilon deduplication (`ITEM_MEASURE_EPSILON`) to prevent layout feedback loops.
+- **Dynamic Viewport Tracking**: When `viewportSize` (or a numeric `height` / `width`) is omitted, `@draki/virtual` allocates reactive viewport state automatically—tracking live Iced viewport bounds and GPUI scroll bounds.
+- **Scroll Window-Change Throttling (`throttleScroll`)**: Avoids redundant view rebuilds while scrolling inside the same visible slice window.
+- **Explicit & Cached Sizes (`measuredSizes`, `onMeasureItem`)**: Pass pre-measured sizes or persist measurements across sessions, and programmatically jump via `list.scrollToIndex(idx, { align: "center" })` or `list.resetMeasurements()`.
 
 ## Compile-Time MDX Configuration (`@draki/mdx`)
 
@@ -78,4 +82,4 @@ All Markdown AST parsing and Shiki syntax tokenizing runs strictly at compile ti
 
 ## External Locale-File Internationalization (`@draki/i18n`)
 
-`@draki/i18n` and `draki-plugin-i18n` load standalone external catalog files (`locales/*.json`, `locales/*.yml` / `.yaml`, `locales/*.toml`, namespaced `locales/<locale>/<ns>.*`, and `rust-i18n` `_version: 2` files) via `defineI18n` / `loadLocalesDir` in TSX and `include_locales!` / `I18nPlugin::from_locales_dir` in Rust—validating cross-locale key parity and ICU placeholders at compile time while sharing active locale state with `#[draki_model]` (`useI18n(APP_I18N, { locale: model.effective_locale })`). See [Shortcuts, A11y, DnD & i18n](../../develop/shortcuts-and-a11y/) for the complete guide.
+`@draki/i18n` and `draki-plugin-i18n` load standalone external catalog files (`locales/*.json`, `locales/*.yml` / `.yaml`, `locales/*.toml`, namespaced `locales/<locale>/<ns>.*`, and `rust-i18n` `_version: 2` files) via `defineI18n` / `loadLocalesDir` in TSX and `include_locales!` / `I18nPlugin::from_locales_dir` in Rust—enforcing compile-time cross-locale key and ICU placeholder parity, negotiating BCP-47 / POSIX tags (`negotiateLocale` / `negotiate_locale`), driving reactive RTL auto-direction (`i18n.dir` & `i18n.isRtl`), and sharing active locale state with `#[draki_model]` (`useI18n(APP_I18N, { locale: model.effective_locale })`). See [Shortcuts, A11y, DnD & i18n](../../develop/shortcuts-and-a11y/) for the complete guide.

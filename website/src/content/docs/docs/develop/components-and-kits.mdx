@@ -1,6 +1,6 @@
 ---
 title: UI Kits & Components
-description: Compose cross-engine @draki/core primitives, target-agnostic @draki/ui shadcn-style components, and @draki/gpui-kit Liquid Glass & Typora components.
+description: Compose cross-engine @draki/core primitives (including <Input secure> secret redaction), target-agnostic @draki/ui shadcn-style components, and @draki/gpui-kit Liquid Glass & Typora components.
 ---
 
 Draki ships three composable component layers so you can choose maximum cross-engine portability or engine-native polish.
@@ -11,7 +11,7 @@ Available across GPUI and Iced engines:
 
 - **Layout**: `Container`, `Column`, `Row`, `Stack`, `Grid`, `Spacer`, `Divider`, `ScrollArea`, `Opaque`, `PaneGrid`
 - **Content & Media**: `Text`, `RichText`, `Span`, `Markdown`, `Svg`, `Image`, `QrCode`, `Lottie`, `Table`
-- **Controls**: `Button`, `Input`, `TextEditor`, `Checkbox`, `Switch`, `Radio`, `Select`, `ComboBox`, `Slider`, `Progress`, `Link`, `Tooltip`, `Modal`, `MouseArea`
+- **Controls**: `Button`, `Input` (including `secure` password masking & DevTools/Recorder secret redaction), `TextEditor`, `Checkbox`, `Switch`, `Radio`, `Select`, `ComboBox`, `Slider`, `Progress`, `Link`, `Tooltip`, `Modal`, `MouseArea`
 - **Flow & Hooks**: `Show`, `For` (keyed & unkeyed), `batch()`, `useUiState`, `structSchema`, `createContext`, `useContext`, `useEngine`, `useTarget`, `useRoute`, `useTheme`, `useWindowTitle`, `useShortcut`, `useTextEditor`, `useMarkdown`
 
 ### Rich Interactive Primitives Across Desktop & WebAssembly
@@ -21,6 +21,7 @@ Both engines (`gpui` and `iced`) share unified rich primitives across native des
 ```tsx
 import {
   ComboBox,
+  Input,
   Markdown,
   PaneGrid,
   Text,
@@ -30,7 +31,15 @@ import {
 } from "@draki/core";
 
 const [selectedLang, setSelectedLang] = useUiState("Rust", "selectedLang");
+const [apiToken, setApiToken] = useUiState("", "apiToken");
 const [code, setCode] = useUiState("fn main() {}", "code");
+
+<Input
+  secure
+  value={apiToken}
+  placeholder="Enter API token..."
+  onInput={setApiToken}
+/>
 
 <PaneGrid
   axis="horizontal"
@@ -65,6 +74,7 @@ const [code, setCode] = useUiState("fn main() {}", "code");
 />
 ```
 
+- **`<Input secure>`**: masks password and token glyphs on screen across GPUI and Iced while automatically redacting node values and typed keystrokes from live DevTools inspection, HUD keypress overlays, and trace/video recordings.
 - **`<ComboBox>`**: searchable filterable dropdown with `options`, `value`, `onSelect`, `onQueryChange`, and `disabled` across GPUI and Iced.
 - **`<Tooltip>`**: supports both string labels and custom widget `content` nodes with `position` (`"top" | "bottom" | "left" | "right" | "follow"`), `delay` (ms), and `gap`.
 - **`<Markdown>`**: accepts `content` or reactive `source`, `size` (base font size in px), and `onLinkClick`.

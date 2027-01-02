@@ -3,31 +3,35 @@ import GpuiWasmWorkbench from '../components/examples/GpuiWasmWorkbench';
 import ArchitectureSeparationVisual from '../components/portal/ArchitectureSeparationVisual';
 import CompilerPipelineStage from '../components/portal/CompilerPipelineStage';
 import EngineComparisonPanel from '../components/portal/EngineComparisonPanel';
-import { FAQ_ITEMS, PLUGIN_GROUPS } from '../data/site';
+import {
+  ENGINEERING_HIGHLIGHTS,
+  FAQ_ITEMS,
+  PLUGIN_GROUPS,
+} from '../data/site';
 import PortalLayout from '../layouts/PortalLayout.astro';
 import { withBase } from '../lib/urls';
 ---
 
 <PortalLayout
   title="Draki — Compile-Time TSX-to-Native Rust UI Framework"
-  description="Write declarative TSX views and GUI-free Rust contracts, compile ahead-of-time into pure Rust GPUI, Iced, and WebAssembly binaries with zero JS runtime."
+  description="Write declarative TSX views and GUI-free Rust contracts, compile ahead-of-time into 120Hz pure Rust GPUI, Iced, and compact WebAssembly binaries with zero JS runtime."
   currentPath="/"
 >
   <div class="dk-seamless-canvas relative overflow-x-clip">
     <div class="dk-grid-backdrop pointer-events-none absolute inset-x-0 top-0 h-[560px]" aria-hidden="true" />
 
     <!-- Section 1: Hero + Interactive Compiler Pipeline -->
-    <section class="relative pt-10 pb-16 sm:pt-14 sm:pb-24">
+    <section class="relative pt-10 pb-14 sm:pt-14 sm:pb-20">
       <div class="dk-container">
         <div class="mx-auto max-w-3xl text-center">
           <p class="dk-animate-rise font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
-            GPUI 0.3 · ICED 0.14 · WEBASSEMBLY
+            GPUI 0.3 · ICED 0.14 · WEBASSEMBLY · 120HZ ZERO-JS RUNTIME
           </p>
           <h1 class="dk-display dk-animate-rise dk-delay-1 mt-3 text-[clamp(2.35rem,5.2vw,4.1rem)] leading-[1.05] font-semibold text-[#f8f8fa]">
             TSX at compile time.<br />Pure Rust at runtime.
           </h1>
           <p class="dk-animate-rise dk-delay-2 mx-auto mt-4 max-w-2xl text-[0.98rem] leading-[1.7] text-[#9ea3b4] sm:text-[1.08rem]">
-            Author views with TypeScript, Tailwind <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#ffd4c8]">data-*</code> variants, and file-based App Router. Compile ahead-of-time into native Rust applications with zero JavaScript runtime.
+            Author views with TypeScript, Tailwind <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#ffd4c8]">data-*</code> variants, external <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#ffd4c8]">locales/</code> i18n, and file-based App Router. Compile ahead-of-time into native 120Hz Rust binaries with zero JavaScript runtime.
           </p>
           <div class="dk-animate-rise dk-delay-3 mt-7 flex flex-wrap items-center justify-center gap-3.5">
             <a href={withBase('/docs/start/create-project/')} class="dk-btn-primary">
@@ -45,19 +49,92 @@ import { withBase } from '../lib/urls';
       </div>
     </section>
 
+    <!-- Section 1.5: Verified Engineering Breakthroughs -->
+    <section class="relative py-12 sm:py-16" aria-labelledby="verified-engineering-heading">
+      <div class="dk-container space-y-8">
+        <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end" data-reveal>
+          <div class="max-w-2xl space-y-2.5">
+            <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
+              VERIFIED RUNTIME &amp; COMPILER TELEMETRY
+            </p>
+            <h2
+              id="verified-engineering-heading"
+              class="dk-display text-[clamp(1.75rem,3.3vw,2.55rem)] leading-[1.12] font-semibold text-[#f8f8fa]"
+            >
+              Measured frame budgets, bundle savings, and hardened systems
+            </h2>
+          </div>
+          <a
+            href={withBase('/docs/develop/testing/')}
+            class="inline-flex items-center gap-1.5 text-sm font-medium text-[#ff967f] no-underline hover:text-[#ffb7a6]"
+          >
+            Perf Gates &amp; Benchmarks →
+          </a>
+        </div>
+
+        <div class="grid gap-5 md:grid-cols-2" data-reveal data-reveal-delay="1">
+          {
+            ENGINEERING_HIGHLIGHTS.map((item) => (
+              <div class="dk-surface flex flex-col justify-between rounded-2xl p-5 sm:p-6">
+                <div class="space-y-3.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[0.7rem] font-semibold tracking-[0.07em] text-[#ff967f]">
+                      {item.eyebrow}
+                    </span>
+                  </div>
+
+                  <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-white/[0.08] pb-3.5">
+                    <span class="dk-tabular font-mono text-2xl font-semibold tracking-tight text-[#f8f8fa] sm:text-[1.75rem]">
+                      {item.metric}
+                    </span>
+                    <span class="dk-tabular font-mono text-xs text-[#34d399]">
+                      {item.metricNote}
+                    </span>
+                  </div>
+
+                  <h3 class="text-[1.04rem] leading-snug font-semibold text-[#f4f4f6]">
+                    {item.title}
+                  </h3>
+                  <p class="text-[0.86rem] leading-[1.68] text-[#9ea3b4]">
+                    {item.summary}
+                  </p>
+                </div>
+
+                <div class="mt-5 flex flex-wrap items-center justify-between gap-3 pt-2">
+                  <div class="flex flex-wrap gap-1.5">
+                    {item.tags.map((tag) => (
+                      <span class="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[10.5px] text-[#c8ccd8]">
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                  <a
+                    href={withBase(item.docPath)}
+                    class="shrink-0 text-xs font-medium text-[#ff967f] no-underline hover:text-[#ffb7a6]"
+                  >
+                    {item.docLabel}
+                  </a>
+                </div>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
     <!-- Section 2: Live GPUI WASM Interactive Examples -->
     <section class="relative py-16 sm:py-24">
       <div class="dk-container space-y-8">
         <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end" data-reveal>
           <div class="max-w-2xl space-y-3">
             <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#34d399]">
-              LIVE GPUI 0.3 WEBASSEMBLY
+              LIVE GPUI 0.3 WEBASSEMBLY · -49.3% RAW / -31.6% GZIP
             </p>
             <h2 class="dk-display text-[clamp(1.9rem,3.6vw,2.9rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
               Real GPUI apps, running in your browser
             </h2>
             <p class="text-[0.96rem] leading-[1.7] text-[#9ea3b4]">
-              Every example below is compiled from Draki TSX and Rust contracts straight to <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">wasm32-unknown-unknown</code> via <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">gpui_platform_web</code>.
+              Every example below is compiled from Draki TSX and Rust contracts straight to <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">wasm32-unknown-unknown</code> via <code class="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[0.84em] text-[#d4d7e2]">gpui_platform_web</code>—shrinking all 3 interactive demos from <span class="dk-tabular font-mono text-[0.88em] text-[#eceef4]">77.4 MB → 39.2 MB</span> with zero COOP/COEP headers.
             </p>
           </div>
           <a href={withBase('/examples/')} class="dk-btn-secondary shrink-0 self-start sm:self-auto">
@@ -117,7 +194,7 @@ import { withBase } from '../lib/urls';
             Swap engines in one line of draki.json
           </h2>
           <p class="text-[0.96rem] leading-[1.7] text-[#9ea3b4]">
-            Target GPUI 0.3 or Iced 0.14 across native desktop and WebAssembly while keeping the same CLI, router, contract macros, and plugin lifecycle.
+            Target GPUI 0.3 or Iced 0.14 across native desktop and WebAssembly while sharing external <code class="font-mono text-[0.86em] text-[#d4d7e2]">locales/</code> catalogs, contract macros, and active DevTools under <span class="dk-tabular font-mono text-[0.86em] text-[#eceef4]">&lt; 31 µs/frame</span>.
           </p>
         </div>
 
@@ -133,11 +210,14 @@ import { withBase } from '../lib/urls';
         <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end" data-reveal>
           <div class="max-w-2xl space-y-3">
             <p class="font-mono text-[0.74rem] tracking-[0.08em] text-[#ff967f]">
-              ECOSYSTEM &amp; PLUGINS
+              HARDENED ECOSYSTEM &amp; 19 OFFICIAL PLUGINS
             </p>
             <h2 class="dk-display text-[clamp(1.9rem,3.5vw,2.85rem)] leading-[1.12] font-semibold text-[#f8f8fa]">
               Desktop, I/O, and UI capabilities built in
             </h2>
+            <p class="text-[0.95rem] leading-[1.7] text-[#9ea3b4]">
+              Every official plugin runs on a fault-isolated runtime with poison-recovering locks, <code class="font-mono text-[0.85em] text-[#d4d7e2]">catch_unwind</code> lifecycle boundaries, configurable <code class="font-mono text-[0.85em] text-[#d4d7e2]">ClosePolicy</code>, off-thread I/O workers, and deterministic 3-OS <code class="font-mono text-[0.85em] text-[#d4d7e2]">MockIoHub</code> verification.
+            </p>
           </div>
           <a href={withBase('/docs/plugin/overview/')} class="dk-btn-secondary shrink-0 self-start sm:self-auto">
             Browse Plugin Docs

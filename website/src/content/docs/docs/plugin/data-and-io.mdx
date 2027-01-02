@@ -1,6 +1,6 @@
 ---
 title: OS I/O, Security & Updater Plugins
-description: Official plugins for clipboard, native dialogs, URL/file opener, deep links, notifications, screenshots, zeroized secret storage, and signed updates.
+description: Official plugins for clipboard, native dialogs, URL/file opener, deep links, notifications, screenshots, zeroized secret storage, and updater-plus 0.8.1 FastCDC differential updates with NativeUpdateInstaller.
 ---
 
 | Plugin Crate | Purpose | WebAssembly Support |
@@ -12,7 +12,7 @@ description: Official plugins for clipboard, native dialogs, URL/file opener, de
 | `draki-plugin-notification` | OS desktop notifications & web notification bridge | Yes |
 | `draki-plugin-screenshot` | Native desktop capture (`xcap`) + browser canvas capture (`WebCanvasCaptureBackend`) | Yes |
 | `draki-plugin-secret-store` | OS keychain integration with `zeroize` memory protection (off-thread `PluginTaskWorker`) | Desktop |
-| `draki-plugin-updater` | Streaming FastCDC differential & Ed25519-signed updates (`updater-plus`, `.blockmap`, baseline cache, SHA-256 manifests) | Desktop |
+| `draki-plugin-updater` | `updater-plus 0.8.1` FastCDC differential updates, streaming `NativeUpdateInstaller`, `.blockmap` & Ed25519 manifests | Desktop |
 
 ## Declaring Bundle Permissions in `draki.json`
 
@@ -36,10 +36,10 @@ Listing plugins in `draki.json` enables automatic OS permission, entitlement, an
 - `global-hotkey` and `notification` add `NSAppleEventsUsageDescription` and `NSUserNotificationAlertStyle` to macOS `Info.plist`.
 - `secret-store` registers `keychain-access-groups` in bundle entitlements.
 
-## Off-Thread Desktop Execution & Streaming Differential Updater
+## Off-Thread Desktop Execution & `updater-plus 0.8.1` `NativeUpdateInstaller`
 
-- **Non-blocking UI lifecycle**: `clipboard`, `dialog`, `opener`, `notification`, `screenshot`, `autostart`, and `secret-store` dispatch blocking OS/keychain/portal calls onto lazy, bounded `draki_runtime::PluginTaskWorker` background threads and emit structured `<command>_result` / `StructuredPluginError` events back through `AppHandle` without stalling frame rendering.
-- **Streaming `updater-plus` differential updates**: `draki-plugin-updater` pairs with `draki bundle --updater` (`app-tar-gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, NSIS/MSI, `.zip`) to verify Ed25519 `manifest_signature` (`draki-update-manifest-v1`) and artifact `signature` digests, stream 64 KiB FastCDC reconstruction (`download_and_install_differential_file` / `reconstruct_artifact_limited`) against a hardened `0700`/`0600` baseline cache (`UpdaterConfig::with_baseline_cache_dir`), and fall back transparently to verified full downloads. See [Desktop Installers & Updater](../../distribute/desktop-bundles/) for full configuration.
+- **Non-blocking, fault-isolated UI lifecycle**: `clipboard`, `dialog`, `opener`, `notification`, `screenshot`, `autostart`, and `secret-store` dispatch blocking OS/keychain/portal calls onto lazy, bounded `draki_runtime::PluginTaskWorker` background threads—protected by poison-recovering locks (`lock_or_recover`) and `catch_unwind` boundaries—emitting structured `<command>_result` / `StructuredPluginError` events back through `AppHandle` without stalling 120Hz frame rendering.
+- **Streaming `updater-plus 0.8.1` differential updates & `NativeUpdateInstaller`**: `draki-plugin-updater` pairs with `draki bundle --updater` (`app-tar-gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, NSIS/MSI, `.zip`) to verify Ed25519 `manifest_signature` (`draki-update-manifest-v1`) and artifact `signature` digests, stream 64 KiB FastCDC reconstruction (`download_and_install_differential_file`) against a hardened `0700`/`0600` baseline cache, and stage verified packages in 64 KiB chunks into `NativeUpdateInstaller` (symlink target rejection, `archive_guard` bundle-boundary & APFS case-insensitive symlink-hop checks, `setuid` bit stripping, and atomic `.app` swaps). See [Desktop Installers & Updater](../../distribute/desktop-bundles/) for full configuration.
 
 ## Deterministic `MockIoHub` Support
 

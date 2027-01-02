@@ -1,11 +1,11 @@
 ---
 title: Draki Documentation
-description: Complete guide to building zero-JS native Rust UI applications with Draki across GPUI 0.3, Iced 0.14, and WebAssembly.
+description: Complete guide to building 120Hz zero-JS native Rust UI applications with Draki across GPUI 0.3, Iced 0.14, and compact WebAssembly bundles.
 ---
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-**Draki** is a compile-time partial evaluation **TSX-to-Native** declarative routing and UI framework for Rust. Author layouts and components in TypeScript + JSX with Tailwind CSS and `data-[...]:` variants, keep business logic in pure GUI-free Rust (`#[draki_model]` / `#[draki_actions]`), and compile ahead-of-time into **100% native Rust binaries** with **zero JavaScript runtime**.
+**Draki** is a compile-time partial evaluation **TSX-to-Native** declarative routing and UI framework for Rust. Author layouts and components in TypeScript + JSX with Tailwind CSS, `data-[...]:` variants, and external `locales/` catalogs, keep business logic in pure GUI-free Rust (`#[draki_model]` / `#[draki_actions]`), and compile ahead-of-time into **100% native 120Hz Rust binaries** with **zero JavaScript runtime**.
 
 <CardGrid>
   <Card title="Start Building" icon="rocket">
@@ -17,14 +17,21 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
     [Explore architecture →](./concept/architecture/)
   </Card>
   <Card title="Live GPUI WASM Tutorials" icon="laptop">
-    Run real GPUI 0.3 examples compiled to `wasm32-unknown-unknown` directly in your browser alongside their TSX and Rust contract code.
+    Run real GPUI 0.3 examples compiled to `wasm32-unknown-unknown` (`-49.3%` raw / `-31.6%` gzip, `77.4 MB → 39.2 MB` across all 3 demos) directly in your browser.
     [Try Reactive Workbench →](./learn/counter-workbench/)
   </Card>
   <Card title="Plugins, DevTools & Reference" icon="puzzle">
-    Integrate 19 official plugins tested via `MockIoHub`, inspect live Release builds over `xidl` JSON-RPC 2.0 IPC (`draki inspect`), and browse the CLI schema.
+    Integrate 19 hardened plugins (`ClosePolicy`, poison-safe locks, `MockIoHub`), inspect 120Hz Release apps (`< 31 µs/frame` @ 800 nodes, `<Input secure>` redaction), and ship `updater-plus 0.8.1` FastCDC updates.
     [Browse plugins →](./plugin/overview/)
   </Card>
 </CardGrid>
+
+## Verified Runtime & Engineering Highlights
+
+- **120Hz Native Rendering & Active DevTools**: Tracks 800 live nodes in **`< 31 µs/frame`** with **`0` steady-state heap allocations**, drops Iced to **`0 Hz` idle polling** when DevTools/recorders are inactive, and redacts `<Input secure>` secrets across live DevTools snapshots and trace/video recorders.
+- **Compact GPUI 0.3 WebAssembly Bundles**: Dedicated `wasm-release` (`opt-level = "z"`, fat LTO) + `wasm-opt -Oz` shrinks all 3 live interactive web demos by **`-49.3%` raw / `-31.6%` gzip** (`77.4 MB → 39.2 MB`) with zero COOP/COEP headers.
+- **First-Class External `locales/` i18n**: Standalone `.json` / `.yml` / `.toml` catalogs via `defineI18n` & `include_locales!`, BCP-47 / POSIX locale negotiation, reactive RTL auto-direction (`i18n.dir`), and compile-time key & ICU placeholder parity validation.
+- **`updater-plus 0.8.1`, 120Hz `VirtualList` & Hardened Plugins**: Streaming FastCDC differential updates into symlink-hardened `NativeUpdateInstaller`, `O(visible)` 120Hz `gpui::uniform_list` dispatch, and 19 official plugins protected by poison-safe locks, `catch_unwind` isolation, and `ClosePolicy`.
 
 ## Documentation Map
 
@@ -34,10 +41,10 @@ Draki's documentation is organized into seven progressive sections:
 | :--- | :--- |
 | **Start** | Overview, toolchain setup, `draki init`, flat project layout, and engine selection |
 | **Core Concepts** | Partial evaluation, stack outlining, Rust contracts, zero-copy `draki_ops`, Tailwind `data-*`, App Router |
-| **Develop** | `draki.json`, external `locales/` i18n, async Rust actions, UI kits, physics motion, GPU charts, Release DevTools, `MockIoHub` & stress suites |
-| **Distribute** | Desktop bundles (`.app`, `.app.tar.gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), rsyncable `.blockmap` differential updates, sidecar CodeMaps, WASM, CI |
+| **Develop** | `draki.json`, external `locales/` i18n (BCP-47/POSIX & RTL), async Rust actions, UI kits, 120Hz DevTools (`< 31 µs/frame`, `<Input secure>` redaction), `MockIoHub` & perf gates |
+| **Distribute** | Desktop bundles (`.app`, `.app.tar.gz`, `.dmg`, `.deb`, `.rpm`, `.AppImage`, `.zip`, NSIS/MSI), `updater-plus 0.8.1` FastCDC + `NativeUpdateInstaller`, optimized GPUI WASM (`-49.3%` raw), CI |
 | **Learn** | End-to-end walkthroughs with interactive GPUI WebAssembly demos and multi-window `ClosePolicy` guides |
-| **Plugins** | Panic-isolated `DrakiPlugin` lifecycle, `ClosePolicy`, off-thread `PluginTaskWorker`, crate sync, `MockIoHub`, and 19 official plugins |
+| **Plugins** | Panic-isolated `DrakiPlugin` lifecycle, `ClosePolicy`, poison-safe locks, off-thread `PluginTaskWorker`, 120Hz `gpui::uniform_list`, `MockIoHub`, and 19 official plugins |
 | **Reference** | Complete `draki` CLI flags (`inspect`, `codemap`, `bundle`), `draki.json` schema, and workspace crates/packages |
 
 <LinkCard

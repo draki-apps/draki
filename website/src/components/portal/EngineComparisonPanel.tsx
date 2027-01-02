@@ -83,37 +83,45 @@ export default function EngineComparisonPanel() {
           </div>
 
           <div className="space-y-2.5 text-xs">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[#a1a5b5]">WebAssembly Bundle Target</span>
               <span className="inline-flex items-center gap-1.5 font-mono text-[#eceef4]">
                 {active.wasmSupport ? (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[#10b981]" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
                     wasm32-unknown-unknown
                   </>
                 ) : (
                   <>
-                    <MinusCircle className="h-3.5 w-3.5 text-[#6b7280]" />
+                    <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[#6b7280]" />
                     Desktop only
                   </>
                 )}
               </span>
             </div>
 
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[#a1a5b5]">Raw Window Handle</span>
               <span className="inline-flex items-center gap-1.5 font-mono text-[#eceef4]">
                 {active.rawWindowHandle ? (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[#10b981]" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
                     Supported
                   </>
                 ) : (
                   <>
-                    <MinusCircle className="h-3.5 w-3.5 text-[#6b7280]" />
+                    <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[#6b7280]" />
                     Headless / DOM
                   </>
                 )}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#a1a5b5]">120Hz &amp; DevTools Profile</span>
+              <span className="inline-flex items-center gap-1.5 font-mono text-[#eceef4]">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+                <span>{active.runtimeHighlight}</span>
               </span>
             </div>
           </div>

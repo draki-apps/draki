@@ -120,7 +120,13 @@ export default function GpuiWasmWorkbench({
     }
   };
 
-  const stageHeight = compact ? 'h-[480px] sm:h-[540px]' : 'h-[520px] sm:h-[620px]';
+  const stageHeight = mounted
+    ? compact
+      ? 'h-[480px] sm:h-[540px]'
+      : 'h-[520px] sm:h-[620px]'
+    : compact
+      ? 'min-h-[480px] sm:h-[540px]'
+      : 'min-h-[520px] sm:h-[620px]';
 
   return (
     <div className="not-content overflow-hidden rounded-2xl border border-white/[0.1] bg-[#12141a] text-[#f3f3f6] shadow-[0_28px_72px_-28px_rgba(0,0,0,0.9)]">
@@ -240,7 +246,7 @@ export default function GpuiWasmWorkbench({
               allow="clipboard-read; clipboard-write"
             />
           ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(65%_65%_at_50%_30%,rgba(232,93,63,0.14)_0%,rgba(13,14,18,0)_72%)] px-6 text-center">
+            <div className="flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(65%_65%_at_50%_30%,rgba(232,93,63,0.14)_0%,rgba(13,14,18,0)_72%)] px-5 py-8 text-center sm:px-6 sm:py-0">
               <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-[#e85d3f]/35 bg-[#e85d3f]/12 px-3 py-1 font-mono text-[11px] font-medium text-[#ff967f]">
                 <Sparkles className="h-3.5 w-3.5" />
                 {current.eyebrow}
@@ -282,7 +288,7 @@ export default function GpuiWasmWorkbench({
               </div>
 
               <p className="mt-4 font-mono text-[11px] text-[#6d7285]">
-                wasm32-unknown-unknown · gpui_platform::single_threaded_web() · zero COOP/COEP headers
+                wasm32-unknown-unknown · gpui_platform::single_threaded_web() · -49.3% raw / -31.6% gzip · zero COOP/COEP
               </p>
             </div>
           )}

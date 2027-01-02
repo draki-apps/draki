@@ -15,13 +15,14 @@ draki targets --json
 | Capability | GPUI (`gpui`) | Iced (`iced`) |
 | :--- | :---: | :---: |
 | **macOS / Linux / Windows Desktop** | Yes | Yes |
-| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2) | Yes |
+| **WebAssembly (`wasm32-unknown-unknown`)** | Yes (WebGPU / WebGL2, `-49.3%` raw / `-31.6%` gzip) | Yes |
 | **Raw Window Handle** | Yes | Yes |
+| **120Hz Active DevTools (`< 31 µs/frame` @ 800 nodes)** | Yes (`0` steady-state allocs) | Yes (`0` steady-state allocs, `0 Hz` idle polling) |
 | **GPU Motion (`draki-motion`)** | Yes | Yes |
 | **GPU Charts (`draki-chart`)** | Yes (GPU paths) | Yes |
 | **Native Vector Lottie (`<Lottie>`)** | Yes (`DrakiLottie` GPU paths) | Yes |
-| **Runtime Virtualization (`@draki/virtual`)** | Yes (auto-measured) | Yes (auto-measured) |
-| **Multi-Window Plugin** | Yes | Yes |
+| **Runtime Virtualization (`@draki/virtual`)** | Yes (`120Hz gpui::uniform_list` + auto-measured) | Yes (auto-measured) |
+| **Multi-Window Plugin & `ClosePolicy`** | Yes | Yes |
 | **Dedicated UI Kit** | `@draki/gpui-kit` | `@draki/ui` |
 
 ## Compile-Time Engine Branching in TSX (`useEngine()` / `useTarget()`)
