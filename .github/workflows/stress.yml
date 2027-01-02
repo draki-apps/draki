@@ -1,0 +1,224 @@
+name: Headless Stress & Load Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      heavy:
+        description: "Run extended heavy-load iteration counts (DRAKI_STRESS_HEAVY)"
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    - cron: "23 3 * * *"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/stress.yml"
+      - "Cargo.toml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "packages/**"
+      - "plugins/draki-plugin-virtual/**"
+      - "crates/draki-devtools/**"
+      - "crates/draki-runtime/**"
+      - "crates/draki-cli/**"
+      - "crates/draki-bundler/**"
+      - "crates/draki-contract/**"
+      - "crates/draki-ops/**"
+
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DRAKI_STRESS_HEAVY: ${{ inputs.heavy == false && '0' || '1' }}
+  STRESS_ARTIFACTS_DIR: target/stress-artifacts
+
+jobs:
+  stress-suite:
+    name: Headless Stress Suite (Release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stress-release
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build npm packages
+        run: pnpm build:packages
+
+      - name: Lint stress test suites with Clippy
+        run: |
+          cargo clippy \
+            -p draki-plugin-virtual \
+            -p draki-devtools \
+            -p draki-runtime \
+            -p draki-cli \
+            --tests -- -D warnings
+
+      - name: Compile release stress test binaries
+        run: |
+          cargo test --release --no-run \
+            -p draki-plugin-virtual --test stress_virtual \
+            -p draki-devtools --test stress_rpc \
+            -p draki-runtime --test stress_runtime \
+            -p draki-cli --test stress_warm_runner
+
+      - name: Execute headless stress suites (--release -- --ignored --nocapture)
+        id: run_stress
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$STRESS_ARTIFACTS_DIR"
+          STATUS_TSV="$STRESS_ARTIFACTS_DIR/suite_status.tsv"
+          : > "$STATUS_TSV"
+          OVERALL_RC=0
+
+          run_suite() {
+            local crate="$1"
+            local test_bin="$2"
+            local log_file="$STRESS_ARTIFACTS_DIR/${test_bin}.log"
+            echo "=== Running ${crate}::${test_bin} (DRAKI_STRESS_HEAVY=${DRAKI_STRESS_HEAVY}) ==="
+            local start_epoch
+            start_epoch="$(date +%s)"
+            if cargo test --release -p "$crate" --test "$test_bin" -- --ignored --nocapture 2>&1 | tee "$log_file"; then
+              local end_epoch
+              end_epoch="$(date +%s)"
+              printf "%s\t%s\tPASS\t%ss\n" "$crate" "$test_bin" "$((end_epoch - start_epoch))" >> "$STATUS_TSV"
+            else
+              local rc=$?
+              local end_epoch
+              end_epoch="$(date +%s)"
+              printf "%s\t%s\tFAIL(%s)\t%ss\n" "$crate" "$test_bin" "$rc" "$((end_epoch - start_epoch))" >> "$STATUS_TSV"
+              OVERALL_RC=1
+            fi
+          }
+
+          run_suite draki-plugin-virtual stress_virtual
+          run_suite draki-devtools stress_rpc
+          run_suite draki-runtime stress_runtime
+          run_suite draki-cli stress_warm_runner
+
+          exit "$OVERALL_RC"
+
+      - name: Synthesize quantitative stress report (Markdown + JSON)
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import pathlib
+          import re
+
+          out_dir = pathlib.Path(os.environ["STRESS_ARTIFACTS_DIR"])
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          suites = []
+          status_path = out_dir / "suite_status.tsv"
+          if status_path.is_file():
+              for raw in status_path.read_text(encoding="utf-8").splitlines():
+                  parts = raw.split("\t")
+                  if len(parts) == 4:
+                      suites.append({
+                          "crate": parts[0],
+                          "binary": parts[1],
+                          "status": parts[2],
+                          "duration": parts[3],
+                      })
+
+          ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+          stress_lines = []
+          for log_path in sorted(glob.glob(str(out_dir / "*.log"))):
+              binary = pathlib.Path(log_path).stem
+              for raw_line in pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines():
+                  clean = ansi_re.sub("", raw_line).strip()
+                  if clean.startswith("[STRESS]"):
+                      stress_lines.append({"binary": binary, "metric": clean})
+
+          payload = {
+              "commit": os.environ.get("GITHUB_SHA", "local"),
+              "ref": os.environ.get("GITHUB_REF", "local"),
+              "heavy": os.environ.get("DRAKI_STRESS_HEAVY", "1"),
+              "suites": suites,
+              "metrics": stress_lines,
+          }
+          (out_dir / "stress-metrics.json").write_text(
+              json.dumps(payload, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          md = [
+              "# Draki Headless Stress & Load Benchmark Report",
+              "",
+              f"- **Commit**: `{payload['commit']}`",
+              f"- **Ref**: `{payload['ref']}`",
+              f"- **Heavy Mode (`DRAKI_STRESS_HEAVY`)**: `{payload['heavy']}`",
+              "",
+              "## Suite Execution Status",
+              "",
+              "| Crate | Test Binary | Status | Wall Time |",
+              "| :--- | :--- | :---: | :---: |",
+          ]
+          for s in suites:
+              md.append(f"| `{s['crate']}` | `{s['binary']}` | `{s['status']}` | `{s['duration']}` |")
+
+          md.extend([
+              "",
+              "## Quantitative Telemetry (`[STRESS]`)",
+              "",
+              "```text",
+          ])
+          if stress_lines:
+              for item in stress_lines:
+                  md.append(item["metric"])
+          else:
+              md.append("(no [STRESS] lines captured)")
+          md.append("```")
+          md.append("")
+
+          report_text = "\n".join(md)
+          report_file = out_dir / "stress-report.md"
+          report_file.write_text(report_text, encoding="utf-8")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(report_text + "\n")
+          PY
+
+      - name: Upload quantitative stress report and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: draki-stress-report-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            target/stress-artifacts/stress-report.md
+            target/stress-artifacts/stress-metrics.json
+            target/stress-artifacts/suite_status.tsv
+            target/stress-artifacts/*.log
