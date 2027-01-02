@@ -308,6 +308,111 @@ class MultiWindowRecordingTests(unittest.TestCase):
         drv.close_window("inspector")
         self.assertEqual([fmt for fmt, _ in client.exports], ["trace", "mp4"])
 
+    def test_wait_for_window_nudges_focus_when_background_window_stalls_at_frame_zero(self) -> None:
+        drv = MultiWindowAppDriver(
+            engine="iced", binary_path=self.tmp / "bin", platform_backend=self.platform
+        )
+        clock = [0.0]
+        focused_calls: list[tuple[str, bool]] = []
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(dt: float) -> None:
+            clock[0] += dt
+
+        class _BackgroundMainClient:
+            def __init__(self) -> None:
+                self.present = True
+                self.main_seq = 0
+                self.fail_next_focus = False
+                self.advance_on_focus = True
+                self.polls_before_first_focus = 0
+
+            def windows(self) -> LiveWindowsResponse:
+                if not focused_calls:
+                    self.polls_before_first_focus += 1
+                wins = [
+                    LiveWindowInfo(
+                        label="inspector",
+                        title="Draki MultiWindow · Inspector",
+                        route="/inspector",
+                        visible=True,
+                        focused=self.main_seq == 0,
+                        viewport_width=520.0,
+                        viewport_height=420.0,
+                        frame_seq=120,
+                        page_state_debug="",
+                    ),
+                ]
+                if self.present:
+                    wins.insert(
+                        0,
+                        LiveWindowInfo(
+                            label="main",
+                            title="Draki MultiWindow · Main",
+                            route="/",
+                            visible=True,
+                            focused=self.main_seq > 0,
+                            viewport_width=760.0,
+                            viewport_height=540.0,
+                            frame_seq=self.main_seq,
+                            page_state_debug="",
+                        ),
+                    )
+                return LiveWindowsResponse(
+                    focused_window="inspector" if self.main_seq == 0 else "main",
+                    windows=wins,
+                )
+
+            def focus_window(self, label: str, *, await_frame: bool = True) -> dict[str, Any]:
+                focused_calls.append((label, await_frame))
+                if self.fail_next_focus:
+                    self.fail_next_focus = False
+                    raise RuntimeError("transient focus RPC error")
+                if label == "main" and self.advance_on_focus:
+                    self.main_seq = 1
+                return {}
+
+        client = _BackgroundMainClient()
+        drv.client = client  # type: ignore[assignment]
+
+        with (
+            mock.patch.object(config, "POLL_INTERVAL", 0.08),
+            mock.patch("draki_bdd.drivers.multi_window.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("draki_bdd.drivers.multi_window.time.sleep", side_effect=fake_sleep),
+        ):
+            # 1. require_frame=False returns immediately at frame_seq=0 without nudging focus.
+            win_no_frame = drv.wait_for_window("main", require_frame=False, timeout=1.0)
+            self.assertEqual(win_no_frame.frame_seq, 0)
+            self.assertEqual(focused_calls, [])
+
+            # 2. Absent window is never focus-nudged even after next_nudge elapses.
+            client.present = False
+            client.fail_next_focus = True
+            with self.assertRaisesRegex(AssertionError, "Expected window 'main'"):
+                drv.wait_for_window("main", require_frame=True, timeout=0.5)
+            self.assertEqual(focused_calls, [])
+
+            # 3. Stalled window waits past initial grace window, survives transient focus error, and recovers.
+            client.present = True
+            client.polls_before_first_focus = 0
+            win = drv.wait_for_window("main", require_frame=True, timeout=1.0)
+            self.assertEqual(win.label, "main")
+            self.assertEqual(win.frame_seq, 1)
+            self.assertGreater(client.polls_before_first_focus, 1)
+            self.assertEqual(focused_calls, [("main", False), ("main", False)])
+
+            # 4. Perpetually stalled window at frame_seq=0 raises AssertionError on timeout.
+            focused_calls.clear()
+            client.main_seq = 0
+            client.advance_on_focus = False
+            with self.assertRaisesRegex(
+                AssertionError, r"Expected window 'main' \(require_frame=True\)"
+            ):
+                drv.wait_for_window("main", require_frame=True, timeout=0.6)
+            self.assertGreaterEqual(len(focused_calls), 1)
+
     def test_secondary_close_and_keep_alive_do_not_stage(self) -> None:
         drv, client = self._driver("primary")
         drv.close_window("inspector")

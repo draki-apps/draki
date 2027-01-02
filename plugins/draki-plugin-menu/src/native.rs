@@ -818,16 +818,6 @@ struct PopupTarget {
     hwnd: isize,
 }
 
-#[cfg(all(target_os = "windows", test))]
-fn resolve_live_hwnd(store: &NativeMenuStore) -> Result<isize, MenuError> {
-    store.hwnds.active().map(|(_, hwnd)| hwnd).ok_or_else(|| {
-        MenuError::BackendFailed(
-            "no live native Win32 HWND attached; call on_window_ready before popping up a context menu"
-                .to_string(),
-        )
-    })
-}
-
 #[cfg(target_os = "windows")]
 fn resolve_popup_target(store: &NativeMenuStore) -> Result<PopupTarget, MenuError> {
     let (win_id, hwnd) = store.hwnds.active().ok_or_else(|| {
@@ -1609,6 +1599,125 @@ mod tests {
             assert!(matches!(
                 err,
                 MenuError::BackendFailed(ref msg) if msg.contains("no live native NSView attached")
+            ));
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_detach_window_prevents_popup_uaf_on_closed_hwnds() {
+        use std::num::NonZeroIsize;
+
+        let router = Arc::new(NativeMenuRouter::default());
+        let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
+        let (tx, _rx) = flume::bounded(4);
+        pending_menu_reaps().record_owner(handle_id, owner_thread);
+
+        let store = NativeMenuStore {
+            menu_bar: None,
+            context_menus: HashMap::new(),
+            items: HashMap::new(),
+            hwnds: AttachedWindows::default(),
+            attached_menu_window: Some(("win-b".to_string(), 0x2000)),
+        };
+        MAIN_THREAD_MENUS.with(|tls| {
+            tls.borrow_mut().stores.insert(handle_id, store);
+        });
+
+        let mut handle = NativeMenuHandle {
+            handle_id,
+            owner_thread,
+            item_ids: HashSet::new(),
+            event_tx: tx,
+            router,
+        };
+
+        // Synthetic non-zero HWNDs are never passed to Win32 APIs because `menu_bar` is None
+        // and we verify `resolve_popup_target` directly without popping a native Win32 menu.
+        let hwnd_a = NonZeroIsize::new(0x1001).expect("non-zero synthetic HWND A");
+        let hwnd_b = NonZeroIsize::new(0x2002).expect("non-zero synthetic HWND B");
+        let raw_a = raw_window_handle::RawWindowHandle::Win32(
+            raw_window_handle::Win32WindowHandle::new(hwnd_a),
+        );
+        let raw_b = raw_window_handle::RawWindowHandle::Win32(
+            raw_window_handle::Win32WindowHandle::new(hwnd_b),
+        );
+
+        // SAFETY: Synthetic Win32 HWNDs are only recorded in `AttachedWindows` and never
+        // dereferenced or passed to Win32 syscalls when `menu_bar` is `None`.
+        let win_a = unsafe { WindowHandleRef::new("win-a", Some(raw_a), None) };
+        // SAFETY: Same as `win_a` above.
+        let win_b = unsafe { WindowHandleRef::new("win-b", Some(raw_b), None) };
+        handle.attach_window(&win_a).unwrap();
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            assert_eq!(
+                st.attached_menu_window,
+                Some(("win-b".to_string(), 0x2000)),
+                "attaching a different window must not evict win-b's attached_menu_window"
+            );
+        });
+
+        handle.attach_window(&win_b).unwrap();
+        MAIN_THREAD_MENUS.with(|tls| {
+            let mut borrow = tls.borrow_mut();
+            let st = borrow.stores.get_mut(&handle_id).unwrap();
+            let target = resolve_popup_target(st).expect("active Win32 popup target");
+            assert_eq!(target.window_id, "win-b");
+            assert_eq!(target.hwnd, hwnd_b.get());
+            assert_eq!(
+                st.attached_menu_window, None,
+                "superseded HWND on re-attach must evict stale attached_menu_window"
+            );
+            st.attached_menu_window = Some(("win-b".to_string(), hwnd_b.get()));
+        });
+
+        handle.attach_window(&win_b).unwrap();
+        MAIN_THREAD_MENUS.with(|tls| {
+            let mut borrow = tls.borrow_mut();
+            let st = borrow.stores.get_mut(&handle_id).unwrap();
+            assert_eq!(
+                st.attached_menu_window,
+                Some(("win-b".to_string(), hwnd_b.get())),
+                "re-attaching the same live HWND must preserve attached_menu_window"
+            );
+            st.attached_menu_window = Some(("win-a".to_string(), hwnd_a.get()));
+        });
+
+        // Detaching "win-b" falls back to live "win-a" without clearing win-a's menu ownership.
+        handle.detach_window("win-b");
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            let target = resolve_popup_target(st).expect("fallback Win32 popup target");
+            assert_eq!(target.window_id, "win-a");
+            assert_eq!(target.hwnd, hwnd_a.get());
+            assert_eq!(st.hwnds.handles.get("win-b").copied(), None);
+            assert_eq!(
+                st.attached_menu_window,
+                Some(("win-a".to_string(), hwnd_a.get())),
+                "detaching a non-owning window must preserve win-a's attached_menu_window"
+            );
+        });
+
+        // Detaching "win-a" clears its attached_menu_window and leaves no live HWND for popups.
+        handle.detach_window("win-a");
+        MAIN_THREAD_MENUS.with(|tls| {
+            let borrow = tls.borrow();
+            let st = borrow.stores.get(&handle_id).unwrap();
+            assert_eq!(
+                st.attached_menu_window, None,
+                "detaching the menu-owning window must clear attached_menu_window to prevent UAF"
+            );
+            assert!(st.hwnds.handles.is_empty());
+            let err = resolve_popup_target(st)
+                .err()
+                .expect("popup resolution with all windows closed must fail cleanly");
+            assert!(matches!(
+                err,
+                MenuError::BackendFailed(ref msg) if msg.contains("no live native Win32 HWND attached")
             ));
         });
     }

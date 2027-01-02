@@ -2602,17 +2602,44 @@ mod tests {
 
     #[test]
     fn cargo_manifest_gates_linux_secret_service_strictly_to_linux_target() {
+        fn target_section(raw_manifest: &str, header: &str) -> String {
+            let normalized = raw_manifest.replace("\r\n", "\n");
+            let after_header = normalized
+                .split_once(header)
+                .map(|(_, rest)| rest.trim_start_matches('\n'))
+                .unwrap_or_else(|| panic!("missing manifest section {header}"));
+            after_header
+                .split("\n[")
+                .next()
+                .unwrap_or(after_header)
+                .to_string()
+        }
+
         let manifest = include_str!("../Cargo.toml");
-        assert!(
-            manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
-            "Linux secret-service dependencies must be strictly gated under target_os = \"linux\""
-        );
-        let mac_section = manifest
-            .split(r#"[target.'cfg(target_os = "macos")'.dependencies]"#)
-            .nth(1)
-            .and_then(|rest| rest.split("\n\n").next())
-            .expect("macos dependency section");
-        assert!(!mac_section.contains("sync-secret-service"));
-        assert!(!mac_section.contains("vendored"));
+        let crlf_manifest = manifest.replace("\r\n", "\n").replace('\n', "\r\n");
+
+        for candidate in [manifest, crlf_manifest.as_str()] {
+            let linux_section = target_section(
+                candidate,
+                r#"[target.'cfg(target_os = "linux")'.dependencies]"#,
+            );
+            assert!(
+                linux_section.contains("sync-secret-service"),
+                "Linux target section must enable sync-secret-service"
+            );
+            assert!(
+                linux_section.contains("vendored"),
+                "Linux target section must enable vendored"
+            );
+
+            for non_linux_header in [
+                r#"[target.'cfg(target_os = "macos")'.dependencies]"#,
+                r#"[target.'cfg(target_os = "windows")'.dependencies]"#,
+            ] {
+                let section = target_section(candidate, non_linux_header);
+                assert!(!section.contains("sync-secret-service"));
+                assert!(!section.contains("vendored"));
+            }
+        }
     }
 }

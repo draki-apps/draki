@@ -137,29 +137,54 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
     sx = (pane_left + pane_right) / 2.0
     sy = vh * 0.55
     prev_cy: float | None = matching[nth].center[1] if len(matching) > nth else None
+    scrolled = False
+    is_iced = getattr(app, "engine", "") == "iced"
+
+    def _settle_after_scroll() -> None:
+        if not scrolled:
+            return
+        wait_stable = getattr(app, "wait_until_layout_stable", None)
+        if callable(wait_stable):
+            wait_stable(
+                timeout=1.5,
+                min_wait=0.05,
+                raise_on_timeout=False,
+                require_frame_advance=is_iced,
+            )
 
     for _ in range(6):
         if len(matching) > nth:
             cy = matching[nth].center[1]
             if 56.0 <= cy <= vh - 84.0:
+                _settle_after_scroll()
                 return
             direction = 1 if cy > vh - 84.0 else -1
         else:
             direction = 1
 
+        before_seq = res.frame_seq
         _focus_and_scroll_main_pane(app, sx, sy, direction=direction)
-        time.sleep(0.16)
+        scrolled = True
+        frame_deadline = time.monotonic() + 0.75
+        time.sleep(0.12)
 
         res = app.devtools.nodes()
+        while is_iced and res.frame_seq <= before_seq and time.monotonic() < frame_deadline:
+            time.sleep(config.POLL_INTERVAL)
+            res = app.devtools.nodes()
         vh = res.viewport_height or vh
         matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
         if len(matching) > nth:
             new_cy = matching[nth].center[1]
             if 56.0 <= new_cy <= vh - 84.0:
+                _settle_after_scroll()
                 return
             if prev_cy is not None and abs(new_cy - prev_cy) < 1.0 and 12.0 <= new_cy <= vh - 12.0:
+                _settle_after_scroll()
                 return
             prev_cy = new_cy
+
+    _settle_after_scroll()
 
 
 @given("the showcase application is running")

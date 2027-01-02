@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config
+from ..devtools_client import LiveWindowInfo, LiveWindowsResponse
 from ..platform_backend import PlatformBackend
 from .base import RecordingMetrics
 from .native import NativeAppDriver
@@ -88,6 +89,38 @@ class MultiWindowAppDriver(NativeAppDriver):
             record_out_path=(self._ensure_staging_dir() / "auto-exit.mp4") if enable_record else None,
         )
         self.wait_for_window("main", require_frame=True, timeout=timeout)
+
+    def wait_for_window(
+        self,
+        label: str,
+        *,
+        require_frame: bool = True,
+        timeout: float = config.UI_TIMEOUT,
+    ) -> LiveWindowInfo:
+        """Wait for `label` to exist (and commit >= 1 frame), nudging focus if backgrounded at frame_seq=0."""
+        if not require_frame:
+            return super().wait_for_window(label, require_frame=False, timeout=timeout)
+        deadline = time.monotonic() + timeout
+        nudge_interval = min(1.0, max(0.25, timeout * 0.2))
+        next_nudge = time.monotonic() + min(0.6, max(0.05, timeout * 0.25))
+        last: LiveWindowsResponse | None = None
+        while time.monotonic() < deadline:
+            last = self.windows()
+            win = last.get(label)
+            if win is not None and win.frame_seq >= 1:
+                return win
+            now = time.monotonic()
+            if win is not None and now >= next_nudge:
+                next_nudge = now + nudge_interval
+                try:
+                    super().focus_window(label, await_frame=False)
+                except Exception:
+                    pass
+            time.sleep(config.POLL_INTERVAL)
+        raise AssertionError(
+            f"Expected window {label!r} (require_frame={require_frame}) within {timeout:.1f}s, "
+            f"got {last!r}"
+        )
 
     # ---- Pre-exit recording backup ----
 

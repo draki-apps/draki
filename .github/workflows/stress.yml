@@ -27,7 +27,7 @@ on:
       - "crates/draki-ops/**"
 
 concurrency:
-  group: stress-${{ github.ref }}
+  group: stress-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -35,7 +35,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  DRAKI_STRESS_HEAVY: ${{ inputs.heavy == false && '0' || '1' }}
+  DRAKI_STRESS_HEAVY: ${{ (github.event_name != 'workflow_dispatch' || inputs.heavy == true || inputs.heavy == 'true') && '1' || '0' }}
   STRESS_ARTIFACTS_DIR: target/stress-artifacts
 
 jobs:
