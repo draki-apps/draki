@@ -11,10 +11,11 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
+        let prefs = crate::store::prefs();
         Self {
-            live_preview: true,
-            spell_check: true,
-            compact_toolbar: false,
+            live_preview: prefs.live_preview,
+            spell_check: prefs.spell_check,
+            compact_toolbar: prefs.compact_toolbar,
             status: "Synced with GPUI runtime".to_string(),
         }
     }
@@ -24,6 +25,7 @@ impl Default for State {
 impl State {
     pub fn set_live_preview(&mut self, next: bool) {
         self.live_preview = next;
+        crate::store::update_prefs(|p| p.live_preview = next);
         self.status = format!(
             "Live preview {}",
             if next { "enabled" } else { "paused" }
@@ -32,6 +34,7 @@ impl State {
 
     pub fn set_spell_check(&mut self, next: bool) {
         self.spell_check = next;
+        crate::store::update_prefs(|p| p.spell_check = next);
         self.status = format!(
             "Typography checks {}",
             if next { "enabled" } else { "disabled" }
@@ -40,6 +43,7 @@ impl State {
 
     pub fn set_compact_toolbar(&mut self, next: bool) {
         self.compact_toolbar = next;
+        crate::store::update_prefs(|p| p.compact_toolbar = next);
         self.status = format!(
             "Toolbar density: {}",
             if next { "compact" } else { "comfortable" }
@@ -48,9 +52,10 @@ impl State {
 
     pub fn reset_workspace(&mut self) {
         crate::store::reset_store();
-        self.live_preview = true;
-        self.spell_check = true;
-        self.compact_toolbar = false;
+        let prefs = crate::store::prefs();
+        self.live_preview = prefs.live_preview;
+        self.spell_check = prefs.spell_check;
+        self.compact_toolbar = prefs.compact_toolbar;
         self.status = "Restored starter documents & defaults".to_string();
     }
 }

@@ -4,6 +4,7 @@ use draki_contract::{draki_actions, draki_model};
 #[derive(Debug, Clone)]
 pub struct State {
     pub project: String,
+    pub projects: Vec<String>,
     pub files: Vec<String>,
     pub active_file: String,
     pub content: String,
@@ -16,17 +17,13 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let initial = crate::actions::DEFAULT_DOC.to_string();
+        let snap = crate::actions::active_project_snapshot();
         Self {
-            project: "draki-docs".to_string(),
-            files: vec![
-                "README.md".to_string(),
-                "architecture.md".to_string(),
-                "roadmap.md".to_string(),
-                "changelog.md".to_string(),
-            ],
-            active_file: "README.md".to_string(),
-            content: initial,
+            project: snap.name,
+            projects: crate::actions::list_projects(),
+            files: snap.files,
+            active_file: snap.active_file,
+            content: snap.content,
             dirty: false,
             status_msg: "Ready · GPUI Native Studio".to_string(),
             save_data: String::new(),
@@ -42,6 +39,10 @@ impl State {
         crate::actions::doc_stats(&self.content)
     }
 
+    pub fn show_stats(&self) -> bool {
+        crate::actions::editor_prefs().show_stats
+    }
+
     pub fn outline(&self) -> Vec<String> {
         crate::actions::extract_outline(&self.content)
     }
@@ -54,6 +55,7 @@ impl State {
     pub fn switch_project(&mut self, next: String) {
         if let Some(snap) = crate::actions::switch_project(&next) {
             self.project = snap.name;
+            self.projects = crate::actions::list_projects();
             self.files = snap.files;
             self.active_file = snap.active_file;
             self.content = snap.content;

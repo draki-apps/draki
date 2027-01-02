@@ -30,7 +30,7 @@ impl Default for State {
 #[draki_actions]
 impl State {
     pub fn save(&mut self) {
-        self.save_count += 1;
+        self.save_count = self.save_count.saturating_add(1);
     }
 
     pub fn cycle_user(&mut self) {

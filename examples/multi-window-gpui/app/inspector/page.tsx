@@ -15,12 +15,20 @@ export default function InspectorWindowPage() {
   const [hits, setHits] = useUiState(0, "hits");
 
   return (
-    <Container style={{ width: "100%", height: "100%", padding: 20, backgroundColor: "#eff6ff" }}>
+    <Container
+      style={{ width: "100%", height: "100%", padding: 20 }}
+      class="bg-[#eff6ff] dark:bg-[#0f172a]"
+    >
       <Column style={{ width: "100%", gap: 14 }}>
-        <Text style={{ fontSize: 20, fontWeight: "bold", color: "#1e3a8a" }}>
+        <Text
+          style={{ fontSize: 20, fontWeight: "bold" }}
+          class="text-[#1e3a8a] dark:text-[#93c5fd]"
+        >
           Inspector Secondary Window
         </Text>
-        <Text style={{ fontSize: 15, color: "#1d4ed8" }}>Local Clicks: {hits}</Text>
+        <Text style={{ fontSize: 15 }} class="text-[#1d4ed8] dark:text-[#bfdbfe]">
+          Local Clicks: {hits}
+        </Text>
         <Row style={{ width: "100%", gap: 10 }}>
           <Button
             data-testid="inspector-inc-btn"

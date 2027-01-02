@@ -4,9 +4,15 @@ export default function SettingsWindowPage() {
   useWindowTitle("Draki MultiWindow · Settings");
 
   return (
-    <Container style={{ width: "100%", height: "100%", padding: 20, backgroundColor: "#faf5ff" }}>
+    <Container
+      style={{ width: "100%", height: "100%", padding: 20 }}
+      class="bg-[#faf5ff] dark:bg-[#0f172a]"
+    >
       <Column style={{ width: "100%", gap: 14 }}>
-        <Text style={{ fontSize: 20, fontWeight: "bold", color: "#581c87" }}>
+        <Text
+          style={{ fontSize: 20, fontWeight: "bold" }}
+          class="text-[#581c87] dark:text-[#d8b4fe]"
+        >
           Settings Secondary Route
         </Text>
         <Link href="/inspector">

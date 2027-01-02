@@ -30,8 +30,8 @@ impl Default for State {
 #[draki_actions]
 impl State {
     pub fn increment(&mut self) {
-        self.count += self.step;
-        self.operations += 1;
+        self.count = self.count.saturating_add(self.step);
+        self.operations = self.operations.saturating_add(1);
         let msg = format!("[step] +{} -> count {}", self.step, self.count);
         self.last_event = msg.clone();
         self.entries.insert(0, msg);
@@ -39,8 +39,8 @@ impl State {
     }
 
     pub fn decrement(&mut self) {
-        self.count -= self.step;
-        self.operations += 1;
+        self.count = self.count.saturating_sub(self.step);
+        self.operations = self.operations.saturating_add(1);
         let msg = format!("[step] -{} -> count {}", self.step, self.count);
         self.last_event = msg.clone();
         self.entries.insert(0, msg);
@@ -61,7 +61,7 @@ impl State {
         } else {
             format!("[snapshot] {trimmed} (count = {})", self.count)
         };
-        self.operations += 1;
+        self.operations = self.operations.saturating_add(1);
         self.last_event = summary.clone();
         self.entries.insert(0, summary);
         self.entries.truncate(24);
@@ -69,7 +69,7 @@ impl State {
 
     pub fn reset(&mut self) {
         self.count = 0;
-        self.operations += 1;
+        self.operations = self.operations.saturating_add(1);
         let msg = "[snapshot] Counter reset to 0".to_string();
         self.last_event = msg.clone();
         self.entries.insert(0, msg);

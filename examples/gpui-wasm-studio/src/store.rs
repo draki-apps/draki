@@ -1,13 +1,31 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub struct DocEntry {
     pub title: String,
     pub body: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StudioPrefs {
+    pub live_preview: bool,
+    pub spell_check: bool,
+    pub compact_toolbar: bool,
+}
+
+impl Default for StudioPrefs {
+    fn default() -> Self {
+        Self {
+            live_preview: true,
+            spell_check: true,
+            compact_toolbar: false,
+        }
+    }
+}
+
 struct StudioStore {
     active: String,
     docs: Vec<DocEntry>,
+    prefs: StudioPrefs,
 }
 
 fn default_docs() -> Vec<DocEntry> {
@@ -51,8 +69,8 @@ Draki splits every route into two orthogonal state shells:
 ## Supported Rendering Engines
 
 - **GPUI 0.3** — desktop GPU & WebAssembly (`gpui_platform_web`)
-- **Iced 0.14** — native desktop & WASM
-- **Web DOM** — pure Rust `web-sys` mount
+- **Iced 0.14** — native desktop & cross-platform canvas
+- **Release DevTools** — dormant OpenRPC IPC & sidecar CodeMaps
 "
             .to_string(),
         },
@@ -83,23 +101,38 @@ fn store() -> &'static Mutex<StudioStore> {
         Mutex::new(StudioStore {
             active: "Welcome.md".to_string(),
             docs: default_docs(),
+            prefs: StudioPrefs::default(),
         })
     })
 }
 
+fn lock_store() -> MutexGuard<'static, StudioStore> {
+    store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn reset_store() {
-    let mut guard = store().lock().expect("studio store mutex poisoned");
+    let mut guard = lock_store();
     guard.active = "Welcome.md".to_string();
     guard.docs = default_docs();
+    guard.prefs = StudioPrefs::default();
+}
+
+pub fn prefs() -> StudioPrefs {
+    lock_store().prefs
+}
+
+pub fn update_prefs(f: impl FnOnce(&mut StudioPrefs)) {
+    let mut guard = lock_store();
+    f(&mut guard.prefs);
 }
 
 pub fn list_titles() -> Vec<String> {
-    let guard = store().lock().expect("studio store mutex poisoned");
+    let guard = lock_store();
     guard.docs.iter().map(|d| d.title.clone()).collect()
 }
 
 pub fn active_doc() -> (String, String) {
-    let guard = store().lock().expect("studio store mutex poisoned");
+    let guard = lock_store();
     let found = guard
         .docs
         .iter()
@@ -112,14 +145,14 @@ pub fn active_doc() -> (String, String) {
 }
 
 pub fn open_doc(title: &str) -> Option<(String, String)> {
-    let mut guard = store().lock().expect("studio store mutex poisoned");
+    let mut guard = lock_store();
     let body = guard.docs.iter().find(|d| d.title == title)?.body.clone();
     guard.active = title.to_string();
     Some((title.to_string(), body))
 }
 
 pub fn save_doc(title: &str, body: &str) {
-    let mut guard = store().lock().expect("studio store mutex poisoned");
+    let mut guard = lock_store();
     if let Some(doc) = guard.docs.iter_mut().find(|d| d.title == title) {
         doc.body = body.to_string();
     }
@@ -130,11 +163,11 @@ pub fn apply_template(template_id: &str) -> String {
     let (title, body) = match template_id {
         "rfc" => (
             "Welcome.md",
-            "# RFC: Cross-Engine Plugin ABI\n\n## Summary\n\nDefine a deterministic lifecycle contract shared across GPUI, Iced, and Web.\n\n## Motivation\n\n- Keep business logic 100% GUI-free\n- Validate target compatibility at registration time\n\n```rust\nimpl DrakiPlugin for ClipboardPlugin {\n    fn name(&self) -> &'static str { \"clipboard\" }\n}\n```\n",
+            "# RFC: Cross-Engine Plugin ABI\n\n## Summary\n\nDefine a deterministic lifecycle contract shared across GPUI and Iced (desktop & WASM).\n\n## Motivation\n\n- Keep business logic 100% GUI-free\n- Validate target compatibility at registration time\n\n```rust\nimpl DrakiPlugin for ClipboardPlugin {\n    fn name(&self) -> &'static str { \"clipboard\" }\n}\n```\n",
         ),
         "changelog" => (
             "ReleaseChecklist.md",
-            "# Changelog — v0.2.0\n\n## Added\n\n- Single-threaded GPUI 0.3 WebAssembly runtime via `gpui_platform_web`\n- Interactive GPU examples embedded in documentation\n\n## Fixed\n\n- Eliminated native-only `Instant::now()` calls on `wasm32`\n",
+            "# Changelog — v0.3.0\n\n## Added\n\n- Zero-copy `draki_ops::filter_ref` derivations & Release DevTools IPC\n- Single-threaded GPUI 0.3 WebAssembly runtime via `gpui_platform_web`\n\n## Fixed\n\n- Eliminated native-only `Instant::now()` calls on `wasm32`\n",
         ),
         _ => (
             "Architecture.md",

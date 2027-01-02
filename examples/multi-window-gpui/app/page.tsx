@@ -24,11 +24,14 @@ export default function MultiWindowHomePage() {
         width: "100%",
         height: "100%",
         padding: 16,
-        backgroundColor: "#f8fafc",
       }}
+      class="bg-[#f8fafc] dark:bg-[#0f172a]"
     >
       <Column style={{ width: "100%", gap: 10 }}>
-        <Text style={{ fontSize: 20, fontWeight: "bold", color: "#0f172a" }}>
+        <Text
+          style={{ fontSize: 20, fontWeight: "bold" }}
+          class="text-[#0f172a] dark:text-[#f8fafc]"
+        >
           Draki Multi-Window Studio (GPUI)
         </Text>
 
@@ -130,15 +133,30 @@ export default function MultiWindowHomePage() {
           </Button>
         </Row>
 
-        <Container style={{ width: "100%", padding: 12, backgroundColor: "#e2e8f0", borderRadius: 8 }}>
+        <Container
+          style={{ width: "100%", padding: 12, borderRadius: 8 }}
+          class="bg-[#e2e8f0] dark:bg-[#1e293b]"
+        >
           <Column style={{ width: "100%", gap: 6 }}>
-            <Text data-testid="mw-last-result" style={{ fontSize: 14, color: "#0f172a" }}>
+            <Text
+              data-testid="mw-last-result"
+              style={{ fontSize: 14 }}
+              class="text-[#0f172a] dark:text-[#f1f5f9]"
+            >
               Last Result: {lastResult}
             </Text>
-            <Text data-testid="mw-count" style={{ fontSize: 14, color: "#0f172a" }}>
+            <Text
+              data-testid="mw-count"
+              style={{ fontSize: 14 }}
+              class="text-[#0f172a] dark:text-[#f1f5f9]"
+            >
               Open Count: {windowCount}
             </Text>
-            <Text data-testid="mw-list" style={{ fontSize: 14, color: "#0f172a" }}>
+            <Text
+              data-testid="mw-list"
+              style={{ fontSize: 14 }}
+              class="text-[#0f172a] dark:text-[#f1f5f9]"
+            >
               Open Labels: {windowList}
             </Text>
           </Column>

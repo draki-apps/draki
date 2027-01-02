@@ -32,7 +32,7 @@ const PILL_CLS =
 
 export default function GpuiWasmChartsPage() {
   const theme = useTheme();
-  const [chartMode, setChartMode] = useUiState<"area" | "bar">("area", "chartMode");
+  const [chartMode, setChartMode] = useUiState("area", "chartMode");
   const [inspectorOpen, setInspectorOpen] = useUiState(true, "inspectorOpen");
 
   return (

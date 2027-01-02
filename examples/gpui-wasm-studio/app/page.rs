@@ -29,6 +29,14 @@ impl State {
         crate::store::extract_outline(&self.content)
     }
 
+    pub fn live_preview(&self) -> bool {
+        crate::store::prefs().live_preview
+    }
+
+    pub fn compact_toolbar(&self) -> bool {
+        crate::store::prefs().compact_toolbar
+    }
+
     pub fn open_file(&mut self, title: String) {
         if let Some((next_title, next_body)) = crate::store::open_doc(&title) {
             self.active_file = next_title;

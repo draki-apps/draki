@@ -18,7 +18,7 @@ mod tests {
     struct Guard(#[allow(dead_code)] MutexGuard<'static, ()>);
     impl Guard {
         fn lock() -> Self {
-            let g = LOCK.lock().expect("studio test lock poisoned");
+            let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             store::reset_store();
             Self(g)
         }
@@ -72,10 +72,10 @@ mod tests {
         match &app.page {
             PageState::Home(s) => {
                 assert_eq!(s.data.active_file, "ReleaseChecklist.md");
-                assert!(s.data.content.starts_with("# Changelog — v0.2.0"));
+                assert!(s.data.content.starts_with("# Changelog — v0.3.0"));
                 assert_eq!(
                     s.data.outline(),
-                    vec!["Changelog — v0.2.0", "  • Added", "  • Fixed"]
+                    vec!["Changelog — v0.3.0", "  • Added", "  • Fixed"]
                 );
             }
             other => panic!("expected Home route after Back, got {other:?}"),
@@ -104,6 +104,27 @@ mod tests {
             other => panic!("expected Settings route, got {other:?}"),
         }
 
+        // Verify preferences persist across route navigation to `/` and back to `/settings`.
+        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        match &app.page {
+            PageState::Home(s) => {
+                assert!(!s.data.live_preview());
+                assert!(s.data.compact_toolbar());
+            }
+            other => panic!("expected Home route, got {other:?}"),
+        }
+        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/settings",
+        ))));
+        match &app.page {
+            PageState::Settings(s) => {
+                assert!(!s.live_preview);
+                assert!(!s.spell_check);
+                assert!(s.compact_toolbar);
+            }
+            other => panic!("expected Settings route with persisted preferences, got {other:?}"),
+        }
+
         let _ = app.apply(AppMessage::PageSettings(
             page_settings_msg::Message::ResetWorkspace,
         ));
@@ -117,7 +138,7 @@ mod tests {
             other => panic!("expected Settings route after reset, got {other:?}"),
         }
 
-        let _ = app.apply(AppMessage::Router(RouterMessage::Back));
+        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
         assert_eq!(app.router.pathname(), "/");
         match &app.page {
             PageState::Home(s) => {

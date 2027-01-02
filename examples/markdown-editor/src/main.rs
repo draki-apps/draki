@@ -21,7 +21,7 @@ mod tests {
         fn lock() -> Self {
             let guard = STORE_TEST_LOCK
                 .lock()
-                .expect("workspace test lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             crate::actions::reset_store();
             Self(guard)
         }
@@ -244,6 +244,66 @@ mod tests {
         assert!(crate::actions::is_project_pinned("draki-docs"));
         assert!(!crate::actions::is_project_pinned("product-specs"));
         assert!(!crate::actions::is_project_pinned("nonexistent"));
+    }
+
+    #[test]
+    fn drakimark_persists_active_project_saved_buffer_and_settings_across_routes() {
+        let _guard = WorkspaceGuard::lock();
+        let (mut app, _boot) = App::boot();
+
+        // 1. Navigate to /settings, update highlight theme & hide stats, sync to editor.
+        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/settings",
+        ))));
+        let _ = app.update(AppMessage::PageSettings(
+            page_settings_combined::Message::Data(page_settings_msg::Message::SetHlTheme(
+                "solarized-dark".to_string(),
+            )),
+        ));
+        let _ = app.update(AppMessage::PageSettings(
+            page_settings_combined::Message::Data(page_settings_msg::Message::SetShowStats(false)),
+        ));
+        let _ = app.update(AppMessage::PageSettings(
+            page_settings_combined::Message::Data(
+                page_settings_msg::Message::SyncHighlightTheme,
+            ),
+        ));
+
+        // 2. Navigate to /projects, create a new workspace, and return to `/`.
+        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/projects",
+        ))));
+        let _ = app.update(AppMessage::PageProjects(
+            page_projects_combined::Message::Data(page_projects_msg::Message::CreateProject(
+                "v03-vault".to_string(),
+                "Cross-route vault".to_string(),
+                "Technical RFC".to_string(),
+            )),
+        ));
+        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+
+        match &app.page {
+            PageState::Home(s) => {
+                assert_eq!(s.data.project, "v03-vault");
+                assert!(s.data.projects.contains(&"v03-vault".to_string()));
+                assert_eq!(s.data.hl_theme, "solarized-dark");
+                assert!(!s.data.show_stats());
+                assert!(s.data.editor_text.contains("Cross-route vault"));
+            }
+            other => panic!("expected Home route, got {other:?}"),
+        }
+
+        // 3. Re-entering /settings preserves updated preferences.
+        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/settings",
+        ))));
+        match &app.page {
+            PageState::Settings(s) => {
+                assert_eq!(s.data.hl_theme, "solarized-dark");
+                assert!(!s.data.show_stats);
+            }
+            other => panic!("expected Settings route, got {other:?}"),
+        }
     }
 
     #[test]

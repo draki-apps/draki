@@ -11,13 +11,15 @@ use draki_plugin_multi_window::{
 use draki_runtime::{AppHandle, ThemeMessage, WindowOpenOptions};
 use generated::App;
 
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
 struct EventCollector(Arc<Mutex<Vec<MultiWindowEvent>>>);
 
 impl MultiWindowEventListener for EventCollector {
     fn on_window_event(&self, event: &MultiWindowEvent) {
         self.0
             .lock()
-            .expect("multi-window events mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .push(event.clone());
     }
 }
@@ -108,7 +110,11 @@ fn handle_http_client(
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
         {
-            content_length = v.trim().parse::<usize>().unwrap_or(0);
+            content_length = v
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0)
+                .min(MAX_HTTP_BODY_BYTES);
         }
     }
     let mut body_bytes = vec![0u8; content_length];
@@ -125,7 +131,7 @@ fn handle_http_client(
             let focused = registry.focused_label();
             let recorded = events
                 .lock()
-                .expect("multi-window events mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone();
             (
                 "200 OK",
@@ -180,9 +186,11 @@ fn handle_http_client(
 
 pub fn main() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let plugin = MultiWindowPlugin::with_config(config_from_env())
-        .expect("valid multi-window config")
-        .with_listener(Arc::new(EventCollector(Arc::clone(&events))));
+    let base_plugin = MultiWindowPlugin::with_config(config_from_env()).unwrap_or_else(|err| {
+        eprintln!("invalid multi-window config ({err}); falling back to default config");
+        MultiWindowPlugin::new()
+    });
+    let plugin = base_plugin.with_listener(Arc::new(EventCollector(Arc::clone(&events))));
     let registry = plugin.registry();
 
     let builder = App::builder()

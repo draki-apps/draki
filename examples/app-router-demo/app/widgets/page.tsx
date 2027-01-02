@@ -137,11 +137,11 @@ export default function WidgetsShowcasePage() {
             <Row class="gap-2 items-center">
               <FiSliders className="size-5 text-white" />
               <Text class="text-xl font-bold text-white">
-                Complete Native Iced Widgets &amp; Gradients (Zero page.rs!)
+                Complete Native Iced Widgets &amp; Gradients
               </Text>
             </Row>
             <Text class={twMerge(mono.className, "text-xs text-blue-100")}>
-              Pure TSX with useUiState(), batch(), and compiler-managed widget state — zero Iced imports in user code
+              Declarative TSX with useUiState(), batch(), async #[draki_actions] contracts, and compiler-managed widget state
             </Text>
           </Column>
         </Container>
@@ -538,11 +538,11 @@ export default function WidgetsShowcasePage() {
         )}
       </Panel>
 
-      {/* 9. Native Iced 0.14 Table, Draggable PaneGrid & Opaque Modal */}
+      {/* 10. Native Iced 0.14 Table, Draggable PaneGrid & Opaque Modal */}
       <Panel tone="elevated" className="p-4 w-full">
         <Row class="gap-2 items-center w-full">
           <Text class="text-sm font-bold text-slate-900 dark:text-white">
-            9. Native Table, Draggable PaneGrid &amp; Opaque Modal
+            10. Native Table, Draggable PaneGrid &amp; Opaque Modal
           </Text>
           <Spacer />
           <Button

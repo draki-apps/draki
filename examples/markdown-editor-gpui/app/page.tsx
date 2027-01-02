@@ -42,14 +42,8 @@ import {
   KitTabs,
 } from "@draki/gpui-kit";
 import { Collapsible, Motion, springs } from "@draki/motion";
-import { geist, geistMono } from "./fonts.ts";
+import { geist, geistMono } from "@/app/fonts";
 import { actions, model } from "./.draki/page.gen";
-
-const WORKSPACE_PROJECTS = [
-  "draki-docs",
-  "rust-notes",
-  "product-specs",
-] as const;
 
 const SIDEBAR_PANEL_CLS =
   "w-64 h-full p-3 rounded-2xl bg-[#f6f7f8]/84 dark:bg-[#090a0b]/86 border border-[#151618]/8 dark:border-white/7 shadow-lg dark:shadow-none";
@@ -73,14 +67,8 @@ export default function GpuiMarkdownStudioPage() {
   useWindowTitle("DrakiMark GPUI · ", model.active_file);
 
   const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
-  const [sidebarTab, setSidebarTab] = useUiState<"files" | "outline">(
-    "files",
-    "sidebarTab",
-  );
-  const [viewMode, setViewMode] = useUiState<"write" | "split" | "preview">(
-    "split",
-    "viewMode",
-  );
+  const [sidebarTab, setSidebarTab] = useUiState("files", "sidebarTab");
+  const [viewMode, setViewMode] = useUiState("split", "viewMode");
   const [focusMode, setFocusMode] = useUiState(false, "focusMode");
   const [toolsOpen, setToolsOpen] = useUiState(false, "toolsOpen");
   const [newFileOpen, setNewFileOpen] = useUiState(false, "newFileOpen");
@@ -205,7 +193,7 @@ export default function GpuiMarkdownStudioPage() {
                         </Row>
 
                         <Row class="w-full gap-1 flex-wrap items-center">
-                          {WORKSPACE_PROJECTS.map((proj) => (
+                          {model.projects.each((proj) => (
                             <KitButton
                               variant="ghost"
                               size="sm"
@@ -611,15 +599,19 @@ export default function GpuiMarkdownStudioPage() {
 
                 <GlassCapsule className={`px-3.5 py-1.5 ${CAPSULE_CLS}`}>
                   <Row class="gap-2.5 items-center">
-                    <Text
-                      style={{ fontFamily: geistMono }}
-                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
-                    >
-                      {model.stats_text()}
-                    </Text>
-                    <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
-                      |
-                    </Text>
+                    {model.show_stats().branch(
+                      <Row class="gap-2.5 items-center">
+                        <Text
+                          style={{ fontFamily: geistMono }}
+                          class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                        >
+                          {model.stats_text()}
+                        </Text>
+                        <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
+                          |
+                        </Text>
+                      </Row>,
+                    )}
                     <Text
                       style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"

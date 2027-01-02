@@ -6,15 +6,12 @@ import {
   Row,
   Spacer,
   Text,
-  useRoute,
 } from "@draki/core";
 import { PiArrowRight, PiFileCode, PiListChecks, PiRocketLaunch } from "react-icons/pi";
 import { geist, geistMono } from "../fonts";
 import { actions, model } from "./.draki/page.gen";
 
 export default function TemplatesPage() {
-  const _route = useRoute();
-  void _route;
 
   return (
     <Container class="w-full h-full p-6">

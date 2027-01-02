@@ -35,10 +35,7 @@ export default function GpuiWasmCounterPage() {
   const theme = useTheme();
   const [draftNote, setDraftNote] = useUiState("", "draftNote");
   const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
-  const [category, setCategory] = useUiState<"all" | "step" | "snapshot">(
-    "all",
-    "category",
-  );
+  const [category, setCategory] = useUiState("all", "category");
 
   const trimmedQuery = searchQuery.trim();
   const visibleEntries = model.entries.filter((entry) => {

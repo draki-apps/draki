@@ -13,12 +13,20 @@ export default function NotesWindowPage() {
   const [edits, setEdits] = useUiState(0, "edits");
 
   return (
-    <Container style={{ width: "100%", height: "100%", padding: 20, backgroundColor: "#ecfdf5" }}>
+    <Container
+      style={{ width: "100%", height: "100%", padding: 20 }}
+      class="bg-[#ecfdf5] dark:bg-[#0f172a]"
+    >
       <Column style={{ width: "100%", gap: 14 }}>
-        <Text style={{ fontSize: 20, fontWeight: "bold", color: "#065f46" }}>
+        <Text
+          style={{ fontSize: 20, fontWeight: "bold" }}
+          class="text-[#065f46] dark:text-[#6ee7b7]"
+        >
           Notes Secondary Window
         </Text>
-        <Text style={{ fontSize: 15, color: "#047857" }}>Notes Count: {edits}</Text>
+        <Text style={{ fontSize: 15 }} class="text-[#047857] dark:text-[#a7f3d0]">
+          Notes Count: {edits}
+        </Text>
         <Button
           data-testid="notes-inc-btn"
           style={{ width: 240, height: 42, padding: 8, backgroundColor: "#059669", borderRadius: 8 }}

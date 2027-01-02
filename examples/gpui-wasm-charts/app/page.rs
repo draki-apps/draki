@@ -25,7 +25,7 @@ impl Default for State {
             engine_labels: vec![
                 "GPUI".to_string(),
                 "Iced".to_string(),
-                "Web".to_string(),
+                "GPUI WASM".to_string(),
             ],
             engine_shares: vec![50.0, 30.0, 20.0],
             frame_p95: String::new(),

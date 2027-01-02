@@ -42,7 +42,7 @@ import {
   UiSelect,
   UiTooltip,
 } from "@draki/ui";
-import { geist, geistMono } from "./fonts.ts";
+import { geist, geistMono } from "@/app/fonts";
 import { actions, model } from "./.draki/page.gen";
 
 const HIGHLIGHT_THEMES = [
@@ -51,12 +51,6 @@ const HIGHLIGHT_THEMES = [
   "base16-eighties",
   "base16-mocha",
   "inspired-github",
-] as const;
-
-const WORKSPACE_PROJECTS = [
-  "draki-docs",
-  "rust-notes",
-  "product-specs",
 ] as const;
 
 const GLASS_SIDEBAR_CLS =
@@ -90,17 +84,10 @@ export default function EditorWorkspacePage() {
   useWindowTitle("DrakiMark · ", model.active_file);
 
   const [searchQuery, setSearchQuery] = useUiState("", "searchQuery");
-  const [sidebarTab, setSidebarTab] = useUiState<"files" | "outline">(
-    "files",
-    "sidebarTab",
-  );
-  const [viewMode, setViewMode] = useUiState<"editor" | "split" | "preview">(
-    "split",
-    "viewMode",
-  );
+  const [sidebarTab, setSidebarTab] = useUiState("files", "sidebarTab");
+  const [viewMode, setViewMode] = useUiState("split", "viewMode");
   const [focusMode, setFocusMode] = useUiState(false, "focusMode");
   const [tuneOpen, setTuneOpen] = useUiState(false, "tuneOpen");
-  const [hlTheme, setHlTheme] = useUiState("base16-ocean", "hlTheme");
   const [newFileOpen, setNewFileOpen] = useUiState(false, "newFileOpen");
   const [draftFileName, setDraftFileName] = useUiState("", "draftFileName");
 
@@ -228,7 +215,7 @@ export default function EditorWorkspacePage() {
                         </Row>
 
                         <Row class="w-full gap-1 flex-wrap items-center">
-                          {WORKSPACE_PROJECTS.map((proj) => (
+                          {model.projects.each((proj) => (
                             <Button
                               variant="ghost"
                               size="sm"
@@ -294,7 +281,7 @@ export default function EditorWorkspacePage() {
                         </Column>
                       </ScrollArea>
 
-                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+                      <Separator />
 
                       {/* Compact Live Outline Quick-Jump */}
                       <Column class="w-full gap-1.5 px-2 pb-1">
@@ -537,8 +524,8 @@ export default function EditorWorkspacePage() {
                     </Text>
                     <UiSelect
                       options={HIGHLIGHT_THEMES}
-                      value={hlTheme}
-                      onChange={setHlTheme}
+                      value={model.hl_theme}
+                      onChange={actions.setHlTheme}
                       className="w-44"
                     />
                     <Spacer />
@@ -568,7 +555,7 @@ export default function EditorWorkspacePage() {
                           content={model.editor}
                           onAction={actions.onEditorAction}
                           highlight="md"
-                          highlightTheme={hlTheme}
+                          highlightTheme={model.hl_theme}
                           style={{ fontFamily: geistMono, fontSize: 15, padding: 20, height: "100%" }}
                           placeholder="Start writing in distraction-free Markdown..."
                         />
@@ -595,7 +582,7 @@ export default function EditorWorkspacePage() {
                                   content={model.editor}
                                   onAction={actions.onEditorAction}
                                   highlight="md"
-                                  highlightTheme={hlTheme}
+                                  highlightTheme={model.hl_theme}
                                   style={{ fontFamily: geistMono, fontSize: 14, padding: 14, height: "100%" }}
                                   placeholder="Write Markdown..."
                                 />
@@ -647,15 +634,19 @@ export default function EditorWorkspacePage() {
 
                 <Container class={`px-3.5 py-1.5 ${GLASS_CAPSULE_CLS}`}>
                   <Row class="gap-2.5 items-center">
-                    <Text
-                      style={{ fontFamily: geistMono }}
-                      class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
-                    >
-                      {model.stats_text()}
-                    </Text>
-                    <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
-                      |
-                    </Text>
+                    {model.show_stats().branch(
+                      <Row class="gap-2.5 items-center">
+                        <Text
+                          style={{ fontFamily: geistMono }}
+                          class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"
+                        >
+                          {model.stats_text()}
+                        </Text>
+                        <Text class="text-[11px] text-[#5a5c60]/40 dark:text-[#97989b]/40">
+                          |
+                        </Text>
+                      </Row>,
+                    )}
                     <Text
                       style={{ fontFamily: geistMono }}
                       class="text-[11px] text-[#5a5c60] dark:text-[#97989b]"

@@ -9,7 +9,7 @@ import {
   useUiState,
 } from "@draki/core";
 import { KitMarkdownEditor, KitMarkdownView, KitResizableSplit } from "@draki/gpui-kit";
-import { PiCode, PiFileText, PiHash } from "react-icons/pi";
+import { PiCode, PiFileText, PiHash, PiListBullets } from "react-icons/pi";
 import { geist, geistMono } from "./fonts";
 import { actions, model } from "./.draki/page.gen";
 
@@ -20,44 +20,99 @@ const MODE_CLS =
   "px-2.5 py-1 rounded-lg text-xs font-medium bg-transparent text-[#52525b] dark:text-[#a1a1aa] data-[active]:bg-[#18181b] data-[active]:text-white dark:data-[active]:bg-white/16 dark:data-[active]:text-white";
 
 export default function StudioEditorPage() {
-  const [mode, setMode] = useUiState<"split" | "preview" | "write">("split", "mode");
+  const [mode, setMode] = useUiState("split", "mode");
 
   return (
     <Container class="w-full h-full p-4">
       <Column class="w-full h-full gap-3">
         {/* Document Tabs + View Controls */}
-        <Container class="w-full px-3.5 py-2 rounded-2xl bg-white dark:bg-[#14161d] border border-[#e4e2dc] dark:border-white/8">
-          <Row class="w-full items-center gap-2">
-            {model.files.each((file) => (
-              <Button
-                data-active={model.active_file.eq(file)}
-                onClick={actions.openFile(file)}
-                class={FILE_PILL_CLS}
-              >
-                <Row class="items-center gap-1.5">
-                  <PiFileText className="size-3.5" />
-                  <Text style={{ fontFamily: geistMono }} class="text-[11px] font-semibold">
-                    {file}
-                  </Text>
+        {model.compact_toolbar().branch(
+          <Container class="w-full px-3 py-1 rounded-xl bg-white dark:bg-[#14161d] border border-[#e4e2dc] dark:border-white/8">
+            <Row class="w-full items-center gap-1.5">
+              {model.files.each((file) => (
+                <Button
+                  data-active={model.active_file.eq(file)}
+                  onClick={actions.openFile(file)}
+                  class={FILE_PILL_CLS}
+                >
+                  <Row class="items-center gap-1">
+                    <PiFileText className="size-3" />
+                    <Text style={{ fontFamily: geistMono }} class="text-[10px] font-semibold">
+                      {file}
+                    </Text>
+                  </Row>
+                </Button>
+              ))}
+
+              <Spacer />
+
+              <Container class="p-0.5 rounded-lg bg-[#f4f3ef] dark:bg-[#0d0e12] border border-[#e4e2dc] dark:border-white/8">
+                <Row class="items-center gap-0.5">
+                  <Button data-active={mode.eq("write")} onClick={setMode("write")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Write</Text>
+                  </Button>
+                  <Button data-active={mode.eq("split")} onClick={setMode("split")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Split</Text>
+                  </Button>
+                  <Button data-active={mode.eq("preview")} onClick={setMode("preview")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Preview</Text>
+                  </Button>
                 </Row>
-              </Button>
+              </Container>
+            </Row>
+          </Container>,
+          <Container class="w-full px-3.5 py-2 rounded-2xl bg-white dark:bg-[#14161d] border border-[#e4e2dc] dark:border-white/8">
+            <Row class="w-full items-center gap-2">
+              {model.files.each((file) => (
+                <Button
+                  data-active={model.active_file.eq(file)}
+                  onClick={actions.openFile(file)}
+                  class={FILE_PILL_CLS}
+                >
+                  <Row class="items-center gap-1.5">
+                    <PiFileText className="size-3.5" />
+                    <Text style={{ fontFamily: geistMono }} class="text-[11px] font-semibold">
+                      {file}
+                    </Text>
+                  </Row>
+                </Button>
+              ))}
+
+              <Spacer />
+
+              <Container class="p-0.5 rounded-lg bg-[#f4f3ef] dark:bg-[#0d0e12] border border-[#e4e2dc] dark:border-white/8">
+                <Row class="items-center gap-0.5">
+                  <Button data-active={mode.eq("write")} onClick={setMode("write")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Write</Text>
+                  </Button>
+                  <Button data-active={mode.eq("split")} onClick={setMode("split")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Split</Text>
+                  </Button>
+                  <Button data-active={mode.eq("preview")} onClick={setMode("preview")} class={MODE_CLS}>
+                    <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Preview</Text>
+                  </Button>
+                </Row>
+              </Container>
+            </Row>
+          </Container>,
+        )}
+
+        {/* Live Heading Outline Strip */}
+        <Container class="w-full px-3.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#14161d]/80 border border-[#e4e2dc] dark:border-white/8">
+          <Row class="w-full items-center gap-2 flex-wrap">
+            <Row class="items-center gap-1.5">
+              <PiListBullets className="size-3.5 text-[#e85d3f]" />
+              <Text style={{ fontFamily: geistMono }} class="text-[10px] font-semibold text-[#71717a] dark:text-[#8e92a2]">
+                OUTLINE
+              </Text>
+            </Row>
+            {model.outline().each((heading) => (
+              <Container class="px-2 py-0.5 rounded-md bg-[#f4f3ef] dark:bg-white/6 border border-[#e4e2dc] dark:border-white/8">
+                <Text style={{ fontFamily: geistMono }} class="text-[10px] text-[#52525b] dark:text-[#d4d4d8]">
+                  {heading}
+                </Text>
+              </Container>
             ))}
-
-            <Spacer />
-
-            <Container class="p-0.5 rounded-lg bg-[#f4f3ef] dark:bg-[#0d0e12] border border-[#e4e2dc] dark:border-white/8">
-              <Row class="items-center gap-0.5">
-                <Button data-active={mode.eq("write")} onClick={setMode("write")} class={MODE_CLS}>
-                  <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Write</Text>
-                </Button>
-                <Button data-active={mode.eq("split")} onClick={setMode("split")} class={MODE_CLS}>
-                  <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Split</Text>
-                </Button>
-                <Button data-active={mode.eq("preview")} onClick={setMode("preview")} class={MODE_CLS}>
-                  <Text style={{ fontFamily: geist }} class="text-[11px] font-medium">Preview</Text>
-                </Button>
-              </Row>
-            </Container>
           </Row>
         </Container>
 
@@ -110,12 +165,19 @@ export default function StudioEditorPage() {
                   </Text>
                   <Spacer />
                   <Text style={{ fontFamily: geistMono }} class="text-[10px] text-[#059669] dark:text-[#34d399]">
-                    Live
+                    {model.live_preview().select("Live", "Paused")}
                   </Text>
                 </Row>
-                <ScrollArea class="w-full h-full">
-                  <KitMarkdownView source={model.content} className="w-full" />
-                </ScrollArea>
+                {model.live_preview().branch(
+                  <ScrollArea class="w-full h-full">
+                    <KitMarkdownView source={model.content} className="w-full" />
+                  </ScrollArea>,
+                  <Container class="w-full h-full p-6 rounded-xl bg-[#f7f6f2] dark:bg-[#0d0e12] border border-[#e4e2dc] dark:border-white/6">
+                    <Text style={{ fontFamily: geist }} class="text-xs text-[#71717a] dark:text-[#8e92a2]">
+                      Real-time preview is paused in Settings.
+                    </Text>
+                  </Container>,
+                )}
               </Column>
             </Container>,
             <KitResizableSplit id="studio-split" axis="horizontal">
@@ -165,12 +227,19 @@ export default function StudioEditorPage() {
                     </Text>
                     <Spacer />
                     <Text style={{ fontFamily: geistMono }} class="text-[10px] text-[#059669] dark:text-[#34d399]">
-                      Live
+                      {model.live_preview().select("Live", "Paused")}
                     </Text>
                   </Row>
-                  <ScrollArea class="w-full h-full">
-                    <KitMarkdownView source={model.content} className="w-full" />
-                  </ScrollArea>
+                  {model.live_preview().branch(
+                    <ScrollArea class="w-full h-full">
+                      <KitMarkdownView source={model.content} className="w-full" />
+                    </ScrollArea>,
+                    <Container class="w-full h-full p-6 rounded-xl bg-[#f7f6f2] dark:bg-[#0d0e12] border border-[#e4e2dc] dark:border-white/6">
+                      <Text style={{ fontFamily: geist }} class="text-xs text-[#71717a] dark:text-[#8e92a2]">
+                        Real-time preview is paused in Settings.
+                      </Text>
+                    </Container>,
+                  )}
                 </Column>
               </Container>
             </KitResizableSplit>,

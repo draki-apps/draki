@@ -85,19 +85,34 @@ export function Breadcrumb() {
               Settings
             </Link>
             <FiChevronRight className="size-3 text-neutral-400 dark:text-neutral-500" />
-            <Show when={route.is("/settings/general")}>
+            <Show
+              when={route.is("/settings/general")}
+              fallback={
+                <Show
+                  when={route.is("/settings/appearance")}
+                  fallback={
+                    <Show
+                      when={route.is("/settings/security")}
+                      fallback={
+                        <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
+                          {pathname}
+                        </Text>
+                      }
+                    >
+                      <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
+                        Security
+                      </Text>
+                    </Show>
+                  }
+                >
+                  <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
+                    Appearance
+                  </Text>
+                </Show>
+              }
+            >
               <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
                 General
-              </Text>
-            </Show>
-            <Show when={route.is("/settings/appearance")}>
-              <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
-                Appearance
-              </Text>
-            </Show>
-            <Show when={route.is("/settings/security")}>
-              <Text class="text-xs font-semibold text-neutral-900 dark:text-white">
-                Security
               </Text>
             </Show>
           </Row>

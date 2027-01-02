@@ -149,7 +149,7 @@ export default function RootLayout({ children }: LayoutProps) {
                           <PiSidebarSimple className="size-4 text-[#5a5c60] dark:text-[#97989b]" />
                         </Button>
                       </UiTooltip>
-                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+                      <Separator />
                       <RailLink
                         active={route.is("/")}
                         href="/"
@@ -172,7 +172,7 @@ export default function RootLayout({ children }: LayoutProps) {
                         activeIcon={PiGearFill}
                       />
                       <Spacer />
-                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+                      <Separator />
                       <UiTooltip content="Toggle Light / Dark" position="right">
                         <Button
                           variant="ghost"
@@ -267,7 +267,7 @@ export default function RootLayout({ children }: LayoutProps) {
                         </Row>
                       </Link>
 
-                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+                      <Separator />
 
                       {/* Studio Navigation */}
                       <Column class="w-full gap-1">
@@ -304,7 +304,7 @@ export default function RootLayout({ children }: LayoutProps) {
 
                       <Spacer />
 
-                      <Separator className="bg-[#151618]/7 dark:bg-white/8" />
+                      <Separator />
 
                       {/* Appearance Segmented Capsule */}
                       <Row class="w-full items-center gap-2">

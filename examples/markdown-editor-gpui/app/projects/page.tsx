@@ -66,10 +66,7 @@ export default function ProjectsPage() {
   useWindowTitle("DrakiMark GPUI · Projects");
 
   const [query, setQuery] = useUiState("", "query");
-  const [filterTab, setFilterTab] = useUiState<"all" | "pinned">(
-    "all",
-    "filterTab",
-  );
+  const [filterTab, setFilterTab] = useUiState("all", "filterTab");
   const [createOpen, setCreateOpen] = useUiState(false, "createOpen");
   const [draftName, setDraftName] = useUiState("", "draftName");
   const [draftDesc, setDraftDesc] = useUiState("", "draftDesc");

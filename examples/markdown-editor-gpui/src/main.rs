@@ -23,7 +23,7 @@ mod tests {
         fn lock() -> Self {
             let guard = STORE_TEST_LOCK
                 .lock()
-                .expect("workspace test lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             crate::actions::reset_store();
             Self(guard)
         }
@@ -219,6 +219,54 @@ mod tests {
 
         let handle = builder.handle();
         assert_eq!(handle.engine(), EngineKind::Gpui);
+    }
+
+    #[test]
+    fn drakimark_gpui_persists_active_project_saved_buffer_and_settings_across_routes() {
+        let _guard = WorkspaceGuard::lock();
+        let (mut state, _fx) = AppState::new();
+
+        // 1. Edit and save README.md on `/`.
+        let _ = state.apply(AppMessage::PageHome(page_home_combined::Message::Data(
+            page_home_msg::Message::SetContent("# Saved Across Routes\n\nPersisted!".to_string()),
+        )));
+        let _ = state.apply(AppMessage::PageHome(page_home_combined::Message::Data(
+            page_home_msg::Message::Save,
+        )));
+
+        // 2. Navigate to `/settings`, toggle show_stats off, and verify persistence across routes.
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/settings",
+        ))));
+        let _ = state.apply(AppMessage::PageSettings(
+            page_settings_msg::Message::SetShowStats(false),
+        ));
+
+        // 3. Return to `/` -> saved buffer & show_stats=false are preserved.
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        match &state.page {
+            PageState::Home(s) => {
+                assert_eq!(s.data.content, "# Saved Across Routes\n\nPersisted!");
+                assert!(!s.data.show_stats());
+            }
+            other => panic!("expected Home route, got {other:?}"),
+        }
+
+        // 4. Activate `rust-notes` on `/projects`, then navigate back to `/`.
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/projects",
+        ))));
+        let _ = state.apply(AppMessage::PageProjects(page_projects_combined::Message::Data(
+            page_projects_msg::Message::ActivateProject("rust-notes".to_string()),
+        )));
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        match &state.page {
+            PageState::Home(s) => {
+                assert_eq!(s.data.project, "rust-notes");
+                assert_eq!(s.data.active_file, "gpui-notes.md");
+            }
+            other => panic!("expected Home route on rust-notes, got {other:?}"),
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Debug, Clone)]
 pub struct ProjectRecord {
@@ -11,9 +11,27 @@ pub struct ProjectRecord {
     pub contents: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorPrefs {
+    pub auto_save: bool,
+    pub live_preview: bool,
+    pub show_stats: bool,
+}
+
+impl Default for EditorPrefs {
+    fn default() -> Self {
+        Self {
+            auto_save: true,
+            live_preview: true,
+            show_stats: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
     pub active_project: String,
+    pub prefs: EditorPrefs,
     pub projects: Vec<ProjectRecord>,
 }
 
@@ -67,13 +85,19 @@ Draki compiles declarative TSX views directly into native GPUI Rust modules (`sr
 const ROADMAP_DOC: &str = r#"# Roadmap
 
 - [x] Rust CLI (`draki` & `cargo draki`) with `draki.json` engine selection
-- [x] `@draki/gpui-core` + `draki-gpui-core` GPUI 0.3 backend
+- [x] `@draki/gpui-core` + `draki-gpui-core` GPUI 0.3 backend (Desktop & WASM)
 - [x] `@draki/gpui-kit` wrapping `gpui-component` 1.1
 - [x] iOS 26 Liquid Glass × Typora Markdown Studio
-- [ ] Live collaborative CRDT sync over QUIC
+- [x] Dormant production Release DevTools (`draki inspect` + sidecar CodeMaps)
 "#;
 
 const CHANGELOG_DOC: &str = r#"# Changelog
+
+## v0.3.0 — Zero-Copy Derivations, WASM & Release DevTools
+
+- Added zero-copy `draki_ops::filter_ref` and allocation-free Unicode case-folding
+- Added single-threaded GPUI 0.3 WebAssembly support and dormant OpenRPC Release DevTools
+- Synchronized cross-route project workspaces, saved buffers, and studio settings
 
 ## v0.2.0 — GPUI Backend & iOS 26 Liquid Glass Studio
 
@@ -113,6 +137,7 @@ fn default_store() -> WorkspaceStore {
 
     WorkspaceStore {
         active_project: "draki-docs".to_string(),
+        prefs: EditorPrefs::default(),
         projects: vec![
             ProjectRecord {
                 name: "draki-docs".to_string(),
@@ -164,9 +189,17 @@ fn store() -> &'static RwLock<WorkspaceStore> {
     STORE.get_or_init(|| RwLock::new(default_store()))
 }
 
+fn read_store() -> RwLockReadGuard<'static, WorkspaceStore> {
+    store().read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_store() -> RwLockWriteGuard<'static, WorkspaceStore> {
+    store().write().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 pub fn reset_store() {
-    *store().write().expect("workspace lock") = default_store();
+    *write_store() = default_store();
 }
 
 pub fn doc_stats(md: &str) -> String {
@@ -196,12 +229,51 @@ pub fn extract_outline(md: &str) -> Vec<String> {
     }
 }
 
+pub fn list_projects() -> Vec<String> {
+    read_store().projects.iter().map(|p| p.name.clone()).collect()
+}
+
 pub fn active_project_name() -> String {
-    store().read().expect("workspace lock").active_project.clone()
+    read_store().active_project.clone()
+}
+
+pub fn editor_prefs() -> EditorPrefs {
+    read_store().prefs
+}
+
+pub fn update_editor_prefs(f: impl FnOnce(&mut EditorPrefs)) {
+    let mut guard = write_store();
+    f(&mut guard.prefs);
+}
+
+pub fn active_project_snapshot() -> ProjectSnapshot {
+    let guard = read_store();
+    let found = guard
+        .projects
+        .iter()
+        .find(|p| p.name == guard.active_project)
+        .or_else(|| guard.projects.first());
+    if let Some(proj) = found {
+        let active_file = proj.files.first().cloned().unwrap_or_default();
+        let content = proj.contents.get(&active_file).cloned().unwrap_or_default();
+        ProjectSnapshot {
+            name: proj.name.clone(),
+            files: proj.files.clone(),
+            active_file,
+            content,
+        }
+    } else {
+        ProjectSnapshot {
+            name: "draki-docs".to_string(),
+            files: vec!["README.md".to_string()],
+            active_file: "README.md".to_string(),
+            content: DEFAULT_DOC.to_string(),
+        }
+    }
 }
 
 pub fn is_project_pinned(name: &str) -> bool {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -210,7 +282,7 @@ pub fn is_project_pinned(name: &str) -> bool {
 }
 
 pub fn project_description(name: &str) -> String {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -222,7 +294,7 @@ pub fn project_description(name: &str) -> String {
 }
 
 pub fn project_meta(name: &str) -> String {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -242,7 +314,7 @@ pub fn project_meta(name: &str) -> String {
 }
 
 pub fn project_path(name: &str) -> String {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -251,7 +323,7 @@ pub fn project_path(name: &str) -> String {
 }
 
 pub fn workspace_total_notes(projects: &[String]) -> usize {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -261,7 +333,7 @@ pub fn workspace_total_notes(projects: &[String]) -> usize {
 }
 
 pub fn workspace_total_words(projects: &[String]) -> usize {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -272,7 +344,7 @@ pub fn workspace_total_words(projects: &[String]) -> usize {
 }
 
 pub fn project_word_counts(projects: &[String]) -> Vec<f32> {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     projects
         .iter()
         .map(|name| {
@@ -291,7 +363,7 @@ pub fn project_word_counts(projects: &[String]) -> Vec<f32> {
 }
 
 pub fn project_note_counts(projects: &[String]) -> Vec<f32> {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     projects
         .iter()
         .map(|name| {
@@ -305,7 +377,7 @@ pub fn project_note_counts(projects: &[String]) -> Vec<f32> {
 }
 
 pub fn load_file(project: &str, filename: &str) -> String {
-    let guard = store().read().expect("workspace lock");
+    let guard = read_store();
     guard
         .projects
         .iter()
@@ -329,7 +401,7 @@ pub fn create_file(project: &str, raw_name: &str) -> Option<(String, String)> {
     let starter = format!(
         "# {title}\n\nCreated in **{project}** with DrakiMark GPUI.\n\n## Notes\n\n- Start writing here.\n"
     );
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     if let Some(proj) = guard.projects.iter_mut().find(|p| p.name == project) {
         if !proj.files.contains(&filename) {
             proj.files.push(filename.clone());
@@ -340,7 +412,7 @@ pub fn create_file(project: &str, raw_name: &str) -> Option<(String, String)> {
 }
 
 pub fn delete_file(project: &str, filename: &str) -> (String, String) {
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     if let Some(proj) = guard.projects.iter_mut().find(|p| p.name == project) {
         proj.files.retain(|f| f != filename);
         proj.contents.remove(filename);
@@ -353,7 +425,7 @@ pub fn delete_file(project: &str, filename: &str) -> (String, String) {
 }
 
 pub fn switch_project(next_project: &str) -> Option<ProjectSnapshot> {
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     let snapshot = {
         let proj = guard.projects.iter().find(|p| p.name == next_project)?;
         let active_file = proj.files.first().cloned().unwrap_or_default();
@@ -370,7 +442,7 @@ pub fn switch_project(next_project: &str) -> Option<ProjectSnapshot> {
 }
 
 pub fn activate_project(name: &str) -> bool {
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     if guard.projects.iter().any(|p| p.name == name) {
         guard.active_project = name.to_string();
         true
@@ -380,7 +452,7 @@ pub fn activate_project(name: &str) -> bool {
 }
 
 pub fn toggle_pin_project(name: &str) -> Option<bool> {
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     let proj = guard.projects.iter_mut().find(|p| p.name == name)?;
     proj.pinned = !proj.pinned;
     Some(proj.pinned)
@@ -402,7 +474,7 @@ pub fn create_project(raw_name: &str, raw_desc: &str, template: &str) -> Option<
         starter_file.clone(),
         format!("# {name}\n\n{desc}\n\nTemplate: **{template}**\n"),
     );
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     if !guard.projects.iter().any(|p| p.name == name) {
         guard.projects.push(ProjectRecord {
             name: name.clone(),
@@ -422,7 +494,7 @@ pub fn save_document(project: &str, filename: &str, content: &str) -> Result<Str
         return Err("No active file selected.".to_string());
     }
     let words = content.split_whitespace().count();
-    let mut guard = store().write().expect("workspace lock");
+    let mut guard = write_store();
     if let Some(proj) = guard.projects.iter_mut().find(|p| p.name == project) {
         proj.contents
             .insert(filename.to_string(), content.to_string());

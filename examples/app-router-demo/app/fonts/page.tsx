@@ -21,7 +21,7 @@ const SAMPLES = [
 ] as const;
 
 export default function FontsShowcasePage() {
-  const [sampleText, setSampleText] = useUiState<string>(SAMPLES[0], "sampleText");
+  const [sampleText, setSampleText] = useUiState(SAMPLES[0], "sampleText");
   const [italicPreview, setItalicPreview] = useUiState(false, "italicPreview");
 
   return (

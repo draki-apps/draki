@@ -11,13 +11,8 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            projects: vec![
-                "draki-docs".to_string(),
-                "rust-notes".to_string(),
-                "product-specs".to_string(),
-                "daily-journal".to_string(),
-            ],
-            active_project: "draki-docs".to_string(),
+            projects: crate::actions::list_projects(),
+            active_project: crate::actions::active_project_name(),
             status: "Select a workspace to switch or create a new project.".to_string(),
         }
     }
