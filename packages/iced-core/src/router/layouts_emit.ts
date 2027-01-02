@@ -395,10 +395,7 @@ export function emitLayoutsCode(tree: AppIrTree, col: RouterEmitCollector): void
     col.viewFns.push(
       [
         "#[inline(never)]",
-        "#[allow(dead_code, unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
-        col.devtools || unit.outliner
-          ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
-          : "#[allow(clippy::unnecessary_cast)]",
+        "#[allow(dead_code, unused_variables)]",
         `fn ${layout.viewFnName}<'a>(`,
         ...fnParams,
         `) -> ${returnType} {`,

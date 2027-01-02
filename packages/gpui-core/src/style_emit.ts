@@ -370,11 +370,11 @@ function emitInteractiveStateClosure(
   node: IrNode,
   dataVars: readonly string[],
   dynamicBodyStmts: readonly string[] = [],
+  allowFluentMerge = false,
 ): string | null {
   const lightState = node.states?.[stateKey];
   const darkState = node.dark?.states?.[stateKey];
-  const lightMethods = emitVisualMethods(lightState, node.tag);
-  const darkMethods = emitVisualMethods(darkState, node.tag);
+  const darkDiff = lightState ? diffDarkProps(lightState, darkState) : darkState;
 
   const dataRuleStmts: string[] = [];
   const rules = node.data_styles ?? [];
@@ -389,6 +389,27 @@ function emitInteractiveStateClosure(
       dataRuleStmts.push(`if ${dataVars[i]!} && __draki_dark { s = s${rDark.join("")}; }`);
     }
   }
+
+  if (dataRuleStmts.length === 0 && dynamicBodyStmts.length === 0) {
+    const { lightChain, remainingDarkChain, usedDarkVar } = emitMergedLightAndDarkVisuals(
+      lightState ?? {},
+      darkDiff,
+      node.tag,
+      allowFluentMerge,
+    );
+    if (lightChain.length === 0 && remainingDarkChain.length === 0) {
+      return null;
+    }
+    if (remainingDarkChain.length === 0) {
+      return usedDarkVar ? `move |s| s${lightChain}` : `|s| s${lightChain}`;
+    }
+    if (lightChain.length === 0 && allowFluentMerge) {
+      return `move |s| if __draki_dark { s${remainingDarkChain} } else { s }`;
+    }
+  }
+
+  const lightMethods = emitVisualMethods(lightState, node.tag);
+  const darkMethods = emitVisualMethods(darkDiff, node.tag);
 
   if (
     lightMethods.length === 0 &&
@@ -909,6 +930,133 @@ function emitWindowControlAreaChain(node: IrNode): string {
   return "";
 }
 
+function emitMergedLightAndDarkVisuals(
+  lightProps: Record<string, IrValue>,
+  darkDiff: Record<string, IrValue> | undefined,
+  tag: PrimitiveTag,
+  allowFluentMerge: boolean,
+): { lightChain: string; remainingDarkChain: string; usedDarkVar: boolean } {
+  if (!allowFluentMerge || !darkDiff) {
+    const lightChain = emitVisualMethods(lightProps, tag).join("");
+    const remainingDarkChain = [
+      ...emitVisualMethods(darkDiff, tag),
+      ...emitDataTypographyMethods(darkDiff, tag),
+    ].join("");
+    return {
+      lightChain,
+      remainingDarkChain,
+      usedDarkVar: remainingDarkChain.length > 0,
+    };
+  }
+
+  const remainingDark: Record<string, IrValue> = { ...darkDiff };
+  const methods: string[] = [];
+  let usedDarkVar = false;
+
+  const lightGrad = readGradient(lightProps, "gradient", tag);
+  const darkGrad = readGradient(remainingDark, "gradient", tag);
+  const lightBg = readColor(lightProps, "bg", tag);
+  const darkBg = readColor(remainingDark, "bg", tag);
+  if (lightGrad) {
+    methods.push(`.bg(${emitGpuiGradient(lightGrad)})`);
+  } else if (lightBg && darkBg && !darkGrad) {
+    usedDarkVar = true;
+    delete remainingDark.bg;
+    methods.push(
+      `.bg(if __draki_dark { ${emitGpuiColor(darkBg)} } else { ${emitGpuiColor(lightBg)} })`,
+    );
+  } else if (lightBg) {
+    methods.push(`.bg(${emitGpuiColor(lightBg)})`);
+  }
+
+  const lightColor = readColor(lightProps, "color", tag);
+  const darkColor = readColor(remainingDark, "color", tag);
+  if (lightColor && darkColor) {
+    usedDarkVar = true;
+    delete remainingDark.color;
+    methods.push(
+      `.text_color(if __draki_dark { ${emitGpuiColor(darkColor)} } else { ${emitGpuiColor(lightColor)} })`,
+    );
+  } else if (lightColor) {
+    methods.push(`.text_color(${emitGpuiColor(lightColor)})`);
+  }
+
+  const borderWidth = readNumber(lightProps, "border_width", tag);
+  if (borderWidth !== undefined && borderWidth > 0) {
+    methods.push(`.border(gpui::px(${formatFloat(borderWidth)}))`);
+  }
+  const borderLeft = readNumber(lightProps, "border_left", tag);
+  if (borderLeft !== undefined && borderLeft > 0) {
+    methods.push(`.border_l(gpui::px(${formatFloat(borderLeft)}))`);
+  }
+  const borderRight = readNumber(lightProps, "border_right", tag);
+  if (borderRight !== undefined && borderRight > 0) {
+    methods.push(`.border_r(gpui::px(${formatFloat(borderRight)}))`);
+  }
+  const borderTop = readNumber(lightProps, "border_top", tag);
+  if (borderTop !== undefined && borderTop > 0) {
+    methods.push(`.border_t(gpui::px(${formatFloat(borderTop)}))`);
+  }
+  const borderBottom = readNumber(lightProps, "border_bottom", tag);
+  if (borderBottom !== undefined && borderBottom > 0) {
+    methods.push(`.border_b(gpui::px(${formatFloat(borderBottom)}))`);
+  }
+
+  const lightBorderColor = readColor(lightProps, "border_color", tag);
+  const darkBorderColor = readColor(remainingDark, "border_color", tag);
+  if (lightBorderColor && darkBorderColor) {
+    usedDarkVar = true;
+    delete remainingDark.border_color;
+    methods.push(
+      `.border_color(if __draki_dark { ${emitGpuiColor(darkBorderColor)} } else { ${emitGpuiColor(lightBorderColor)} })`,
+    );
+  } else if (lightBorderColor) {
+    methods.push(`.border_color(${emitGpuiColor(lightBorderColor)})`);
+  }
+
+  const radius = readRadius(lightProps, "radius", tag);
+  if (radius !== undefined) methods.push(emitRadiusChain(radius));
+
+  const lightShadow = readShadow(lightProps, "shadow", tag);
+  const darkShadow = readShadow(remainingDark, "shadow", tag);
+  if (lightShadow && darkShadow) {
+    usedDarkVar = true;
+    delete remainingDark.shadow;
+    methods.push(
+      `.shadow(if __draki_dark { ${emitGpuiShadow(darkShadow)} } else { ${emitGpuiShadow(lightShadow)} })`,
+    );
+  } else if (lightShadow) {
+    methods.push(`.shadow(${emitGpuiShadow(lightShadow)})`);
+  }
+
+  const lightOpacity = readNumber(lightProps, "opacity", tag);
+  const darkOpacity = readNumber(remainingDark, "opacity", tag);
+  if (lightOpacity !== undefined && darkOpacity !== undefined) {
+    usedDarkVar = true;
+    delete remainingDark.opacity;
+    methods.push(
+      `.opacity(if __draki_dark { ${formatFloat(darkOpacity)} } else { ${formatFloat(lightOpacity)} })`,
+    );
+  } else if (lightOpacity !== undefined) {
+    methods.push(`.opacity(${formatFloat(lightOpacity)})`);
+  }
+
+  const remainingDarkChain =
+    Object.keys(remainingDark).length > 0
+      ? [
+          ...emitVisualMethods(remainingDark, tag),
+          ...emitDataTypographyMethods(remainingDark, tag),
+        ].join("")
+      : "";
+  if (remainingDarkChain.length > 0) usedDarkVar = true;
+
+  return {
+    lightChain: methods.join(""),
+    remainingDarkChain,
+    usedDarkVar,
+  };
+}
+
 /**
  * Applies all layout, typography, visual, `dark:`, `data-[...]:`, dynamic inline `style={{ ... }}`,
  * `darkStyle={{ ... }}`, `hoverStyle={{ ... }}`, `hover:`, `active:`, and `disabled:` styles
@@ -920,19 +1068,24 @@ export function applyGpuiStyles(
   ctx: EmitViewContext,
   opts: StyleEmitOptions = {},
 ): string {
-  const layoutChain =
-    emitLayoutAndTextMethods(
-      node.props,
-      node.tag,
-      opts.axisMode,
-      Boolean(ctx.inAppCx),
-    ).join("") + emitWindowControlAreaChain(node);
-  const lightVisual = emitVisualMethods(node.props, node.tag).join("");
+  const layoutChain = emitLayoutAndTextMethods(
+    node.props,
+    node.tag,
+    opts.axisMode,
+    Boolean(ctx.inAppCx),
+  ).join("");
+  const windowControlChain = emitWindowControlAreaChain(node);
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
-  const darkVisual = [
-    ...emitVisualMethods(darkDiff, node.tag),
-    ...emitDataTypographyMethods(darkDiff, node.tag),
-  ].join("");
+  const {
+    lightChain: lightVisual,
+    remainingDarkChain: darkVisual,
+    usedDarkVar: mergedUsedDark,
+  } = emitMergedLightAndDarkVisuals(
+    node.props,
+    darkDiff,
+    node.tag,
+    Boolean(ctx.darkVarInScope),
+  );
 
   const rules = node.data_styles ?? [];
   const dataLets: string[] = [];
@@ -944,7 +1097,7 @@ export function applyGpuiStyles(
   }
 
   const dataStmts: string[] = [];
-  let needsDarkVar = darkVisual.length > 0;
+  let needsDarkVar = mergedUsedDark;
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i]!;
     const rLight = [
@@ -980,11 +1133,12 @@ export function applyGpuiStyles(
     ? emitDynamicStateParts(node.dynamic_states?.pressed, node, ctx, "act")
     : { preLets: [], bodyStmts: [] };
 
+  const allowFluentMerge = Boolean(ctx.darkVarInScope);
   const hoverClosure = canHover
-    ? emitInteractiveStateClosure("hovered", node, dataVars, hoverDynStmts)
+    ? emitInteractiveStateClosure("hovered", node, dataVars, hoverDynStmts, allowFluentMerge)
     : null;
   const activeClosure = opts.interactive
-    ? emitInteractiveStateClosure("pressed", node, dataVars, activeDynStmts)
+    ? emitInteractiveStateClosure("pressed", node, dataVars, activeDynStmts, allowFluentMerge)
     : null;
   if (
     (hoverClosure && hoverClosure.includes("__draki_dark")) ||
@@ -1013,10 +1167,24 @@ export function applyGpuiStyles(
   const gatesInteractiveOnDisabled = Boolean(
     opts.disabledExpr && (hoverClosure || activeClosure),
   );
+  const hoverGuard = hoverClosure
+    ? emitConditionalStateGuard("hovered", node, dataVars, hoverDynStmts)
+    : null;
+  const needsLocalDarkLet = needsDarkVar && !ctx.darkVarInScope;
 
-  // Fast path: no dark, data-styles, dynamic stmt blocks, pre-evaluated state lets, or disabled blocks needed.
+  const staticStyleChain = `${layoutChain}${lightVisual}`;
+  const styledBaseExpr = ctx.stylePool
+    ? `${ctx.stylePool.wrapCandidate(baseExpr, staticStyleChain)}${windowControlChain}`
+    : `${baseExpr}${staticStyleChain}${windowControlChain}`;
+
+  // Fast path: no local dark binding, unmerged dark block, data-styles, dynamic stmt blocks,
+  // conditional hover guard, pre-evaluated state lets, or disabled blocks needed.
   if (
-    !needsDarkVar &&
+    !needsLocalDarkLet &&
+    darkVisual.length === 0 &&
+    darkDynNumericChain.length === 0 &&
+    darkDynExtraStmts.length === 0 &&
+    hoverGuard === null &&
     dataLets.length === 0 &&
     !hasDisabledStyles &&
     !gatesInteractiveOnDisabled &&
@@ -1024,17 +1192,19 @@ export function applyGpuiStyles(
     hoverPreLets.length === 0 &&
     activePreLets.length === 0
   ) {
-    let out = `${baseExpr}${layoutChain}${lightVisual}${dynamicNumericChain}`;
+    let out = `${styledBaseExpr}${dynamicNumericChain}`;
     if (hoverClosure) out += `.hover(${hoverClosure})`;
     if (activeClosure) out += `.active(${activeClosure})`;
     if (debugNodeUid !== undefined) {
-      out = `draki_gpui_core::devtools::apply_devtools_style_uid(${out}, ${debugNodeUid}u32, devtools_active, devtools_hub)`;
+      out = ctx.compactDevtools
+        ? `__dt_sty(${out}, ${debugNodeUid}, devtools_active, devtools_hub)`
+        : `draki_gpui_core::devtools::apply_devtools_style_uid(${out}, ${debugNodeUid}u32, devtools_active, devtools_hub)`;
     }
     return out;
   }
 
   const stmts: string[] = [];
-  if (needsDarkVar) stmts.push("let __draki_dark = theme_mode.is_dark();");
+  if (needsLocalDarkLet) stmts.push("let __draki_dark = theme_mode.is_dark();");
   stmts.push(...dataLets);
   stmts.push(...hoverPreLets);
   stmts.push(...activePreLets);
@@ -1053,11 +1223,11 @@ export function applyGpuiStyles(
     Boolean(debugNodeUid !== undefined);
 
   if (!mutatesEl) {
-    stmts.push(`${baseExpr}${layoutChain}${lightVisual}`);
-    return `{\n${stmts.join("\n")}\n}`;
+    stmts.push(styledBaseExpr);
+    return stmts.length === 1 ? stmts[0]! : `{\n${stmts.join("\n")}\n}`;
   }
 
-  stmts.push(`let mut __el = ${baseExpr}${layoutChain}${lightVisual};`);
+  stmts.push(`let mut __el = ${styledBaseExpr};`);
   if (darkVisual.length > 0) {
     stmts.push(`if __draki_dark { __el = __el${darkVisual}; }`);
   }
@@ -1079,7 +1249,6 @@ export function applyGpuiStyles(
     }
   }
   if (hoverClosure) {
-    const hoverGuard = emitConditionalStateGuard("hovered", node, dataVars, hoverDynStmts);
     const fullHoverGuard =
       opts.disabledExpr && hoverGuard
         ? `!(${opts.disabledExpr}) && (${hoverGuard})`
@@ -1117,7 +1286,9 @@ export function applyGpuiStyles(
   }
   if (debugNodeUid !== undefined) {
     stmts.push(
-      `draki_gpui_core::devtools::apply_devtools_style_uid_in_place(&mut __el, ${debugNodeUid}u32, devtools_active, devtools_hub);`,
+      ctx.compactDevtools
+        ? `__dt_sty_mut(&mut __el, ${debugNodeUid}, devtools_active, devtools_hub);`
+        : `draki_gpui_core::devtools::apply_devtools_style_uid_in_place(&mut __el, ${debugNodeUid}u32, devtools_active, devtools_hub);`,
     );
   }
   stmts.push("__el");

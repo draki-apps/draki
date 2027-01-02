@@ -1217,7 +1217,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(scrollNode?.clipChildren === true, "ScrollArea must mark clipChildren: true in CodeMap");
     assert.match(
       code,
-      new RegExp(`uid:\\s*${scrollNode.uid}u32,\\s*test_id:\\s*None,\\s*tag:\\s*"ScrollArea",\\s*clip_children:\\s*true`),
+      new RegExp(
+        `__draki_dt_node\\(\\s*devtools_active,[\\s\\S]*?,\\s*${scrollNode.uid},\\s*None,\\s*"ScrollArea",\\s*true,\\s*devtools_hub\\s*\\)`,
+      ),
     );
     assert.ok(
       parsedCodeMap.nodes.every((el: { source?: { absFile?: string } }) => el.source?.absFile === undefined),
@@ -1300,11 +1302,12 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       code.includes("devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub"),
     );
     assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
-    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style_uid("));
-    assert.ok(code.includes("draki_gpui_core::devtools::track_node_if_active("));
-    assert.match(code, /draki_gpui_core::devtools::debug_element_id\(\d+u32\)/);
+    assert.ok(code.includes("apply_devtools_style_uid as __dt_sty"));
+    assert.ok(code.includes("track_node_if_active as __dt_track_dyn"));
+    assert.ok(code.includes("__dt_sty(") || code.includes("__dt_sty_mut("));
+    assert.match(code, /__dt_id\(\d+\)/);
     // Inside <For>, sibling Row/Button IDs and loop keys carry the runtime loop index.
-    assert.match(code, /draki_gpui_core::devtools::debug_loop_element_id\(\d+u32, index\)/);
+    assert.match(code, /__dt_lid\(\d+,\s*index\)/);
     assert.match(code, /\|\| Some\(format!\("\{\}", index\)\)/);
     // Never double-calls .id(...).id(...) on any single element
     assert.ok(!/\.id\([^)]*\)\.id\(/.test(code));
@@ -4770,35 +4773,38 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assertValidRustSyntax(code);
     assert.doesNotMatch(code, /\bfn undefined\b/);
     assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
-    // Tagged nodes carry test_id + interned static tag + lazy text closures.
+    // Tagged nodes carry test_id + interned static tag + compact / lazy text tracking.
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("submit-btn"\),\s*tag:\s*"Button",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Save"\)\.to_string\(\)\)/,
+      /__draki_dt_text\(\s*devtools_active,[\s\S]*?Some\("submit-btn"\),\s*"Button",\s*false,\s*"Save",\s*devtools_hub\s*\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("status-label"\),\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Ready"\)\.to_string\(\)\)/,
+      /__draki_dt_text\(\s*devtools_active,[\s\S]*?Some\("status-label"\),\s*"Text",\s*false,\s*"Ready",\s*devtools_hub\s*\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\)/,
+      /__dt_track_dyn\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("panel-box"\),\s*tag:\s*"Container",\s*clip_children:\s*false[\s\S]*?\|\|\s*None,\s*devtools_hub\)/,
+      /__draki_dt_node\(\s*devtools_active,[\s\S]*?Some\("panel-box"\),\s*"Container",\s*false,\s*devtools_hub\s*\)/,
     );
     // Untagged nodes (Column + inner untagged Text) are ALSO tracked for full-tree inspection.
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*None,\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Untagged"\)\.to_string\(\)\)/,
+      /__dt_s\(\s*devtools_active,[\s\S]*?"Text",\s*"Untagged",\s*devtools_hub\s*\)/,
     );
     // At least 6 tracked widgets (Column, Button, Text, Input, Container, untagged Text)
-    const trackedCount = (code.match(/track_node_if_active\(/g) ?? []).length;
+    const trackedCount = (
+      code.match(/\b(?:__dt_n|__dt_s|__draki_dt_node|__draki_dt_text|__dt_track_dyn)\(\s*devtools_active\b/g) ??
+      []
+    ).length;
     assert.ok(trackedCount >= 6, `expected full-tree tracking (>=6 widgets), got ${trackedCount}`);
 
     const prodCode = generateGpuiAppRs(tree, "/tmp/src/generated", { devtools: false });
     assertValidRustSyntax(prodCode);
-    assert.doesNotMatch(prodCode, /track_node_if_active\(/);
+    assert.doesNotMatch(prodCode, /track_node_if_active\(|__dt_n\(|__draki_dt_node\(/);
     assert.doesNotMatch(prodCode, /track_node_bounds\(/);
   });
 
@@ -7396,7 +7402,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
 
     assertValidRustSyntax(code);
-    assert.ok(code.includes("#![allow(clippy::clone_on_copy)]"));
+    assert.match(code, /^#!\[allow\([^\]]*clippy::clone_on_copy\b/m);
 
     // Every generated page & layout view function carries #[inline(never)] for stack-safety
     assert.match(code, /#\[inline\(never\)\]\s*#\[allow\([^\]]+\)\]\s*fn view_layout_root\(/);
@@ -8321,7 +8327,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
 
     const extractHelpers = (prefix: string) => {
       const re = new RegExp(
-        `#\\[inline\\(never\\)\\]\\n(?:#\\[allow\\([^\\]]*\\)\\]\\n)+fn (${prefix}\\d+)\\(([^)]*)\\) -> ([^{]+)\\{`,
+        `#\\[inline\\(never\\)\\]\\n(?:#\\[allow\\([^\\]]*\\)\\]\\n)*fn (${prefix}\\d+)\\(([^)]*)\\) -> ([^{]+)\\{`,
         "g",
       );
       return Array.from(code.matchAll(re), (m) => {
@@ -8370,27 +8376,34 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // in-place DevTools styling, and outlined poll_devtools_tick
     assert.match(
       code,
-      /draki_gpui_core::render_svg_icon_devtools\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None, \d+u32, devtools_active, devtools_hub\)/,
+      /draki_gpui_core::render_svg_icon_devtools\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if (?:__draki_dark|theme_mode\.is_dark\(\)) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None, \d+u32, devtools_active, devtools_hub\)/,
     );
     assert.ok(!code.includes("gpui::svg().data("));
     assert.match(
       code,
       /draki_gpui_core::render_img_compact_devtools\(\(std::path::PathBuf::from\("\/tmp\/draki-icon\.png"\.clone\(\)\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), None, None, \d+u32, devtools_active, devtools_hub\)/,
     );
-    assert.ok(code.includes("draki_gpui_core::devtools::apply_devtools_style_uid_in_place(&mut __el,"));
+    assert.ok(
+      code.includes("__dt_sty_mut(&mut __el,"),
+      "mutable style blocks must apply DevTools style overrides in-place via __dt_sty_mut",
+    );
     assert.match(code, /#\[inline\(never\)\]\n\s*fn poll_devtools_tick\(/);
 
-    // 2. Large multi-branch <Show> settings page outlines branches & <Modal> into #[inline(never)] helpers
+    // 2. Large multi-branch <Show> settings page outlines coalesced tab chunks & <Modal> into #[inline(never)] helpers
     const settingsHelpers = extractHelpers("__draki_view_sub_page_settings_");
     assert.ok(
-      settingsHelpers.length >= 17,
-      `expected >= 17 outlined helpers (16 tabs + Modal/For), got ${settingsHelpers.length}`,
+      settingsHelpers.length >= 5,
+      `expected >= 5 coalesced outlined helpers for settings page, got ${settingsHelpers.length}`,
+    );
+    const settingsViewBody = extractFnBody(code, "fn view_page_settings(");
+    assert.ok(
+      !settingsViewBody.includes("Confirm Action"),
+      "expected <Modal> body to be outlined out of view_page_settings",
     );
     assert.ok(
       settingsHelpers.some((h) => h.full.includes("Confirm Action")),
-      "expected <Modal> body to be outlined into a #[inline(never)] helper",
+      "expected outlined settings helper to contain <Modal> body",
     );
-    const settingsViewBody = extractFnBody(code, "fn view_page_settings(");
     assert.ok(
       settingsViewBody.includes("__draki_view_sub_page_settings_0("),
       "view_page_settings must call its outlined helpers",
@@ -8400,15 +8413,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       "tab branch must not remain inline inside view_page_settings",
     );
 
-    // 3. Heavy <For> inner 10-branch <Show> chain emits #[inline(never)] fn __draki_outline for all 10 arms
+    // 3. Heavy <For> inner 10-branch <Show> chain tail-chunks via #[inline(never)] fn __draki_outline
     assert.match(
       code,
       /#\[inline\(never\)\]\n#\[allow\(dead_code\)\]\nfn __draki_outline<R>\(f: impl FnOnce\(\) -> R\) -> R/,
     );
     const closureOutlines = code.match(/__draki_outline\(\|\| -> gpui::AnyElement \{/g) ?? [];
     assert.ok(
-      closureOutlines.length >= 10,
-      `expected >= 10 __draki_outline calls inside <For>, got ${closureOutlines.length}`,
+      closureOutlines.length >= 1,
+      `expected >= 1 tail-chunked __draki_outline call inside <For>, got ${closureOutlines.length}`,
     );
 
     // 4. MDX-style linear <Column> (0 <Show>, 0 <For>) outlines sibling chunks into Vec helpers & calls them
@@ -8479,9 +8492,9 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     const call1Idx = matchShortcutBody.indexOf("self.match_page_page_settings_shortcut_1(");
     assert.ok(call0Idx > 0 && call1Idx > call0Idx, "match_shortcut must invoke shortcut_0 before shortcut_1");
 
-    // 7. EVERY outlined helper receives DevTools parameters when devtools: true
+    // 7. EVERY outlined helper that emits tracked nodes receives DevTools parameters when devtools: true
     const allHelpers = extractHelpers("__draki_view_sub_[a-z0-9_]+_");
-    assert.ok(allHelpers.length >= 22);
+    assert.ok(allHelpers.length >= 12, `expected >= 12 outlined helpers, got ${allHelpers.length}`);
     for (const h of allHelpers) {
       assert.ok(
         h.params.includes("devtools_hub: &draki_gpui_core::draki_devtools::DevToolsHub") &&
@@ -8938,7 +8951,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     // Compact Svg/Img (devtools: false) AND unsupported-prop inline fallback (`shrink` on Svg -> static_svg, `min-w-4` on Image -> gpui::img)
     assert.match(
       code,
-      /draki_gpui_core::render_svg_icon\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if theme_mode\.is_dark\(\) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None\)/,
+      /draki_gpui_core::render_svg_icon\("__draki_svg_[0-9a-f]{8}", SVG_ICON_[0-9A-F]{8}, if (?:__draki_dark|theme_mode\.is_dark\(\)) \{ [^}]+ \} else \{ [^}]+ \}, Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(16\.0_f32\)\)\), None\)/,
     );
     assert.ok(!code.includes("render_svg_icon_devtools("));
     assert.ok(
@@ -8957,7 +8970,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
 
     const extractEdgeHelpers = () => {
       const re =
-        /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)+fn (__draki_view_sub_page_item_detail_\d+)\(([^)]*)\) -> ([^{]+)\{/g;
+        /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)*fn (__draki_view_sub_page_item_detail_\d+)\(([^)]*)\) -> ([^{]+)\{/g;
       return Array.from(code.matchAll(re), (m) => {
         const openBrace = m.index! + m[0]!.length - 1;
         return {
@@ -8969,7 +8982,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       });
     };
     const edgeHelpers = extractEdgeHelpers();
-    assert.ok(edgeHelpers.length >= 4, `expected >= 4 edge helpers, got ${edgeHelpers.length}`);
+    assert.ok(edgeHelpers.length >= 2, `expected >= 2 coalesced edge helpers, got ${edgeHelpers.length}`);
 
     // 2. CSE hoist isolation: brace-balanced scan verifies Count1 AND Count2 AND Route inside branchAHelper
     const branchAHelper = edgeHelpers.find((h) => h.full.includes("Count1:"));
@@ -9009,26 +9022,30 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       `expected for (index, row) -> __draki_outline -> Cell Meta 1..5 inside ${tableHelper!.name}`,
     );
 
-    // 5. Deep single-child wrapper chain (> 6) breaks MID-CHAIN into a nested outlined helper
+    // 5. Deep single-child wrapper chain (> 6) breaks MID-CHAIN into an outlined helper
     const deepLeafHelper = edgeHelpers.find((h) => h.full.includes("Deep Leaf 1"));
     assert.ok(deepLeafHelper, "expected 9-deep wrapper chain leaf to be outlined");
-    const callerHelper = edgeHelpers.find(
-      (h) => h.name !== deepLeafHelper.name && h.full.includes(`${deepLeafHelper.name}(`),
+    const leafDivCount = (deepLeafHelper!.full.match(/gpui::div\(\)\.flex\(\)\.flex_col\(\)/g) ?? []).length;
+    assert.ok(
+      leafDivCount >= 2 && leafDivCount <= 6,
+      `expected 9-deep single-child chain to break mid-chain (got ${leafDivCount} containers inside ${deepLeafHelper!.name})`,
     );
     assert.ok(
-      callerHelper,
-      `expected 9-deep single-child chain to break mid-chain (outer helper calling ${deepLeafHelper.name}), not merely outline once at depth 0`,
+      code.indexOf(`${deepLeafHelper!.name}(`) !== code.indexOf(`fn ${deepLeafHelper!.name}(`) + 3,
+      `expected ${deepLeafHelper!.name} to be invoked by outer mid-chain wrapper`,
     );
 
-    // 6. devtools: false omits DevTools params, while dynamic `[id]` params flow into BOTH view and shortcut helpers
+    // 6. devtools: false omits DevTools params; dynamic `[id]` params flow into helpers that reference `params` (and elide where unused)
     assert.ok(!code.includes("devtools_hub:"));
     assert.ok(!code.includes("devtools_active: bool"));
-    for (const h of edgeHelpers) {
-      assert.ok(
-        h.params.includes("params: ItemDetailParams<'_>"),
-        `outlined helper ${h.name} missing dynamic route params:\n${h.params}`,
-      );
-    }
+    assert.ok(
+      branchAHelper!.params.includes("params: ItemDetailParams<'_>"),
+      `branchAHelper missing dynamic route params:\n${branchAHelper!.params}`,
+    );
+    assert.ok(
+      !deepLeafHelper!.params.includes("params:"),
+      `deepLeafHelper must elide unused dynamic route params:\n${deepLeafHelper!.params}`,
+    );
     assert.match(
       code,
       /fn match_page_page_item_detail_shortcut_0\([^)]*params: ItemDetailParams<'_>/,

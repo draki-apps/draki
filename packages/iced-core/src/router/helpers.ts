@@ -14,7 +14,7 @@ import {
   type RouteSegment,
 } from "@draki/core";
 import { assertIdent } from "../emit/primitives.ts";
-import type { TreeAnimAnalysis } from "../emit.ts";
+import type { IcedStylePool, TreeAnimAnalysis } from "../emit.ts";
 
 export function paramLocalIdent(param: string): string {
   return `__draki_param_${assertIdent(param, "route param")}`;
@@ -585,6 +585,7 @@ export interface RouterEmitCollector {
   motionCurves: Map<string, string>;
   motionTracks: Map<string, string>;
   lottiePool: Map<string, string>;
+  stylePool: IcedStylePool;
   needsOutlineClosureHelper: boolean;
   recordTransitionConfig: (info: TreeAnimAnalysis) => void;
 }

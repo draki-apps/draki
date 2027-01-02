@@ -80,7 +80,7 @@ function emitButtonLike(
     const size = readNumber(node.props, "size", node.tag);
     if (dyn?.size) content += `.size(${emitDynamicPixels(dyn.size, ctx, 1)})`;
     else if (size !== undefined) content += `.size(${formatIntOrFloat(size)})`;
-    const fontExpr = emitFontStruct(node.props, node.tag);
+    const fontExpr = emitFontStruct(node.props, node.tag, ctx.stylePool);
     if (fontExpr) content += `.font(${fontExpr})`;
   } else {
     content = emitSingleOrColumnChildren(node.children, node.tag, ctx, emitNode);
@@ -271,7 +271,11 @@ function emitButtonLike(
     }
 
     if (compiledArms.length === 0 && !hasAnyDark && !pulse && !hasDataStyles && !hasDynStyle) {
-      expr += `.style(|_theme, _status| ${lightBaseExpr})`;
+      const inlineClosure = `|_theme, _status| ${lightBaseExpr}`;
+      const styleArg = ctx.stylePool
+        ? ctx.stylePool.internButtonStyle(inlineClosure, lightBaseExpr, false, false)
+        : inlineClosure;
+      expr += `.style(${styleArg})`;
     } else {
       const needsIsDark =
         (hasDarkBase && !colorTransition) ||
@@ -378,8 +382,18 @@ function emitButtonLike(
           // Branch outside `.style(...)`: both closures capture nothing (ZST, no `Box::new` heap alloc).
           const isDarkLine = needsIsDark ? "let is_dark = theme.extended_palette().is_dark; " : "";
           const styleParams = `${themeParam}, ${statusParam}`;
-          const styleTrue = `.style(|${styleParams}| { ${isDarkLine}let mut base = ${baseExprStmt}; ${singleRuleTrue.join(" ")} base })`;
-          const styleFalse = `.style(|${styleParams}| { ${isDarkLine}${baseExprStmt} })`;
+          const bodyTrue = `${isDarkLine}let mut base = ${baseExprStmt}; ${singleRuleTrue.join(" ")} base`;
+          const bodyFalse = `${isDarkLine}${baseExprStmt}`;
+          const closureTrue = `|${styleParams}| { ${bodyTrue} }`;
+          const closureFalse = `|${styleParams}| { ${bodyFalse} }`;
+          const argTrue = ctx.stylePool
+            ? ctx.stylePool.internButtonStyle(closureTrue, bodyTrue, needsTheme, needsStatus)
+            : closureTrue;
+          const argFalse = ctx.stylePool
+            ? ctx.stylePool.internButtonStyle(closureFalse, bodyFalse, needsTheme, needsStatus)
+            : closureFalse;
+          const styleTrue = `.style(${argTrue})`;
+          const styleFalse = `.style(${argFalse})`;
           expr = emitBranchedStyle(expr, dataConds!.vars[0]!, styleTrue, styleFalse);
           styleHandled = true;
         } else if (hasBaseMut) {
@@ -414,7 +428,13 @@ function emitButtonLike(
       }
 
       if (!styleHandled) {
-        expr += `.style(${closurePrefix}|${themeParam}, ${statusParam}| { ${lines.join(" ")} })`;
+        const bodyStr = lines.join(" ");
+        const inlineClosure = `${closurePrefix}|${themeParam}, ${statusParam}| { ${bodyStr} }`;
+        const styleArg =
+          closurePrefix === "" && ctx.stylePool
+            ? ctx.stylePool.internButtonStyle(inlineClosure, bodyStr, needsTheme, needsStatus)
+            : inlineClosure;
+        expr += `.style(${styleArg})`;
       }
     }
   }

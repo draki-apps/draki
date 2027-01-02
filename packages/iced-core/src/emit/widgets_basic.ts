@@ -58,8 +58,10 @@ import { emitScrollAreaStyle } from "./widgets_style.ts";
 import {
   OUTLINE_CHILDREN_CHUNK_WEIGHT,
   OUTLINE_CHILDREN_MAX_INLINE,
+  OUTLINE_DEEP_WRAPPER_MIN_WEIGHT,
   OUTLINE_SHOW_CHAIN_BUDGET,
   OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT,
+  OUTLINE_SHOW_INLINE_ACCUM_BUDGET,
   OUTLINE_SINGLE_WRAPPER_MAX_DEPTH,
   OUTLINE_SUBTREE_THRESHOLD,
   estimateIrChildWeight,
@@ -119,7 +121,7 @@ function maybeOutlineIcedSingleOrColumn(
   if (
     children.length === 1 &&
     (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH &&
-    weight >= 4 &&
+    weight >= OUTLINE_DEEP_WRAPPER_MIN_WEIGHT &&
     !hasSlot
   ) {
     const only = children[0]!;
@@ -211,7 +213,7 @@ function emitSingleOrColumnChildrenInline(
       ctx.outliner &&
       (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
     ) {
-      return maybeOutlineIcedNode(only.node, ctx, emitNode, 4);
+      return maybeOutlineIcedNode(only.node, ctx, emitNode, OUTLINE_DEEP_WRAPPER_MIN_WEIGHT);
     }
     return emitChildAsWidget(only, parentTag, nextOutlineChainCtx(ctx), emitNode);
   }
@@ -586,16 +588,16 @@ function showHasOptionalPath(node: IrNode): boolean {
 }
 
 interface UnwoundIcedShowChain {
-  arms: Array<{ cond: string; children: IrChild[] }>;
+  arms: Array<{ showNode: IrNode; cond: string; children: IrChild[] }>;
   terminalFallback: IrNode | undefined;
 }
 
 function unwindIcedShowChain(show: IrNode, ctx: EmitViewContext): UnwoundIcedShowChain {
-  const arms: Array<{ cond: string; children: IrChild[] }> = [];
+  const arms: Array<{ showNode: IrNode; cond: string; children: IrChild[] }> = [];
   let cur: IrNode = show;
   let terminalFallback: IrNode | undefined;
   while (true) {
-    arms.push({ cond: emitShowCondition(cur, ctx), children: cur.children });
+    arms.push({ showNode: cur, cond: emitShowCondition(cur, ctx), children: cur.children });
     const fb = cur.props.fallback;
     if (!fb || fb.kind !== "node") {
       terminalFallback = undefined;
@@ -613,15 +615,15 @@ function unwindIcedShowChain(show: IrNode, ctx: EmitViewContext): UnwoundIcedSho
 
 function computeIcedShowArmThreshold(
   show: IrNode,
-  chain: UnwoundIcedShowChain,
+  _chain: UnwoundIcedShowChain,
   ctx: EmitViewContext,
 ): number {
   if (!ctx.outliner) return OUTLINE_SUBTREE_THRESHOLD;
   const totalWeight = estimateIrNodeWeight(show, ctx.outliner.weightCache);
-  if (totalWeight >= OUTLINE_SHOW_CHAIN_BUDGET && chain.arms.length + (chain.terminalFallback ? 1 : 0) >= 2) {
+  if (totalWeight >= OUTLINE_SHOW_CHAIN_BUDGET) {
     return OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT;
   }
-  return Math.max(OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT, OUTLINE_SUBTREE_THRESHOLD - 2);
+  return OUTLINE_SUBTREE_THRESHOLD;
 }
 
 function isPlainIcedSingleChild(child: IrChild): boolean {
@@ -726,6 +728,40 @@ function emitIcedShowFullExpr(
   const chain = unwindIcedShowChain(show, ctx);
   const { arms, terminalFallback } = chain;
   const armThreshold = computeIcedShowArmThreshold(show, chain, ctx);
+
+  if (ctx.outliner && arms.length >= 4) {
+    const wc = ctx.outliner.weightCache;
+    const sc = ctx.outliner.slotCache;
+    let inlineAccum = 0;
+    const parts: string[] = [];
+    for (let idx = 0; idx < arms.length; idx++) {
+      const arm = arms[idx]!;
+      if (
+        idx >= 2 &&
+        inlineAccum >= OUTLINE_SHOW_INLINE_ACCUM_BUDGET &&
+        arms.length - idx >= 2 &&
+        estimateIrNodeWeight(arm.showNode, wc) >= OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT &&
+        !irNodeContainsSlot(arm.showNode, sc)
+      ) {
+        const tail = ctx.outliner.outlineExpr(ctx, "element", arm.showNode, false, (subCtx) =>
+          emitIcedShowFullExpr(arm.showNode, subCtx, emitNode),
+        );
+        return `${parts.join(" ")} else { ${tail} }`;
+      }
+      const armW = estimateIrChildrenWeight(arm.children, wc);
+      const armHasSlot = irChildrenContainSlot(arm.children, sc);
+      if (armW < armThreshold || armHasSlot) {
+        inlineAccum += armW;
+      }
+      const body = maybeOutlineIcedSingleOrColumn(arm.children, "Show", ctx, emitNode, armThreshold);
+      parts.push(`${idx === 0 ? "if" : "else if"} ${arm.cond} { ${body} }`);
+    }
+    const elseEl = terminalFallback
+      ? `iced::Element::from(${maybeOutlineIcedNode(terminalFallback, ctx, emitNode, armThreshold)})`
+      : "iced::widget::Space::new().into()";
+    return `${parts.join(" ")} else { ${elseEl} }`;
+  }
+
   let out = arms
     .map(
       (arm, idx) =>
@@ -887,7 +923,7 @@ export function appendCollectionChildren(
       !isUnmountOnExitMotion(only.node) &&
       (ctx.inlineChainDepth ?? 0) >= OUTLINE_SINGLE_WRAPPER_MAX_DEPTH
     ) {
-      return `.push(${maybeOutlineIcedNode(only.node, ctx, emitNode, 4)})`;
+      return `.push(${maybeOutlineIcedNode(only.node, ctx, emitNode, OUTLINE_DEEP_WRAPPER_MIN_WEIGHT)})`;
     }
     return emitIcedChildChainPart(only, parentTag, ctx, emitNode, false);
   }
@@ -968,6 +1004,23 @@ export function appendCollectionChildren(
       return `iced::Element::from(${emitChildAsWidget(child, parentTag, nextOutlineChainCtx(ctx), emitNode)})`;
     });
     return `.extend(vec![${elems.join(", ")}])`;
+  }
+
+  if (segments.length <= 6) {
+    let out = "";
+    for (const seg of segments) {
+      if (seg.kind === "single") {
+        out += emitIcedChildChainPart(seg.child, parentTag, ctx, emitNode, true);
+      } else if (seg.items.length === 1) {
+        out += emitIcedChildChainPart(seg.items[0]!, parentTag, ctx, emitNode, true);
+      } else {
+        const chunkExpr = ctx.outliner.outlineExpr(ctx, "vec", seg.items, false, (subCtx) =>
+          emitIcedChildrenVecExprBody(seg.items, parentTag, subCtx, emitNode),
+        );
+        out += `.extend(${chunkExpr})`;
+      }
+    }
+    return out;
   }
 
   const stmts: string[] = [];
@@ -1086,7 +1139,7 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
     (readBool(node.props, "truncate", "Text") === true ? "none" : undefined);
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
 
-  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text", ctx.stylePool);
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "Text");
@@ -1195,7 +1248,12 @@ export function emitText(node: IrNode, ctx: EmitViewContext): string {
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
     const darkOpt = `Some(${emitColor(darkColor)})`;
-    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { ${darkOpt} } else { ${lightOpt} } })`;
+    const body = `iced::widget::text::Style { color: if theme.extended_palette().is_dark { ${darkOpt} } else { ${lightOpt} } }`;
+    const inlineClosure = `|theme: &iced::Theme| ${body}`;
+    const styleArg = ctx.stylePool
+      ? ctx.stylePool.internTextStyle(inlineClosure, body, true)
+      : inlineClosure;
+    expr += `.style(${styleArg})`;
   } else if (color) {
     expr += `.color(${emitColor(color)})`;
   }

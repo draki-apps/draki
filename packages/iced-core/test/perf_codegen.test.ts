@@ -769,7 +769,7 @@ fn main() {
 
     const helperDefs = countMatches(
       code,
-      /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)+fn __draki_view_sub_page_home_\d+<'a>\(/g,
+      /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)*fn __draki_view_sub_page_home_\d+<'a>\(/g,
     );
     assert.ok(
       helperDefs >= 45,
@@ -779,13 +779,13 @@ fn main() {
     const viewSig =
       /fn view_page_home<'a>\(\n([\s\S]*?)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(code);
     const helperSig =
-      /fn __draki_view_sub_page_home_0<'a>\(\n([\s\S]*?)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(
+      /fn __draki_view_sub_page_home_0<'a>\(([^)]*)\) -> (iced::Element<'a, [^\n{]+>) \{/.exec(
         code,
       );
     assert.ok(viewSig && helperSig);
-    assert.equal(helperSig[1], viewSig[1]);
+    assert.equal(helperSig[1]!.trim(), "");
     assert.equal(helperSig[2], viewSig[2]);
-    assert.ok(code.includes("__draki_view_sub_page_home_0(state, router, theme_mode, anim)"));
+    assert.ok(code.includes("__draki_view_sub_page_home_0()"));
 
     const viewBody = sliceRustBlock(code, "fn view_page_home<'a>(");
     assert.ok(!viewBody.includes("Section 7 row 3"), "inlined arm body must move out of view fn");
@@ -937,7 +937,7 @@ fn main() {
       "non-slot layout arms must outline",
     );
     const layoutHelperSig =
-      /fn __draki_view_sub_layout_root_0<'a>\(\n([\s\S]*?)\) -> iced::Element<'a, AppMessage> \{/.exec(
+      /fn __draki_view_sub_layout_root_0<'a>\(([^)]*)\) -> iced::Element<'a, AppMessage> \{/.exec(
         layoutCode,
       );
     assert.ok(layoutHelperSig);

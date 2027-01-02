@@ -6,22 +6,23 @@ import { createViewHoistPool, type ViewHoistPool } from "./hoist.ts";
  * Debug-mode (`opt-level = 0`) stack-frame outlining thresholds.
  *
  * In Rust Debug builds, LLVM does not overlap stack slots across `if/else` arms
- * or sibling builder chains within a single function. Because GPUI `Div`,
- * `Stateful<Div>`, and `Svg` temporaries carry `StyleRefinement` (~1 KiB each),
- * a single view function with hundreds of widgets can accumulate several MiB of
- * stack space and overflow macOS (8 MiB) or Windows (1 MiB) main-thread stacks.
+ * or sibling builder chains within a single function. Because GPUI `Div` and
+ * `Stateful<Div>` temporaries carry `StyleRefinement`, a single view function
+ * with hundreds of inline widgets can accumulate multi-MiB stack frames.
  *
- * Outlining subtrees above modest IR-weight budgets into `#[inline(never)]`
- * helpers bounds every function's Debug stack frame to O(budget) (~30-80 KiB)
- * while leaving small views completely inline.
+ * Tuned budgets keep every function's Debug stack frame strictly bounded
+ * (`< 32-48 KiB`, well under the 64 KiB budget) while coalescing small leaf and
+ * sibling subtrees to slash outlined micro-function boilerplate by 3x-10x.
  */
 export const OUTLINE_ROOT_THRESHOLD = 48;
-export const OUTLINE_SUBTREE_THRESHOLD = 10;
-export const OUTLINE_SHOW_CHAIN_BUDGET = 10;
-export const OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT = 2;
-export const OUTLINE_CHILDREN_CHUNK_WEIGHT = 20;
-export const OUTLINE_CHILDREN_MAX_INLINE = 8;
+export const OUTLINE_SUBTREE_THRESHOLD = 24;
+export const OUTLINE_SHOW_CHAIN_BUDGET = 12;
+export const OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT = 10;
+export const OUTLINE_SHOW_INLINE_ACCUM_BUDGET = 24;
+export const OUTLINE_CHILDREN_CHUNK_WEIGHT = 44;
+export const OUTLINE_CHILDREN_MAX_INLINE = 18;
 export const OUTLINE_SINGLE_WRAPPER_MAX_DEPTH = 6;
+export const OUTLINE_DEEP_WRAPPER_MIN_WEIGHT = 4;
 
 /** Shortcut chunking thresholds for `AppState::match_shortcut`. */
 export const SHORTCUT_OUTLINE_THRESHOLD = 16;
@@ -53,12 +54,66 @@ export function shouldBoxStateUnit(ir: IrDocument, contract?: RustContractSpec):
 }
 
 /**
- * Extra Debug stack weight for GPUI `Svg` (1,456 B) and `Img` (1,392 B), which
- * store `Interactivity` inline on the stack (unlike `Div` = 120 B) and consume
- * ~13-14 KiB per chained builder call at `opt-level = 0`.
+ * Extra Debug stack weight for non-compact GPUI `gpui::svg()` (1,456 B) and
+ * `gpui::img()` (1,392 B), which store `Interactivity` inline on the stack.
+ * Compact `render_svg_icon` / `render_img_compact` calls pass scalar args (< 100 B)
+ * and therefore do not incur the inline-interactivity penalty.
  */
-const INLINE_INTERACTIVITY_TAGS: ReadonlySet<string> = new Set(["Svg", "Image"]);
 const INLINE_INTERACTIVITY_WEIGHT_BONUS = 5;
+
+const COMPACT_SVG_PROPS: ReadonlySet<string> = new Set([
+  "content",
+  "width",
+  "height",
+  "color",
+  "opacity",
+  "flex_shrink",
+  "test_id",
+  "id",
+]);
+
+const COMPACT_IMG_PROPS: ReadonlySet<string> = new Set([
+  "src",
+  "file_path",
+  "handle",
+  "content_fit",
+  "width",
+  "height",
+  "radius",
+  "opacity",
+  "test_id",
+  "id",
+]);
+
+function usesInlineInteractivityBuilder(node: IrNode): boolean {
+  if (node.tag !== "Svg" && node.tag !== "Image") return false;
+  if (
+    (node.states && Object.keys(node.states).length > 0) ||
+    (node.data_styles && node.data_styles.length > 0) ||
+    (node.dynamic_styles && Object.keys(node.dynamic_styles).length > 0) ||
+    (node.dynamic_dark_styles && Object.keys(node.dynamic_dark_styles).length > 0) ||
+    (node.dynamic_states && Object.keys(node.dynamic_states).length > 0)
+  ) {
+    return true;
+  }
+  if (node.tag === "Svg") {
+    for (const k of Object.keys(node.props)) {
+      if (!COMPACT_SVG_PROPS.has(k)) return true;
+    }
+    if (node.dark?.props) {
+      for (const k of Object.keys(node.dark.props)) {
+        if (k !== "color" && k !== "opacity") return true;
+      }
+    }
+    return false;
+  }
+  // Image
+  if (node.dark?.props && Object.keys(node.dark.props).length > 0) return true;
+  for (const k of Object.keys(node.props)) {
+    if (!COMPACT_IMG_PROPS.has(k)) return true;
+  }
+  return false;
+}
 
 const HEAVY_CONTROL_TAGS: ReadonlySet<string> = new Set([
   "Button",
@@ -116,7 +171,7 @@ export function estimateIrNodeWeight(
     weight += 1;
   }
   if (HEAVY_CONTROL_TAGS.has(node.tag)) weight += 1;
-  if (INLINE_INTERACTIVITY_TAGS.has(node.tag)) weight += INLINE_INTERACTIVITY_WEIGHT_BONUS;
+  if (usesInlineInteractivityBuilder(node)) weight += INLINE_INTERACTIVITY_WEIGHT_BONUS;
 
   visitNestedPropNodes(node, (nested) => {
     weight += estimateIrNodeWeight(nested, cache);
@@ -195,11 +250,18 @@ export type OutlinedGpuiReturnType =
   | "Vec<gpui::AnyElement>"
   | "Option<gpui::AnyElement>";
 
+export interface OutlinerParamSpec {
+  ident: string;
+  callArg: string;
+  decl?: string;
+}
+
 export interface OutlinedGpuiHelper {
   fnName: string;
   returnType: OutlinedGpuiReturnType;
   hoistPool: ViewHoistPool;
   body: string;
+  usedIdents: ReadonlySet<string>;
 }
 
 function makeHoistRoot(target: IrNode | readonly IrChild[]): IrNode {
@@ -209,23 +271,46 @@ function makeHoistRoot(target: IrNode | readonly IrChild[]): IrNode {
   return target as IrNode;
 }
 
+/** Collects all Rust identifier tokens in `code` (conservative: never misses a referenced param). */
+export function collectReferencedRustIdents(code: string): Set<string> {
+  return new Set(code.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+}
+
+function extractParamIdent(declLine: string): string {
+  const trimmed = declLine.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === -1) return trimmed;
+  return trimmed
+    .slice(0, colonIdx)
+    .replace(/^mut\s+/, "")
+    .trim();
+}
+
 /**
  * Collects private `#[inline(never)] fn __draki_view_sub_<scope>_<N>(...)` helpers
- * for a single view unit. Inside `<For>` / `<Table>` scopes where loop variables
- * are in scope, falls back to `__draki_outline(|| -> R { ... })` so loop-bound
- * subtrees still execute in an isolated Debug stack frame.
+ * for a single view unit, eliding unused parameters per helper to shrink both
+ * function signatures and call sites. Inside `<For>` / `<Table>` scopes where loop
+ * variables are in scope, falls back to `__draki_outline(|| -> R { ... })`.
  */
 export class GpuiViewOutliner {
   private readonly scope: string;
-  private readonly callArgs: string;
+  private readonly paramSpecs: readonly OutlinerParamSpec[];
   public readonly helpers: OutlinedGpuiHelper[] = [];
   public needsClosureHelper = false;
   public readonly weightCache = new WeakMap<IrNode, number>();
   public readonly slotCache = new WeakMap<IrNode, boolean>();
 
-  constructor(scope: string, callArgs: string) {
+  constructor(scope: string, callArgsOrSpecs: string | readonly OutlinerParamSpec[]) {
     this.scope = scope;
-    this.callArgs = callArgs;
+    if (typeof callArgsOrSpecs === "string") {
+      this.paramSpecs = callArgsOrSpecs
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .map((ident) => ({ ident, callArg: ident }));
+    } else {
+      this.paramSpecs = callArgsOrSpecs;
+    }
   }
 
   public canOutlineTopLevel(ctx: EmitViewContext, hasSlot: boolean): boolean {
@@ -259,6 +344,7 @@ export class GpuiViewOutliner {
         returnType,
         hoistPool: subHoistPool,
         body: "",
+        usedIdents: new Set(),
       };
       this.helpers.push(placeholder);
       const subCtx: EmitViewContext = {
@@ -266,8 +352,17 @@ export class GpuiViewOutliner {
         hoistPool: subHoistPool,
         inlineChainDepth: 0,
       };
-      placeholder.body = emitBody(subCtx);
-      return `${fnName}(${this.callArgs})`;
+      const body = emitBody(subCtx);
+      const hoistLets = subHoistPool.emitLetStatements("    ");
+      const fullCode = hoistLets.length > 0 ? `${hoistLets.join("\n")}\n${body}` : body;
+      const usedIdents = collectReferencedRustIdents(fullCode);
+      placeholder.body = body;
+      placeholder.usedIdents = usedIdents;
+
+      const keptArgs = this.paramSpecs
+        .filter((p) => usedIdents.has(p.ident))
+        .map((p) => p.callArg);
+      return `${fnName}(${keptArgs.join(", ")})`;
     }
 
     if (this.canOutlineClosure(ctx)) {
@@ -283,20 +378,34 @@ export class GpuiViewOutliner {
     return emitBody(ctx);
   }
 
-  /** Emits all collected `#[inline(never)]` helper functions with the unit's parameter signature. */
+  /** Emits all collected `#[inline(never)]` helper functions with unused parameters elided. */
   public materializeHelperFns(fnParams: readonly string[]): string[] {
-    return this.helpers.map((h) =>
-      [
+    const declByIdent = new Map<string, string>();
+    for (const spec of this.paramSpecs) {
+      if (spec.decl) declByIdent.set(spec.ident, spec.decl);
+    }
+    for (const line of fnParams) {
+      declByIdent.set(extractParamIdent(line), line);
+    }
+    return this.helpers.map((h) => {
+      const keptDecls = this.paramSpecs
+        .filter((p) => h.usedIdents.has(p.ident))
+        .map((p) => declByIdent.get(p.ident))
+        .filter((d): d is string => Boolean(d));
+      const hoistLines = h.hoistPool.emitLetStatements("    ");
+      const sigLine =
+        keptDecls.length === 0
+          ? `fn ${h.fnName}() -> ${h.returnType} {`
+          : [`fn ${h.fnName}(`, ...keptDecls, `) -> ${h.returnType} {`].join("\n");
+      return [
         "#[inline(never)]",
-        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::unnecessary_cast, clippy::too_many_arguments, clippy::vec_init_then_push)]",
-        `fn ${h.fnName}(`,
-        ...fnParams,
-        `) -> ${h.returnType} {`,
-        ...h.hoistPool.emitLetStatements("    "),
+        ...(keptDecls.length > 0 ? ["#[allow(unused_variables)]"] : []),
+        sigLine,
+        ...hoistLines,
         `    ${h.body}`,
         "}",
-      ].join("\n"),
-    );
+      ].join("\n");
+    });
   }
 }
 

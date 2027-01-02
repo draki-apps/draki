@@ -1,5 +1,6 @@
 import {
   internSvgPoolIcon,
+  nodeClipsChildren,
   resolveRegisteredFont,
   resolveRegisteredImage,
   shouldExternalizeAsset,
@@ -12,7 +13,11 @@ import {
 } from "@draki/core";
 import type { ViewHoistPool } from "./hoist.ts";
 import type { GpuiViewOutliner } from "./outline.ts";
+import { minifySvgXml } from "./svg_minify.ts";
 import type { AutoMessageCollector } from "../state_emit.ts";
+import type { GpuiStylePool } from "../style_dedup.ts";
+
+export { minifySvgXml };
 
 export type ViewMode =
   | {
@@ -93,6 +98,12 @@ export interface EmitViewContext {
   tooltipCaptures?: Array<{ name: string; init: string }>;
   /** Whether DevTools debug IDs and live style override hooks are emitted into views. */
   devtools?: boolean;
+  /** True inside `generateGpuiAppRs` where compact DevTools helper functions & aliases are in scope. */
+  compactDevtools?: boolean;
+  /** True inside `view_*` / `__draki_view_sub_*` where `let __draki_dark: bool` is bound once per function. */
+  darkVarInScope?: boolean;
+  /** Global frequency-based static style chain deduplicator across views. */
+  stylePool?: GpuiStylePool;
   /** Automatic Debug-mode stack-frame outliner for large views. */
   outliner?: GpuiViewOutliner;
   /** True when inside a local closure/loop binding (e.g. `<Table>` `row`) not tracked in `loopItemVars`. */
@@ -134,10 +145,14 @@ function resolveLoopDisambiguators(ctx: EmitViewContext): {
 export function emitDebugUidElementIdExpr(uid: number, ctx: EmitViewContext): string {
   const { vars, hasKeyVar } = resolveLoopDisambiguators(ctx);
   if (vars.length === 0) {
-    return `draki_gpui_core::devtools::debug_element_id(${uid}u32)`;
+    return ctx.compactDevtools
+      ? `__dt_id(${uid})`
+      : `draki_gpui_core::devtools::debug_element_id(${uid}u32)`;
   }
   if (vars.length === 1 && !hasKeyVar) {
-    return `draki_gpui_core::devtools::debug_loop_element_id(${uid}u32, ${vars[0]!})`;
+    return ctx.compactDevtools
+      ? `__dt_lid(${uid}, ${vars[0]!})`
+      : `draki_gpui_core::devtools::debug_loop_element_id(${uid}u32, ${vars[0]!})`;
   }
   const fmt = `uid:${uid}[${vars.map(() => "{}").join(",")}]`;
   const expr = `gpui::SharedString::from(format!(${JSON.stringify(fmt)}, ${vars.join(", ")}))`;
@@ -194,9 +209,155 @@ export function wrapDevToolsStyleExpr(
   ctx: EmitViewContext,
 ): string {
   if (ctx.devtools && node.debug?.uid !== undefined) {
-    return `draki_gpui_core::devtools::apply_devtools_style_uid(${expr}, ${node.debug.uid}u32, devtools_active, devtools_hub)`;
+    return ctx.compactDevtools
+      ? `__dt_sty(${expr}, ${node.debug.uid}, devtools_active, devtools_hub)`
+      : `draki_gpui_core::devtools::apply_devtools_style_uid(${expr}, ${node.debug.uid}u32, devtools_active, devtools_hub)`;
   }
   return expr;
+}
+
+export type TrackedTextInfo =
+  | { kind: "none" }
+  | { kind: "static"; literal: string }
+  | { kind: "dynamic"; closure: string };
+
+/**
+ * Emits module-level non-generic DevTools helper functions & aliases so `--devtools` builds
+ * avoid monomorphizing `track_node_if_active` + two anonymous closures at every UI node site.
+ */
+export function emitGpuiCompactDevToolsHelpers(): string[] {
+  return [
+    "#[allow(unused_imports)]",
+    "use draki_gpui_core::devtools::{",
+    "    TrackedNodeSpec as __DtSpec, apply_devtools_style_uid as __dt_sty,",
+    "    apply_devtools_style_uid_in_place as __dt_sty_mut, debug_element_id as __dt_id,",
+    "    debug_loop_element_id as __dt_lid, track_node_if_active as __dt_track_dyn,",
+    "};",
+    "#[allow(dead_code)]",
+    "fn __draki_dt_none() -> Option<String> {",
+    "    None",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __draki_dt_node(",
+    "    active: bool,",
+    "    el: gpui::AnyElement,",
+    "    uid: u32,",
+    "    test_id: Option<&'static str>,",
+    "    tag: &'static str,",
+    "    clip_children: bool,",
+    "    hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+    ") -> gpui::AnyElement {",
+    "    if !active {",
+    "        return el;",
+    "    }",
+    "    __dt_track_dyn(",
+    "        true,",
+    "        el,",
+    "        __DtSpec { uid, test_id, tag, clip_children },",
+    "        __draki_dt_none,",
+    "        __draki_dt_none,",
+    "        hub,",
+    "    )",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code, clippy::too_many_arguments)]",
+    "fn __draki_dt_text(",
+    "    active: bool,",
+    "    el: gpui::AnyElement,",
+    "    uid: u32,",
+    "    test_id: Option<&'static str>,",
+    "    tag: &'static str,",
+    "    clip_children: bool,",
+    "    text: &'static str,",
+    "    hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+    ") -> gpui::AnyElement {",
+    "    if !active {",
+    "        return el;",
+    "    }",
+    "    __dt_track_dyn(",
+    "        true,",
+    "        el,",
+    "        __DtSpec { uid, test_id, tag, clip_children },",
+    "        __draki_dt_none,",
+    "        move || Some(text.to_string()),",
+    "        hub,",
+    "    )",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __dt_n(",
+    "    active: bool,",
+    "    el: gpui::AnyElement,",
+    "    uid: u32,",
+    "    tag: &'static str,",
+    "    hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+    ") -> gpui::AnyElement {",
+    "    __draki_dt_node(active, el, uid, None, tag, false, hub)",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __dt_s(",
+    "    active: bool,",
+    "    el: gpui::AnyElement,",
+    "    uid: u32,",
+    "    tag: &'static str,",
+    "    text: &'static str,",
+    "    hub: &draki_gpui_core::draki_devtools::DevToolsHub,",
+    ") -> gpui::AnyElement {",
+    "    __draki_dt_text(active, el, uid, None, tag, false, text, hub)",
+    "}",
+  ];
+}
+
+/** Wraps an emitted GPUI `AnyElement` expression with DevTools bounds/text tracking. */
+export function wrapGpuiTrackedNode(
+  expr: string,
+  node: IrNode,
+  ctx: EmitViewContext,
+  textInfo: TrackedTextInfo,
+): string {
+  const uid = node.debug?.uid;
+  if (!ctx.devtools || uid === undefined) return expr;
+
+  const testIdOpt = node.debug?.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
+  const tagLit = JSON.stringify(node.tag);
+  const clip = nodeClipsChildren(node);
+  const inLoop = (ctx.loopIndexVars?.length ?? 0) > 0;
+
+  if (!ctx.compactDevtools) {
+    const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
+    const textClosure =
+      textInfo.kind === "none"
+        ? "|| None"
+        : textInfo.kind === "static"
+          ? `|| Some((${textInfo.literal}).to_string())`
+          : textInfo.closure;
+    return `draki_gpui_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_gpui_core::devtools::TrackedNodeSpec { uid: ${uid}u32, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
+  }
+
+  if (!inLoop) {
+    if (textInfo.kind === "none") {
+      return !node.debug?.testId && !clip
+        ? `__dt_n(devtools_active, ${expr}, ${uid}, ${tagLit}, devtools_hub)`
+        : `__draki_dt_node(devtools_active, ${expr}, ${uid}, ${testIdOpt}, ${tagLit}, ${clip}, devtools_hub)`;
+    }
+    if (textInfo.kind === "static") {
+      return !node.debug?.testId && !clip
+        ? `__dt_s(devtools_active, ${expr}, ${uid}, ${tagLit}, ${textInfo.literal}, devtools_hub)`
+        : `__draki_dt_text(devtools_active, ${expr}, ${uid}, ${testIdOpt}, ${tagLit}, ${clip}, ${textInfo.literal}, devtools_hub)`;
+    }
+    return `__dt_track_dyn(devtools_active, ${expr}, __DtSpec { uid: ${uid}, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, __draki_dt_none, ${textInfo.closure}, devtools_hub)`;
+  }
+
+  const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
+  const textArg =
+    textInfo.kind === "none"
+      ? "__draki_dt_none"
+      : textInfo.kind === "static"
+        ? `|| Some(${textInfo.literal}.to_string())`
+        : textInfo.closure;
+  return `__dt_track_dyn(devtools_active, ${expr}, __DtSpec { uid: ${uid}, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, ${loopKeyClosure}, ${textArg}, devtools_hub)`;
 }
 
 /** Deterministic 31-bit FNV-1a site discriminator for `base` (fits `usize` on 32-bit targets). */
@@ -315,7 +476,8 @@ function visitChildNodes(n: IrNode, visit: (child: IrNode) => void): void {
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
   for (const [xml, constName] of sortSvgPoolEntries(svgPool)) {
-    lines.push(`const ${constName}: &[u8] = ${JSON.stringify(xml)}.as_bytes();`);
+    const minXml = minifySvgXml(xml);
+    lines.push(`const ${constName}: &[u8] = ${JSON.stringify(minXml)}.as_bytes();`);
   }
   return lines;
 }
@@ -380,8 +542,9 @@ export function collectReferencedFontAssets(roots: readonly IrNode[]): FontFileA
 }
 
 export function internSvg(xml: string, ctx: EmitViewContext): string {
-  if (!ctx.svgPool) return `${JSON.stringify(xml)}.as_bytes()`;
-  return internSvgPoolIcon(xml, ctx.svgPool);
+  const minXml = minifySvgXml(xml);
+  if (!ctx.svgPool) return `${JSON.stringify(minXml)}.as_bytes()`;
+  return internSvgPoolIcon(minXml, ctx.svgPool);
 }
 
 export function internImage(fileName: string, ctx: EmitViewContext): string {

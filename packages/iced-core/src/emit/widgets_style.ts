@@ -74,6 +74,7 @@ function buildAdaptiveStyleClosure(
   ctx?: EmitViewContext,
   dynSpec?: DynamicAdaptiveStyleSpec,
   hoverMatchExpr?: string,
+  internKind?: "INP",
 ): AdaptiveStyleEmission {
   const lightLines = emitMutLines(node.props, node.tag);
   const darkDiff = diffDarkProps(node.props, node.dark?.props);
@@ -179,9 +180,15 @@ function buildAdaptiveStyleClosure(
     bodyParts.push(emitGuardedStmts(hoverMatchExpr, allHoverLines));
   }
   bodyParts.push("style");
+  const bodyStr = bodyParts.join(" ");
   const movePrefix = lets.length > 0 ? "move " : "";
+  const inlineClosure = `${movePrefix}|${params}| { ${bodyStr} }`;
+  const styleArg =
+    lets.length === 0 && internKind === "INP" && ctx?.stylePool
+      ? ctx.stylePool.internInputStyle(inlineClosure, bodyStr, true, hasStatusParam)
+      : inlineClosure;
   return {
-    suffix: `.style(${movePrefix}|${params}| { ${bodyParts.join(" ")} })`,
+    suffix: `.style(${styleArg})`,
     lets,
   };
 }
@@ -215,6 +222,7 @@ export function emitInputStyle(node: IrNode, ctx?: EmitViewContext): AdaptiveSty
       opacityStmt: (op) => `{ let __op = ${op}; style.value = style.value.scale_alpha(__op); style.border.color = style.border.color.scale_alpha(__op); }`,
     },
     "matches!(status, iced::widget::text_input::Status::Hovered | iced::widget::text_input::Status::Focused { is_hovered: true })",
+    "INP",
   );
 }
 

@@ -1,6 +1,5 @@
 import {
   StaticEvalError,
-  nodeClipsChildren,
   resolvePluginNodeEmitter,
   type IrNode,
 } from "@draki/core";
@@ -8,17 +7,22 @@ import { emitChart } from "./chart_emit.ts";
 import { emitButton, emitLink } from "./emit/button.ts";
 import { emitContainer } from "./emit/container.ts";
 import {
+  IcedStylePool,
   analyzeNodeAnimations,
   collectReferencedFontAssets,
   collectReferencedImageAssets,
   emitColorLerpHelper,
   emitCssTransformParserHelper,
   emitHexColorParserHelper,
+  emitIcedCompactDevToolsHelpers,
   emitImagePoolConstants,
   emitSvgPoolConstants,
   irNodeHasDynamicColor,
   irNodeHasDynamicTransformString,
+  minifySvgXml,
+  wrapIcedTrackedNode,
   type EmitViewContext,
+  type TrackedIcedTextInfo,
   type TreeAnimAnalysis,
   type ViewMode,
 } from "./emit/context.ts";
@@ -33,11 +37,12 @@ import {
   emitIcedOutlineClosureHelper,
   estimateIrNodeWeight,
   shouldBoxStateUnit,
+  type OutlinerParamSpec,
 } from "./emit/outline.ts";
 import { emitIrExpr } from "./emit/expr.ts";
-import { emitAsStrExpr, emitTextChildren } from "./emit/messages.ts";
+import { emitAsStrExpr, emitTextChildren, normalizeTextChildren } from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
-import { assertIdent, readString } from "./emit/primitives.ts";
+import { assertIdent, escapeRustString, readString } from "./emit/primitives.ts";
 import { emitRichText } from "./emit/rich_text.ts";
 import {
   emitDivider,
@@ -78,6 +83,7 @@ import {
 import { emitLottie } from "./lottie_emit.ts";
 
 export {
+  IcedStylePool,
   IcedViewOutliner,
   OUTLINE_ROOT_THRESHOLD,
   SHORTCUT_OUTLINE_CHUNK_SIZE,
@@ -90,6 +96,7 @@ export {
   emitColorLerpHelper,
   emitCssTransformParserHelper,
   emitHexColorParserHelper,
+  emitIcedCompactDevToolsHelpers,
   emitIcedOutlineClosureHelper,
   emitImagePoolConstants,
   emitSvgPoolConstants,
@@ -97,8 +104,10 @@ export {
   estimateIrNodeWeight,
   irNodeHasDynamicColor,
   irNodeHasDynamicTransformString,
+  minifySvgXml,
   shouldBoxStateUnit,
   type EmitViewContext,
+  type OutlinerParamSpec,
   type TreeAnimAnalysis,
   type ViewMode,
 };
@@ -185,11 +194,14 @@ export function emitNode(node: IrNode, ctx: EmitViewContext): string {
     node.tag !== "Show" &&
     node.tag !== "For"
   ) {
-    const testIdOpt = node.debug.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
-    const clip = nodeClipsChildren(node);
     const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
-    const textClosure = emitTrackedNodeTextClosure(node, ctx);
-    return `draki_iced_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_iced_core::devtools::TrackedNodeSpec { uid: ${node.debug.uid}u32, test_id: ${testIdOpt}, tag: ${JSON.stringify(node.tag)}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
+    return wrapIcedTrackedNode(
+      expr,
+      node,
+      ctx,
+      loopKeyClosure,
+      resolveTrackedNodeText(node, ctx),
+    );
   }
 
   return expr;
@@ -221,17 +233,30 @@ function toTrackedTextStringExpr(inner: string): string {
   return `(${trimmed}).to_string()`;
 }
 
-function emitTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
+function resolveTrackedNodeText(node: IrNode, ctx: EmitViewContext): TrackedIcedTextInfo {
   if (
     (node.tag === "Text" || node.tag === "Button" || node.tag === "Link") &&
     node.children.length > 0 &&
     !node.children.some((c) => c.kind === "node")
   ) {
+    const norm = normalizeTextChildren(node.children);
+    if (norm.length === 0) {
+      return { kind: "static", literal: '""' };
+    }
+    if (norm.length === 1 && norm[0]!.kind === "text") {
+      return { kind: "static", literal: escapeRustString(norm[0]!.value) };
+    }
     const inner = emitTextChildren(node.children, node.tag, ctx);
-    return `|| Some(${toTrackedTextStringExpr(inner)})`;
+    return { kind: "dynamic", closure: `|| Some(${toTrackedTextStringExpr(inner)})` };
   }
   if (node.tag === "Input" && node.props.value) {
-    return `|| Some(${toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx))})`;
+    if (node.props.value.kind === "string") {
+      return { kind: "static", literal: escapeRustString(node.props.value.value) };
+    }
+    return {
+      kind: "dynamic",
+      closure: `|| Some(${toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx))})`,
+    };
   }
-  return "|| None";
+  return { kind: "none" };
 }

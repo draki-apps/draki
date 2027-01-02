@@ -44,9 +44,39 @@ function normalizeHexForClass(hex?: string): string | undefined {
   return undefined;
 }
 
-function buildTokenSpan(tok: HighlightedToken, key: number): DrakiElement {
+interface StyledTokenRun {
+  kind: "span";
+  classes: string;
+  text: string;
+  canAbsorbWs: boolean;
+}
+
+type CoalescedPiece = { kind: "plain"; text: string } | StyledTokenRun;
+
+function classifyShikiToken(
+  tok: HighlightedToken,
+  normLightFg: string | undefined,
+  normDarkFg: string | undefined,
+): { classes: string; canAbsorbWs: boolean } | null {
+  const hasDecor = Boolean(tok.bold || tok.italic || tok.underline || tok.strikethrough);
+  const hasLineDecor = Boolean(tok.underline || tok.strikethrough);
+  if (tok.text.trim().length === 0 && !hasLineDecor) {
+    return null;
+  }
+
   const light = normalizeHexForClass(tok.lightColor);
   const dark = normalizeHexForClass(tok.darkColor);
+  const effLight = light?.toLowerCase();
+  const effDark = (dark ?? light)?.toLowerCase();
+  const isDefaultFg =
+    !hasDecor &&
+    effLight !== undefined &&
+    effLight === normLightFg &&
+    effDark === (normDarkFg ?? normLightFg);
+  if (isDefaultFg) {
+    return null;
+  }
+
   const classes: string[] = [];
   if (light) classes.push(`text-[${light}]`);
   if (dark && dark !== light) classes.push(`dark:text-[${dark}]`);
@@ -54,14 +84,86 @@ function buildTokenSpan(tok: HighlightedToken, key: number): DrakiElement {
   if (tok.italic) classes.push("italic");
   if (tok.underline) classes.push("underline");
   if (tok.strikethrough) classes.push("line-through");
+  if (classes.length === 0) return null;
 
-  return (
-    <Span
-      key={key}
-      class={classes.length > 0 ? classes.join(" ") : undefined}
-    >
-      {tok.text}
-    </Span>
+  return {
+    classes: classes.join(" "),
+    canAbsorbWs: !hasLineDecor,
+  };
+}
+
+function coalesceTokenStream(
+  tokens: ReadonlyArray<HighlightedToken | string>,
+  normLightFg: string | undefined,
+  normDarkFg: string | undefined,
+): Array<DrakiElement | string> {
+  const pieces: CoalescedPiece[] = [];
+  const pushPlain = (txt: string) => {
+    if (txt.length === 0) return;
+    const prev = pieces[pieces.length - 1];
+    if (prev && prev.kind === "plain") {
+      prev.text += txt;
+    } else {
+      pieces.push({ kind: "plain", text: txt });
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]!;
+    if (typeof entry === "string") {
+      pushPlain(entry);
+      continue;
+    }
+    if (entry.text.length === 0) continue;
+
+    const styled = classifyShikiToken(entry, normLightFg, normDarkFg);
+    if (!styled) {
+      // Absorb pure whitespace between two identically styled non-underlined spans.
+      const prev = pieces[pieces.length - 1];
+      if (
+        prev &&
+        prev.kind === "span" &&
+        prev.canAbsorbWs &&
+        entry.text.trim().length === 0 &&
+        i + 1 < tokens.length &&
+        typeof tokens[i + 1] !== "string"
+      ) {
+        const nextStyled = classifyShikiToken(
+          tokens[i + 1] as HighlightedToken,
+          normLightFg,
+          normDarkFg,
+        );
+        if (nextStyled && nextStyled.classes === prev.classes) {
+          prev.text += entry.text;
+          continue;
+        }
+      }
+      pushPlain(entry.text);
+      continue;
+    }
+
+    const prev = pieces[pieces.length - 1];
+    if (prev && prev.kind === "span" && prev.classes === styled.classes) {
+      prev.text += entry.text;
+    } else {
+      pieces.push({
+        kind: "span",
+        classes: styled.classes,
+        text: entry.text,
+        canAbsorbWs: styled.canAbsorbWs,
+      });
+    }
+  }
+
+  let spanKey = 0;
+  return pieces.map((p) =>
+    p.kind === "plain" ? (
+      p.text
+    ) : (
+      <Span key={spanKey++} class={p.classes}>
+        {p.text}
+      </Span>
+    ),
   );
 }
 
@@ -70,43 +172,41 @@ function buildHighlightedLineSpans(
   textSizeClass: string,
   showLineNumbers: boolean,
   fgClass: string,
+  normLightFg?: string,
+  normDarkFg?: string,
 ): DrakiElement {
   if (showLineNumbers) {
     const gutterWidth = Math.max(24, String(lines.length).length * 10 + 8);
     return (
       <Column class="w-full gap-0.5">
-        {lines.map((line, idx) => (
-          <Row key={idx} class="w-full gap-3 items-start">
-            <Text
-              style={{ width: gutterWidth }}
-              class={`font-mono ${textSizeClass} leading-relaxed text-right text-neutral-400 dark:text-neutral-600`}
-            >
-              {String(idx + 1)}
-            </Text>
-            <RichText
-              class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}
-            >
-              {line.length > 0
-                ? line.map((tok, tIdx) => buildTokenSpan(tok, tIdx))
-                : " "}
-            </RichText>
-          </Row>
-        ))}
+        {lines.map((line, idx) => {
+          const children = coalesceTokenStream(line, normLightFg, normDarkFg);
+          return (
+            <Row key={idx} class="w-full gap-3 items-start">
+              <Text
+                style={{ width: gutterWidth }}
+                class={`font-mono ${textSizeClass} leading-relaxed text-right text-neutral-400 dark:text-neutral-600`}
+              >
+                {String(idx + 1)}
+              </Text>
+              <RichText
+                class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}
+              >
+                {children.length > 0 ? children : " "}
+              </RichText>
+            </Row>
+          );
+        })}
       </Column>
     );
   }
 
-  const allChildren: Array<DrakiElement | string> = [];
-  let spanKey = 0;
+  const flatStream: Array<HighlightedToken | string> = [];
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    for (const tok of line) {
-      allChildren.push(buildTokenSpan(tok, spanKey++));
-    }
-    if (i < lines.length - 1) {
-      allChildren.push("\n");
-    }
+    for (const tok of lines[i]!) flatStream.push(tok);
+    if (i < lines.length - 1) flatStream.push("\n");
   }
+  const allChildren = coalesceTokenStream(flatStream, normLightFg, normDarkFg);
 
   return (
     <RichText class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}>
@@ -150,7 +250,14 @@ export function CodeBlock({
   const showHeader = Boolean(displayLabel || copyable);
 
   const codeBody = highlighted ? (
-    buildHighlightedLineSpans(highlighted.lines, textSizeClass, showLineNumbers, fgClass)
+    buildHighlightedLineSpans(
+      highlighted.lines,
+      textSizeClass,
+      showLineNumbers,
+      fgClass,
+      lightFg?.toLowerCase(),
+      darkFg?.toLowerCase(),
+    )
   ) : (
     <RichText class={`w-full font-mono ${textSizeClass} leading-relaxed ${fgClass}`}>
       {trimmedCode.length > 0 ? trimmedCode : " "}

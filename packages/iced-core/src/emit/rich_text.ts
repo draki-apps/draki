@@ -99,16 +99,28 @@ function resolveSpanLinkMessage(
   return null;
 }
 
-function emitSingleSpan(
+interface EmittedSpanParts {
+  baseExpr: string;
+  fontExpr: string | null;
+  colorExpr: string | null;
+  tailSuffix: string;
+}
+
+function buildSingleSpanParts(
   child: IrChild,
   parentFontFamily: string | undefined,
   richTextOnLinkClick: IrValue | undefined,
   linkArms: Array<{ idx: number; msgExpr: string }>,
   ctx: EmitViewContext,
-): string {
+): EmittedSpanParts {
   if (child.kind !== "node") {
     const arg = emitTextChildren([child], "RichText", ctx);
-    return `iced::widget::span(${arg})`;
+    return {
+      baseExpr: `iced::widget::span(${arg})`,
+      fontExpr: null,
+      colorExpr: null,
+      tailSuffix: "",
+    };
   }
 
   const spanNode = child.node;
@@ -119,10 +131,10 @@ function emitSingleSpan(
   }
 
   const arg = emitTextChildren(spanNode.children, "Span", ctx);
-  let expr = `iced::widget::span(${arg})`;
+  let baseExpr = `iced::widget::span(${arg})`;
 
   const size = readNumber(spanNode.props, "size", "Span");
-  if (size !== undefined) expr += `.size(${formatIntOrFloat(size)})`;
+  if (size !== undefined) baseExpr += `.size(${formatIntOrFloat(size)})`;
 
   const spanPropsForFont: Record<string, IrValue> =
     parentFontFamily &&
@@ -131,25 +143,24 @@ function emitSingleSpan(
       ? { ...spanNode.props, font_family: { kind: "string", value: parentFontFamily } }
       : spanNode.props;
   const fontExpr = emitFontStruct(spanPropsForFont, "Span");
-  if (fontExpr) expr += `.font(${fontExpr})`;
 
   const lightColor = readColor(spanNode.props, "color", "Span");
   const darkColor = spanNode.dark?.props
     ? readColor(spanNode.dark.props, "color", "Span")
     : undefined;
   const colorExpr = emitSpanColorExpr(lightColor, darkColor);
-  if (colorExpr) expr += `.color(${colorExpr})`;
 
+  let tailSuffix = "";
   const lightBg = readColor(spanNode.props, "bg", "Span");
   const darkBg = spanNode.dark?.props
     ? readColor(spanNode.dark.props, "bg", "Span")
     : undefined;
   if (lightBg && darkBg && !colorsEqual(lightBg, darkBg)) {
-    expr += `.background(if theme_mode.is_dark() { ${emitColor(darkBg)} } else { ${emitColor(lightBg)} })`;
+    tailSuffix += `.background(if theme_mode.is_dark() { ${emitColor(darkBg)} } else { ${emitColor(lightBg)} })`;
   } else if (darkBg && !lightBg) {
-    expr += `.background_maybe(if theme_mode.is_dark() { Some(${emitColor(darkBg)}) } else { None })`;
+    tailSuffix += `.background_maybe(if theme_mode.is_dark() { Some(${emitColor(darkBg)}) } else { None })`;
   } else if (lightBg) {
-    expr += `.background(${emitColor(lightBg)})`;
+    tailSuffix += `.background(${emitColor(lightBg)})`;
   }
 
   const borderColor = readColor(spanNode.props, "border_color", "Span");
@@ -162,30 +173,30 @@ function emitSingleSpan(
     if (darkBorderColor && (!borderColor || !colorsEqual(borderColor, darkBorderColor))) {
       const lightBorder = emitBorder(borderColor, borderWidth, radius);
       const darkBorder = emitBorder(darkBorderColor, borderWidth, radius);
-      expr += `.border(if theme_mode.is_dark() { ${darkBorder} } else { ${lightBorder} })`;
+      tailSuffix += `.border(if theme_mode.is_dark() { ${darkBorder} } else { ${lightBorder} })`;
     } else {
-      expr += `.border(${emitBorder(borderColor, borderWidth, radius)})`;
+      tailSuffix += `.border(${emitBorder(borderColor, borderWidth, radius)})`;
     }
   }
 
   const padding = readPadding(spanNode.props, "padding", "Span");
-  if (padding) expr += `.padding(${emitPadding(padding)})`;
+  if (padding) tailSuffix += `.padding(${emitPadding(padding)})`;
 
   if (readBool(spanNode.props, "underline", "Span") === true) {
-    expr += ".underline(true)";
+    tailSuffix += ".underline(true)";
   }
   if (readBool(spanNode.props, "strikethrough", "Span") === true) {
-    expr += ".strikethrough(true)";
+    tailSuffix += ".strikethrough(true)";
   }
 
   const linkMsg = resolveSpanLinkMessage(spanNode, richTextOnLinkClick, ctx);
   if (linkMsg) {
     const idx = linkArms.length;
     linkArms.push({ idx, msgExpr: linkMsg });
-    expr += `.link(${idx}usize)`;
+    tailSuffix += `.link(${idx}usize)`;
   }
 
-  return expr;
+  return { baseExpr, fontExpr, colorExpr, tailSuffix };
 }
 
 /** Emits Iced 0.14 `iced::widget::rich_text` with nested `<Span>` styling, dark mode, and link dispatch. */
@@ -194,9 +205,45 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   const onLinkClick = node.props.on_link_click;
   const linkArms: Array<{ idx: number; msgExpr: string }> = [];
 
-  const spans = node.children.map((child) =>
-    emitSingleSpan(child, parentFontFamily, onLinkClick, linkArms, ctx),
+  const spanParts = node.children.map((child) =>
+    buildSingleSpanParts(child, parentFontFamily, onLinkClick, linkArms, ctx),
   );
+
+  // Hoist repeated Copy `iced::Font` / `iced::Color` expressions across spans when >= 3 spans share them.
+  const fontCounts = new Map<string, number>();
+  const colorCounts = new Map<string, number>();
+  for (const sp of spanParts) {
+    if (sp.fontExpr) fontCounts.set(sp.fontExpr, (fontCounts.get(sp.fontExpr) ?? 0) + 1);
+    if (sp.colorExpr) colorCounts.set(sp.colorExpr, (colorCounts.get(sp.colorExpr) ?? 0) + 1);
+  }
+  const spanHoistLets: string[] = [];
+  const fontVars = new Map<string, string>();
+  const colorVars = new Map<string, string>();
+  for (const [fExpr, cnt] of fontCounts.entries()) {
+    if (cnt >= 3 && fExpr.length >= 32) {
+      const v = `__sf${fontVars.size}`;
+      fontVars.set(fExpr, v);
+      spanHoistLets.push(`let ${v} = ${fExpr};`);
+    }
+  }
+  for (const [cExpr, cnt] of colorCounts.entries()) {
+    if (cnt >= 3 && cExpr.length >= 32) {
+      const v = `__sc${colorVars.size}`;
+      colorVars.set(cExpr, v);
+      spanHoistLets.push(`let ${v} = ${cExpr};`);
+    }
+  }
+
+  const spans = spanParts.map((sp) => {
+    let s = sp.baseExpr;
+    if (sp.fontExpr) {
+      const localFont = fontVars.get(sp.fontExpr);
+      s += `.font(${localFont ?? (ctx.stylePool ? ctx.stylePool.internFont(sp.fontExpr) : sp.fontExpr)})`;
+    }
+    if (sp.colorExpr) s += `.color(${colorVars.get(sp.colorExpr) ?? sp.colorExpr})`;
+    s += sp.tailSuffix;
+    return s;
+  });
 
   const hasLinks = linkArms.length > 0;
   // `[Span; N]: AsRef<[Span]>` keeps the span list on the stack (0 heap allocations).
@@ -218,7 +265,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   const wrapping = readString(node.props, "wrapping", "RichText");
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "RichText")})`;
 
-  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "RichText");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "RichText", ctx.stylePool);
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "RichText");
@@ -236,7 +283,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
   const dynText = emitTextDynamicStyleInfo(dyn, ctx, "style", "dyn");
   const dynDarkText = emitTextDynamicStyleInfo(node.dynamic_dark_styles, ctx, "style", "dyn_dark");
   const textOpCascade = emitTextOpacityCascade("style", dynText, dynDarkText);
-  const preludeLets: string[] = [...dataTypo.lets];
+  const preludeLets: string[] = [...spanHoistLets, ...dataTypo.lets];
   if (dataConds && hasDataStyles && dataMut) {
     preludeLets.push(...dataConds.lets.filter((_, idx) => dataMut.usedIndices.has(idx)));
   }
@@ -274,7 +321,12 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
-    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
+    const body = `iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } }`;
+    const inlineClosure = `|theme: &iced::Theme| ${body}`;
+    const styleArg = ctx.stylePool
+      ? ctx.stylePool.internTextStyle(inlineClosure, body, true)
+      : inlineClosure;
+    expr += `.style(${styleArg})`;
   } else if (color) {
     expr += `.color(${emitColor(color)})`;
   }
@@ -323,7 +375,7 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
   if (lineHeight !== undefined) expr += `.line_height(${formatFloat(lineHeight)})`;
   const wrapping = readString(node.props, "wrapping", "Text");
   if (wrapping) expr += `.wrapping(${emitTextWrapping(wrapping, "Text")})`;
-  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text");
+  const fontExpr = dataTypo.fontExpr ?? emitFontStruct(node.props, "Text", ctx.stylePool);
   if (fontExpr) expr += `.font(${fontExpr})`;
 
   const color = readColor(node.props, "color", "Text");
@@ -377,7 +429,12 @@ export function emitDecoratedTextAsRich(node: IrNode, ctx: EmitViewContext): str
     expr += `.style(move |${themeParam}| { ${lines.join(" ")} })`;
   } else if (darkColor) {
     const lightOpt = color ? `Some(${emitColor(color)})` : "None";
-    expr += `.style(|theme: &iced::Theme| iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } })`;
+    const body = `iced::widget::text::Style { color: if theme.extended_palette().is_dark { Some(${emitColor(darkColor)}) } else { ${lightOpt} } }`;
+    const inlineClosure = `|theme: &iced::Theme| ${body}`;
+    const styleArg = ctx.stylePool
+      ? ctx.stylePool.internTextStyle(inlineClosure, body, true)
+      : inlineClosure;
+    expr += `.style(${styleArg})`;
   } else if (color) {
     expr += `.color(${emitColor(color)})`;
   }

@@ -13,6 +13,7 @@ import {
   createViewHoistPool,
   emitNode,
   estimateIrNodeWeight,
+  type OutlinerParamSpec,
   type TreeAnimAnalysis,
 } from "../emit.ts";
 import { irNodeHasTag } from "../emit/context.ts";
@@ -122,18 +123,23 @@ export function emitRoutedUnitViewAndState(
   const hoistPool = createViewHoistPool(ir.root);
   const unitHasState = Boolean(contract || needsUiAutoModule);
   const unitHasParams = Boolean(hasParams ?? (routeParams && routeParams.length > 0));
-  const helperCallArgs = [
-    ...(unitHasState ? ["state"] : []),
-    ...(unitHasParams ? ["params"] : []),
-    "router",
-    "theme_mode",
-    "anim",
-    ...(col.devtools ? ["devtools_hub", "devtools_active"] : []),
-    ...(col.hasAnyMarkdownSource ? ["markdown_cache"] : []),
-  ].join(", ");
+  const outlinerSpecs: OutlinerParamSpec[] = [
+    ...(unitHasState ? [{ ident: "state", callArg: "state" }] : []),
+    ...(unitHasParams ? [{ ident: "params", callArg: "params" }] : []),
+    { ident: "router", callArg: "router" },
+    { ident: "theme_mode", callArg: "theme_mode" },
+    { ident: "anim", callArg: "anim" },
+    ...(col.devtools
+      ? [
+          { ident: "devtools_hub", callArg: "devtools_hub" },
+          { ident: "devtools_active", callArg: "devtools_active" },
+        ]
+      : []),
+    ...(col.hasAnyMarkdownSource ? [{ ident: "markdown_cache", callArg: "markdown_cache" }] : []),
+  ];
   const outliner =
     estimateIrNodeWeight(ir.root) > OUTLINE_ROOT_THRESHOLD
-      ? new IcedViewOutliner(moduleName, helperCallArgs)
+      ? new IcedViewOutliner(moduleName, outlinerSpecs)
       : undefined;
   const viewCtx = {
     ...(combinedFields ? combinedFields.ctxFields : {}),
@@ -167,6 +173,8 @@ export function emitRoutedUnitViewAndState(
     outliner,
     autoMessages,
     devtools: col.devtools,
+    compactDevtools: col.devtools,
+    stylePool: col.stylePool,
     hasAnyShortcuts: col.hasAnyShortcuts,
     trackComboBoxFocus: col.hasAnyShortcuts && col.hasAnyComboBox,
   };
@@ -176,7 +184,13 @@ export function emitRoutedUnitViewAndState(
   }
   const shortcutCheckBlocks = emitUnitShortcutCheckBlocks(
     ir.shortcuts,
-    { ...viewCtx, hoistPool: undefined, outliner: undefined },
+    {
+      ...viewCtx,
+      hoistPool: undefined,
+      outliner: undefined,
+      compactDevtools: false,
+      stylePool: undefined,
+    },
     appMsgVariant,
     "                ",
   );

@@ -185,10 +185,7 @@ function emitBoundaryUnit(
   col.viewFns.push(
     [
       "#[inline(never)]",
-      "#[allow(dead_code, unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args)]",
-      col.devtools || unit.outliner
-        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
-        : "#[allow(clippy::unnecessary_cast)]",
+      "#[allow(dead_code, unused_variables)]",
       `fn ${entry.viewFnName}<'a>(`,
       ...fnParams,
       `) -> ${returnType} {`,

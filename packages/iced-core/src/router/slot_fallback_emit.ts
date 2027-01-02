@@ -224,10 +224,7 @@ export function emitSlotFallback(
   col.viewFns.push(
     [
       "#[inline(never)]",
-      "#[allow(unused_variables, clippy::too_many_arguments, clippy::needless_borrows_for_generic_args)]",
-      col.devtools || unit.outliner
-        ? "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]"
-        : "#[allow(clippy::unnecessary_cast)]",
+      "#[allow(unused_variables)]",
       `fn ${fb.viewFnName}<'a>(`,
       ...fnParams,
       `) -> ${returnType} {`,

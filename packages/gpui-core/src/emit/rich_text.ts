@@ -230,7 +230,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     let fullText = "";
     let byteOffset = 0;
     let usesDark = false;
-    const highlightEntries: string[] = [];
+    const rawHighlights: Array<{ range: string; expr: string }> = [];
     const clickRanges: string[] = [];
     const clickMsgs: string[] = [];
 
@@ -256,7 +256,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
       const styleInfo = buildHighlightStyle(child.node, onLinkClick, ctx);
       if (styleInfo.usesDark) usesDark = true;
       if (styleInfo.highlightExpr) {
-        highlightEntries.push(`(${start}usize..${end}usize, ${styleInfo.highlightExpr})`);
+        rawHighlights.push({ range: `${start}usize..${end}usize`, expr: styleInfo.highlightExpr });
       }
       if (styleInfo.clickMsgExpr) {
         clickRanges.push(`${start}usize..${end}usize`);
@@ -264,21 +264,45 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
       }
     }
 
+    // Hoist repeated `gpui::HighlightStyle` (`Copy`) literals occurring >= 3 times (e.g. Shiki code blocks).
+    const styleCounts = new Map<string, number>();
+    for (const h of rawHighlights) {
+      styleCounts.set(h.expr, (styleCounts.get(h.expr) ?? 0) + 1);
+    }
+    const styleVars = new Map<string, string>();
+    const styleLets: string[] = [];
+    for (const [expr, cnt] of styleCounts.entries()) {
+      if (cnt >= 3) {
+        const varName = `__hs${styleVars.size}`;
+        styleVars.set(expr, varName);
+        styleLets.push(`let ${varName} = ${expr};`);
+      }
+    }
+    const highlightEntries = rawHighlights.map(
+      (h) => `(${h.range}, ${styleVars.get(h.expr) ?? h.expr})`,
+    );
+
     const baseStyled =
       highlightEntries.length > 0
         ? `gpui::StyledText::new(${escapeRustString(fullText)}).with_highlights([${highlightEntries.join(", ")}])`
         : `gpui::StyledText::new(${escapeRustString(fullText)})`;
 
+    const needsLocalDark = usesDark && !ctx.darkVarInScope;
+    const prefixLets = [
+      ...(needsLocalDark ? ["let __draki_dark = theme_mode.is_dark();"] : []),
+      ...styleLets,
+    ];
+    const prefixBlock = prefixLets.length > 0 ? `${prefixLets.join(" ")} ` : "";
+
     if (clickMsgs.length > 0) {
       const idExpr = allocElementIdExpr("rtext", undefined, ctx);
-      const darkLine = usesDark ? "let __draki_dark = theme_mode.is_dark();\n" : "";
       const rangesExpr =
         clickRanges.length === 1
           ? `std::iter::once(${clickRanges[0]!}).collect()`
           : `vec![${clickRanges.join(", ")}]`;
-      textElementExpr = `{ ${darkLine}let __draki_app = cx.entity(); let __draki_msgs: Vec<AppMessage> = vec![${clickMsgs.join(", ")}]; gpui::InteractiveText::new(${idExpr}, ${baseStyled}).on_click(${rangesExpr}, move |__draki_idx, window, cx| { if let Some(__draki_msg) = __draki_msgs.get(__draki_idx).cloned() { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }) }`;
-    } else if (usesDark) {
-      textElementExpr = `{ let __draki_dark = theme_mode.is_dark(); ${baseStyled} }`;
+      textElementExpr = `{ ${prefixBlock}let __draki_app = cx.entity(); let __draki_msgs: Vec<AppMessage> = vec![${clickMsgs.join(", ")}]; gpui::InteractiveText::new(${idExpr}, ${baseStyled}).on_click(${rangesExpr}, move |__draki_idx, window, cx| { if let Some(__draki_msg) = __draki_msgs.get(__draki_idx).cloned() { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg, window, cx)); } }) }`;
+    } else if (prefixLets.length > 0) {
+      textElementExpr = `{ ${prefixLets.join(" ")} ${baseStyled} }`;
     } else {
       textElementExpr = baseStyled;
     }
@@ -362,7 +386,7 @@ export function emitRichText(node: IrNode, ctx: EmitViewContext): string {
     const hasLinks = linkCount > 0;
     // Pre-size: exact static bytes plus a small per-binding allowance for dynamic segments.
     const capacity = staticBytes + dynamicSegments * RICH_TEXT_DYNAMIC_SEGMENT_BYTES;
-    if (usesDark) stmts.push("let __draki_dark = theme_mode.is_dark();");
+    if (usesDark && !ctx.darkVarInScope) stmts.push("let __draki_dark = theme_mode.is_dark();");
     if (usesFmtWrite) stmts.push("use std::fmt::Write as _;");
     stmts.push(`let mut __draki_txt = String::with_capacity(${capacity}usize);`);
     if (hasHighlights) {

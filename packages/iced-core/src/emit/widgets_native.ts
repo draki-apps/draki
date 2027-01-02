@@ -14,6 +14,7 @@ import {
   readPadding,
   statePathExpr,
 } from "./primitives.ts";
+import { OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT } from "./outline.ts";
 import { emitSingleOrColumnChildren, maybeOutlineIcedNode } from "./widgets_basic.ts";
 
 export function emitOpaque(
@@ -77,7 +78,12 @@ export function emitTable(
     let viewClosure: string;
     if (spec.rows_state) {
       const innerCtx: EmitViewContext = { ...ctx, inLocalScope: true, inlineChainDepth: 0 };
-      const cellExpr = maybeOutlineIcedNode(col.cell!, innerCtx, emitNode);
+      const cellExpr = maybeOutlineIcedNode(
+        col.cell!,
+        innerCtx,
+        emitNode,
+        OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT,
+      );
       viewClosure = `|row| iced::Element::from(${cellExpr})`;
     } else {
       const cells = col.static_cells ?? [];

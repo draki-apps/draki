@@ -20,7 +20,7 @@ import {
 import { formatRustCode } from "./format.ts";
 import { generateAppRouterRs } from "./router_emit.ts";
 
-export { emitNode } from "./emit.ts";
+export { emitNode, minifySvgXml } from "./emit.ts";
 export {
   generateAppRouterRs,
   type GenerateAppRouterOptions,

@@ -1,5 +1,6 @@
 import {
   internSvgPoolIcon,
+  nodeClipsChildren,
   resolveRegisteredFont,
   resolveRegisteredImage,
   shouldExternalizeAsset,
@@ -14,6 +15,10 @@ import {
 import type { AutoMessageCollector } from "../state_emit.ts";
 import type { ViewHoistPool } from "./hoist.ts";
 import type { IcedViewOutliner } from "./outline.ts";
+import { IcedStylePool } from "./style_dedup.ts";
+import { minifySvgXml } from "./svg_minify.ts";
+
+export { IcedStylePool, minifySvgXml };
 
 export type ViewMode =
   | {
@@ -69,6 +74,10 @@ export interface EmitViewContext {
   loopKeyExprs?: Array<IrExpr | undefined>;
   /** Enable embedded DevTools element wrappers and live chart instrumentation. */
   devtools?: boolean;
+  /** True when `generateAppRouterRs` compact DevTools helper functions & aliases are in scope. */
+  compactDevtools?: boolean;
+  /** Global frequency-based Iced font & non-capturing style closure deduplicator. */
+  stylePool?: IcedStylePool;
   /** True when the app declares any in-app keyboard shortcuts (wires TextEditor Escape capture). */
   hasAnyShortcuts?: boolean;
   /** True when `<ComboBox>` should be wrapped in `__DrakiComboBoxFocus` for focusable::count(). */
@@ -364,11 +373,154 @@ export function emitCssTransformParserHelper(): string[] {
   ];
 }
 
+export type TrackedIcedTextInfo =
+  | { kind: "none" }
+  | { kind: "static"; literal: string }
+  | { kind: "dynamic"; closure: string };
+
+/**
+ * Emits module-level DevTools helpers & aliases for Iced so `--devtools` builds avoid
+ * emitting two anonymous closures per UI node and collapse 10-line `TrackedNodeSpec` calls.
+ */
+export function emitIcedCompactDevToolsHelpers(): string[] {
+  return [
+    "#[allow(unused_imports)]",
+    "use draki_iced_core::devtools::{",
+    "    TrackedNodeSpec as __DtSpec, track_node_if_active as __dt_track_dyn,",
+    "};",
+    "#[allow(dead_code)]",
+    "fn __draki_dt_none() -> Option<String> {",
+    "    None",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __draki_dt_node<'a, M: 'a>(",
+    "    active: bool,",
+    "    el: impl Into<iced::Element<'a, M>>,",
+    "    uid: u32,",
+    "    test_id: Option<&'static str>,",
+    "    tag: &'static str,",
+    "    clip_children: bool,",
+    "    hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+    ") -> iced::Element<'a, M> {",
+    "    let el = el.into();",
+    "    if !active {",
+    "        return el;",
+    "    }",
+    "    __dt_track_dyn(",
+    "        true,",
+    "        el,",
+    "        __DtSpec { uid, test_id, tag, clip_children },",
+    "        __draki_dt_none,",
+    "        __draki_dt_none,",
+    "        hub,",
+    "    )",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code, clippy::too_many_arguments)]",
+    "fn __draki_dt_text<'a, M: 'a>(",
+    "    active: bool,",
+    "    el: impl Into<iced::Element<'a, M>>,",
+    "    uid: u32,",
+    "    test_id: Option<&'static str>,",
+    "    tag: &'static str,",
+    "    clip_children: bool,",
+    "    text: &'static str,",
+    "    hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+    ") -> iced::Element<'a, M> {",
+    "    let el = el.into();",
+    "    if !active {",
+    "        return el;",
+    "    }",
+    "    __dt_track_dyn(",
+    "        true,",
+    "        el,",
+    "        __DtSpec { uid, test_id, tag, clip_children },",
+    "        __draki_dt_none,",
+    "        move || Some(text.to_string()),",
+    "        hub,",
+    "    )",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __dt_n<'a, M: 'a>(",
+    "    active: bool,",
+    "    el: impl Into<iced::Element<'a, M>>,",
+    "    uid: u32,",
+    "    tag: &'static str,",
+    "    hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+    ") -> iced::Element<'a, M> {",
+    "    __draki_dt_node(active, el, uid, None, tag, false, hub)",
+    "}",
+    "#[inline(always)]",
+    "#[allow(dead_code)]",
+    "fn __dt_s<'a, M: 'a>(",
+    "    active: bool,",
+    "    el: impl Into<iced::Element<'a, M>>,",
+    "    uid: u32,",
+    "    tag: &'static str,",
+    "    text: &'static str,",
+    "    hub: &'a draki_iced_core::draki_devtools::DevToolsHub,",
+    ") -> iced::Element<'a, M> {",
+    "    __draki_dt_text(active, el, uid, None, tag, false, text, hub)",
+    "}",
+  ];
+}
+
+export function wrapIcedTrackedNode(
+  expr: string,
+  node: IrNode,
+  ctx: EmitViewContext,
+  loopKeyClosure: string,
+  textInfo: TrackedIcedTextInfo,
+): string {
+  const uid = node.debug?.uid;
+  if (!ctx.devtools || uid === undefined) return expr;
+
+  const testIdOpt = node.debug?.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
+  const tagLit = JSON.stringify(node.tag);
+  const clip = nodeClipsChildren(node);
+  const inLoop = (ctx.loopIndexVars?.length ?? 0) > 0;
+
+  if (!ctx.compactDevtools) {
+    const textClosure =
+      textInfo.kind === "none"
+        ? "|| None"
+        : textInfo.kind === "static"
+          ? `|| Some((${textInfo.literal}).to_string())`
+          : textInfo.closure;
+    return `draki_iced_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_iced_core::devtools::TrackedNodeSpec { uid: ${uid}u32, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
+  }
+
+  if (!inLoop) {
+    if (textInfo.kind === "none") {
+      return !node.debug?.testId && !clip
+        ? `__dt_n(devtools_active, ${expr}, ${uid}, ${tagLit}, devtools_hub)`
+        : `__draki_dt_node(devtools_active, ${expr}, ${uid}, ${testIdOpt}, ${tagLit}, ${clip}, devtools_hub)`;
+    }
+    if (textInfo.kind === "static") {
+      return !node.debug?.testId && !clip
+        ? `__dt_s(devtools_active, ${expr}, ${uid}, ${tagLit}, ${textInfo.literal}, devtools_hub)`
+        : `__draki_dt_text(devtools_active, ${expr}, ${uid}, ${testIdOpt}, ${tagLit}, ${clip}, ${textInfo.literal}, devtools_hub)`;
+    }
+    return `__dt_track_dyn(devtools_active, ${expr}, __DtSpec { uid: ${uid}, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, __draki_dt_none, ${textInfo.closure}, devtools_hub)`;
+  }
+
+  const textArg =
+    textInfo.kind === "none"
+      ? "__draki_dt_none"
+      : textInfo.kind === "static"
+        ? `|| Some(${textInfo.literal}.to_string())`
+        : textInfo.closure;
+  return `__dt_track_dyn(devtools_active, ${expr}, __DtSpec { uid: ${uid}, test_id: ${testIdOpt}, tag: ${tagLit}, clip_children: ${clip} }, ${loopKeyClosure}, ${textArg}, devtools_hub)`;
+}
+
 export function emitSvgPoolConstants(svgPool: Map<string, string>): string[] {
   const lines: string[] = [];
   for (const [xml, constName] of sortSvgPoolEntries(svgPool)) {
+    const minXml = minifySvgXml(xml);
     lines.push(
-      `static ${constName}: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new(|| iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes()));`,
+      `static ${constName}: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new(|| iced::widget::svg::Handle::from_memory(${JSON.stringify(minXml)}.as_bytes()));`,
     );
   }
   return lines;
@@ -455,10 +607,11 @@ export function collectReferencedFontAssets(roots: readonly IrNode[]): FontFileA
 }
 
 export function internSvg(xml: string, ctx: EmitViewContext): string {
+  const minXml = minifySvgXml(xml);
   if (!ctx.svgPool) {
-    return `iced::widget::svg::Handle::from_memory(${JSON.stringify(xml)}.as_bytes())`;
+    return `iced::widget::svg::Handle::from_memory(${JSON.stringify(minXml)}.as_bytes())`;
   }
-  return `${internSvgPoolIcon(xml, ctx.svgPool)}.clone()`;
+  return `${internSvgPoolIcon(minXml, ctx.svgPool)}.clone()`;
 }
 
 export function hasColorTransition(node: IrNode): boolean {

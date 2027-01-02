@@ -6,17 +6,20 @@ import { createViewHoistPool, type ViewHoistPool } from "./hoist.ts";
  * Debug-mode (`opt-level = 0`) stack-frame outlining thresholds for Iced.
  *
  * In Rust Debug builds, LLVM does not overlap stack slots across `if/else` arms
- * or sibling widget builder chains within a single function. Outlining heavy
- * subtrees and sibling chunks into `#[inline(never)]` helpers bounds every
- * view function's Debug stack frame to O(budget) while leaving small views inline.
+ * or sibling widget builder chains within a single function. Tuned budgets keep
+ * every function's Debug stack frame strictly bounded (`< 32-48 KiB`, well under
+ * 64 KiB) while coalescing small leaf and sibling subtrees to slash outlined
+ * micro-function boilerplate by 3x-10x.
  */
 export const OUTLINE_ROOT_THRESHOLD = 48;
-export const OUTLINE_SUBTREE_THRESHOLD = 10;
-export const OUTLINE_SHOW_CHAIN_BUDGET = 10;
-export const OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT = 2;
-export const OUTLINE_CHILDREN_CHUNK_WEIGHT = 20;
-export const OUTLINE_CHILDREN_MAX_INLINE = 8;
+export const OUTLINE_SUBTREE_THRESHOLD = 24;
+export const OUTLINE_SHOW_CHAIN_BUDGET = 12;
+export const OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT = 10;
+export const OUTLINE_SHOW_INLINE_ACCUM_BUDGET = 24;
+export const OUTLINE_CHILDREN_CHUNK_WEIGHT = 44;
+export const OUTLINE_CHILDREN_MAX_INLINE = 18;
 export const OUTLINE_SINGLE_WRAPPER_MAX_DEPTH = 6;
+export const OUTLINE_DEEP_WRAPPER_MIN_WEIGHT = 4;
 
 /** Shortcut chunking thresholds for `App::match_shortcut`. */
 export const SHORTCUT_OUTLINE_THRESHOLD = 16;
@@ -177,11 +180,18 @@ export function irChildrenContainSlot(
 
 export type OutlinedIcedReturnKind = "element" | "vec" | "option";
 
+export interface OutlinerParamSpec {
+  ident: string;
+  callArg: string;
+  decl?: string;
+}
+
 export interface OutlinedIcedHelper {
   fnName: string;
   returnKind: OutlinedIcedReturnKind;
   hoistPool: ViewHoistPool;
   body: string;
+  usedIdents: ReadonlySet<string>;
 }
 
 function makeHoistRoot(target: IrNode | readonly IrChild[]): IrNode {
@@ -204,22 +214,46 @@ function formatIcedClosureReturnType(kind: OutlinedIcedReturnKind): string {
   return "iced::Element<'a, _>";
 }
 
+/** Collects all Rust identifier tokens in `code` (conservative: never misses a referenced param). */
+export function collectReferencedRustIdents(code: string): Set<string> {
+  return new Set(code.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+}
+
+function extractParamIdent(declLine: string): string {
+  const trimmed = declLine.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === -1) return trimmed;
+  return trimmed
+    .slice(0, colonIdx)
+    .replace(/^mut\s+/, "")
+    .trim();
+}
+
 /**
  * Collects private `#[inline(never)] fn __draki_view_sub_<scope>_<N><'a>(...)`
- * helpers for a single Iced view unit. Inside `<For>` / `<Table>` scopes where
- * loop variables are in scope, falls back to `__draki_outline(|| -> ... { ... })`.
+ * helpers for a single Iced view unit, eliding unused parameters per helper.
+ * Inside `<For>` / `<Table>` scopes where loop variables are in scope, falls back
+ * to `__draki_outline(|| -> ... { ... })`.
  */
 export class IcedViewOutliner {
   private readonly scope: string;
-  private readonly callArgs: string;
+  private readonly paramSpecs: readonly OutlinerParamSpec[];
   public readonly helpers: OutlinedIcedHelper[] = [];
   public needsClosureHelper = false;
   public readonly weightCache = new WeakMap<IrNode, number>();
   public readonly slotCache = new WeakMap<IrNode, boolean>();
 
-  constructor(scope: string, callArgs: string) {
+  constructor(scope: string, callArgsOrSpecs: string | readonly OutlinerParamSpec[]) {
     this.scope = scope;
-    this.callArgs = callArgs;
+    if (typeof callArgsOrSpecs === "string") {
+      this.paramSpecs = callArgsOrSpecs
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .map((ident) => ({ ident, callArg: ident }));
+    } else {
+      this.paramSpecs = callArgsOrSpecs;
+    }
   }
 
   public canOutlineTopLevel(ctx: EmitViewContext, hasSlot: boolean): boolean {
@@ -247,6 +281,7 @@ export class IcedViewOutliner {
         returnKind,
         hoistPool: subHoistPool,
         body: "",
+        usedIdents: new Set(),
       };
       this.helpers.push(placeholder);
       const subCtx: EmitViewContext = {
@@ -254,8 +289,17 @@ export class IcedViewOutliner {
         hoistPool: subHoistPool,
         inlineChainDepth: 0,
       };
-      placeholder.body = emitBody(subCtx);
-      return `${fnName}(${this.callArgs})`;
+      const body = emitBody(subCtx);
+      const hoistLets = subHoistPool.emitLetStatements("    ");
+      const fullCode = hoistLets.length > 0 ? `${hoistLets.join("\n")}\n${body}` : body;
+      const usedIdents = collectReferencedRustIdents(fullCode);
+      placeholder.body = body;
+      placeholder.usedIdents = usedIdents;
+
+      const keptArgs = this.paramSpecs
+        .filter((p) => usedIdents.has(p.ident))
+        .map((p) => p.callArg);
+      return `${fnName}(${keptArgs.join(", ")})`;
     }
 
     this.needsClosureHelper = true;
@@ -272,16 +316,29 @@ export class IcedViewOutliner {
     fnParams: readonly string[],
     elementMsgType: string,
   ): string[] {
+    const declByIdent = new Map<string, string>();
+    for (const spec of this.paramSpecs) {
+      if (spec.decl) declByIdent.set(spec.ident, spec.decl);
+    }
+    for (const line of fnParams) {
+      declByIdent.set(extractParamIdent(line), line);
+    }
     return this.helpers.map((h) => {
       const retType = formatIcedReturnType(h.returnKind, elementMsgType);
+      const keptDecls = this.paramSpecs
+        .filter((p) => h.usedIdents.has(p.ident))
+        .map((p) => declByIdent.get(p.ident))
+        .filter((d): d is string => Boolean(d));
+      const hoistLines = h.hoistPool.emitLetStatements("    ");
+      const sigLine =
+        keptDecls.length === 0
+          ? `fn ${h.fnName}<'a>() -> ${retType} {`
+          : [`fn ${h.fnName}<'a>(`, ...keptDecls, `) -> ${retType} {`].join("\n");
       return [
         "#[inline(never)]",
-        "#[allow(unused_variables, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]",
-        "#[allow(clippy::unnecessary_cast, clippy::useless_conversion, clippy::vec_init_then_push)]",
-        `fn ${h.fnName}<'a>(`,
-        ...fnParams,
-        `) -> ${retType} {`,
-        ...h.hoistPool.emitLetStatements("    "),
+        ...(keptDecls.length > 0 ? ["#[allow(unused_variables)]"] : []),
+        sigLine,
+        ...hoistLines,
         `    ${h.body}`,
         "}",
       ].join("\n");

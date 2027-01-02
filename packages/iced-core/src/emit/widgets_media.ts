@@ -143,11 +143,20 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
     expr += `.style(move |_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(draki_lerp_color(${emitColor(color)}, ${emitColor(darkColor)}, anim.dark_t)) })`;
   } else if (darkColor) {
     const lightExpr = color ? emitColor(color) : "theme.palette().text";
-    expr += `.style(|theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(if theme.extended_palette().is_dark { ${emitColor(darkColor)} } else { ${lightExpr} }) })`;
+    const body = `iced::widget::svg::Style { color: Some(if theme.extended_palette().is_dark { ${emitColor(darkColor)} } else { ${lightExpr} }) }`;
+    const inlineClosure = `|theme: &iced::Theme, _status| ${body}`;
+    const arg = ctx.stylePool ? ctx.stylePool.internSvgStyle(inlineClosure, body, true) : inlineClosure;
+    expr += `.style(${arg})`;
   } else if (color) {
-    expr += `.style(|_theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(${emitColor(color)}) })`;
+    const body = `iced::widget::svg::Style { color: Some(${emitColor(color)}) }`;
+    const inlineClosure = `|_theme: &iced::Theme, _status| ${body}`;
+    const arg = ctx.stylePool ? ctx.stylePool.internSvgStyle(inlineClosure, body, false) : inlineClosure;
+    expr += `.style(${arg})`;
   } else {
-    expr += `.style(|theme: &iced::Theme, _status| iced::widget::svg::Style { color: Some(theme.palette().text) })`;
+    const body = "iced::widget::svg::Style { color: Some(theme.palette().text) }";
+    const inlineClosure = `|theme: &iced::Theme, _status| ${body}`;
+    const arg = ctx.stylePool ? ctx.stylePool.internSvgStyle(inlineClosure, body, true) : inlineClosure;
+    expr += `.style(${arg})`;
   }
 
   const animate = readString(node.props, "animate", "Svg");

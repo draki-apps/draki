@@ -18,6 +18,7 @@ import {
   emitDevToolsDivExpr,
   internImage,
   internSvg,
+  minifySvgXml,
   type EmitViewContext,
   type NodeEmitter,
 } from "./context.ts";
@@ -42,6 +43,7 @@ import {
   readRadius,
   readString,
 } from "./primitives.ts";
+import { OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT } from "./outline.ts";
 import { emitSingleOrColElement, maybeOutlineGpuiNode } from "./widgets_basic.ts";
 
 function emitStringCallbackOpt(
@@ -634,12 +636,13 @@ function tryEmitCompactGpuiSvg(
   const heightExpr = emitCompactGpuiLengthOpt(readLength(node.props, "height", "Svg"));
   if (!widthExpr || !heightExpr) return undefined;
 
+  const darkCond = ctx.darkVarInScope ? "__draki_dark" : "theme_mode.is_dark()";
   const lightColor = readColor(node.props, "color", "Svg");
   const darkColor = readColor(darkDiff, "color", "Svg");
   const defaultColor = `gpui_component::ActiveTheme::theme(${themeArg}).foreground`;
   const lightColorExpr = lightColor ? emitGpuiColor(lightColor) : defaultColor;
   const colorExpr = darkColor
-    ? `if theme_mode.is_dark() { ${emitGpuiColor(darkColor)} } else { ${lightColorExpr} }`
+    ? `if ${darkCond} { ${emitGpuiColor(darkColor)} } else { ${lightColorExpr} }`
     : lightColorExpr;
 
   const lightOpacity = readNumber(node.props, "opacity", "Svg");
@@ -647,7 +650,7 @@ function tryEmitCompactGpuiSvg(
   const lightOpExpr = lightOpacity !== undefined ? `Some(${formatFloat(lightOpacity)})` : "None";
   const opacityExpr =
     darkOpacity !== undefined
-      ? `if theme_mode.is_dark() { Some(${formatFloat(darkOpacity)}) } else { ${lightOpExpr} }`
+      ? `if ${darkCond} { Some(${formatFloat(darkOpacity)}) } else { ${lightOpExpr} }`
       : lightOpExpr;
 
   const keyLit = escapeRustString(cacheKey);
@@ -735,8 +738,9 @@ function staticSvgCacheKey(constName: string, xml: string): string {
 }
 
 export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
-  const xml = readString(node.props, "content", "Svg");
-  if (!xml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
+  const rawXml = readString(node.props, "content", "Svg");
+  if (!rawXml) throw new StaticEvalError(`<Svg> requires static "content" SVG XML string.`);
+  const xml = minifySvgXml(rawXml);
   const constName = internSvg(xml, ctx);
   const themeArg = ctx.tooltipCaptures ? "cx" : "&**cx";
   const cacheKey = staticSvgCacheKey(constName, xml);
@@ -928,7 +932,7 @@ export function emitTable(
     };
     const cells = spec.columns.map((col) => {
       const cellEl = col.cell
-        ? maybeOutlineGpuiNode(col.cell, innerCtx, emitNode)
+        ? maybeOutlineGpuiNode(col.cell, innerCtx, emitNode, OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT)
         : "gpui::div().into_any_element()";
       return `gpui::div().flex_1().px(gpui::px(${formatFloat(padX)})).py(gpui::px(${formatFloat(padY)})).child(${cellEl})`;
     });

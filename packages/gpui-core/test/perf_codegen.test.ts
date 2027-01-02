@@ -197,7 +197,7 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
     }
   });
 
-  test("outlines a 45-arm <Show> chain into #[inline(never)] helpers sharing the view signature", () => {
+  test("outlines a 45-arm <Show> chain into #[inline(never)] helpers with dead-parameter elision", () => {
     const code = emitPage(() => {
       const [section] = useUiState("s0", "section");
       return jsx(Column, {
@@ -209,19 +209,17 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
 
     const helperDefs = countMatches(
       code,
-      /#\[inline\(never\)\]\n#\[allow\(unused_variables,[^\n]*clippy::too_many_arguments[^\n]*\]\nfn __draki_view_sub_page_home_\d+\(/g,
+      /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)*fn __draki_view_sub_page_home_\d+\(/g,
     );
     assert.ok(helperDefs >= 45, `expected >= 45 outlined helpers, got ${helperDefs}`);
 
-    // Helper params mirror the enclosing view function exactly.
+    // Pure static arm elides all unused view parameters (`state`, `router`, `inputs`, `window`, `cx`).
     const viewSig = /fn view_page_home\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
-    const helperSig = /fn __draki_view_sub_page_home_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
+    const helperSig = /fn __draki_view_sub_page_home_0\(([^)]*)\) -> gpui::AnyElement \{/.exec(code);
     assert.ok(viewSig && helperSig);
-    assert.equal(helperSig[1], viewSig[1]);
-    assert.ok(helperSig[1]!.includes("state: &page_home::State,"));
-    assert.ok(
-      code.includes("__draki_view_sub_page_home_0(state, router, theme_mode, inputs, window, cx)"),
-    );
+    assert.equal(helperSig[1]!.trim(), "");
+    assert.ok(viewSig[1]!.includes("state: &page_home::State,"));
+    assert.ok(code.includes("__draki_view_sub_page_home_0()"));
 
     // The view function body itself only contains calls, not the 45 inlined arm trees.
     const viewBody = code.slice(code.indexOf("fn view_page_home("));
@@ -332,7 +330,7 @@ describe("@draki/gpui-core deterministic perf codegen", () => {
 
     const helpers = countMatches(code, /fn __draki_view_sub_layout_root_\d+\(/g);
     assert.ok(helpers >= 5, `expected >= 5 non-slot outlined layout helpers, got ${helpers}`);
-    const helperSig = /fn __draki_view_sub_layout_root_0\(\n([\s\S]*?)\) -> gpui::AnyElement \{/.exec(code);
+    const helperSig = /fn __draki_view_sub_layout_root_0\(([^)]*)\) -> gpui::AnyElement \{/.exec(code);
     assert.ok(helperSig);
     assert.ok(!helperSig[1]!.includes("children: gpui::AnyElement"));
     assert.ok(/fn view_layout_root\([\s\S]*?children: gpui::AnyElement,/.test(code));

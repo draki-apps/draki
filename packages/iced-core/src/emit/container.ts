@@ -277,8 +277,17 @@ function emitHoverInteractiveContainer(
     lines.push(matchExpr);
   }
 
-  const themeParam = !textColor || needsIsDark ? "theme: &iced::Theme" : "_theme";
-  expr += `.style(move |${themeParam}, status| { ${lines.join(" ")} })`;
+  const needsTheme = !textColor || needsIsDark;
+  const themeParam = needsTheme ? "theme: &iced::Theme" : "_theme";
+  const capturesEnv =
+    pulse || usedDataIndices.size > 0 || dynBox.hasAny || dynDarkBox.hasAny || dynHoverBox.hasAny;
+  const bodyStr = lines.join(" ");
+  const inlineClosure = `${capturesEnv ? "move " : ""}|${themeParam}, status| { ${bodyStr} }`;
+  const styleArg =
+    !capturesEnv && ctx.stylePool
+      ? ctx.stylePool.internButtonStyle(inlineClosure, bodyStr, needsTheme, true)
+      : inlineClosure;
+  expr += `.style(${styleArg})`;
 
   const maxWidth = readNumber(node.props, "max_width", "Container");
   const maxHeight = readNumber(node.props, "max_height", "Container");
@@ -296,7 +305,7 @@ function emitHoverInteractiveContainer(
   }
   preludeLets.push(...dynBox.lets, ...dynDarkBox.lets, ...dynHoverBox.lets);
   const finalExpr = wrapWithPreludeLets(expr, preludeLets);
-  return wrapPerSideBorders(finalExpr, node);
+  return wrapPerSideBorders(finalExpr, node, ctx);
 }
 
 export function emitContainer(
@@ -525,8 +534,18 @@ export function emitContainer(
         : undefined;
     if (singleRuleTrue) {
       const isDarkLine = needsIsDark ? "let is_dark = theme.extended_palette().is_dark; " : "";
-      const styleTrue = `.style(|${themeParam}| { ${isDarkLine}let mut style = ${styleInit}; ${singleRuleTrue.join(" ")} style })`;
-      const styleFalse = `.style(|${themeParam}| { ${isDarkLine}${styleInit} })`;
+      const bodyTrue = `${isDarkLine}let mut style = ${styleInit}; ${singleRuleTrue.join(" ")} style`;
+      const bodyFalse = `${isDarkLine}${styleInit}`;
+      const closureTrue = `|${themeParam}| { ${bodyTrue} }`;
+      const closureFalse = `|${themeParam}| { ${bodyFalse} }`;
+      const argTrue = ctx.stylePool
+        ? ctx.stylePool.internContainerStyle(closureTrue, bodyTrue, needsIsDark)
+        : closureTrue;
+      const argFalse = ctx.stylePool
+        ? ctx.stylePool.internContainerStyle(closureFalse, bodyFalse, needsIsDark)
+        : closureFalse;
+      const styleTrue = `.style(${argTrue})`;
+      const styleFalse = `.style(${argFalse})`;
       expr = emitBranchedStyle(expr, dataConds!.vars[0]!, styleTrue, styleFalse);
     } else {
     const lines: string[] = [];
@@ -550,9 +569,18 @@ export function emitContainer(
     expr += `.style(move |${themeParam}| { let mut style = ${styleInit}; ${pulseApply} style })`;
   } else if (darkStyle) {
     const baseInit = baseStyle ?? "iced::widget::container::Style::default()";
-    expr += `.style(|theme: &iced::Theme| { let base = ${baseInit}; if theme.extended_palette().is_dark { ${darkStyle} } else { base } })`;
+    const body = `let base = ${baseInit}; if theme.extended_palette().is_dark { ${darkStyle} } else { base }`;
+    const inlineClosure = `|theme: &iced::Theme| { ${body} }`;
+    const styleArg = ctx.stylePool
+      ? ctx.stylePool.internContainerStyle(inlineClosure, body, true)
+      : inlineClosure;
+    expr += `.style(${styleArg})`;
   } else if (baseStyle) {
-    expr += `.style(|_theme| ${baseStyle})`;
+    const inlineClosure = `|_theme| ${baseStyle}`;
+    const styleArg = ctx.stylePool
+      ? ctx.stylePool.internContainerStyle(inlineClosure, baseStyle, false)
+      : inlineClosure;
+    expr += `.style(${styleArg})`;
   }
 
   const preludeLets: string[] = [];
@@ -561,10 +589,10 @@ export function emitContainer(
   }
   preludeLets.push(...dynBox.lets, ...dynDarkBox.lets);
   const finalExpr = wrapWithPreludeLets(expr, preludeLets);
-  return wrapPerSideBorders(finalExpr, node);
+  return wrapPerSideBorders(finalExpr, node, ctx);
 }
 
-function emitPerSideBarStyle(node: IrNode): string {
+function emitPerSideBarStyle(node: IrNode, ctx: EmitViewContext): string {
   const light = readColor(node.props, "border_color", "Container") ?? {
     r: 212,
     g: 212,
@@ -574,12 +602,22 @@ function emitPerSideBarStyle(node: IrNode): string {
     ? readColor(node.dark.props, "border_color", "Container")
     : undefined;
   if (dark) {
-    return `.style(|theme: &iced::Theme| iced::widget::container::Style { background: Some(if theme.extended_palette().is_dark { ${emitColor(dark)} } else { ${emitColor(light)} }.into()), ..Default::default() })`;
+    const body = `iced::widget::container::Style { background: Some(if theme.extended_palette().is_dark { ${emitColor(dark)} } else { ${emitColor(light)} }.into()), ..Default::default() }`;
+    const inlineClosure = `|theme: &iced::Theme| ${body}`;
+    const arg = ctx.stylePool
+      ? ctx.stylePool.internContainerStyle(inlineClosure, body, true)
+      : inlineClosure;
+    return `.style(${arg})`;
   }
-  return `.style(|_theme| iced::widget::container::Style { background: Some(${emitColor(light)}.into()), ..Default::default() })`;
+  const body = `iced::widget::container::Style { background: Some(${emitColor(light)}.into()), ..Default::default() }`;
+  const inlineClosure = `|_theme| ${body}`;
+  const arg = ctx.stylePool
+    ? ctx.stylePool.internContainerStyle(inlineClosure, body, false)
+    : inlineClosure;
+  return `.style(${arg})`;
 }
 
-function wrapPerSideBorders(innerExpr: string, node: IrNode): string {
+function wrapPerSideBorders(innerExpr: string, node: IrNode, ctx: EmitViewContext): string {
   if (readNumber(node.props, "border_width", "Container") !== undefined) {
     return innerExpr;
   }
@@ -591,7 +629,7 @@ function wrapPerSideBorders(innerExpr: string, node: IrNode): string {
     return innerExpr;
   }
 
-  const barStyle = emitPerSideBarStyle(node);
+  const barStyle = emitPerSideBarStyle(node, ctx);
   const width = readLength(node.props, "width", "Container");
   let out = innerExpr;
 

@@ -16,6 +16,7 @@ import {
 } from "@draki/core";
 export { assertIdent, escapeRustString, formatFloat, formatIntOrFloat };
 import type { EmitViewContext, LoopVarInfo } from "./context.ts";
+import type { IcedStylePool } from "./style_dedup.ts";
 
 export interface RgbaColor {
   r: number;
@@ -799,6 +800,7 @@ export const DEFAULT_ICED_FONT_FAMILY_EXPR =
 export function emitFontStruct(
   props: Record<string, IrValue>,
   tag: PrimitiveTag,
+  stylePool?: IcedStylePool,
 ): string | null {
   const family = readString(props, "font_family", tag);
   const weight = readString(props, "weight", tag);
@@ -818,7 +820,8 @@ export function emitFontStruct(
   if (!family) {
     fields.unshift(`family: ${DEFAULT_ICED_FONT_FAMILY_EXPR}`);
   }
-  return `iced::Font { ${fields.join(", ")}, ..iced::Font::DEFAULT }`;
+  const raw = `iced::Font { ${fields.join(", ")}, ..iced::Font::DEFAULT }`;
+  return stylePool ? stylePool.internFont(raw) : raw;
 }
 
 export function emitHorizontalAlign(align: string, tag: PrimitiveTag): string {

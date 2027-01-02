@@ -2962,7 +2962,11 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /sec\.surface_sync\.as_ref\(\)/);
     assert.match(code, /fn resolve_devtools_capture_target\(/);
     assert.match(code, /fn fallback_secondary_window\(/);
-    assert.match(code, /draki_iced_core::devtools::track_node_if_active\(/);
+    assert.match(code, /track_node_if_active as __dt_track_dyn/);
+    assert.match(
+      code,
+      /\b(?:__dt_n|__dt_s|__draki_dt_node|__draki_dt_text|__dt_track_dyn)\(\s*devtools_active\b/,
+    );
     assert.match(code, /\|\| Some\(format!\("\{\}", index\)\)/);
     assert.match(code, /devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub/);
 
@@ -3017,8 +3021,14 @@ describe("@draki/iced-core codegen", () => {
     const columnUid = codemap.nodes.find((n) => n.id === "page:Home#0")?.uid;
     const chartUid = codemap.nodes.find((n) => n.id === "page:Home#3")?.uid;
     assert.ok(columnUid && chartUid);
-    assert.match(code, new RegExp(`uid:\\s*${columnUid}u32\\b`));
-    assert.match(code, new RegExp(`uid:\\s*${chartUid}u32\\b`));
+    assert.match(
+      code,
+      new RegExp(`(?:uid:\\s*${columnUid}(?:u32)?\\b|,\\s*${columnUid},\\s*"Column")`),
+    );
+    assert.match(
+      code,
+      new RegExp(`(?:uid:\\s*${chartUid}(?:u32)?\\b|,\\s*${chartUid},\\s*(?:Some\\([^)]*\\),\\s*)?"Chart")`),
+    );
 
     // Negative control: Slot / Show / For structural wrappers are NEVER passed to track_node_if_active.
     const slotChildrenUid = codemap.nodes.find((n) => n.id === "layout:Root#1")?.uid;
@@ -3028,10 +3038,14 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(slotChildrenUid && slotInspectorUid && showUid && forUid);
     assert.doesNotMatch(
       code,
-      /track_node_if_active\(\s*devtools_active,\s*(?:iced::Element::from\()?(?:children|inspector)\b/,
+      /(?:track_node_if_active|__dt_n|__draki_dt_node)\(\s*devtools_active,\s*(?:iced::Element::from\()?(?:children|inspector)\b/,
     );
     for (const excludedUid of [slotChildrenUid, slotInspectorUid, showUid, forUid]) {
-      assert.doesNotMatch(code, new RegExp(`uid:\\s*${excludedUid}u32\\b`));
+      assert.doesNotMatch(code, new RegExp(`uid:\\s*${excludedUid}(?:u32)?\\b`));
+      assert.doesNotMatch(
+        code,
+        new RegExp(`(?:__dt_n|__dt_s|__draki_dt_node|__draki_dt_text)\\([\\s\\S]*?,\\s*${excludedUid},\\s*(?:Some|None|"(?:Slot|Show|For)")`),
+      );
     }
 
     // Verify `iced()` target respects options.devtools override (emits only mod.rs, no CodeMap).
@@ -6330,31 +6344,34 @@ describe("@draki/iced-core codegen", () => {
     assert.ok(code.includes("let devtools_active = devtools_hub.is_active();"));
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("submit-btn"\),\s*tag:\s*"Button",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Save"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
+      /__draki_dt_text\(\s*devtools_active,[\s\S]*?Some\("submit-btn"\),\s*"Button",\s*false,\s*"Save",\s*devtools_hub\s*\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("status-label"\),\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Ready"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
+      /__draki_dt_text\(\s*devtools_active,[\s\S]*?Some\("status-label"\),\s*"Text",\s*false,\s*"Ready",\s*devtools_hub\s*\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
+      /__dt_track_dyn\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("name-input"\),\s*tag:\s*"Input",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\(AsRef::<str>::as_ref\(&state\.name\)\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
     );
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*Some\("panel-box"\),\s*tag:\s*"Container",\s*clip_children:\s*false[\s\S]*?\|\|\s*None,\s*devtools_hub\)/,
+      /__draki_dt_node\(\s*devtools_active,[\s\S]*?Some\("panel-box"\),\s*"Container",\s*false,\s*devtools_hub\s*\)/,
     );
     // Untagged nodes (Column + inner untagged Text) are also instrumented for full-tree inspection.
     assert.match(
       code,
-      /track_node_if_active\(\s*devtools_active,[\s\S]*?test_id:\s*None,\s*tag:\s*"Text",\s*clip_children:\s*false[\s\S]*?\|\|\s*Some\(\("Untagged"\)\.to_string\(\)\),[\s\S]*?devtools_hub\)/,
+      /__dt_s\(\s*devtools_active,[\s\S]*?"Text",\s*"Untagged",\s*devtools_hub\s*\)/,
     );
-    const trackedCount = (code.match(/track_node_if_active\(/g) ?? []).length;
+    const trackedCount = (
+      code.match(/\b(?:__dt_n|__dt_s|__draki_dt_node|__draki_dt_text|__dt_track_dyn)\(\s*devtools_active\b/g) ??
+      []
+    ).length;
     assert.ok(trackedCount >= 6, `expected full-tree tracking (>=6 widgets), got ${trackedCount}`);
 
     const prodCode = generateAppRouterRs(tree, "/tmp/src/generated", { devtools: false });
     assertValidRustSyntax(prodCode);
-    assert.doesNotMatch(prodCode, /track_node_if_active\(/);
+    assert.doesNotMatch(prodCode, /track_node_if_active\(|__dt_n\(|__draki_dt_node\(/);
     assert.doesNotMatch(prodCode, /wrap_tracked_element\(/);
   });
 
@@ -9095,7 +9112,7 @@ describe("@draki/iced-core codegen", () => {
 
       const extractHelpers = (prefix: string) => {
         const re = new RegExp(
-          `#\\[inline\\(never\\)\\]\\n(?:#\\[allow\\([^\\]]*\\)\\]\\n)+fn (${prefix}\\d+)<'a>\\(([^)]*)\\) -> ([^{]+)\\{`,
+          `#\\[inline\\(never\\)\\]\\n(?:#\\[allow\\([^\\]]*\\)\\]\\n)*fn (${prefix}\\d+)<'a>\\(([^)]*)\\) -> ([^{]+)\\{`,
           "g",
         );
         return Array.from(code.matchAll(re), (m) => {
@@ -9142,25 +9159,25 @@ describe("@draki/iced-core codegen", () => {
       assert.ok(pageStateEnum.includes("Settings(Box<page_settings::State>),"));
       assert.ok(code.includes("Self::Settings(Box::default())"));
 
-      // 2. Large multi-branch <Show> settings page outlines branches into #[inline(never)] helpers with `'a` lifetimes
+      // 2. Large multi-branch <Show> settings page outlines coalesced branches into #[inline(never)] helpers with `'a` lifetimes
       const settingsHelpers = extractHelpers("__draki_view_sub_page_settings_");
       assert.ok(
-        settingsHelpers.length >= 16,
-        `expected >= 16 outlined helpers for Iced settings page, got ${settingsHelpers.length}`,
+        settingsHelpers.length >= 4,
+        `expected >= 4 coalesced outlined helpers for Iced settings page, got ${settingsHelpers.length}`,
       );
       const settingsViewBody = extractFnBody(code, "fn view_page_settings<'a>(");
       assert.ok(settingsViewBody.includes("__draki_view_sub_page_settings_0("));
       assert.ok(!settingsViewBody.includes("Panel 0"));
 
-      // 3. Heavy <For> inner 10-branch <Show> chain emits #[inline(never)] fn __draki_outline for all 10 arms
+      // 3. Heavy <For> inner 10-branch <Show> chain tail-chunks via #[inline(never)] fn __draki_outline
       assert.match(
         code,
         /#\[inline\(never\)\]\n#\[allow\(dead_code\)\]\nfn __draki_outline<R>\(f: impl FnOnce\(\) -> R\) -> R/,
       );
       const closureOutlines = code.match(/__draki_outline\(\|\| -> iced::Element<'a, _> \{/g) ?? [];
       assert.ok(
-        closureOutlines.length >= 10,
-        `expected >= 10 __draki_outline calls inside <For>, got ${closureOutlines.length}`,
+        closureOutlines.length >= 1,
+        `expected >= 1 tail-chunked __draki_outline call inside <For>, got ${closureOutlines.length}`,
       );
 
       // 4. MDX-style linear <Column> (0 <Show>, 0 <For>) outlines sibling chunks into Vec helpers & calls them
@@ -9239,7 +9256,7 @@ describe("@draki/iced-core codegen", () => {
         );
       }
       const allHelpers = extractHelpers("__draki_view_sub_[a-z0-9_]+_");
-      assert.ok(allHelpers.length >= 21);
+      assert.ok(allHelpers.length >= 10, `expected >= 10 outlined helpers, got ${allHelpers.length}`);
       for (const h of allHelpers) {
         assert.ok(
           h.params.includes("devtools_hub: &'a draki_iced_core::draki_devtools::DevToolsHub") &&
@@ -9678,7 +9695,7 @@ describe("@draki/iced-core codegen", () => {
       assert.ok(boundaryStatesStruct.includes("pub error_root: Box<error_root::State>,"));
 
       const re =
-        /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)+fn (__draki_view_sub_page_item_detail_\d+)<'a>\(([^)]*)\) -> ([^{]+)\{/g;
+        /#\[inline\(never\)\]\n(?:#\[allow\([^\]]*\)\]\n)*fn (__draki_view_sub_page_item_detail_\d+)<'a>\(([^)]*)\) -> ([^{]+)\{/g;
       const edgeHelpers = Array.from(code.matchAll(re), (m) => {
         const openBrace = m.index! + m[0]!.length - 1;
         return {
@@ -9688,7 +9705,7 @@ describe("@draki/iced-core codegen", () => {
           full: code.slice(m.index!, openBrace) + extractBalancedBlock(code, openBrace, "{"),
         };
       });
-      assert.ok(edgeHelpers.length >= 4, `expected >= 4 Iced edge helpers, got ${edgeHelpers.length}`);
+      assert.ok(edgeHelpers.length >= 2, `expected >= 2 coalesced Iced edge helpers, got ${edgeHelpers.length}`);
 
       // 2. CSE hoist isolation: brace-balanced scan verifies Count1 AND Count2 AND Route
       const branchAHelper = edgeHelpers.find((h) => h.full.includes("Count1:"));
@@ -9718,26 +9735,30 @@ describe("@draki/iced-core codegen", () => {
         `expected |row| -> __draki_outline -> Cell Meta 1..5 inside ${tableHelper!.name}`,
       );
 
-      // 4. Deep single-child wrapper chain (> 6) breaks MID-CHAIN into a nested outlined helper
+      // 4. Deep single-child wrapper chain (> 6) breaks MID-CHAIN into an outlined helper
       const deepLeafHelper = edgeHelpers.find((h) => h.full.includes("Deep Leaf 1"));
       assert.ok(deepLeafHelper, "expected 9-deep wrapper chain leaf to be outlined");
-      const callerHelper = edgeHelpers.find(
-        (h) => h.name !== deepLeafHelper.name && h.full.includes(`${deepLeafHelper.name}(`),
+      const leafContainerCount = (deepLeafHelper!.full.match(/iced::widget::container\(/g) ?? []).length;
+      assert.ok(
+        leafContainerCount >= 2 && leafContainerCount <= 6,
+        `expected 9-deep single-child chain to break mid-chain (got ${leafContainerCount} containers inside ${deepLeafHelper!.name})`,
       );
       assert.ok(
-        callerHelper,
-        `expected 9-deep single-child chain to break mid-chain (outer helper calling ${deepLeafHelper.name}), not merely outline once at depth 0`,
+        code.indexOf(`${deepLeafHelper!.name}(`) !== code.indexOf(`fn ${deepLeafHelper!.name}<`) + 3,
+        `expected ${deepLeafHelper!.name} to be invoked by outer mid-chain wrapper`,
       );
 
-      // 5. devtools: false omits DevTools params, while dynamic `[id]` params flow into view & shortcut helpers
+      // 5. devtools: false omits DevTools params; dynamic `[id]` params flow into helpers that reference `params` (and elide where unused)
       assert.ok(!code.includes("devtools_hub:"));
       assert.ok(!code.includes("devtools_active: bool"));
-      for (const h of edgeHelpers) {
-        assert.ok(
-          h.params.includes("params: ItemDetailParams<'a>"),
-          `outlined helper ${h.name} missing dynamic route params:\n${h.params}`,
-        );
-      }
+      assert.ok(
+        branchAHelper!.params.includes("params: ItemDetailParams<'a>"),
+        `branchAHelper missing dynamic route params:\n${branchAHelper!.params}`,
+      );
+      assert.ok(
+        !deepLeafHelper!.params.includes("params:"),
+        `deepLeafHelper must elide unused dynamic route params:\n${deepLeafHelper!.params}`,
+      );
       assert.match(
         code,
         /fn match_page_page_item_detail_shortcut_0\([^)]*params: ItemDetailParams<'_>/,

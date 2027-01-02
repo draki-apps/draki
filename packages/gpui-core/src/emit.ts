@@ -1,6 +1,5 @@
 import {
   StaticEvalError,
-  nodeClipsChildren,
   resolvePluginNodeEmitter,
   type IrNode,
 } from "@draki/core";
@@ -10,10 +9,13 @@ import {
   ViewIdCounter,
   collectReferencedFontAssets,
   collectReferencedImageAssets,
+  emitGpuiCompactDevToolsHelpers,
   emitImagePoolConstants,
   emitSvgPoolConstants,
-  emitTrackedLoopKeyClosure,
+  minifySvgXml,
+  wrapGpuiTrackedNode,
   type EmitViewContext,
+  type TrackedTextInfo,
   type ViewMode,
 } from "./emit/context.ts";
 import { createViewHoistPool } from "./emit/hoist.ts";
@@ -26,8 +28,10 @@ import {
   emitGpuiOutlineClosureHelper,
   estimateIrNodeWeight,
   shouldBoxStateUnit,
+  type OutlinerParamSpec,
 } from "./emit/outline.ts";
-import { emitAsStrExpr, emitOwnedTextChildren } from "./emit/messages.ts";
+import { emitAsStrExpr, emitOwnedTextChildren, normalizeTextChildren } from "./emit/messages.ts";
+import { escapeRustString } from "./emit/primitives.ts";
 import { createGpuiEmitHelpers } from "./emit/plugin_helpers.ts";
 import { emitRichText } from "./emit/rich_text.ts";
 import {
@@ -90,14 +94,17 @@ export {
   collectReferencedFontAssets,
   collectReferencedImageAssets,
   createViewHoistPool,
+  emitGpuiCompactDevToolsHelpers,
   emitGpuiOutlineClosureHelper,
   emitImagePoolConstants,
   emitLottiePoolConstants,
   emitOwnedTextChildren,
   emitSvgPoolConstants,
   estimateIrNodeWeight,
+  minifySvgXml,
   shouldBoxStateUnit,
   type EmitViewContext,
+  type OutlinerParamSpec,
   type ViewMode,
 };
 
@@ -185,17 +192,13 @@ export function emitGpuiNode(node: IrNode, ctx: EmitViewContext): string {
     node.tag !== "Show" &&
     node.tag !== "For"
   ) {
-    const testIdOpt = node.debug.testId ? `Some(${JSON.stringify(node.debug.testId)})` : "None";
-    const clip = nodeClipsChildren(node);
-    const loopKeyClosure = emitTrackedLoopKeyClosure(ctx);
-    const textClosure = emitGpuiTrackedNodeTextClosure(node, ctx);
-    return `draki_gpui_core::devtools::track_node_if_active(devtools_active, ${expr}, draki_gpui_core::devtools::TrackedNodeSpec { uid: ${node.debug.uid}u32, test_id: ${testIdOpt}, tag: ${JSON.stringify(node.tag)}, clip_children: ${clip} }, ${loopKeyClosure}, ${textClosure}, devtools_hub)`;
+    return wrapGpuiTrackedNode(expr, node, ctx, resolveGpuiTrackedNodeText(node, ctx));
   }
 
   return expr;
 }
 
-function emitGpuiTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
+function resolveGpuiTrackedNodeText(node: IrNode, ctx: EmitViewContext): TrackedTextInfo {
   if (
     (node.tag === "Text" ||
       node.tag === "Button" ||
@@ -206,11 +209,24 @@ function emitGpuiTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): str
     node.children.length > 0 &&
     !node.children.some((c) => c.kind === "node")
   ) {
+    const norm = normalizeTextChildren(node.children);
+    if (norm.length === 0) {
+      return { kind: "static", literal: '""' };
+    }
+    if (norm.length === 1 && norm[0]!.kind === "text") {
+      return { kind: "static", literal: escapeRustString(norm[0]!.value) };
+    }
     const inner = emitOwnedTextChildren(node.children, node.tag, ctx);
-    return `|| Some((${inner}).to_string())`;
+    return { kind: "dynamic", closure: `|| Some((${inner}).to_string())` };
   }
   if ((node.tag === "Input" || node.tag === "GpuiInput") && node.props.value) {
-    return `|| Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`;
+    if (node.props.value.kind === "string") {
+      return { kind: "static", literal: escapeRustString(node.props.value.value) };
+    }
+    return {
+      kind: "dynamic",
+      closure: `|| Some((${emitAsStrExpr(node.props.value, ctx)}).to_string())`,
+    };
   }
-  return "|| None";
+  return { kind: "none" };
 }

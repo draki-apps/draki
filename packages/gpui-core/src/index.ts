@@ -20,7 +20,7 @@ import {
 import { formatRustCode } from "./format.ts";
 import { generateGpuiAppRs, type GpuiEmitConfig } from "./router_emit.ts";
 
-export { emitGpuiNode } from "./emit.ts";
+export { emitGpuiNode, minifySvgXml } from "./emit.ts";
 export { generateGpuiAppRs, type GpuiEmitConfig } from "./router_emit.ts";
 export { formatRustCode } from "./format.ts";
 export {
