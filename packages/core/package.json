@@ -57,6 +57,11 @@
     "./eval": "./src/eval.ts",
     "./runner": "./src/runner.ts"
   },
+  "scripts": {
+    "build": "node ../../scripts/build-packages.mjs",
+    "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit -p ../../tsconfig.typecheck.json",
+    "test": "node --import tsx --test test/*.test.ts test/*.test.tsx"
+  },
   "draki": {
     "engines": [
       "iced",

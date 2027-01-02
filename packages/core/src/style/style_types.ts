@@ -112,6 +112,7 @@ export interface DrakiLayoutStyle {
   alignContent?: "flex-start" | "start" | "center" | "flex-end" | "end";
   overflow?: "visible" | "hidden" | "clip";
   cursor?: string;
+  zIndex?: number | string;
 }
 
 /** Surface visual CSS properties (background, color, border, radius, shadow, opacity). */

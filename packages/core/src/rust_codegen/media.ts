@@ -17,7 +17,7 @@ import type {
   IrExpr,
   IrLottieShape,
 } from "../types.ts";
-import { assertIdent, escapeRustString, formatFloat } from "./primitives.ts";
+import { escapeRustIdent, escapeRustString, formatFloat, stripRawIdent } from "./primitives.ts";
 
 export interface ChartEmitContext {
   hoistPool?: { isHoistedIdent(ident: string): boolean } | undefined;
@@ -166,6 +166,12 @@ function emitReferenceBand(ns: string, rb: IrChartReferenceBand): string {
   return `${ns}::ReferenceBand { from: ${formatFloat(rb.from)}, to: ${formatFloat(rb.to)}, axis: ${emitRefAxis(ns, rb.axis)}, label: ${label}, color: ${col}, dark_color: ${darkCol} }`;
 }
 
+function emitChartFieldIdent(rawKey: string, fieldLabel: string): string {
+  const wasRaw = rawKey.startsWith("r#");
+  const snake = toSnakeCase(stripRawIdent(rawKey));
+  return escapeRustIdent(wasRaw ? `r#${snake}` : snake, fieldLabel);
+}
+
 function emitNumericVecExpr<Ctx extends ChartEmitContext>(
   staticVals: Array<number | null> | number[] | undefined,
   expr: IrExpr | undefined,
@@ -185,7 +191,7 @@ function emitNumericVecExpr<Ctx extends ChartEmitContext>(
       : `(${rendered}).into_iter().map(|v| v as f32).collect()`;
   }
   if (dataRecv && dataKey) {
-    const keyIdent = assertIdent(toSnakeCase(dataKey), fieldLabel);
+    const keyIdent = emitChartFieldIdent(dataKey, fieldLabel);
     return `${dataRecv}.iter().map(|r| r.${keyIdent} as f32).collect()`;
   }
   return "Vec::new()";
@@ -213,7 +219,7 @@ function emitLabelsRust<Ctx extends ChartEmitContext>(
     return dynamic ? `${rendered}.clone()` : rendered;
   }
   if (dataRecv && spec.label_key) {
-    const keyIdent = assertIdent(toSnakeCase(spec.label_key), "chart labelKey");
+    const keyIdent = emitChartFieldIdent(spec.label_key, "chart labelKey");
     return `${dataRecv}.iter().map(|r| r.${keyIdent}.to_string()).collect()`;
   }
   return "Vec::new()";
@@ -306,6 +312,7 @@ export function emitLottieAssetConst(
   colorExpr: (rgba: [number, number, number, number]) => string,
   allowApproxConstant = false,
 ): string {
+  const safeConstName = escapeRustIdent(constName, "lottie asset constant");
   const ops = asset.ops.join(", ");
   const pts = asset.pts.map((n) => formatFloat(n)).join(", ");
   const shapes = asset.shapes
@@ -313,7 +320,7 @@ export function emitLottieAssetConst(
     .join(", ");
   const frames = asset.frames.map(([st, ln]) => `(${st}, ${ln})`).join(", ");
   const timeline = asset.timeline.join(", ");
-  const line = `const ${constName}: ${specType} = ${specType} { width: ${formatFloat(asset.width)}, height: ${formatFloat(asset.height)}, fps: ${formatFloat(asset.fps)}, ops: &[${ops}], pts: &[${pts}], shapes: &[${shapes}], frames: &[${frames}], timeline: &[${timeline}] };`;
+  const line = `const ${safeConstName}: ${specType} = ${specType} { width: ${formatFloat(asset.width)}, height: ${formatFloat(asset.height)}, fps: ${formatFloat(asset.fps)}, ops: &[${ops}], pts: &[${pts}], shapes: &[${shapes}], frames: &[${frames}], timeline: &[${timeline}] };`;
   if (!allowApproxConstant) return line;
   return ["#[allow(clippy::approx_constant)]", line].join("\n");
 }

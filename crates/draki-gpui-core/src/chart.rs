@@ -6,6 +6,7 @@
 //! scroll-wheel zoom / drag pan, and click callbacks with zero boilerplate on the root `App`.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use web_time::Instant;
@@ -20,14 +21,160 @@ pub use draki_chart::{
 };
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
-    ElementId, FillOptions, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
-    LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, PathStyle, Pixels, Rgba, ScrollDelta, ScrollEvent, SharedString, StrokeOptions,
-    Styled as _, TextAlign, TextRun, Window, div, point, px, quad, size,
+    ElementId, FillOptions, Font, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, PathStyle, Pixels, Rgba, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StrokeOptions, Styled as _, TextAlign, TextRun, Window, div, point, px, quad,
+    size,
 };
 
 /// Callback invoked when the user clicks a point, bar, or slice inside a GPUI [`DrakiChart`].
 pub type ChartClickCallback = Box<dyn Fn(ChartClickEvent, &mut Window, &mut App)>;
+
+/// Maximum number of shaped axis/legend/tooltip text runs cached per chart element.
+const SHAPED_TEXT_CACHE_CAPACITY: usize = 128;
+
+const FNV1A_64_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_64_OFFSET;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShapedTextStyleKey {
+    base_font: Font,
+    bold: bool,
+    size_bits: u32,
+    color_bits: [u32; 4],
+    content_hash: u64,
+    content_len: usize,
+}
+
+struct ShapedTextCacheEntry {
+    style_key: ShapedTextStyleKey,
+    /// Present only when the raw label contained `'\n'` before single-line normalization.
+    raw_multiline: Option<Box<str>>,
+    normalized_text: SharedString,
+    shaped: Rc<ShapedLine>,
+}
+
+impl ShapedTextCacheEntry {
+    #[inline]
+    fn matches(&self, style_key: &ShapedTextStyleKey, raw_content: &str) -> bool {
+        if &self.style_key != style_key {
+            return false;
+        }
+        match &self.raw_multiline {
+            Some(raw) => raw.as_ref() == raw_content,
+            None => self.normalized_text.as_ref() == raw_content,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ShapedTextRunCache {
+    entries: VecDeque<ShapedTextCacheEntry>,
+}
+
+impl ShapedTextRunCache {
+    fn get_or_shape<F>(
+        &mut self,
+        base_font: &Font,
+        text_cmd: &draki_chart::TextCmd,
+        shape_fn: &mut F,
+    ) -> Rc<ShapedLine>
+    where
+        F: FnMut(SharedString, Pixels, &TextRun) -> ShapedLine,
+    {
+        let raw_content = text_cmd.content.as_str();
+        let style_key = ShapedTextStyleKey {
+            base_font: base_font.clone(),
+            bold: text_cmd.bold,
+            size_bits: text_cmd.size.to_bits(),
+            color_bits: [
+                text_cmd.color.r.to_bits(),
+                text_cmd.color.g.to_bits(),
+                text_cmd.color.b.to_bits(),
+                text_cmd.color.a.to_bits(),
+            ],
+            content_hash: fnv1a_64(raw_content.as_bytes()),
+            content_len: raw_content.len(),
+        };
+
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.matches(&style_key, raw_content))
+        {
+            if idx + 1 == self.entries.len() {
+                return Rc::clone(&self.entries[idx].shaped);
+            }
+            let hit = self
+                .entries
+                .remove(idx)
+                .expect("checked shaped text cache index");
+            let shaped = Rc::clone(&hit.shaped);
+            self.entries.push_back(hit);
+            return shaped;
+        }
+
+        let (raw_multiline, normalized_text) = if raw_content.contains('\n') {
+            (
+                Some(Box::<str>::from(raw_content)),
+                SharedString::from(raw_content.replace('\n', " ")),
+            )
+        } else {
+            (None, SharedString::new(raw_content))
+        };
+
+        let mut font = base_font.clone();
+        if text_cmd.bold {
+            font.weight = FontWeight::SEMIBOLD;
+        }
+        let run = TextRun {
+            len: normalized_text.len(),
+            font,
+            color: to_hsla(text_cmd.color),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = Rc::new(shape_fn(normalized_text.clone(), px(text_cmd.size), &run));
+
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(SHAPED_TEXT_CACHE_CAPACITY);
+        }
+        if self.entries.len() >= SHAPED_TEXT_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ShapedTextCacheEntry {
+            style_key,
+            raw_multiline,
+            normalized_text,
+            shaped: Rc::clone(&shaped),
+        });
+        shaped
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Clone)]
+struct PreparedChartText {
+    shaped: Rc<ShapedLine>,
+    line_height: Pixels,
+    local_offset: gpui::Point<Pixels>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ChartSceneCacheKey {
@@ -77,6 +224,8 @@ struct CachedChartScene {
     hidden_series: Vec<bool>,
     spec: Arc<ChartSpec>,
     scene: Rc<ChartScene>,
+    shaped_base_font: Option<Font>,
+    shaped_texts: Rc<[Option<PreparedChartText>]>,
 }
 
 fn cached_or_render(
@@ -99,8 +248,87 @@ fn cached_or_render(
         hidden_series: state.inner.hidden_series.clone(),
         spec: Arc::clone(spec),
         scene: Rc::clone(&scene),
+        shaped_base_font: None,
+        shaped_texts: Rc::from([]),
     });
     scene
+}
+
+fn build_prepared_chart_texts<F>(
+    commands: &[DrawCommand],
+    base_font: &Font,
+    run_cache: &mut ShapedTextRunCache,
+    shape_fn: &mut F,
+) -> Rc<[Option<PreparedChartText>]>
+where
+    F: FnMut(SharedString, Pixels, &TextRun) -> ShapedLine,
+{
+    if !commands
+        .iter()
+        .any(|cmd| matches!(cmd, DrawCommand::Text(t) if !t.content.is_empty()))
+    {
+        return Rc::from([]);
+    }
+
+    let mut slots = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        match cmd {
+            DrawCommand::Text(t) if !t.content.is_empty() => {
+                let shaped = run_cache.get_or_shape(base_font, t, shape_fn);
+                let line_height = px(t.size * 1.25);
+                let dx = match t.align_x {
+                    TextAlignH::Left => px(0.0),
+                    TextAlignH::Center => -shaped.width * 0.5,
+                    TextAlignH::Right => -shaped.width,
+                };
+                let dy = match t.align_y {
+                    TextAlignV::Top => px(0.0),
+                    TextAlignV::Center => -line_height * 0.5,
+                    TextAlignV::Bottom => -line_height,
+                };
+                let local_offset = point(px(t.position.x) + dx, px(t.position.y) + dy);
+                slots.push(Some(PreparedChartText {
+                    shaped,
+                    line_height,
+                    local_offset,
+                }));
+            }
+            _ => slots.push(None),
+        }
+    }
+    Rc::from(slots)
+}
+
+fn cached_or_render_with_shaped_texts<F>(
+    state: &mut GpuiChartState,
+    spec: &Arc<ChartSpec>,
+    size: Size,
+    is_dark: bool,
+    base_font: &Font,
+    mut shape_fn: F,
+) -> (Rc<ChartScene>, Rc<[Option<PreparedChartText>]>)
+where
+    F: FnMut(SharedString, Pixels, &TextRun) -> ShapedLine,
+{
+    let scene = cached_or_render(state, spec, size, is_dark);
+    let GpuiChartState {
+        cached_scene,
+        shaped_text_cache,
+        ..
+    } = state;
+    let cached = cached_scene
+        .as_mut()
+        .expect("cached_or_render always populates cached_scene");
+    if cached.shaped_base_font.as_ref() != Some(base_font) {
+        cached.shaped_texts = build_prepared_chart_texts(
+            &cached.scene.commands,
+            base_font,
+            shaped_text_cache,
+            &mut shape_fn,
+        );
+        cached.shaped_base_font = Some(base_font.clone());
+    }
+    (scene, Rc::clone(&cached.shaped_texts))
 }
 
 #[derive(Default)]
@@ -108,6 +336,7 @@ struct GpuiChartState {
     inner: ChartState,
     last_tick: Option<Instant>,
     cached_scene: Option<CachedChartScene>,
+    shaped_text_cache: ShapedTextRunCache,
 }
 
 impl GpuiChartState {
@@ -448,11 +677,30 @@ impl Element for DrakiChart {
             }
         }
 
-        let scene = {
+        let base_font = window.text_style().font();
+        let text_system = window.text_system().clone();
+        let (scene, shaped_texts) = {
             let mut st = layout_state.state_rc.borrow_mut();
-            cached_or_render(&mut st, effective, chart_size, self.is_dark)
+            cached_or_render_with_shaped_texts(
+                &mut st,
+                effective,
+                chart_size,
+                self.is_dark,
+                &base_font,
+                |text, font_size, run| {
+                    text_system.shape_line(text, font_size, std::slice::from_ref(run), None)
+                },
+            )
         };
-        paint_gpui_chart_scene(&scene, bounds.origin, window, cx);
+        let mut idx = 0usize;
+        paint_gpui_commands(
+            &scene.commands,
+            Some(shaped_texts.as_ref()),
+            &mut idx,
+            bounds.origin,
+            window,
+            cx,
+        );
     }
 }
 
@@ -519,18 +767,20 @@ pub fn paint_gpui_chart_scene(
     cx: &mut App,
 ) {
     let mut idx = 0usize;
-    paint_gpui_commands(&scene.commands, &mut idx, origin, window, cx);
+    paint_gpui_commands(&scene.commands, None, &mut idx, origin, window, cx);
 }
 
 fn paint_gpui_commands(
     commands: &[DrawCommand],
+    shaped_texts: Option<&[Option<PreparedChartText>]>,
     idx: &mut usize,
     origin: gpui::Point<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
     while *idx < commands.len() {
-        let cmd = &commands[*idx];
+        let cmd_idx = *idx;
+        let cmd = &commands[cmd_idx];
         *idx += 1;
         match cmd {
             DrawCommand::PushClip(rect) => {
@@ -543,7 +793,7 @@ fn paint_gpui_commands(
                         bounds: clip_bounds,
                     }),
                     |window| {
-                        paint_gpui_commands(commands, idx, origin, window, cx);
+                        paint_gpui_commands(commands, shaped_texts, idx, origin, window, cx);
                     },
                 );
             }
@@ -655,6 +905,24 @@ fn paint_gpui_commands(
             }
             DrawCommand::Text(t) => {
                 if t.content.is_empty() {
+                    continue;
+                }
+                if let Some(prepared) = shaped_texts
+                    .and_then(|slots| slots.get(cmd_idx))
+                    .and_then(Option::as_ref)
+                {
+                    let pos = point(
+                        origin.x + prepared.local_offset.x,
+                        origin.y + prepared.local_offset.y,
+                    );
+                    let _ = prepared.shaped.paint(
+                        pos,
+                        prepared.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                     continue;
                 }
                 let text = if t.content.contains('\n') {
@@ -941,6 +1209,231 @@ mod tests {
     }
 
     #[test]
+    fn shaped_axis_text_runs_reuse_across_frames_and_hover_and_invalidate_on_data_bounds_theme_font()
+     {
+        use gpui::{Context, Render, TestAppContext};
+        use std::cell::Cell;
+
+        let _guard = crate::test_support::AnimDebugGuard::lock();
+
+        struct ProbeHost;
+        impl Render for ProbeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().w(px(360.0)).h(px(220.0))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let (_view, visual_cx) = cx.add_window_view(|_, _| ProbeHost);
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, _app| {
+            let text_system = window.text_system().clone();
+            let base_font = window.text_style().font();
+            let mut alt_font = base_font.clone();
+            alt_font.weight = FontWeight::BOLD;
+
+            let shape_calls = Cell::new(0usize);
+            let shape_line = |text: SharedString, font_size: Pixels, run: &TextRun| {
+                shape_calls.set(shape_calls.get() + 1);
+                text_system.shape_line(text, font_size, std::slice::from_ref(run), None)
+            };
+
+            let make_spec = |vals: Vec<f32>, labels: Vec<&str>| {
+                Arc::new(ChartSpec {
+                    kind: ChartKind::Bar,
+                    labels: labels.into_iter().map(String::from).collect(),
+                    series: vec![ChartSeries {
+                        label: "Throughput".into(),
+                        values: vals,
+                        ..ChartSeries::default()
+                    }],
+                    show_axes: true,
+                    show_legend: true,
+                    show_tooltip: true,
+                    animate: false,
+                    ..ChartSpec::default()
+                })
+            };
+
+            let mut st = GpuiChartState::default();
+            let bounds_a = Size::new(360.0, 220.0);
+            let spec_a = make_spec(vec![10.0, 25.0, 40.0], vec!["Jan", "Feb", "Mar"]);
+            let _ = st.tick(&spec_a, Instant::now());
+
+            // 1. Initial paint shapes every visible axis/legend label once.
+            let (scene_1, texts_1) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a,
+                bounds_a,
+                false,
+                &base_font,
+                &shape_line,
+            );
+            let initial_calls = shape_calls.get();
+            assert!(
+                initial_calls >= 4,
+                "expected initial chart paint to shape axis & legend runs, got {initial_calls}"
+            );
+
+            // 2. Steady-frame repaint (and fresh identical Arc<ChartSpec>) performs ZERO shape calls
+            // and returns the exact pre-prepared `Rc<[Option<PreparedChartText>]>` slice.
+            shape_calls.set(0);
+            let spec_a_dup = make_spec(vec![10.0, 25.0, 40.0], vec!["Jan", "Feb", "Mar"]);
+            let (scene_2, texts_2) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a_dup,
+                bounds_a,
+                false,
+                &base_font,
+                &shape_line,
+            );
+            assert_eq!(
+                shape_calls.get(),
+                0,
+                "steady-frame cache hit must shape 0 runs"
+            );
+            assert!(Rc::ptr_eq(&scene_1, &scene_2));
+            assert!(Rc::ptr_eq(&texts_1, &texts_2));
+
+            // 3. Hover cursor movement rebuilds `ChartScene`, while unchanged axis/legend runs hit
+            // `ShapedTextRunCache` without re-shaping (only new tooltip text shapes).
+            st.inner.cursor = Some(Point::new(120.0, 110.0));
+            shape_calls.set(0);
+            let (scene_hover, texts_hover) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a,
+                bounds_a,
+                false,
+                &base_font,
+                &shape_line,
+            );
+            assert!(!Rc::ptr_eq(&scene_1, &scene_hover));
+            assert!(
+                shape_calls.get() < initial_calls,
+                "hover rebuild must reuse cached axis/legend runs ({} < {initial_calls})",
+                shape_calls.get()
+            );
+            let reused_first = texts_1
+                .iter()
+                .flatten()
+                .next()
+                .expect("at least one prepared text in initial scene");
+            let matching_hover = texts_hover
+                .iter()
+                .flatten()
+                .any(|p| Rc::ptr_eq(&p.shaped, &reused_first.shaped));
+            assert!(
+                matching_hover,
+                "hover scene must reuse identical Rc<ShapedLine> pointers for unchanged axis labels"
+            );
+
+            // 4. Bounds resize invalidates scene geometry and updates `local_offset` while reusing
+            // unchanged shaped glyph runs.
+            st.inner.cursor = None;
+            let bounds_b = Size::new(520.0, 280.0);
+            shape_calls.set(0);
+            let (scene_resized, texts_resized) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a,
+                bounds_b,
+                false,
+                &base_font,
+                &shape_line,
+            );
+            assert!(!Rc::ptr_eq(&scene_1, &scene_resized));
+            let any_offset_changed = texts_1
+                .iter()
+                .zip(texts_resized.iter())
+                .filter_map(|(a, b)| a.as_ref().zip(b.as_ref()))
+                .any(|(a, b)| a.local_offset != b.local_offset);
+            assert!(
+                any_offset_changed,
+                "resizing chart bounds must recompute local text offsets"
+            );
+
+            // 5. Theme toggle (`is_dark = true`) changes label colors and invalidates shaped runs.
+            shape_calls.set(0);
+            let (_scene_dark, texts_dark) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a,
+                bounds_b,
+                true,
+                &base_font,
+                &shape_line,
+            );
+            assert!(
+                shape_calls.get() >= 4,
+                "switching light -> dark theme must re-shape colored text runs, got {}",
+                shape_calls.get()
+            );
+            let first_dark = texts_dark.iter().flatten().next().unwrap();
+            assert!(!Rc::ptr_eq(&first_dark.shaped, &reused_first.shaped));
+
+            // 6. Font change invalidates `shaped_base_font` even when `ChartScene` hits!
+            shape_calls.set(0);
+            let (scene_font, texts_font) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_a,
+                bounds_b,
+                true,
+                &alt_font,
+                &shape_line,
+            );
+            assert!(
+                shape_calls.get() >= 4,
+                "changing base font must re-shape runs even on ChartScene hit"
+            );
+            assert!(!Rc::ptr_eq(&texts_dark, &texts_font));
+            let _ = scene_font;
+
+            // 7. Data change invalidates `ChartScene` and shapes newly introduced labels.
+            let spec_b = make_spec(vec![1500.0, 3200.0, 4800.0], vec!["Q1", "Q2", "Q3"]);
+            let _ = st.tick(&spec_b, Instant::now());
+            shape_calls.set(0);
+            let (_scene_data, _texts_data) = cached_or_render_with_shaped_texts(
+                &mut st,
+                &spec_b,
+                bounds_b,
+                true,
+                &alt_font,
+                &shape_line,
+            );
+            assert!(
+                shape_calls.get() >= 3,
+                "updating chart data/labels must shape new axis labels"
+            );
+
+            // 8. Bounded LRU eviction caps `ShapedTextRunCache` at `SHAPED_TEXT_CACHE_CAPACITY`.
+            for idx in 0..(SHAPED_TEXT_CACHE_CAPACITY + 40) {
+                let synthetic = draki_chart::TextCmd {
+                    content: format!("tick-label-{idx}\nsub"),
+                    position: Point::new(0.0, 0.0),
+                    size: 11.0,
+                    color: ChartColor::from_rgb8(180, 180, 190),
+                    align_x: TextAlignH::Left,
+                    align_y: TextAlignV::Top,
+                    bold: false,
+                };
+                let mut f = shape_line;
+                let _ = st
+                    .shaped_text_cache
+                    .get_or_shape(&base_font, &synthetic, &mut f);
+                assert!(
+                    st.shaped_text_cache.len() <= SHAPED_TEXT_CACHE_CAPACITY,
+                    "shaped text run cache exceeded capacity: {}",
+                    st.shaped_text_cache.len()
+                );
+            }
+            assert_eq!(st.shaped_text_cache.len(), SHAPED_TEXT_CACHE_CAPACITY);
+        });
+    }
+
+    #[test]
     fn chart_mousedown_propagates_empty_space_clicks_and_stops_on_interactive_hits() {
         use gpui::{
             Context, InteractiveElement as _, Modifiers, ParentElement as _, Render, TestAppContext,
@@ -949,6 +1442,17 @@ mod tests {
 
         let _anim_guard = crate::test_support::AnimDebugGuard::lock();
         let _chart_guard = crate::test_support::ChartDebugGuard::lock();
+
+        let chart = DrakiChart::new("axis-probe", ChartSpec::default(), false)
+            .width_fill()
+            .height_shrink();
+        assert!(matches!(chart.width, ChartAxisSize::Fill));
+        assert!(matches!(chart.height, ChartAxisSize::Shrink));
+        let chart_portion = chart.width_portion(2.0).height_portion(3.0);
+        assert!(matches!(chart_portion.width, ChartAxisSize::Portion(p) if (p - 2.0).abs() < 1e-6));
+        assert!(
+            matches!(chart_portion.height, ChartAxisSize::Portion(p) if (p - 3.0).abs() < 1e-6)
+        );
 
         struct ChartClickApp {
             parent_clicks: Rc<Cell<usize>>,

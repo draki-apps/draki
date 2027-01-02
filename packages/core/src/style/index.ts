@@ -50,7 +50,14 @@ export {
 export {
   evaluateCssNumeric,
   parseCssAlignment,
+  parseCssDurationMs,
   parseCssLength,
+  parseCssLineHeight,
+  parseCssOpacity,
   parseCssPx,
+  parseCssRadiusPx,
+  parseCssShadow,
   resolveCssVars,
+  type CalcValue,
+  type ParsedCssLineHeight,
 } from "./values.ts";

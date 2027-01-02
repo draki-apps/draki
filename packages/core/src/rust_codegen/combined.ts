@@ -1,6 +1,6 @@
 import type { RustContractSpec } from "../types.ts";
 import type { EmittedContractRustModule } from "./contract.ts";
-import { assertIdent } from "./primitives.ts";
+import { assertIdent, escapeRustIdent, stripRawIdent } from "./primitives.ts";
 
 export interface CombinedViewFields {
   combinedModName: string;
@@ -20,9 +20,10 @@ export function buildCombinedViewFields(
   moduleName: string,
   contractMod: Pick<EmittedContractRustModule, "hasMsg" | "msgModName" | "messageType">,
 ): CombinedViewFields {
-  const modIdent = assertIdent(moduleName, "combined module");
-  const combinedModName = `${modIdent}_combined`;
-  const uiModName = `${modIdent}_ui`;
+  const modIdent = escapeRustIdent(moduleName, "combined module");
+  const modBase = stripRawIdent(modIdent);
+  const combinedModName = escapeRustIdent(`${modBase}_combined`, "combined module");
+  const uiModName = escapeRustIdent(`${modBase}_ui`, "combined ui module");
   return {
     combinedModName,
     uiModName,
@@ -93,21 +94,23 @@ export const GPUI_COMBINED_EMIT: CombinedEmitConfig = {
   batchExpr: (binding) => `super::GpuiEffect::Batch(${binding})`,
 };
 
-
 export function emitCombinedStateModule(
   opts: EmitCombinedModuleOptions,
   config: CombinedEmitConfig,
 ): EmittedCombinedStateModule {
-  const modIdent = assertIdent(opts.moduleName, "combined module");
-  const structIdent = assertIdent(opts.contract.structName, "contract struct");
-  const combinedModName = `${modIdent}_combined`;
-  const uiModName = `${modIdent}_ui`;
+  const modIdent = escapeRustIdent(opts.moduleName, "combined module");
+  const modBase = stripRawIdent(modIdent);
+  const structIdent = escapeRustIdent(opts.contract.structName, "contract struct");
+  const combinedModName = escapeRustIdent(`${modBase}_combined`, "combined module");
+  const uiModName = escapeRustIdent(`${modBase}_ui`, "combined ui module");
   const contractHasMsg = opts.contractMod.hasMsg;
   const uiHasMsg = opts.autoMod.hasMsg;
   const hasMsg = contractHasMsg || uiHasMsg;
   const hasAnyEffect =
     config.alwaysReturnEffect || opts.contractMod.hasAsync || opts.uiHasAsyncOps;
-  const routeParams = (opts.routeParams ?? []).map((param) => assertIdent(param, "route param"));
+  const routeParams = (opts.routeParams ?? []).map((param) =>
+    stripRawIdent(assertIdent(param, "route param")),
+  );
   const hasNewCtor = Boolean(opts.dataHasNewConstructor && routeParams.length > 0);
   const canDeriveDefault = !hasNewCtor;
   const hasOnMount = Boolean(opts.dataHasOnMount && contractHasMsg);
@@ -153,9 +156,12 @@ export function emitCombinedStateModule(
   }
 
   if (hasMsg) {
-    const extraUpdateParams = opts.autoMod.updateParams.map((p) => `param_${p}: &str`);
+    const cleanedUpdateParams = opts.autoMod.updateParams.map((p) =>
+      stripRawIdent(escapeRustIdent(p, "update param")),
+    );
+    const extraUpdateParams = cleanedUpdateParams.map((p) => `param_${p}: &str`);
     if (opts.autoMod.updateNeedsPathname) extraUpdateParams.push("route_pathname: &str");
-    const extraUpdateArgs = opts.autoMod.updateParams.map((p) => `param_${p}`);
+    const extraUpdateArgs = cleanedUpdateParams.map((p) => `param_${p}`);
     if (opts.autoMod.updateNeedsPathname) extraUpdateArgs.push("route_pathname");
     const paramSuffix = extraUpdateParams.length > 0 ? `, ${extraUpdateParams.join(", ")}` : "";
     const argSuffix = extraUpdateArgs.length > 0 ? `, ${extraUpdateArgs.join(", ")}` : "";

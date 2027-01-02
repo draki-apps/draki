@@ -56,14 +56,70 @@ export const RUST_2024_KEYWORDS: ReadonlySet<string> = new Set([
   "yield",
 ]);
 
+/** Rust path/self keywords that are illegal even with `r#` raw-identifier syntax. */
+export const RUST_NON_RAW_KEYWORDS: ReadonlySet<string> = new Set([
+  "crate",
+  "self",
+  "Self",
+  "super",
+]);
+
+const BARE_RUST_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Strips a leading `r#` raw-identifier prefix if present. */
+export function stripRawIdent(name: string): string {
+  return name.startsWith("r#") ? name.slice(2) : name;
+}
+
+/**
+ * Validates a Rust identifier.
+ * Rejects bare Rust 2024 keywords (preserving strict diagnostics for route params & UI state IDs),
+ * while accepting valid `r#<ident>` raw identifiers (except `r#_` and `r#crate`/`r#self`/`r#Self`/`r#super`).
+ */
 export function assertIdent(name: string, label = "identifier"): string {
-  if (name === "_" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+  if (name.startsWith("r#")) {
+    const inner = name.slice(2);
+    if (inner === "_" || !BARE_RUST_IDENT_RE.test(inner)) {
+      throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
+    }
+    if (RUST_NON_RAW_KEYWORDS.has(inner)) {
+      throw new StaticEvalError(
+        `Invalid Rust ${label} "${name}": "${inner}" cannot be used as a raw Rust identifier.`,
+      );
+    }
+    return name;
+  }
+  if (name === "_" || !BARE_RUST_IDENT_RE.test(name)) {
     throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
   }
   if (RUST_2024_KEYWORDS.has(name)) {
     throw new StaticEvalError(
       `Invalid Rust ${label} "${name}": "${name}" is a reserved Rust 2024 keyword.`,
     );
+  }
+  return name;
+}
+
+/**
+ * Validates and escapes a Rust identifier for code emission:
+ * - Converts bare Rust 2024 keywords (`type`, `match`, `ref`, `mod`, `in`, `move`, `async`, `await`, `dyn`, `try`, `gen`, etc.) into `r#<kw>`.
+ * - Preserves valid `r#<ident>` raw identifiers (canonicalizing non-keyword `r#foo` as `r#foo`).
+ * - Rejects `_`, `r#_`, invalid identifier syntax, and non-raw keywords (`crate`, `self`, `Self`, `super`).
+ */
+export function escapeRustIdent(name: string, label = "identifier"): string {
+  if (name.startsWith("r#")) {
+    return assertIdent(name, label);
+  }
+  if (name === "_" || !BARE_RUST_IDENT_RE.test(name)) {
+    throw new StaticEvalError(`Invalid Rust ${label} "${name}".`);
+  }
+  if (RUST_NON_RAW_KEYWORDS.has(name)) {
+    throw new StaticEvalError(
+      `Invalid Rust ${label} "${name}": "${name}" cannot be used as a raw Rust identifier.`,
+    );
+  }
+  if (RUST_2024_KEYWORDS.has(name)) {
+    return `r#${name}`;
   }
   return name;
 }
@@ -106,7 +162,13 @@ export function escapeRustString(str: string): string {
           }
         } else if (code >= 0xdc00 && code <= 0xdfff) {
           esc = "\\u{fffd}";
-        } else if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+        } else if (
+          code === 0x061c ||
+          code === 0x200e ||
+          code === 0x200f ||
+          (code >= 0x202a && code <= 0x202e) ||
+          (code >= 0x2066 && code <= 0x2069)
+        ) {
           esc = `\\u{${code.toString(16).padStart(4, "0")}}`;
         }
         break;

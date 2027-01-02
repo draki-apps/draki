@@ -5,7 +5,7 @@ const ROOT_FONT_SIZE_PX = 16;
 
 const CSS_VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
 const CALC_NUM_STICKY_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy;
-const CALC_UNIT_STICKY_RE = /(px|rem|em|%)/iy;
+const CALC_UNIT_STICKY_RE = /(px|rem|em|%|vmin|vmax|[sld]?v[whib])(?![a-zA-Z_])/iy;
 const LINEAR_GRADIENT_RE = /^linear-gradient\((.*)\)$/i;
 const GRADIENT_COLOR_SPACE_RE =
   /\bin\s+[a-z0-9-]+(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?/gi;
@@ -122,9 +122,9 @@ export function collectReferencedCssVars(raw: string): Set<string> {
   return vars;
 }
 
-interface CalcValue {
+export interface CalcValue {
   value: number;
-  unit: "none" | "px" | "%";
+  unit: "none" | "px" | "%" | "viewport";
 }
 
 function evalCalcExpr(expr: string): CalcValue | null {
@@ -180,7 +180,7 @@ function evalCalcExpr(expr: string): CalcValue | null {
     if (u === "px") return { value: num, unit: "px" };
     if (u === "rem" || u === "em") return { value: num * ROOT_FONT_SIZE_PX, unit: "px" };
     if (u === "%") return { value: num, unit: "%" };
-    return null;
+    return { value: num, unit: "viewport" };
   };
 
   const parseMulDiv = (): CalcValue | null => {
@@ -232,7 +232,7 @@ function evalCalcExpr(expr: string): CalcValue | null {
   return res;
 }
 
-/** Evaluates a CSS numeric expression (including `calc(...)`, `rem`, `px`, `%`, `infinity`). */
+/** Evaluates a CSS numeric expression (including `calc(...)`, `rem`, `px`, `%`, viewport units, `infinity`). */
 export function evaluateCssNumeric(raw: string): CalcValue | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
@@ -246,9 +246,65 @@ export function evaluateCssNumeric(raw: string): CalcValue | null {
 export function parseCssPx(raw: string): number | null {
   const res = evaluateCssNumeric(raw);
   if (!res) return null;
-  if (res.unit === "%") return null;
+  if (res.unit === "%" || res.unit === "viewport") return null;
   if (res.value >= 9999) return 9999;
   return Number(res.value.toFixed(4));
+}
+
+/**
+ * Parses a CSS border-radius dimension (`px`, `rem`, `calc(...)`, `infinity`, or `0%` / `50%..100%` pill/circle).
+ * Rejects negative radii and unsupported partial percentages that require runtime box geometry.
+ */
+export function parseCssRadiusPx(raw: string): number | null {
+  const res = evaluateCssNumeric(raw);
+  if (!res || !Number.isFinite(res.value) || res.value < 0 || res.unit === "viewport") {
+    return null;
+  }
+  if (res.unit === "%") {
+    if (res.value === 0) return 0;
+    if (res.value >= 50 && res.value <= 100) return 9999;
+    return null;
+  }
+  if (res.value >= 9999) return 9999;
+  return Number(res.value.toFixed(4));
+}
+
+export interface ParsedCssLineHeight {
+  /** Unitless relative line-height multiplier (e.g. `1.5` for `24px` at `16px` font size). */
+  multiplier: number;
+  /** Present when the CSS value was an absolute length (`px`, `rem`, `em`), enabling recomputation if `font-size` changes later in the same rule bucket. */
+  absPx?: number;
+}
+
+/**
+ * Parses a CSS `line-height` value (`normal`, unitless multiplier, `%`, or `px`/`rem`/`em`/`calc(...)`)
+ * into a normalized unitless relative multiplier so both GPUI (`gpui::relative(...)`) and
+ * Iced (`iced::widget::text::LineHeight::Relative(...)`) render identical line heights.
+ */
+export function parseCssLineHeight(
+  raw: string,
+  baseFontSizePx = ROOT_FONT_SIZE_PX,
+): ParsedCssLineHeight | null {
+  const s = raw.trim().toLowerCase();
+  if (s.length === 0) return null;
+  if (s === "normal") {
+    return { multiplier: 1.2 };
+  }
+  const evald = evaluateCssNumeric(s);
+  if (!evald || !Number.isFinite(evald.value) || evald.value < 0 || evald.unit === "viewport") {
+    return null;
+  }
+  if (evald.unit === "%") {
+    return { multiplier: Number((evald.value / 100).toFixed(4)) };
+  }
+  if (evald.unit === "px") {
+    const effectiveFontPx = baseFontSizePx > 0 ? baseFontSizePx : ROOT_FONT_SIZE_PX;
+    return {
+      multiplier: Number((evald.value / effectiveFontPx).toFixed(4)),
+      absPx: evald.value,
+    };
+  }
+  return { multiplier: Number(evald.value.toFixed(4)) };
 }
 
 const PORTION_SCALE = 1000;
@@ -256,21 +312,18 @@ const PORTION_SCALE = 1000;
 /** Parses a CSS length value into Draki canonical `length` IR. */
 export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }> | null {
   const s = raw.trim().toLowerCase();
-  if (s === "100%" || s === "100vw" || s === "100vh" || s === "100dvw" || s === "100dvh") {
-    return { kind: "length", mode: "fill" };
-  }
   if (s === "auto" || s === "fit-content" || s === "max-content" || s === "min-content") {
     return { kind: "length", mode: "shrink" };
   }
 
   const evald = evaluateCssNumeric(s);
   if (!evald || !Number.isFinite(evald.value)) return null;
-  if (evald.unit === "%") {
+  if (evald.unit === "%" || evald.unit === "viewport") {
     if (evald.value < 0) return null;
     if (evald.value === 0) return { kind: "length", mode: "fixed", value: 0 };
     if (Math.abs(evald.value - 100) < 0.01) return { kind: "length", mode: "fill" };
     // Preserve full numerator/denominator ratio on a fixed 1000-unit scale so
-    // `w-1/2` (500), `w-1/3` (333), `w-1/4` (250), `w-1/12` (83), and `50%` (500)
+    // `w-1/2` (500), `w-1/3` (333), `w-1/4` (250), `w-1/12` (83), `50%` (500), and `50vw` (500)
     // share identical proportional semantics in Iced FillPortion(u16) and GPUI flex_grow.
     const portion = Math.max(
       1,
@@ -283,12 +336,17 @@ export function parseCssLength(raw: string): Extract<IrValue, { kind: "length" }
 
 export function parseCssDurationMs(raw: string): number | null {
   const s = raw.trim().toLowerCase();
+  if (s.length === 0) return null;
   if (s.endsWith("ms")) {
-    const n = Number(s.slice(0, -2));
+    const body = s.slice(0, -2).trim();
+    if (body.length === 0) return null;
+    const n = Number(body);
     return Number.isFinite(n) && n >= 0 ? n : null;
   }
   if (s.endsWith("s")) {
-    const n = Number(s.slice(0, -1));
+    const body = s.slice(0, -1).trim();
+    if (body.length === 0) return null;
+    const n = Number(body);
     return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
   }
   const n = Number(s);
@@ -297,12 +355,18 @@ export function parseCssDurationMs(raw: string): number | null {
 
 export function parseCssOpacity(raw: string): number | null {
   const s = raw.trim();
-  if (s.endsWith("%")) {
-    const n = Number(s.slice(0, -1));
-    return Number.isFinite(n) && n >= 0 && n <= 100 ? Number((n / 100).toFixed(4)) : null;
+  if (s.length === 0) return null;
+  const evald = evaluateCssNumeric(s);
+  if (!evald || !Number.isFinite(evald.value)) return null;
+  if (evald.unit === "%") {
+    return evald.value >= 0 && evald.value <= 100
+      ? Number((evald.value / 100).toFixed(4))
+      : null;
   }
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0 && n <= 1 ? Number(n.toFixed(4)) : null;
+  if (evald.unit === "none") {
+    return evald.value >= 0 && evald.value <= 1 ? Number(evald.value.toFixed(4)) : null;
+  }
+  return null;
 }
 
 export function parseCssFontWeight(raw: string): FontWeight | null {
@@ -379,38 +443,59 @@ export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }
 
   const layers = splitTopLevelCommas(trimmed);
   let best: Extract<IrValue, { kind: "shadow" }> | null = null;
-  let sawExplicitZeroLayer = false;
+  let sawExplicitZeroOrInsetLayer = false;
 
   for (const layer of layers) {
     const tokens = splitTopLevelTokens(layer);
-    if (tokens.length === 0) continue;
-    if (tokens.some((t) => t.toLowerCase() === "inset")) continue;
+    if (tokens.length === 0) return null;
 
     const lengths: number[] = [];
     let color: { r: number; g: number; b: number; a?: number } | null = null;
+    let isInset = false;
+    let lengthRunEnded = false;
 
     for (const tok of tokens) {
+      if (tok.toLowerCase() === "inset") {
+        if (isInset) return null;
+        isInset = true;
+        if (lengths.length > 0) lengthRunEnded = true;
+        continue;
+      }
       const parsedColor = parseCssColor(tok);
       if (parsedColor) {
+        if (color !== null) return null;
         color = parsedColor;
+        if (lengths.length > 0) lengthRunEnded = true;
         continue;
       }
       const px = parseCssPx(tok);
       if (px !== null) {
+        if (lengthRunEnded) return null;
         lengths.push(px);
+        continue;
       }
+      return null;
     }
 
-    if (lengths.length < 2) continue;
+    if (lengths.length < 2 || lengths.length > 4) return null;
+    const rawBlur = lengths[2] ?? 0;
+    if (rawBlur < 0) return null;
+
+    if (isInset) {
+      sawExplicitZeroOrInsetLayer = true;
+      continue;
+    }
+
     const offsetX = lengths[0]!;
     const offsetY = lengths[1]!;
-    const blur = Math.max(0, lengths[2] ?? 0);
+    const spread = lengths[3] ?? 0;
+    const blur = rawBlur > 0 ? rawBlur : Math.max(0, spread);
     const col = color ?? { r: 0, g: 0, b: 0, a: 0.15 };
     const a = col.a ?? 1;
 
     // Skip Tailwind's placeholder zero layers (`0 0 #0000`).
     if (offsetX === 0 && offsetY === 0 && blur === 0 && a === 0) {
-      sawExplicitZeroLayer = true;
+      sawExplicitZeroOrInsetLayer = true;
       continue;
     }
 
@@ -436,7 +521,7 @@ export function parseCssShadow(raw: string): Extract<IrValue, { kind: "shadow" }
   }
 
   if (best) return best;
-  if (sawExplicitZeroLayer) {
+  if (sawExplicitZeroOrInsetLayer) {
     return { kind: "shadow", r: 0, g: 0, b: 0, a: 0, offset_x: 0, offset_y: 0, blur_radius: 0 };
   }
   return null;
