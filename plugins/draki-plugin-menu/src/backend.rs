@@ -2,18 +2,24 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use draki_runtime::mock_io::MockIoHub;
-use draki_runtime::{
-    ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef, lock_or_recover,
-};
+use draki_runtime::sync::lock_or_recover;
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform, WindowHandleRef};
 
 use crate::accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
-use crate::config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem};
+use crate::config::{
+    ContextMenuConfig, MAX_SUBMENU_DEPTH, MenuBarConfig, MenuConfig, MenuItem, validate_menu_label,
+};
+use crate::payload::validate_finite_position;
 use crate::{MenuError, MenuEvent};
 
 const IN_MEMORY_EVENT_CAPACITY: usize = 128;
 
-/// Default maximum number of context menu popup records retained in [`WebMenuBackend`].
+/// Default maximum number of context menu popup records retained in [`WebMenuBackend`] and
+/// [`InMemoryMenuBackend`].
 pub const DEFAULT_WEB_POPUP_HISTORY_CAPACITY: usize = 256;
+
+/// Hard upper bound on configurable context-menu popup history capacity.
+pub const MAX_POPUP_HISTORY_CAPACITY: usize = 4096;
 
 /// Synchronous callback registered by [`crate::MenuPlugin`] for inline event dispatch on hosts
 /// without a background OS pump thread (`TargetPlatform::Wasm`).
@@ -126,22 +132,72 @@ pub struct InMemoryItemState {
     pub accelerator: Option<String>,
 }
 
-/// Record of a context menu popup request handled by [`InMemoryMenuBackend`].
+/// Record of a context menu popup request handled by [`InMemoryMenuBackend`] or [`WebMenuBackend`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenuPopupRecord {
     pub menu_id: String,
     pub position: Option<(f32, f32)>,
 }
 
-#[derive(Default)]
 struct InMemoryState {
     active: bool,
     create_count: usize,
     items: HashMap<String, InMemoryItemState>,
+    parent_submenus: HashMap<String, String>,
     context_menus: HashSet<String>,
     attached_windows: Vec<String>,
-    popup_history: Vec<ContextMenuPopupRecord>,
+    popup_history: VecDeque<ContextMenuPopupRecord>,
+    max_popup_history: usize,
     event_tx: Option<flume::Sender<MenuEvent>>,
+}
+
+impl Default for InMemoryState {
+    fn default() -> Self {
+        Self::with_popup_history_capacity(DEFAULT_WEB_POPUP_HISTORY_CAPACITY)
+    }
+}
+
+impl InMemoryState {
+    fn with_popup_history_capacity(max_popup_history: usize) -> Self {
+        let cap = max_popup_history.clamp(1, MAX_POPUP_HISTORY_CAPACITY);
+        Self {
+            active: false,
+            create_count: 0,
+            items: HashMap::new(),
+            parent_submenus: HashMap::new(),
+            context_menus: HashSet::new(),
+            attached_windows: Vec::new(),
+            popup_history: VecDeque::with_capacity(cap.min(DEFAULT_WEB_POPUP_HISTORY_CAPACITY)),
+            max_popup_history: cap,
+            event_tx: None,
+        }
+    }
+
+    fn record_popup(&mut self, record: ContextMenuPopupRecord) {
+        while self.popup_history.len() >= self.max_popup_history {
+            self.popup_history.pop_front();
+        }
+        self.popup_history.push_back(record);
+    }
+
+    fn is_effectively_enabled(&self, id: &str) -> bool {
+        let mut current = Some(id);
+        let mut steps = 0usize;
+        while let Some(node_id) = current {
+            if steps > MAX_SUBMENU_DEPTH.saturating_add(1) {
+                return false;
+            }
+            let Some(item) = self.items.get(node_id) else {
+                return false;
+            };
+            if !item.enabled {
+                return false;
+            }
+            current = self.parent_submenus.get(node_id).map(String::as_str);
+            steps += 1;
+        }
+        true
+    }
 }
 
 /// Headless in-memory [`MenuBackend`] usable in automated verification and non-GUI environments.
@@ -153,6 +209,16 @@ pub struct InMemoryMenuBackend {
 impl InMemoryMenuBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an in-memory menu backend retaining at most `max_popup_history` (clamped into
+    /// `1..=MAX_POPUP_HISTORY_CAPACITY`) context-menu popup records in FIFO order.
+    pub fn with_popup_history_capacity(max_popup_history: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(InMemoryState::with_popup_history_capacity(
+                max_popup_history,
+            ))),
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -172,7 +238,7 @@ impl InMemoryMenuBackend {
 
     pub fn popup_history(&self) -> Vec<ContextMenuPopupRecord> {
         let guard = lock_or_recover(&self.state);
-        guard.popup_history.clone()
+        guard.popup_history.iter().cloned().collect()
     }
 
     pub fn attached_windows(&self) -> Vec<String> {
@@ -182,33 +248,47 @@ impl InMemoryMenuBackend {
 
     /// Simulates a user clicking an action or check menu item.
     ///
-    /// Returns `Ok(true)` if an event was emitted, or `Ok(false)` if the item is disabled.
+    /// Returns `Ok(true)` if an event was emitted, or `Ok(false)` if the item or any ancestor
+    /// submenu is disabled.
     pub fn trigger_item(&self, id: &str) -> Result<bool, MenuError> {
+        enum LeafKind {
+            Action,
+            Check,
+        }
+
         let (tx, event) = {
             let mut guard = lock_or_recover(&self.state);
             if !guard.active {
                 return Err(MenuError::NotInitialized);
             }
-            let Some(item) = guard.items.get_mut(id) else {
-                return Err(MenuError::ItemNotFound { id: id.to_string() });
+            let leaf_kind = match guard.items.get(id) {
+                None => return Err(MenuError::ItemNotFound { id: id.to_string() }),
+                Some(item) => match item.kind {
+                    InMemoryItemKind::Action => LeafKind::Action,
+                    InMemoryItemKind::Check => LeafKind::Check,
+                    InMemoryItemKind::Submenu => {
+                        return Err(MenuError::BackendFailed(format!(
+                            "submenu `{id}` cannot be triggered directly as a leaf action"
+                        )));
+                    }
+                },
             };
-            if !item.enabled {
+            if !guard.is_effectively_enabled(id) {
                 return Ok(false);
             }
-            let event = match item.kind {
-                InMemoryItemKind::Action => MenuEvent::ItemClicked { id: id.to_string() },
-                InMemoryItemKind::Check => {
+            let event = match leaf_kind {
+                LeafKind::Action => MenuEvent::ItemClicked { id: id.to_string() },
+                LeafKind::Check => {
+                    let item = guard
+                        .items
+                        .get_mut(id)
+                        .ok_or_else(|| MenuError::ItemNotFound { id: id.to_string() })?;
                     let next = !item.checked.unwrap_or(false);
                     item.checked = Some(next);
                     MenuEvent::CheckToggled {
                         id: id.to_string(),
                         checked: next,
                     }
-                }
-                InMemoryItemKind::Submenu => {
-                    return Err(MenuError::BackendFailed(format!(
-                        "submenu `{id}` cannot be triggered directly as a leaf action"
-                    )));
                 }
             };
             let tx = guard.event_tx.clone().ok_or(MenuError::NotInitialized)?;
@@ -227,20 +307,24 @@ impl MenuBackend for InMemoryMenuBackend {
         let (tx, rx) = flume::bounded(IN_MEMORY_EVENT_CAPACITY);
 
         let mut items = HashMap::new();
+        let mut parent_submenus = HashMap::new();
         if let Some(menu_bar) = &config.menu_bar {
             index_in_memory_items(&menu_bar.items, &mut items);
+            index_parent_submenus(&menu_bar.items, None, &mut parent_submenus);
         }
         let mut context_menus = HashSet::new();
         for ctx_menu in &config.context_menus {
             context_menus.insert(ctx_menu.id.clone());
             index_in_memory_items(&ctx_menu.items, &mut items);
+            index_parent_submenus(&ctx_menu.items, None, &mut parent_submenus);
         }
 
         {
             let mut guard = lock_or_recover(&self.state);
             guard.active = true;
-            guard.create_count += 1;
+            guard.create_count = guard.create_count.saturating_add(1);
             guard.items = items;
+            guard.parent_submenus = parent_submenus;
             guard.context_menus = context_menus;
             guard.attached_windows.clear();
             guard.event_tx = Some(tx);
@@ -306,9 +390,7 @@ impl MenuHandle for InMemoryMenuHandle {
     }
 
     fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
-        if label.trim().is_empty() {
-            return Err(MenuError::EmptyLabel { id: id.to_string() });
-        }
+        validate_menu_label(id, label)?;
         let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
@@ -322,6 +404,7 @@ impl MenuHandle for InMemoryMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
+        validate_finite_position("popup", position)?;
         let tx = {
             let mut guard = lock_or_recover(&self.state);
             if !guard.context_menus.contains(menu_id) {
@@ -329,7 +412,7 @@ impl MenuHandle for InMemoryMenuHandle {
                     id: menu_id.to_string(),
                 });
             }
-            guard.popup_history.push(ContextMenuPopupRecord {
+            guard.record_popup(ContextMenuPopupRecord {
                 menu_id: menu_id.to_string(),
                 position,
             });
@@ -523,11 +606,12 @@ type WebMenuCallback = Arc<dyn Fn(&MenuEvent) + Send + Sync>;
 
 struct WebMenuState {
     active: bool,
+    platform: TargetPlatform,
     menu_bar: Option<MenuBarConfig>,
     context_menus: Vec<ContextMenuConfig>,
     items: HashMap<String, InMemoryItemState>,
     parent_submenus: HashMap<String, String>,
-    accelerators: HashMap<Accelerator, String>,
+    accelerators: HashMap<Accelerator, Vec<String>>,
     popup_history: VecDeque<ContextMenuPopupRecord>,
     max_popup_history: usize,
     active_context_menu: Option<ContextMenuPopupRecord>,
@@ -538,15 +622,19 @@ struct WebMenuState {
 
 impl Default for WebMenuState {
     fn default() -> Self {
-        Self::with_popup_history_capacity(DEFAULT_WEB_POPUP_HISTORY_CAPACITY)
+        Self::with_platform_and_capacity(
+            TargetPlatform::current(),
+            DEFAULT_WEB_POPUP_HISTORY_CAPACITY,
+        )
     }
 }
 
 impl WebMenuState {
-    fn with_popup_history_capacity(max_popup_history: usize) -> Self {
-        let cap = max_popup_history.max(1);
+    fn with_platform_and_capacity(platform: TargetPlatform, max_popup_history: usize) -> Self {
+        let cap = max_popup_history.clamp(1, MAX_POPUP_HISTORY_CAPACITY);
         Self {
             active: false,
+            platform,
             menu_bar: None,
             context_menus: Vec::new(),
             items: HashMap::new(),
@@ -570,7 +658,11 @@ impl WebMenuState {
 
     fn is_effectively_enabled(&self, id: &str) -> bool {
         let mut current = Some(id);
+        let mut steps = 0usize;
         while let Some(node_id) = current {
+            if steps > MAX_SUBMENU_DEPTH.saturating_add(1) {
+                return false;
+            }
             let Some(item) = self.items.get(node_id) else {
                 return false;
             };
@@ -578,6 +670,7 @@ impl WebMenuState {
                 return false;
             }
             current = self.parent_submenus.get(node_id).map(String::as_str);
+            steps += 1;
         }
         true
     }
@@ -595,14 +688,32 @@ impl WebMenuBackend {
         Self::default()
     }
 
-    /// Creates a web menu backend retaining at most `max_popup_history` (minimum 1) context menu
-    /// popup records in FIFO order.
+    /// Creates a web menu backend resolving `CmdOrCtrl` accelerators for an explicit
+    /// [`TargetPlatform`] (e.g. `Macos` -> `Meta`, `Windows`/`Linux`/`Wasm` -> `Ctrl`).
+    pub fn for_platform(platform: TargetPlatform) -> Self {
+        Self::with_platform_and_capacity(platform, DEFAULT_WEB_POPUP_HISTORY_CAPACITY)
+    }
+
+    /// Creates a web menu backend retaining at most `max_popup_history` (clamped into
+    /// `1..=MAX_POPUP_HISTORY_CAPACITY`) context menu popup records in FIFO order.
     pub fn with_popup_history_capacity(max_popup_history: usize) -> Self {
+        Self::with_platform_and_capacity(TargetPlatform::current(), max_popup_history)
+    }
+
+    /// Creates a web menu backend for `platform` retaining at most `max_popup_history` popup records.
+    pub fn with_platform_and_capacity(platform: TargetPlatform, max_popup_history: usize) -> Self {
         Self {
-            state: Arc::new(Mutex::new(WebMenuState::with_popup_history_capacity(
+            state: Arc::new(Mutex::new(WebMenuState::with_platform_and_capacity(
+                platform,
                 max_popup_history,
             ))),
         }
+    }
+
+    /// Returns the target platform used when normalizing `CmdOrCtrl` accelerators.
+    pub fn platform(&self) -> TargetPlatform {
+        let guard = lock_or_recover(&self.state);
+        guard.platform
     }
 
     /// Registers a synchronous callback invoked whenever a menu item is clicked, toggled, or a
@@ -664,14 +775,15 @@ impl WebMenuBackend {
         guard.active_context_menu = None;
     }
 
-    /// Returns the ID of the effectively enabled menu item (checking every ancestor submenu)
+    /// Returns the ID of the first effectively enabled menu item (checking every ancestor submenu)
     /// bound to `accelerator`, if any.
     pub fn match_accelerator(&self, accelerator: Accelerator) -> Option<String> {
         let guard = lock_or_recover(&self.state);
-        let item_id = guard.accelerators.get(&accelerator)?;
-        guard
-            .is_effectively_enabled(item_id)
-            .then(|| item_id.clone())
+        let item_ids = guard.accelerators.get(&accelerator)?;
+        item_ids
+            .iter()
+            .find(|item_id| guard.is_effectively_enabled(item_id))
+            .cloned()
     }
 
     /// Matches `accelerator` against registered menu shortcuts and triggers the corresponding
@@ -733,7 +845,7 @@ impl WebMenuBackend {
                     let item = guard
                         .items
                         .get_mut(id)
-                        .expect("item presence verified above");
+                        .ok_or_else(|| MenuError::ItemNotFound { id: id.to_string() })?;
                     let next = !item.checked.unwrap_or(false);
                     item.checked = Some(next);
                     if let Some(menu_bar) = &mut guard.menu_bar {
@@ -772,7 +884,8 @@ impl WebMenuBackend {
 
 impl MenuBackend for WebMenuBackend {
     fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError> {
-        config.validate()?;
+        let platform = self.platform();
+        config.validate_for_platform(platform)?;
         let (tx, rx) = flume::bounded(IN_MEMORY_EVENT_CAPACITY);
 
         let mut items = HashMap::new();
@@ -781,12 +894,12 @@ impl MenuBackend for WebMenuBackend {
         if let Some(menu_bar) = &config.menu_bar {
             index_in_memory_items(&menu_bar.items, &mut items);
             index_parent_submenus(&menu_bar.items, None, &mut parent_submenus);
-            index_web_accelerators(&menu_bar.items, &mut accelerators)?;
+            index_web_accelerators(&menu_bar.items, platform, &mut accelerators)?;
         }
         for ctx_menu in &config.context_menus {
             index_in_memory_items(&ctx_menu.items, &mut items);
             index_parent_submenus(&ctx_menu.items, None, &mut parent_submenus);
-            index_web_accelerators(&ctx_menu.items, &mut accelerators)?;
+            index_web_accelerators(&ctx_menu.items, platform, &mut accelerators)?;
         }
 
         {
@@ -868,9 +981,7 @@ impl MenuHandle for WebMenuHandle {
     }
 
     fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
-        if label.trim().is_empty() {
-            return Err(MenuError::EmptyLabel { id: id.to_string() });
-        }
+        validate_menu_label(id, label)?;
         let mut guard = lock_or_recover(&self.state);
         let Some(item) = guard.items.get_mut(id) else {
             return Err(MenuError::ItemNotFound { id: id.to_string() });
@@ -890,6 +1001,7 @@ impl MenuHandle for WebMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
+        validate_finite_position("popup", position)?;
         let (tx, callbacks, inline_dispatcher, event) = {
             let mut guard = lock_or_recover(&self.state);
             if !guard.context_menus.iter().any(|m| m.id == menu_id) {
@@ -946,7 +1058,7 @@ impl MenuHandle for WebMenuHandle {
     }
 }
 
-fn index_parent_submenus(
+pub(crate) fn index_parent_submenus(
     items: &[MenuItem],
     parent_id: Option<&str>,
     out: &mut HashMap<String, String>,
@@ -971,7 +1083,8 @@ fn index_parent_submenus(
 
 fn index_web_accelerators(
     items: &[MenuItem],
-    out: &mut HashMap<Accelerator, String>,
+    platform: TargetPlatform,
+    out: &mut HashMap<Accelerator, Vec<String>>,
 ) -> Result<(), MenuError> {
     for item in items {
         match item {
@@ -982,12 +1095,12 @@ fn index_web_accelerators(
                 id, accelerator, ..
             } => {
                 if let Some(raw) = accelerator {
-                    let parsed = Accelerator::parse(raw)?;
-                    out.insert(parsed, id.clone());
+                    let parsed = Accelerator::parse_for_platform(raw, platform)?;
+                    out.entry(parsed).or_default().push(id.clone());
                 }
             }
             MenuItem::Submenu { items, .. } => {
-                index_web_accelerators(items, out)?;
+                index_web_accelerators(items, platform, out)?;
             }
             MenuItem::Predefined(_) | MenuItem::Separator => {}
         }
@@ -1048,5 +1161,78 @@ fn update_tree_label(items: &mut [MenuItem], target_id: &str, value: &str) {
             }
             MenuItem::Predefined(_) | MenuItem::Separator => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod poison_safety_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("simulated menu backend mutex poison");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn in_memory_and_web_menu_backends_recover_from_poisoned_mutexes() {
+        let cfg = MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Submenu {
+                id: "file".to_string(),
+                label: "File".to_string(),
+                enabled: true,
+                items: vec![MenuItem::Check {
+                    id: "file.wrap".to_string(),
+                    label: "Wrap".to_string(),
+                    accelerator: Some("CmdOrCtrl+W".to_string()),
+                    enabled: true,
+                    checked: false,
+                }],
+            }]))
+            .with_context_menu(ContextMenuConfig::new("ctx", Vec::new()));
+
+        // 1. InMemoryMenuBackend poison recovery across create, mutations, popup, trigger, & drop
+        let mem = InMemoryMenuBackend::with_popup_history_capacity(0);
+        poison_mutex(&mem.state);
+        let mut created_mem = mem.create(&cfg).unwrap();
+        poison_mutex(&mem.state);
+        created_mem
+            .handle
+            .set_label("file.wrap", "Soft Wrap")
+            .unwrap();
+        created_mem
+            .handle
+            .popup_context_menu("ctx", Some((10.0, 20.0)))
+            .unwrap();
+        assert!(mem.trigger_item("file.wrap").unwrap());
+        assert_eq!(mem.item_state("file.wrap").unwrap().checked, Some(true));
+        assert_eq!(mem.popup_history().len(), 1);
+        poison_mutex(&mem.state);
+        drop(created_mem);
+        assert!(!mem.is_active());
+
+        // 2. WebMenuBackend poison recovery across create, mutations, accelerator, popup, & drop
+        let web = WebMenuBackend::with_platform_and_capacity(TargetPlatform::Windows, 0);
+        poison_mutex(&web.state);
+        let mut created_web = web.create(&cfg).unwrap();
+        poison_mutex(&web.state);
+        let win_accel =
+            Accelerator::parse_for_platform("CmdOrCtrl+W", TargetPlatform::Windows).unwrap();
+        assert_eq!(
+            web.handle_accelerator(win_accel).unwrap().as_deref(),
+            Some("file.wrap")
+        );
+        assert_eq!(web.item_state("file.wrap").unwrap().checked, Some(true));
+        created_web
+            .handle
+            .popup_context_menu("ctx", Some((4.0, 8.0)))
+            .unwrap();
+        assert_eq!(web.popup_history().len(), 1);
+        poison_mutex(&web.state);
+        drop(created_web);
+        assert!(!web.is_active());
     }
 }

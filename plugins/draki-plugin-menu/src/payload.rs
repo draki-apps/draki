@@ -2,6 +2,48 @@ use draki_runtime::{json_escape_string, parse_plugin_result_payload};
 use serde::Deserialize;
 
 use crate::MenuError;
+use crate::config::{validate_identifier, validate_menu_label};
+
+/// Maximum permitted raw byte length for a `"menu"` plugin command payload (64 KiB).
+pub const MAX_MENU_PAYLOAD_BYTES: usize = 64 * 1024;
+
+fn check_raw_payload_bounds(kind: &str, raw: &str) -> Result<(), MenuError> {
+    if raw.len() > MAX_MENU_PAYLOAD_BYTES {
+        return Err(MenuError::InvalidPayload {
+            kind: kind.to_string(),
+            reason: format!(
+                "payload exceeds maximum length ({} > {MAX_MENU_PAYLOAD_BYTES} bytes)",
+                raw.len()
+            ),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(MenuError::InvalidPayload {
+            kind: kind.to_string(),
+            reason: "payload must not contain NUL bytes".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_parsed_id(kind: &str, raw_id: &str, is_menu: bool) -> Result<String, MenuError> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return Err(if is_menu {
+            MenuError::EmptyMenuId
+        } else {
+            MenuError::EmptyItemId
+        });
+    }
+    validate_identifier(trimmed, is_menu).map_err(|err| match err {
+        MenuError::InvalidPayload { reason, .. } => MenuError::InvalidPayload {
+            kind: kind.to_string(),
+            reason,
+        },
+        other => other,
+    })?;
+    Ok(trimmed.to_string())
+}
 
 fn decode_json_string_payload(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -83,6 +125,7 @@ pub(crate) fn validate_finite_position(
 }
 
 pub(crate) fn parse_popup_payload(raw: &str) -> Result<(String, Option<(f32, f32)>), MenuError> {
+    check_raw_payload_bounds("popup", raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MenuError::InvalidPayload {
@@ -96,10 +139,7 @@ pub(crate) fn parse_popup_payload(raw: &str) -> Result<(String, Option<(f32, f32
                 kind: "popup".to_string(),
                 reason: err.to_string(),
             })?;
-        let clean_id = parsed.id.trim();
-        if clean_id.is_empty() {
-            return Err(MenuError::EmptyMenuId);
-        }
+        let clean_id = validate_parsed_id("popup", &parsed.id, true)?;
         let pos = match (parsed.x, parsed.y) {
             (Some(x), Some(y)) => {
                 validate_finite_position("popup", Some((x, y)))?;
@@ -113,23 +153,17 @@ pub(crate) fn parse_popup_payload(raw: &str) -> Result<(String, Option<(f32, f32
                 });
             }
         };
-        return Ok((clean_id.to_string(), pos));
+        return Ok((clean_id, pos));
     }
 
     let lines: Vec<&str> = raw.split('\n').collect();
     match lines.as_slice() {
         [id] => {
-            let clean = id.trim();
-            if clean.is_empty() {
-                return Err(MenuError::EmptyMenuId);
-            }
-            Ok((clean.to_string(), None))
+            let clean = validate_parsed_id("popup", id, true)?;
+            Ok((clean, None))
         }
         [id, x_raw, y_raw] => {
-            let clean = id.trim();
-            if clean.is_empty() {
-                return Err(MenuError::EmptyMenuId);
-            }
+            let clean = validate_parsed_id("popup", id, true)?;
             let x: f32 = x_raw
                 .trim()
                 .parse()
@@ -145,7 +179,7 @@ pub(crate) fn parse_popup_payload(raw: &str) -> Result<(String, Option<(f32, f32
                     reason: format!("invalid y coordinate `{y_raw}`"),
                 })?;
             validate_finite_position("popup", Some((x, y)))?;
-            Ok((clean.to_string(), Some((x, y))))
+            Ok((clean, Some((x, y))))
         }
         _ => Err(MenuError::InvalidPayload {
             kind: "popup".to_string(),
@@ -159,6 +193,7 @@ pub(crate) fn parse_bool_mutation_payload(
     raw: &str,
 ) -> Result<(String, bool), MenuError> {
     let kind = mutation.event_kind();
+    check_raw_payload_bounds(kind, raw)?;
     let field = mutation.field_name();
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
@@ -180,11 +215,8 @@ pub(crate) fn parse_bool_mutation_payload(
                 (parsed.id, parsed.checked)
             }
         };
-        let clean_id = id.trim();
-        if clean_id.is_empty() {
-            return Err(MenuError::EmptyItemId);
-        }
-        return Ok((clean_id.to_string(), flag));
+        let clean_id = validate_parsed_id(kind, &id, false)?;
+        return Ok((clean_id, flag));
     }
 
     let Some((id, flag_raw)) = raw.split_once('\n') else {
@@ -193,10 +225,7 @@ pub(crate) fn parse_bool_mutation_payload(
             reason: format!("expected `id\\n<{field}>` or JSON object"),
         });
     };
-    let clean_id = id.trim();
-    if clean_id.is_empty() {
-        return Err(MenuError::EmptyItemId);
-    }
+    let clean_id = validate_parsed_id(kind, id, false)?;
     let flag = match flag_raw.trim() {
         "true" => true,
         "false" => false,
@@ -207,10 +236,11 @@ pub(crate) fn parse_bool_mutation_payload(
             });
         }
     };
-    Ok((clean_id.to_string(), flag))
+    Ok((clean_id, flag))
 }
 
 pub(crate) fn parse_label_payload(raw: &str) -> Result<(String, String), MenuError> {
+    check_raw_payload_bounds("set_label", raw)?;
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         let parsed: SetLabelJsonPayload =
@@ -218,11 +248,15 @@ pub(crate) fn parse_label_payload(raw: &str) -> Result<(String, String), MenuErr
                 kind: "set_label".to_string(),
                 reason: err.to_string(),
             })?;
-        let clean_id = parsed.id.trim();
-        if clean_id.is_empty() {
-            return Err(MenuError::EmptyItemId);
-        }
-        return Ok((clean_id.to_string(), parsed.label));
+        let clean_id = validate_parsed_id("set_label", &parsed.id, false)?;
+        validate_menu_label(&clean_id, &parsed.label).map_err(|err| match err {
+            MenuError::InvalidPayload { reason, .. } => MenuError::InvalidPayload {
+                kind: "set_label".to_string(),
+                reason,
+            },
+            other => other,
+        })?;
+        return Ok((clean_id, parsed.label));
     }
 
     let Some((id, label)) = raw.split_once('\n') else {
@@ -231,24 +265,25 @@ pub(crate) fn parse_label_payload(raw: &str) -> Result<(String, String), MenuErr
             reason: "expected `id\\n<label>` or JSON object".to_string(),
         });
     };
-    let clean_id = id.trim();
-    if clean_id.is_empty() {
-        return Err(MenuError::EmptyItemId);
-    }
-    Ok((clean_id.to_string(), label.to_string()))
+    let clean_id = validate_parsed_id("set_label", id, false)?;
+    validate_menu_label(&clean_id, label).map_err(|err| match err {
+        MenuError::InvalidPayload { reason, .. } => MenuError::InvalidPayload {
+            kind: "set_label".to_string(),
+            reason,
+        },
+        other => other,
+    })?;
+    Ok((clean_id, label.to_string()))
 }
 
 pub(crate) fn parse_id_payload(kind: &str, raw: &str) -> Result<String, MenuError> {
+    check_raw_payload_bounds(kind, raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MenuError::EmptyItemId);
     }
     if let Some(decoded) = decode_json_string_payload(trimmed) {
-        let clean_id = decoded.trim();
-        if clean_id.is_empty() {
-            return Err(MenuError::EmptyItemId);
-        }
-        return Ok(clean_id.to_string());
+        return validate_parsed_id(kind, &decoded, false);
     }
     if trimmed.starts_with('{') {
         let parsed: IdJsonPayload =
@@ -256,11 +291,7 @@ pub(crate) fn parse_id_payload(kind: &str, raw: &str) -> Result<String, MenuErro
                 kind: kind.to_string(),
                 reason: err.to_string(),
             })?;
-        let clean_id = parsed.id.trim();
-        if clean_id.is_empty() {
-            return Err(MenuError::EmptyItemId);
-        }
-        return Ok(clean_id.to_string());
+        return validate_parsed_id(kind, &parsed.id, false);
     }
     if raw.contains('\n') || raw.contains('\r') {
         return Err(MenuError::InvalidPayload {
@@ -268,5 +299,5 @@ pub(crate) fn parse_id_payload(kind: &str, raw: &str) -> Result<String, MenuErro
             reason: "item id must not contain newlines".to_string(),
         });
     }
-    Ok(trimmed.to_string())
+    validate_parsed_id(kind, trimmed, false)
 }

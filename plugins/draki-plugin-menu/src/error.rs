@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 /// Typed errors produced by menu configuration validation, runtime mutation, and backend lifecycle.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MenuError {
     #[error("context menu id must not be empty")]
     EmptyMenuId,
@@ -17,6 +17,12 @@ pub enum MenuError {
 
     #[error("menu item `{id}` label must not be empty")]
     EmptyLabel { id: String },
+
+    #[error("submenu `{id}` nesting depth exceeds maximum ({max_depth})")]
+    SubmenuDepthExceeded { id: String, max_depth: usize },
+
+    #[error("menu configuration exceeds maximum item count ({max_items})")]
+    TooManyItems { max_items: usize },
 
     #[error("accelerator string must not be empty")]
     EmptyAccelerator,

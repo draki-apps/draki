@@ -5,6 +5,10 @@ use draki_runtime::{KeyCode, Shortcut, ShortcutModifiers, ShortcutParseError, Ta
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::MenuError;
+use crate::config::is_bidi_override;
+
+/// Maximum permitted byte length for a menu accelerator string.
+pub const MAX_ACCELERATOR_BYTES: usize = 128;
 
 /// Bitmask of keyboard modifier keys for a menu accelerator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
@@ -381,9 +385,30 @@ impl Accelerator {
 
     /// Parses an accelerator string resolving `CmdOrCtrl` for an explicit [`TargetPlatform`].
     ///
-    /// Delegates modifier and key grammar validation to [`draki_runtime::Shortcut::parse_for_platform`]
-    /// while additionally supporting the native menu `Insert` / `Ins` key.
+    /// Rejects embedded control characters, bidi overrides, and oversized inputs before delegating
+    /// modifier and key grammar validation to [`draki_runtime::Shortcut::parse_for_platform`]
+    /// (with additional support for the native menu `Insert` / `Ins` key).
     pub fn parse_for_platform(input: &str, platform: TargetPlatform) -> Result<Self, MenuError> {
+        if input
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_override(ch))
+        {
+            return Err(MenuError::InvalidAccelerator {
+                input: input.to_string(),
+                reason: "accelerator must not contain control or bidi override characters"
+                    .to_string(),
+            });
+        }
+        if input.len() > MAX_ACCELERATOR_BYTES {
+            return Err(MenuError::InvalidAccelerator {
+                input: input.to_string(),
+                reason: format!(
+                    "accelerator exceeds maximum length ({} > {MAX_ACCELERATOR_BYTES} bytes)",
+                    input.len()
+                ),
+            });
+        }
+
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(MenuError::EmptyAccelerator);

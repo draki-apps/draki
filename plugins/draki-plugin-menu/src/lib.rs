@@ -18,17 +18,21 @@ use draki_runtime::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers};
+pub use accelerator::{Accelerator, AcceleratorKey, AcceleratorModifiers, MAX_ACCELERATOR_BYTES};
 pub use backend::{
     ChannelMenuEventSource, ContextMenuPopupRecord, CreatedMenu,
     DEFAULT_WEB_POPUP_HISTORY_CAPACITY, InMemoryItemKind, InMemoryItemState, InMemoryMenuBackend,
-    InlineMenuDispatcher, MenuBackend, MenuEventSource, MenuHandle, MockIoMenuBackend,
-    WebMenuBackend,
+    InlineMenuDispatcher, MAX_POPUP_HISTORY_CAPACITY, MenuBackend, MenuEventSource, MenuHandle,
+    MockIoMenuBackend, WebMenuBackend,
 };
-pub use config::{ContextMenuConfig, MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem};
+pub use config::{
+    ContextMenuConfig, MAX_MENU_ID_BYTES, MAX_MENU_ITEMS, MAX_MENU_LABEL_BYTES, MAX_SUBMENU_DEPTH,
+    MenuBarConfig, MenuConfig, MenuItem, PredefinedMenuItem,
+};
 pub use error::MenuError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NativeMenuBackend;
+pub use payload::MAX_MENU_PAYLOAD_BYTES;
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "menu";
@@ -136,21 +140,22 @@ impl MenuPlugin {
     /// Enables or disables a menu item or submenu by ID.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MenuError> {
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        config::validate_identifier(id, false)?;
         active.handle.set_enabled(id, enabled)
     }
 
     /// Updates the checked state of a [`MenuItem::Check`] entry by ID.
     pub fn set_checked(&mut self, id: &str, checked: bool) -> Result<(), MenuError> {
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        config::validate_identifier(id, false)?;
         active.handle.set_checked(id, checked)
     }
 
     /// Updates the visible label of a menu item or submenu by ID.
     pub fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
-        if label.trim().is_empty() {
-            return Err(MenuError::EmptyLabel { id: id.to_string() });
-        }
+        config::validate_menu_label(id, label)?;
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        config::validate_identifier(id, false)?;
         active.handle.set_label(id, label)
     }
 
@@ -162,6 +167,7 @@ impl MenuPlugin {
     ) -> Result<(), MenuError> {
         payload::validate_finite_position("popup", position)?;
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        config::validate_identifier(menu_id, true)?;
         active.handle.popup_context_menu(menu_id, position)?;
         self.drain_inline_events();
         Ok(())
@@ -170,6 +176,7 @@ impl MenuPlugin {
     /// Triggers a menu action item or toggles a check item by ID through the active backend.
     pub fn trigger_item(&mut self, id: &str) -> Result<bool, MenuError> {
         let active = self.active.as_mut().ok_or(MenuError::NotInitialized)?;
+        config::validate_identifier(id, false)?;
         let triggered = active.handle.trigger_item(id)?;
         self.drain_inline_events();
         Ok(triggered)
@@ -186,8 +193,9 @@ impl MenuPlugin {
         };
         while let Some(event) = source.try_recv_event() {
             self.listener.on_menu_event(&event);
-            if let Some(handle) = &self.app_handle {
-                let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+            if let Some(handle) = &self.app_handle
+                && let Ok(payload) = serde_json::to_string(&event)
+            {
                 let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
             }
         }
@@ -201,6 +209,7 @@ impl MenuPlugin {
                 pump.stop();
             }
             let _ = active.inline_source.take();
+            let _ = active.handle.set_inline_dispatcher(None);
         }
     }
 
@@ -271,6 +280,12 @@ impl DrakiPlugin for MenuPlugin {
         if self.active.is_some() {
             return Ok(());
         }
+        self.config
+            .validate_for_platform(ctx.target())
+            .map_err(|err| PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                message: err.to_string(),
+            })?;
         let mut created =
             self.backend
                 .create(&self.config)
@@ -286,8 +301,10 @@ impl DrakiPlugin for MenuPlugin {
             let dispatch_listener = Arc::clone(&self.listener);
             let dispatcher: InlineMenuDispatcher = Arc::new(move |event: &MenuEvent| {
                 dispatch_listener.on_menu_event(event);
-                let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
-                let _ = dispatch_handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                if let Ok(payload) = serde_json::to_string(event) {
+                    let _ =
+                        dispatch_handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                }
             });
             if handle.set_inline_dispatcher(Some(dispatcher)) {
                 None
@@ -309,9 +326,9 @@ impl DrakiPlugin for MenuPlugin {
             let pump = PluginEventPump::start("draki-menu-pump", move |stop_rx| {
                 while let Some(event) = source.wait_event(&stop_rx) {
                     listener.on_menu_event(&event);
-                    let payload =
-                        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
-                    let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                    if let Ok(payload) = serde_json::to_string(&event) {
+                        let _ = handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
+                    }
                 }
             })
             .map_err(|err| PluginError::InitFailed {
@@ -1329,8 +1346,17 @@ mod tests {
         assert_eq!(backend.create_count(), 1);
         assert!(backend.is_active());
 
+        // Disabling submenu "file" blocks descendant triggers in InMemoryMenuBackend without toggling checks!
         plugin.set_enabled("file", false).unwrap();
         assert!(!backend.item_state("file").unwrap().enabled);
+        assert!(!plugin.trigger_item("file.save").unwrap());
+        assert!(!plugin.trigger_item("view.wrap").unwrap());
+        assert_eq!(
+            backend.item_state("view.wrap").unwrap().checked,
+            Some(false),
+            "check item under disabled submenu must not toggle"
+        );
+        plugin.set_enabled("file", true).unwrap();
 
         plugin.set_checked("view.wrap", true).unwrap();
         assert_eq!(backend.item_state("view.wrap").unwrap().checked, Some(true));
@@ -2171,5 +2197,253 @@ mod tests {
         assert_eq!(journal[1].seq, 2);
         assert_eq!(journal[1].plugin, "menu");
         assert_eq!(journal[1].op, "popup");
+    }
+
+    #[test]
+    fn enforces_submenu_recursion_depth_item_count_bounds_and_iterative_collectors() {
+        fn nested_chain(levels: usize) -> MenuItem {
+            let mut current = MenuItem::Check {
+                id: "leaf.check".to_string(),
+                label: "Leaf Check".to_string(),
+                accelerator: Some("CmdOrCtrl+L".to_string()),
+                enabled: true,
+                checked: true,
+            };
+            for depth in (1..=levels).rev() {
+                current = MenuItem::Submenu {
+                    id: format!("sub.{depth}"),
+                    label: format!("Submenu {depth}"),
+                    enabled: true,
+                    items: vec![current],
+                };
+            }
+            current
+        }
+
+        // Exact MAX_SUBMENU_DEPTH (16) validates cleanly.
+        let max_valid_cfg = MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![nested_chain(MAX_SUBMENU_DEPTH)]));
+        max_valid_cfg
+            .validate_for_platform(TargetPlatform::Macos)
+            .expect("MAX_SUBMENU_DEPTH must validate");
+        assert_eq!(
+            max_valid_cfg.collect_clickable_item_ids(),
+            std::collections::HashSet::from(["leaf.check".to_string()])
+        );
+        assert_eq!(
+            max_valid_cfg.collect_check_item_states(),
+            std::collections::HashMap::from([("leaf.check".to_string(), true)])
+        );
+
+        // MAX_SUBMENU_DEPTH + 1 (17) fails deterministically with SubmenuDepthExceeded.
+        let too_deep_cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![nested_chain(
+            MAX_SUBMENU_DEPTH + 1,
+        )]));
+        assert_eq!(
+            too_deep_cfg.validate_for_platform(TargetPlatform::Linux),
+            Err(MenuError::SubmenuDepthExceeded {
+                id: format!("sub.{}", MAX_SUBMENU_DEPTH + 1),
+                max_depth: MAX_SUBMENU_DEPTH,
+            })
+        );
+
+        // Even a 256-level unvalidated chain never stack-overflows in iterative collectors.
+        let synthetic_deep =
+            MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![nested_chain(256)]));
+        assert_eq!(synthetic_deep.collect_clickable_item_ids().len(), 1);
+        assert_eq!(synthetic_deep.collect_check_item_states().len(), 1);
+
+        // Total item count > MAX_MENU_ITEMS fails with TooManyItems.
+        let oversized_items: Vec<MenuItem> = (0..=MAX_MENU_ITEMS)
+            .map(|i| MenuItem::Action {
+                id: format!("item.{i}"),
+                label: format!("Item {i}"),
+                accelerator: None,
+                enabled: true,
+            })
+            .collect();
+        let too_many_cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(oversized_items));
+        assert_eq!(
+            too_many_cfg.validate(),
+            Err(MenuError::TooManyItems {
+                max_items: MAX_MENU_ITEMS,
+            })
+        );
+    }
+
+    #[test]
+    fn hardens_accelerators_ids_labels_payload_bounds_and_cross_os_cmd_or_ctrl_parity() {
+        // 1. Control-char, NUL, bidi-override, and oversized accelerator rejection.
+        for bad_accel in [
+            "Ctrl+\0S".to_string(),
+            "Ctrl+\nS".to_string(),
+            "Ctrl+S\r\n".to_string(),
+            "\tAlt+F4".to_string(),
+            "Ctrl+\x0bS".to_string(),
+            "Ctrl+\x1bS".to_string(),
+            "Ctrl+\u{202E}S".to_string(),
+            format!("Ctrl+{}", "A".repeat(MAX_ACCELERATOR_BYTES + 1)),
+        ] {
+            for target in ALL_TARGETS {
+                assert!(
+                    matches!(
+                        Accelerator::parse_for_platform(&bad_accel, *target),
+                        Err(MenuError::InvalidAccelerator { .. })
+                    ),
+                    "expected InvalidAccelerator on {target} for {bad_accel:?}"
+                );
+            }
+        }
+
+        // 2. Control-char, NUL, bidi-override, and oversized IDs and labels rejected in config & runtime.
+        for bad_id in [
+            "save\0item".to_string(),
+            "save\titem".to_string(),
+            "save\x07item".to_string(),
+            "save\u{202E}item".to_string(),
+            "i".repeat(MAX_MENU_ID_BYTES + 1),
+        ] {
+            let cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                id: bad_id.clone(),
+                label: "Valid".to_string(),
+                accelerator: None,
+                enabled: true,
+            }]));
+            assert!(
+                matches!(cfg.validate(), Err(MenuError::InvalidPayload { .. })),
+                "expected InvalidPayload for id {bad_id:?}"
+            );
+        }
+
+        for bad_label in [
+            "Save\0Now".to_string(),
+            "Save\nNow".to_string(),
+            "Save\tNow".to_string(),
+            "Save\u{202E}Now".to_string(),
+            "L".repeat(MAX_MENU_LABEL_BYTES + 1),
+        ] {
+            let cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                id: "save".to_string(),
+                label: bad_label.clone(),
+                accelerator: None,
+                enabled: true,
+            }]));
+            assert!(
+                matches!(cfg.validate(), Err(MenuError::InvalidPayload { .. })),
+                "expected InvalidPayload for label {bad_label:?}"
+            );
+        }
+
+        // 3. Cross-OS CmdOrCtrl normalization + shared-accelerator fallback across Macos/Windows/Linux/Wasm.
+        let shared_cfg = MenuConfig::new()
+            .with_menu_bar(MenuBarConfig::new(vec![MenuItem::Action {
+                id: "bar.save".to_string(),
+                label: "Save".to_string(),
+                accelerator: Some("CmdOrCtrl+Alt+S".to_string()),
+                enabled: true,
+            }]))
+            .with_context_menu(ContextMenuConfig::new(
+                "ctx",
+                vec![MenuItem::Action {
+                    id: "ctx.save".to_string(),
+                    label: "Quick Save".to_string(),
+                    accelerator: Some("CmdOrCtrl+Alt+S".to_string()),
+                    enabled: true,
+                }],
+            ));
+
+        for (target, expected_mods) in [
+            (
+                TargetPlatform::Macos,
+                AcceleratorModifiers::META.union(AcceleratorModifiers::ALT),
+            ),
+            (
+                TargetPlatform::Windows,
+                AcceleratorModifiers::CONTROL.union(AcceleratorModifiers::ALT),
+            ),
+            (
+                TargetPlatform::Linux,
+                AcceleratorModifiers::CONTROL.union(AcceleratorModifiers::ALT),
+            ),
+            (
+                TargetPlatform::Wasm,
+                AcceleratorModifiers::CONTROL.union(AcceleratorModifiers::ALT),
+            ),
+        ] {
+            let web = WebMenuBackend::for_platform(target);
+            assert_eq!(web.platform(), target);
+            let mut created = web.create(&shared_cfg).unwrap();
+            let expected_accel = Accelerator::new(expected_mods, AcceleratorKey::KeyS);
+            assert_eq!(
+                web.match_accelerator(expected_accel).as_deref(),
+                Some("bar.save")
+            );
+            // Disabling bar.save falls back cleanly to enabled ctx.save sharing the shortcut!
+            created.handle.set_enabled("bar.save", false).unwrap();
+            assert_eq!(
+                web.match_accelerator(expected_accel).as_deref(),
+                Some("ctx.save")
+            );
+        }
+
+        // 4. Burst popup history bounds on InMemoryMenuBackend & oversized/NUL bus payload errors.
+        let mem_backend = InMemoryMenuBackend::with_popup_history_capacity(3);
+        let plugin =
+            MenuPlugin::with_backend(sample_menu_config(), Box::new(mem_backend.clone())).unwrap();
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "MenuHardeningBus",
+            "dev.draki.menu.hardening",
+            EngineKind::Iced,
+            TargetPlatform::Macos,
+            32,
+        );
+        let cmd_rx = host.command_receiver();
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+
+        for i in 0..10u32 {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "popup",
+                format!("editor-context\n{i}.0\n0.0"),
+            )));
+        }
+        let coords: Vec<Option<(f32, f32)>> = mem_backend
+            .popup_history()
+            .into_iter()
+            .map(|r| r.position)
+            .collect();
+        assert_eq!(
+            coords,
+            vec![Some((7.0, 0.0)), Some((8.0, 0.0)), Some((9.0, 0.0))]
+        );
+        while cmd_rx.try_recv().is_ok() {}
+
+        let huge_payload = "x".repeat(MAX_MENU_PAYLOAD_BYTES + 1);
+        for (kind, bad) in [
+            ("popup", huge_payload.as_str()),
+            ("popup", "editor\0context"),
+            ("set_label", "file.save\nBad\0Label"),
+            ("set_label", "file.save\nBad\x1bLabel"),
+            ("set_enabled", "file\0save\ntrue"),
+            ("trigger", "file\tsave"),
+        ] {
+            host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                kind,
+                bad,
+            )));
+        }
+
+        let mut err_count = 0usize;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let AppCommand::Plugin(pe) = cmd
+                && pe.plugin == PLUGIN_NAME
+                && pe.kind == "error"
+            {
+                err_count += 1;
+            }
+        }
+        assert_eq!(err_count, 6);
     }
 }

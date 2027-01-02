@@ -1,26 +1,27 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
-    EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef, lock_or_recover,
-    with_menu_event_handler_lock,
+    EngineKind, NATIVE_GUI_ENGINES, TargetPlatform, WindowHandleRef, with_menu_event_handler_lock,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use muda::ContextMenu;
 
 use crate::accelerator::Accelerator;
-use crate::backend::{ChannelMenuEventSource, CreatedMenu, MenuBackend, MenuHandle};
-use crate::config::{MenuConfig, MenuItem, PredefinedMenuItem};
+use crate::backend::{
+    ChannelMenuEventSource, CreatedMenu, MenuBackend, MenuHandle, index_parent_submenus,
+};
+use crate::config::{
+    MAX_SUBMENU_DEPTH, MenuConfig, MenuItem, PredefinedMenuItem, validate_menu_label,
+};
+use crate::payload::validate_finite_position;
 use crate::{MenuError, MenuEvent};
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 128;
-
-fn lock_for_drop<'a, T>(mutex: &'a Mutex<T>, _label: &str) -> Option<MutexGuard<'a, T>> {
-    Some(lock_or_recover(mutex))
-}
 
 #[derive(Clone)]
 struct RouteEntry {
@@ -53,13 +54,12 @@ impl NativeMenuRouter {
     }
 
     fn unregister(&self, handle_id: u64, item_ids: &HashSet<String>) {
-        if let Some(mut guard) = lock_for_drop(&self.routes, "native menu router") {
-            for item_id in item_ids {
-                if let Some(entries) = guard.get_mut(item_id) {
-                    entries.retain(|entry| entry.handle_id != handle_id);
-                    if entries.is_empty() {
-                        guard.remove(item_id);
-                    }
+        let mut guard = lock_or_recover(&self.routes);
+        for item_id in item_ids {
+            if let Some(entries) = guard.get_mut(item_id) {
+                entries.retain(|entry| entry.handle_id != handle_id);
+                if entries.is_empty() {
+                    guard.remove(item_id);
                 }
             }
         }
@@ -188,15 +188,12 @@ impl PendingMenuReaps {
     }
 
     fn remove_owner_for_drop(&self, handle_id: u64) {
-        if let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") {
-            guard.owners.remove(&handle_id);
-        }
+        let mut guard = lock_or_recover(&self.state);
+        guard.owners.remove(&handle_id);
     }
 
     fn enqueue_if_live_for_drop(&self, owner_thread: ThreadId, handle_id: u64) -> bool {
-        let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") else {
-            return false;
-        };
+        let mut guard = lock_or_recover(&self.state);
         if guard.owners.get(&handle_id) != Some(&owner_thread) {
             return false;
         }
@@ -214,18 +211,10 @@ impl PendingMenuReaps {
         guard.pending.remove(&thread_id).unwrap_or_default()
     }
 
-    fn take_for_thread_for_drop(&self, thread_id: ThreadId) -> Vec<u64> {
-        let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") else {
-            return Vec::new();
-        };
-        guard.pending.remove(&thread_id).unwrap_or_default()
-    }
-
     fn clear_thread_for_drop(&self, thread_id: ThreadId) {
-        if let Some(mut guard) = lock_for_drop(&self.state, "native menu pending reap") {
-            guard.owners.retain(|_, owner| *owner != thread_id);
-            guard.pending.remove(&thread_id);
-        }
+        let mut guard = lock_or_recover(&self.state);
+        guard.owners.retain(|_, owner| *owner != thread_id);
+        guard.pending.remove(&thread_id);
     }
 }
 
@@ -241,11 +230,21 @@ enum NativeItemRef {
     Submenu(muda::Submenu),
 }
 
+impl NativeItemRef {
+    fn is_enabled(&self) -> bool {
+        match self {
+            Self::Action(entry) => entry.is_enabled(),
+            Self::Check(entry) => entry.is_enabled(),
+            Self::Submenu(entry) => entry.is_enabled(),
+        }
+    }
+}
+
 struct NativeMenuStore {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     menu_bar: Option<muda::Menu>,
     context_menus: HashMap<String, muda::Menu>,
     items: HashMap<String, NativeItemRef>,
+    parent_submenus: HashMap<String, String>,
     #[cfg(target_os = "macos")]
     nsviews: AttachedWindows<*const std::ffi::c_void>,
     #[cfg(target_os = "macos")]
@@ -258,6 +257,27 @@ struct NativeMenuStore {
     windows: AttachedWindows<()>,
 }
 
+impl NativeMenuStore {
+    fn is_effectively_enabled(&self, id: &str) -> bool {
+        let mut current = Some(id);
+        let mut steps = 0usize;
+        while let Some(node_id) = current {
+            if steps > MAX_SUBMENU_DEPTH.saturating_add(1) {
+                return false;
+            }
+            let Some(item) = self.items.get(node_id) else {
+                return false;
+            };
+            if !item.is_enabled() {
+                return false;
+            }
+            current = self.parent_submenus.get(node_id).map(String::as_str);
+            steps += 1;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct MainThreadMenuStore {
     stores: HashMap<u64, NativeMenuStore>,
@@ -265,9 +285,9 @@ struct MainThreadMenuStore {
 
 impl Drop for MainThreadMenuStore {
     fn drop(&mut self) {
-        let stores: Vec<NativeMenuStore> = self.stores.drain().map(|(_, store)| store).collect();
-        for store in stores {
-            teardown_native_store(store);
+        let stores: Vec<(u64, NativeMenuStore)> = self.stores.drain().collect();
+        for (handle_id, store) in stores {
+            teardown_native_store(handle_id, store);
         }
         if let Some(queue) = PENDING_MENU_REAPS.get() {
             queue.clear_thread_for_drop(std::thread::current().id());
@@ -308,37 +328,27 @@ impl Drop for NativePopupGuard {
 
 static NEXT_MENU_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
-fn drain_pending_reaps_with(take_pending: impl FnOnce(ThreadId) -> Vec<u64>) -> usize {
+fn drain_pending_reaps_on_current_thread() -> usize {
     let thread_id = std::thread::current().id();
     // Acquire TLS mutable borrow before dequeuing pending IDs so a concurrent borrow never
     // discards handle IDs, and move removed stores out before teardown to avoid RefCell re-entrancy.
-    let removed_stores: Vec<NativeMenuStore> = MAIN_THREAD_MENUS
+    let removed_stores: Vec<(u64, NativeMenuStore)> = MAIN_THREAD_MENUS
         .try_with(|tls| {
             let Ok(mut borrow) = tls.try_borrow_mut() else {
                 return Vec::new();
             };
-            let pending = take_pending(thread_id);
+            let pending = pending_menu_reaps().take_for_thread(thread_id);
             pending
                 .into_iter()
-                .filter_map(|handle_id| borrow.stores.remove(&handle_id))
+                .filter_map(|handle_id| borrow.stores.remove(&handle_id).map(|st| (handle_id, st)))
                 .collect()
         })
         .unwrap_or_default();
     let count = removed_stores.len();
-    for store in removed_stores {
-        teardown_native_store(store);
+    for (handle_id, store) in removed_stores {
+        teardown_native_store(handle_id, store);
     }
     count
-}
-
-fn drain_pending_reaps_on_current_thread() -> usize {
-    drain_pending_reaps_with(|thread_id| pending_menu_reaps().take_for_thread(thread_id))
-}
-
-fn drain_pending_reaps_for_drop() {
-    let _ = drain_pending_reaps_with(|thread_id| {
-        pending_menu_reaps().take_for_thread_for_drop(thread_id)
-    });
 }
 
 struct NativeMenuHandle {
@@ -396,9 +406,9 @@ impl Drop for NativeMenuHandle {
                 Ok(Some(maybe_store)) => {
                     pending_menu_reaps().remove_owner_for_drop(self.handle_id);
                     if let Some(store) = maybe_store {
-                        teardown_native_store(store);
+                        teardown_native_store(self.handle_id, store);
                     }
-                    drain_pending_reaps_for_drop();
+                    let _ = drain_pending_reaps_on_current_thread();
                 }
                 Ok(None) | Err(_) => {
                     let _ = pending_menu_reaps()
@@ -412,7 +422,10 @@ impl Drop for NativeMenuHandle {
     }
 }
 
-fn teardown_native_store(mut store: NativeMenuStore) {
+fn teardown_native_store(handle_id: u64, mut store: NativeMenuStore) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = handle_id;
+
     #[cfg(target_os = "macos")]
     {
         store.nsviews.clear();
@@ -425,6 +438,7 @@ fn teardown_native_store(mut store: NativeMenuStore) {
 
     #[cfg(target_os = "windows")]
     {
+        cancel_deferred_win_popups_for_handle(handle_id);
         if let (Some((win_id, hwnd)), Some(menu_bar)) =
             (store.attached_menu_window.take(), &store.menu_bar)
             && store.hwnds.handles.get(&win_id).copied() == Some(hwnd)
@@ -441,8 +455,10 @@ fn teardown_native_store(mut store: NativeMenuStore) {
         store.windows.clear();
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    drop(store);
+    let _ = store.menu_bar.take();
+    store.context_menus.clear();
+    store.items.clear();
+    store.parent_submenus.clear();
 }
 
 impl MenuHandle for NativeMenuHandle {
@@ -503,9 +519,7 @@ impl MenuHandle for NativeMenuHandle {
     }
 
     fn set_label(&mut self, id: &str, label: &str) -> Result<(), MenuError> {
-        if label.trim().is_empty() {
-            return Err(MenuError::EmptyLabel { id: id.to_string() });
-        }
+        validate_menu_label(id, label)?;
         self.with_store(|store| {
             let Some(item) = store.items.get(id) else {
                 return Err(MenuError::ItemNotFound { id: id.to_string() });
@@ -524,6 +538,7 @@ impl MenuHandle for NativeMenuHandle {
         menu_id: &str,
         position: Option<(f32, f32)>,
     ) -> Result<(), MenuError> {
+        validate_finite_position("popup", position)?;
         let popup_guard = NativePopupGuard::try_enter()?;
         // Validate `menu_id` and active attached window handle synchronously under TLS, then
         // defer the modal OS context-menu tracking loop onto the next main/UI runloop turn so
@@ -554,17 +569,20 @@ impl MenuHandle for NativeMenuHandle {
             let Some(item) = store.items.get(id) else {
                 return Err(MenuError::ItemNotFound { id: id.to_string() });
             };
+            if matches!(item, NativeItemRef::Submenu(_)) {
+                return Err(MenuError::BackendFailed(format!(
+                    "submenu `{id}` cannot be triggered directly as a leaf action"
+                )));
+            }
+            if !store.is_effectively_enabled(id) {
+                return Ok(None);
+            }
+            let Some(item) = store.items.get(id) else {
+                return Err(MenuError::ItemNotFound { id: id.to_string() });
+            };
             match item {
-                NativeItemRef::Action(entry) => {
-                    if !entry.is_enabled() {
-                        return Ok(None);
-                    }
-                    Ok(Some(MenuEvent::ItemClicked { id: id.to_string() }))
-                }
+                NativeItemRef::Action(_) => Ok(Some(MenuEvent::ItemClicked { id: id.to_string() })),
                 NativeItemRef::Check(entry) => {
-                    if !entry.is_enabled() {
-                        return Ok(None);
-                    }
                     let next = !entry.is_checked();
                     entry.set_checked(next);
                     Ok(Some(MenuEvent::CheckToggled {
@@ -851,6 +869,44 @@ thread_local! {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetTimer(
+        hwnd: isize,
+        id_event: usize,
+        elapse: u32,
+        timer_func: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
+    ) -> usize;
+    fn KillTimer(hwnd: isize, id_event: usize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn cancel_deferred_win_popups_for_handle(handle_id: u64) {
+    let cancelled: Vec<(usize, DeferredWinPopup)> = DEFERRED_WIN_POPUPS
+        .try_with(|tls| {
+            let Ok(mut map) = tls.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let timer_ids: Vec<usize> = map
+                .iter()
+                .filter_map(|(timer_id, popup)| (popup.handle_id == handle_id).then_some(*timer_id))
+                .collect();
+            timer_ids
+                .into_iter()
+                .filter_map(|tid| map.remove(&tid).map(|popup| (tid, popup)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (timer_id, popup) in cancelled {
+        // SAFETY: `timer_id` is an active thread timer allocated on this thread via `SetTimer(0, ...)`.
+        unsafe {
+            let _ = KillTimer(0, timer_id);
+        }
+        drop(popup);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn schedule_deferred_platform_context_menu(
     handle_id: u64,
     menu_id: String,
@@ -860,17 +916,6 @@ fn schedule_deferred_platform_context_menu(
     event_tx: flume::Sender<MenuEvent>,
     popup_guard: NativePopupGuard,
 ) -> Result<(), MenuError> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetTimer(
-            hwnd: isize,
-            id_event: usize,
-            elapse: u32,
-            timer_func: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
-        ) -> usize;
-        fn KillTimer(hwnd: isize, id_event: usize) -> i32;
-    }
-
     unsafe extern "system" fn run_deferred_win_popup(
         _hwnd: isize,
         _msg: u32,
@@ -996,19 +1041,41 @@ impl NativeMenuBackend {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_main_np` is a thread-safe libSystem query taking no arguments.
+    unsafe { pthread_main_np() != 0 }
+}
+
 impl MenuBackend for NativeMenuBackend {
     fn create(&self, config: &MenuConfig) -> Result<CreatedMenu, MenuError> {
         let _ = drain_pending_reaps_on_current_thread();
         config.validate()?;
+        #[cfg(target_os = "macos")]
+        if (config.menu_bar.is_some() || !config.context_menus.is_empty())
+            && !is_macos_main_thread()
+        {
+            return Err(MenuError::BackendFailed(
+                "native macOS menus must be created on the main AppKit thread".to_string(),
+            ));
+        }
 
         let mut items = HashMap::new();
+        let mut parent_submenus = HashMap::new();
         let menu_bar = match &config.menu_bar {
-            Some(bar) => Some(build_muda_menu(&bar.items, &mut items)?),
+            Some(bar) => {
+                index_parent_submenus(&bar.items, None, &mut parent_submenus);
+                Some(build_muda_menu(&bar.items, &mut items)?)
+            }
             None => None,
         };
 
         let mut context_menus = HashMap::with_capacity(config.context_menus.len());
         for ctx_menu in &config.context_menus {
+            index_parent_submenus(&ctx_menu.items, None, &mut parent_submenus);
             let built = build_muda_menu(&ctx_menu.items, &mut items)?;
             context_menus.insert(ctx_menu.id.clone(), built);
         }
@@ -1024,6 +1091,7 @@ impl MenuBackend for NativeMenuBackend {
             menu_bar,
             context_menus,
             items,
+            parent_submenus,
             #[cfg(target_os = "macos")]
             nsviews: AttachedWindows::default(),
             #[cfg(target_os = "macos")]
@@ -1183,12 +1251,15 @@ fn build_predefined_item(item: PredefinedMenuItem) -> muda::PredefinedMenuItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MenuBarConfig;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn empty_native_store() -> NativeMenuStore {
         NativeMenuStore {
             menu_bar: None,
             context_menus: HashMap::new(),
             items: HashMap::new(),
+            parent_submenus: HashMap::new(),
             #[cfg(target_os = "macos")]
             nsviews: AttachedWindows::default(),
             #[cfg(target_os = "macos")]
@@ -1411,21 +1482,7 @@ mod tests {
 
         let owner_thread = std::thread::current().id();
         pending_menu_reaps().record_owner(handle_id, owner_thread);
-        let store = NativeMenuStore {
-            menu_bar: None,
-            context_menus: HashMap::new(),
-            items: HashMap::new(),
-            #[cfg(target_os = "macos")]
-            nsviews: AttachedWindows::default(),
-            #[cfg(target_os = "macos")]
-            attached_nsapp: false,
-            #[cfg(target_os = "windows")]
-            hwnds: AttachedWindows::default(),
-            #[cfg(target_os = "windows")]
-            attached_menu_window: None,
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            windows: AttachedWindows::default(),
-        };
+        let store = empty_native_store();
         MAIN_THREAD_MENUS.with(|tls| {
             tls.borrow_mut().stores.insert(handle_id, store);
         });
@@ -1454,8 +1511,16 @@ mod tests {
             Err(MenuError::EmptyLabel { ref id }) if id == "save"
         ));
         assert!(matches!(
+            handle.set_label("save", "Bad\0Label"),
+            Err(MenuError::InvalidPayload { ref kind, .. }) if kind == "label"
+        ));
+        assert!(matches!(
             handle.set_label("missing", "Save"),
             Err(MenuError::ItemNotFound { ref id }) if id == "missing"
+        ));
+        assert!(matches!(
+            handle.popup_context_menu("missing-ctx", Some((f32::NAN, 0.0))),
+            Err(MenuError::InvalidPayload { ref kind, .. }) if kind == "popup"
         ));
         assert!(matches!(
             handle.popup_context_menu("missing-ctx", None),
@@ -1532,13 +1597,7 @@ mod tests {
         let (tx, _rx) = flume::bounded(4);
         pending_menu_reaps().record_owner(handle_id, owner_thread);
 
-        let store = NativeMenuStore {
-            menu_bar: None,
-            context_menus: HashMap::new(),
-            items: HashMap::new(),
-            nsviews: AttachedWindows::default(),
-            attached_nsapp: false,
-        };
+        let store = empty_native_store();
         MAIN_THREAD_MENUS.with(|tls| {
             tls.borrow_mut().stores.insert(handle_id, store);
         });
@@ -1614,13 +1673,8 @@ mod tests {
         let (tx, _rx) = flume::bounded(4);
         pending_menu_reaps().record_owner(handle_id, owner_thread);
 
-        let store = NativeMenuStore {
-            menu_bar: None,
-            context_menus: HashMap::new(),
-            items: HashMap::new(),
-            hwnds: AttachedWindows::default(),
-            attached_menu_window: Some(("win-b".to_string(), 0x2000)),
-        };
+        let mut store = empty_native_store();
+        store.attached_menu_window = Some(("win-b".to_string(), 0x2000));
         MAIN_THREAD_MENUS.with(|tls| {
             tls.borrow_mut().stores.insert(handle_id, store);
         });
@@ -1734,21 +1788,7 @@ mod tests {
 
             router.register(handle_id, &item_ids, &HashSet::new(), tx.clone());
             pending_menu_reaps().record_owner(handle_id, owner_thread);
-            let store = NativeMenuStore {
-                menu_bar: None,
-                context_menus: HashMap::new(),
-                items: HashMap::new(),
-                #[cfg(target_os = "macos")]
-                nsviews: AttachedWindows::default(),
-                #[cfg(target_os = "macos")]
-                attached_nsapp: false,
-                #[cfg(target_os = "windows")]
-                hwnds: AttachedWindows::default(),
-                #[cfg(target_os = "windows")]
-                attached_menu_window: None,
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                windows: AttachedWindows::default(),
-            };
+            let store = empty_native_store();
             MAIN_THREAD_MENUS.with(|tls| {
                 tls.borrow_mut().stores.insert(handle_id, store);
             });
@@ -1786,21 +1826,7 @@ mod tests {
     #[test]
     fn pending_reap_queue_prevents_leaks_after_owner_thread_exit() {
         fn insert_empty_store(handle_id: u64) {
-            let store = NativeMenuStore {
-                menu_bar: None,
-                context_menus: HashMap::new(),
-                items: HashMap::new(),
-                #[cfg(target_os = "macos")]
-                nsviews: AttachedWindows::default(),
-                #[cfg(target_os = "macos")]
-                attached_nsapp: false,
-                #[cfg(target_os = "windows")]
-                hwnds: AttachedWindows::default(),
-                #[cfg(target_os = "windows")]
-                attached_menu_window: None,
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                windows: AttachedWindows::default(),
-            };
+            let store = empty_native_store();
             MAIN_THREAD_MENUS.with(|tls| {
                 tls.borrow_mut().stores.insert(handle_id, store);
             });
@@ -1921,21 +1947,7 @@ mod tests {
             let owner_thread = std::thread::current().id();
             let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
             let (tx, _rx) = flume::bounded(2);
-            let store = NativeMenuStore {
-                menu_bar: None,
-                context_menus: HashMap::new(),
-                items: HashMap::new(),
-                #[cfg(target_os = "macos")]
-                nsviews: AttachedWindows::default(),
-                #[cfg(target_os = "macos")]
-                attached_nsapp: false,
-                #[cfg(target_os = "windows")]
-                hwnds: AttachedWindows::default(),
-                #[cfg(target_os = "windows")]
-                attached_menu_window: None,
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                windows: AttachedWindows::default(),
-            };
+            let store = empty_native_store();
             MAIN_THREAD_MENUS.with(|tls| {
                 tls.borrow_mut().stores.insert(handle_id, store);
             });
@@ -1982,5 +1994,117 @@ mod tests {
 
         let second = NativePopupGuard::try_enter().expect("entry succeeds again after drop");
         drop(second);
+    }
+
+    #[test]
+    fn native_router_and_reap_queues_recover_from_poison_and_enforce_ancestor_submenus() {
+        // 1. Poison NativeMenuRouter & PendingMenuReaps mutexes and verify recovery.
+        let router = NativeMenuRouter::default();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _g = router.routes.lock().unwrap();
+            panic!("poison router");
+        }));
+        assert!(router.routes.is_poisoned());
+        let (tx, rx) = flume::bounded(4);
+        let items = HashSet::from(["poison.save".to_string()]);
+        router.register(777, &items, &HashSet::new(), tx);
+        assert!(router.dispatch_menu_event(&muda::MenuEvent {
+            id: muda::MenuId::new("poison.save"),
+        }));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(MenuEvent::ItemClicked {
+                id: "poison.save".to_string()
+            })
+        );
+        router.unregister(777, &items);
+
+        let reaps = PendingMenuReaps::default();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _g = reaps.state.lock().unwrap();
+            panic!("poison reaps");
+        }));
+        assert!(reaps.state.is_poisoned());
+        let tid = std::thread::current().id();
+        reaps.record_owner(888, tid);
+        assert!(reaps.enqueue_if_live_for_drop(tid, 888));
+        assert_eq!(reaps.take_for_thread(tid), vec![888]);
+
+        // 2. Off-main-thread NativeMenuBackend::create on macOS fails gracefully without panicking.
+        let nested_items = vec![MenuItem::Submenu {
+            id: "file".to_string(),
+            label: "File".to_string(),
+            enabled: true,
+            items: vec![MenuItem::Check {
+                id: "file.autosave".to_string(),
+                label: "Auto Save".to_string(),
+                accelerator: None,
+                enabled: true,
+                checked: false,
+            }],
+        }];
+        #[cfg(target_os = "macos")]
+        if !is_macos_main_thread() {
+            let cfg = MenuConfig::new().with_menu_bar(MenuBarConfig::new(nested_items.clone()));
+            assert!(matches!(
+                NativeMenuBackend::new().create(&cfg),
+                Err(MenuError::BackendFailed(ref msg)) if msg.contains("main AppKit thread")
+            ));
+        }
+
+        // 3. Ancestor disablement blocks native trigger_item without toggling check state.
+        let handle_id = NEXT_MENU_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
+        let (ntx, nrx) = flume::bounded(8);
+        let mut items_map = HashMap::new();
+        items_map.insert(
+            "file".to_string(),
+            NativeItemRef::Action(muda::MenuItem::with_id("file", "File", true, None)),
+        );
+        items_map.insert(
+            "file.autosave".to_string(),
+            NativeItemRef::Check(muda::CheckMenuItem::with_id(
+                "file.autosave",
+                "Auto Save",
+                true,
+                false,
+                None,
+            )),
+        );
+        let mut parent_submenus = HashMap::new();
+        index_parent_submenus(&nested_items, None, &mut parent_submenus);
+        let mut store = empty_native_store();
+        store.items = items_map;
+        store.parent_submenus = parent_submenus;
+        pending_menu_reaps().record_owner(handle_id, owner_thread);
+        MAIN_THREAD_MENUS.with(|tls| {
+            tls.borrow_mut().stores.insert(handle_id, store);
+        });
+        let mut handle = NativeMenuHandle {
+            handle_id,
+            owner_thread,
+            item_ids: HashSet::from(["file.autosave".to_string()]),
+            event_tx: ntx,
+            router: Arc::new(NativeMenuRouter::default()),
+        };
+
+        // Disable ancestor "file" -> triggering leaf check item returns Ok(false) without toggling.
+        handle.set_enabled("file", false).unwrap();
+        assert!(!handle.trigger_item("file.autosave").unwrap());
+        assert_eq!(nrx.try_recv(), Err(flume::TryRecvError::Empty));
+
+        // Re-enable ancestor "file" -> triggering leaf check item toggles false -> true!
+        handle.set_enabled("file", true).unwrap();
+        assert!(handle.trigger_item("file.autosave").unwrap());
+        assert_eq!(
+            nrx.try_recv(),
+            Ok(MenuEvent::CheckToggled {
+                id: "file.autosave".to_string(),
+                checked: true,
+            })
+        );
+
+        let _ = MenuBarConfig::new(Vec::new());
+        drop(handle);
     }
 }

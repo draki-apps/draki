@@ -3,7 +3,30 @@ use std::collections::{HashMap, HashSet};
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
 
+use crate::announcer::is_bidi_override;
 use crate::error::A11yError;
+
+/// Maximum permitted byte length for a semantic accessibility node identifier.
+pub const MAX_NODE_ID_BYTES: usize = 256;
+
+pub(crate) fn sanitize_a11y_inline_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() || is_bidi_override(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Validated non-empty semantic identifier for an accessibility node.
 #[derive(Debug, Display, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -13,14 +36,30 @@ pub struct A11yNodeId(String);
 impl A11yNodeId {
     pub fn new(id: impl Into<String>) -> Result<Self, A11yError> {
         let raw = id.into();
+        if raw.contains('\0') {
+            let safe_id: String = raw
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && !is_bidi_override(*c))
+                .take(MAX_NODE_ID_BYTES)
+                .collect();
+            return Err(A11yError::InvalidNodeId { id: safe_id });
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(A11yError::EmptyNodeId);
         }
-        if trimmed.chars().any(char::is_control) {
-            return Err(A11yError::InvalidNodeId {
-                id: trimmed.to_string(),
-            });
+        if trimmed.len() > MAX_NODE_ID_BYTES
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || is_bidi_override(c))
+        {
+            let safe_id: String = trimmed
+                .chars()
+                .filter(|c| !c.is_control() && !is_bidi_override(*c))
+                .take(MAX_NODE_ID_BYTES)
+                .collect();
+            return Err(A11yError::InvalidNodeId { id: safe_id });
         }
         Ok(Self(trimmed.to_string()))
     }
@@ -391,10 +430,12 @@ impl A11yNode {
         node.set_author_id(self.id.as_str());
 
         if let Some(label) = &self.state.label {
-            node.set_label(label.as_str());
+            let clean = sanitize_a11y_inline_text(label);
+            node.set_label(clean.as_str());
         }
         if let Some(description) = &self.state.description {
-            node.set_description(description.as_str());
+            let clean = sanitize_a11y_inline_text(description);
+            node.set_description(clean.as_str());
         }
         if self.state.disabled {
             node.set_disabled();
@@ -444,7 +485,8 @@ impl A11yNode {
             node.set_max_numeric_value(max);
         }
         if let Some(value_text) = &self.state.value_text {
-            node.set_value(value_text.as_str());
+            let clean = sanitize_a11y_inline_text(value_text);
+            node.set_value(clean.as_str());
         }
         if let Some(bounds) = self.state.bounds {
             node.set_bounds(bounds.to_accesskit());
@@ -815,7 +857,7 @@ impl A11yTree {
             return existing;
         }
         let ak_id = accesskit::NodeId(self.next_ak_id);
-        self.next_ak_id += 1;
+        self.next_ak_id = self.next_ak_id.saturating_add(1);
         self.ak_ids.insert(id.clone(), ak_id);
         self.reverse_ak_ids.insert(ak_id, id.clone());
         ak_id

@@ -11,6 +11,7 @@ mod tree;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
+use draki_runtime::sync::lock_or_recover;
 use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, AppHandle, BootContext, DrakiPlugin, EngineKind, PluginError,
     SystemEvent, TargetPlatform, WindowHandleRef,
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub use announcer::{
     A11yPreferences, AnnouncementRecord, DEFAULT_MAX_ANNOUNCEMENTS, LiveRegionAnnouncer,
+    MAX_ANNOUNCEMENT_BYTES, MAX_ANNOUNCEMENTS_CAPACITY, sanitize_a11y_announcement,
 };
 pub use audit::{
     A11yAuditFinding, A11yAuditOptions, A11yAuditReport, A11yAuditRule, A11yAuditSeverity,
@@ -27,16 +29,20 @@ pub use audit::{
 };
 pub use backend::{
     A11yBackend, AccessKitBackend, DEFAULT_MAX_UPDATES, DomAriaSyncDiff, InMemoryA11yBackend,
-    WebAriaBackend,
+    MAX_UPDATES_CAPACITY, WebAriaBackend,
 };
 pub use error::A11yError;
-pub use focus::{FocusManager, FocusTrapFrame};
+pub use focus::{FocusManager, FocusTrapFrame, MAX_FOCUS_TRAP_DEPTH};
 pub use tree::{
-    A11yLivePoliteness, A11yNode, A11yNodeId, A11yRect, A11yRole, A11yState, A11yTree, CheckedState,
+    A11yLivePoliteness, A11yNode, A11yNodeId, A11yRect, A11yRole, A11yState, A11yTree,
+    CheckedState, MAX_NODE_ID_BYTES,
 };
 
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "a11y";
+
+/// Maximum permitted raw byte length for an `"a11y"` plugin command payload (64 KiB).
+pub const MAX_A11Y_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Structured accessibility events emitted to [`A11yEventListener`] and [`AppHandle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +126,7 @@ impl<'a> DeliveryTurn<'a> {
 
     fn enter(&mut self) -> MutexGuard<'a, A11yPluginState> {
         let current = std::thread::current().id();
-        let mut guard = draki_runtime::lock_or_recover(self.state);
+        let mut guard = lock_or_recover(self.state);
         while let Some((owner, _)) = guard.active_delivery {
             if owner == current {
                 break;
@@ -131,7 +137,7 @@ impl<'a> DeliveryTurn<'a> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         match &mut guard.active_delivery {
-            Some((_, depth)) => *depth += 1,
+            Some((_, depth)) => *depth = depth.saturating_add(1),
             None => guard.active_delivery = Some((current, 1)),
         }
         self.active = true;
@@ -148,20 +154,17 @@ impl<'a> DeliveryTurn<'a> {
             return;
         }
         let should_notify = {
-            match self.state.lock() {
-                Ok(mut guard) => match &mut guard.active_delivery {
-                    Some((_, depth)) if *depth > 1 => {
-                        *depth -= 1;
-                        false
-                    }
-                    Some(_) => {
-                        guard.active_delivery = None;
-                        true
-                    }
-                    None => false,
-                },
-                Err(_) if std::thread::panicking() => true,
-                Err(poisoned) => panic!("a11y plugin state mutex poisoned: {poisoned}"),
+            let mut guard = lock_or_recover(self.state);
+            match &mut guard.active_delivery {
+                Some((_, depth)) if *depth > 1 => {
+                    *depth -= 1;
+                    false
+                }
+                Some(_) => {
+                    guard.active_delivery = None;
+                    true
+                }
+                None => false,
             }
         };
         if should_notify {
@@ -226,11 +229,7 @@ impl Drop for RollbackGuard<'_> {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(_) if std::thread::panicking() => return,
-            Err(poisoned) => panic!("a11y plugin state mutex poisoned: {poisoned}"),
-        };
+        let mut guard = lock_or_recover(self.state);
         match pending {
             PendingRollback::Tree {
                 prev_tree,
@@ -318,7 +317,7 @@ impl<B: A11yBackend> A11yPlugin<B> {
 
     pub fn with_tree(self, tree: A11yTree) -> Self {
         {
-            let mut guard = draki_runtime::lock_or_recover(&self.state);
+            let mut guard = lock_or_recover(&self.state);
             guard.tree = tree;
             guard.focus = FocusManager::new();
         }
@@ -393,12 +392,12 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn tree_snapshot(&self) -> A11yTree {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.tree.clone()
     }
 
     pub fn to_accesskit_update(&self) -> accesskit::TreeUpdate {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.tree.to_accesskit_update()
     }
 
@@ -413,17 +412,23 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn focused_node(&self) -> Option<A11yNodeId> {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.focus.focused().cloned()
     }
 
     pub fn active_trap(&self) -> Option<A11yNodeId> {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.focus.active_trap().cloned()
     }
 
+    /// Returns `true` when at least one focus trap is currently active.
+    pub fn is_focus_trapped(&self) -> bool {
+        let guard = lock_or_recover(&self.state);
+        guard.focus.is_trapped()
+    }
+
     pub fn trap_depth(&self) -> usize {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.focus.trap_depth()
     }
 
@@ -582,13 +587,28 @@ impl<B: A11yBackend> A11yPlugin<B> {
     }
 
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.announcer.history().iter().cloned().collect()
     }
 
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = draki_runtime::lock_or_recover(&self.state);
+        let guard = lock_or_recover(&self.state);
         guard.preferences
+    }
+
+    /// Queries whether reduced motion is currently enabled across macOS, Windows, Linux, or `wasm32`.
+    pub fn is_reduced_motion(&self) -> bool {
+        self.preferences().reduced_motion
+    }
+
+    /// Queries whether high contrast mode is currently enabled.
+    pub fn is_high_contrast(&self) -> bool {
+        self.preferences().high_contrast
+    }
+
+    /// Queries whether an assistive screen reader is currently marked active.
+    pub fn is_screen_reader_active(&self) -> bool {
+        self.preferences().screen_reader_active
     }
 
     fn update_preferences(
@@ -746,14 +766,36 @@ impl<B: A11yBackend> A11yPlugin<B> {
 
     fn broadcast(&self, handle: Option<&AppHandle>, event: &A11yEvent) {
         self.listener.on_a11y_event(event);
-        if let Some(app_handle) = handle {
-            let payload =
-                serde_json::to_string(event).expect("A11yEvent serialization cannot fail");
+        if let Some(app_handle) = handle
+            && let Ok(payload) = serde_json::to_string(event)
+        {
             let _ = app_handle.emit_plugin_event(PLUGIN_NAME, event.event_kind(), payload);
         }
     }
 
     fn dispatch_plugin_command(&self, kind: &str, payload: &str) -> Option<Result<(), A11yError>> {
+        let is_known_command = matches!(
+            kind,
+            "announce"
+                | "push_trap"
+                | "pop_trap"
+                | "focus"
+                | "focus_next"
+                | "focus_prev"
+                | "set_reduced_motion"
+                | "set_high_contrast"
+                | "set_screen_reader_active"
+        );
+        if !is_known_command {
+            return None;
+        }
+        if payload.len() > MAX_A11Y_PAYLOAD_BYTES {
+            return Some(Err(A11yError::InvalidPayload(format!(
+                "accessibility `{kind}` payload exceeds maximum length ({} > {MAX_A11Y_PAYLOAD_BYTES} bytes)",
+                payload.len()
+            ))));
+        }
+
         let outcome = match kind {
             "announce" => parse_announce_payload(payload)
                 .and_then(|(message, politeness)| self.announce(message, politeness).map(|_| ())),
@@ -769,6 +811,9 @@ impl<B: A11yBackend> A11yPlugin<B> {
             }
             "set_high_contrast" => {
                 parse_bool_payload(payload).and_then(|enabled| self.set_high_contrast(enabled))
+            }
+            "set_screen_reader_active" => {
+                parse_bool_payload(payload).and_then(|active| self.set_screen_reader_active(active))
             }
             _ => return None,
         };
@@ -796,12 +841,12 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
             guard.app_handle = Some(ctx.handle().clone());
             guard.tree.to_accesskit_update()
         };
-        self.backend
-            .push_tree_update(initial_update)
-            .map_err(|err| PluginError::InitFailed {
-                plugin: PLUGIN_NAME,
-                message: err.to_string(),
-            })
+        let res = self.backend.push_tree_update(initial_update);
+        turn.release();
+        res.map_err(|err| PluginError::InitFailed {
+            plugin: PLUGIN_NAME,
+            message: err.to_string(),
+        })
     }
 
     fn on_window_ready(
@@ -814,12 +859,12 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
             let guard = turn.enter();
             guard.tree.to_accesskit_update()
         };
-        self.backend
-            .push_tree_update(update)
-            .map_err(|err| PluginError::OperationFailed {
-                plugin: PLUGIN_NAME,
-                message: err.to_string(),
-            })
+        let res = self.backend.push_tree_update(update);
+        turn.release();
+        res.map_err(|err| PluginError::OperationFailed {
+            plugin: PLUGIN_NAME,
+            message: err.to_string(),
+        })
     }
 
     fn on_event(&mut self, ctx: &BootContext, event: &SystemEvent) {
@@ -831,7 +876,7 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
         }
 
         {
-            let mut guard = draki_runtime::lock_or_recover(&self.state);
+            let mut guard = lock_or_recover(&self.state);
             if guard.app_handle.is_none() {
                 guard.app_handle = Some(ctx.handle().clone());
             }
@@ -853,7 +898,7 @@ impl<B: A11yBackend + 'static> DrakiPlugin for A11yPlugin<B> {
 
     fn on_shutdown(&mut self, _ctx: &BootContext) {
         {
-            let mut guard = draki_runtime::lock_or_recover(&self.state);
+            let mut guard = lock_or_recover(&self.state);
             guard.app_handle = None;
         }
         self.backend.shutdown();
@@ -872,6 +917,11 @@ const fn default_polite() -> A11yLivePoliteness {
 }
 
 fn parse_announce_payload(raw: &str) -> Result<(String, A11yLivePoliteness), A11yError> {
+    if raw.contains('\0') {
+        return Err(A11yError::InvalidPayload(
+            "live region announcement payload must not contain NUL bytes".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(A11yError::EmptyAnnouncement);
@@ -897,6 +947,15 @@ fn parse_announce_payload(raw: &str) -> Result<(String, A11yLivePoliteness), A11
 }
 
 fn parse_id_payload(raw: &str, primary_key: &str) -> Result<A11yNodeId, A11yError> {
+    if raw.contains('\0') {
+        let safe_id: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NODE_ID_BYTES)
+            .collect();
+        return Err(A11yError::InvalidNodeId { id: safe_id });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(A11yError::EmptyNodeId);
@@ -925,12 +984,18 @@ fn parse_id_payload(raw: &str, primary_key: &str) -> Result<A11yNodeId, A11yErro
 }
 
 fn parse_bool_payload(raw: &str) -> Result<bool, A11yError> {
+    if raw.contains('\0') {
+        return Err(A11yError::InvalidPayload(
+            "boolean payload must not contain NUL bytes".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         let value: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|err| A11yError::InvalidPayload(err.to_string()))?;
         return value
             .get("enabled")
+            .or_else(|| value.get("active"))
             .or_else(|| value.get("value"))
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(|| {
@@ -960,6 +1025,8 @@ mod mock_io_tests {
     use super::*;
     use draki_runtime::mock_io::{MockIoHub, install_scoped};
     use draki_runtime::{AppLifecycle, PluginEvent};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn mock_io_mirrors_announce_and_focus_into_hub_journal() {
@@ -1020,5 +1087,116 @@ mod mock_io_tests {
         assert_eq!(journal[2].op, "announce");
         assert_eq!(journal[2].request["politeness"], "assertive");
         assert!(journal[0].seq < journal[1].seq && journal[1].seq < journal[2].seq);
+    }
+
+    #[test]
+    fn a11y_plugin_recovers_from_poisoned_state_mutex_across_delivery_and_rollback() {
+        struct FailToggleBackend {
+            fail: AtomicBool,
+            inner: InMemoryA11yBackend,
+        }
+
+        impl A11yBackend for FailToggleBackend {
+            fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(A11yError::BackendError("simulated failure".to_string()));
+                }
+                self.inner.push_tree_update(update)
+            }
+
+            fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(A11yError::BackendError("simulated failure".to_string()));
+                }
+                self.inner.announce(record)
+            }
+
+            fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(A11yError::BackendError("simulated failure".to_string()));
+                }
+                self.inner.set_preferences(prefs)
+            }
+        }
+
+        let root_id = A11yNodeId::new("root").unwrap();
+        let btn_id = A11yNodeId::new("btn").unwrap();
+        let modal_id = A11yNodeId::new("modal").unwrap();
+        let modal_btn_id = A11yNodeId::new("modal-ok").unwrap();
+        let mut tree =
+            A11yTree::new(A11yNode::new(root_id.clone(), A11yRole::Window).with_label("App"));
+        tree.insert_child(
+            &root_id,
+            A11yNode::new(btn_id.clone(), A11yRole::Button).with_label("Action"),
+        )
+        .unwrap();
+        tree.insert_child(
+            &root_id,
+            A11yNode::new(modal_id.clone(), A11yRole::Dialog).with_state(A11yState {
+                label: Some("Modal".to_string()),
+                modal: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        tree.insert_child(
+            &modal_id,
+            A11yNode::new(modal_btn_id.clone(), A11yRole::Button).with_label("OK"),
+        )
+        .unwrap();
+
+        let backend = Arc::new(FailToggleBackend {
+            fail: AtomicBool::new(false),
+            inner: InMemoryA11yBackend::new(),
+        });
+        let plugin = A11yPlugin::with_backend(Arc::clone(&backend)).with_tree(tree);
+
+        // Poison A11yPlugin.state directly.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = plugin.state.lock().unwrap();
+            panic!("simulated A11yPlugin state mutex poison");
+        }));
+        assert!(plugin.state.is_poisoned());
+
+        // DeliveryTurn, queries, traps, preferences, and announcements all recover cleanly.
+        assert_eq!(plugin.focus_node(&btn_id), Ok(btn_id.clone()));
+        assert!(!plugin.is_focus_trapped());
+        assert_eq!(
+            plugin.push_trap(modal_id.clone()),
+            Ok(Some(modal_btn_id.clone()))
+        );
+        assert!(plugin.is_focus_trapped());
+        assert_eq!(plugin.trap_depth(), 1);
+        assert_eq!(plugin.pop_trap(), Ok(Some(btn_id.clone())));
+        assert!(!plugin.is_focus_trapped());
+
+        plugin.set_reduced_motion(true).unwrap();
+        plugin.set_high_contrast(true).unwrap();
+        plugin.set_screen_reader_active(true).unwrap();
+        assert!(plugin.is_reduced_motion());
+        assert!(plugin.is_high_contrast());
+        assert!(plugin.is_screen_reader_active());
+
+        let rec = plugin
+            .announce("Recovered\r\nannouncement", A11yLivePoliteness::Assertive)
+            .unwrap();
+        assert_eq!(rec.message, "Recovered announcement");
+
+        // RollbackGuard while mutex is poisoned restores prior state without panicking or leaking turn.
+        backend.fail.store(true, Ordering::SeqCst);
+        assert!(plugin.set_reduced_motion(false).is_err());
+        assert!(plugin.is_reduced_motion());
+        assert!(
+            plugin
+                .announce("Dropped", A11yLivePoliteness::Polite)
+                .is_err()
+        );
+        assert_eq!(plugin.announcements().len(), 1);
+
+        backend.fail.store(false, Ordering::SeqCst);
+        let rec2 = plugin
+            .announce("Post-rollback works", A11yLivePoliteness::Polite)
+            .unwrap();
+        assert_eq!(rec2.sequence, 2);
     }
 }

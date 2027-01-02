@@ -3,6 +3,9 @@ use std::collections::HashSet;
 use crate::error::A11yError;
 use crate::tree::{A11yNodeId, A11yTree};
 
+/// Maximum permitted nested focus trap depth to prevent unbounded trap stack growth.
+pub const MAX_FOCUS_TRAP_DEPTH: usize = 64;
+
 /// Entry on the nested focus trap stack recording the trapped container and prior focus target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusTrapFrame {
@@ -31,6 +34,10 @@ impl FocusManager {
         self.trap_stack.last().map(|frame| &frame.container_id)
     }
 
+    pub fn is_trapped(&self) -> bool {
+        !self.trap_stack.is_empty()
+    }
+
     pub fn trap_depth(&self) -> usize {
         self.trap_stack.len()
     }
@@ -46,7 +53,9 @@ impl FocusManager {
         let mut kept: Vec<FocusTrapFrame> = Vec::with_capacity(self.trap_stack.len());
 
         for mut frame in self.trap_stack.drain(..) {
-            if tree.node(&frame.container_id).is_some()
+            if tree
+                .node(&frame.container_id)
+                .is_some_and(|n| !n.state.disabled)
                 && !tree.is_hidden_in_tree(&frame.container_id)
             {
                 if let Some(earlier) = pending_restore.take() {
@@ -89,6 +98,9 @@ impl FocusManager {
     /// negative `tab_index` nodes, and hidden subtrees are excluded.
     pub fn tab_order(&self, tree: &A11yTree) -> Vec<A11yNodeId> {
         let scope_root = self.scope_root(tree);
+        if tree.is_hidden_in_tree(scope_root) {
+            return Vec::new();
+        }
         let mut positive: Vec<(i32, usize, A11yNodeId)> = Vec::new();
         let mut natural: Vec<A11yNodeId> = Vec::new();
         let mut visited = HashSet::new();
@@ -197,12 +209,12 @@ impl FocusManager {
         tree: &mut A11yTree,
         container_id: A11yNodeId,
     ) -> Result<Option<A11yNodeId>, A11yError> {
-        if tree.node(&container_id).is_none() {
+        let Some(container_node) = tree.node(&container_id) else {
             return Err(A11yError::NodeNotFound {
                 id: container_id.to_string(),
             });
-        }
-        if tree.is_hidden_in_tree(&container_id) {
+        };
+        if container_node.state.disabled || tree.is_hidden_in_tree(&container_id) {
             return Err(A11yError::NotFocusable {
                 id: container_id.to_string(),
             });
@@ -220,6 +232,11 @@ impl FocusManager {
                 self.trap_stack.push(frame);
             }
         } else {
+            if self.trap_stack.len() >= MAX_FOCUS_TRAP_DEPTH {
+                return Err(A11yError::InvalidPayload(format!(
+                    "focus trap stack depth exceeds maximum ({MAX_FOCUS_TRAP_DEPTH})"
+                )));
+            }
             let restore_focus = self.focused.clone();
             self.trap_stack.push(FocusTrapFrame {
                 container_id: container_id.clone(),
@@ -268,12 +285,12 @@ impl FocusManager {
         group_id: &A11yNodeId,
         delta: isize,
     ) -> Result<Option<A11yNodeId>, A11yError> {
-        if tree.node(group_id).is_none() {
+        let Some(group_node) = tree.node(group_id) else {
             return Err(A11yError::NodeNotFound {
                 id: group_id.to_string(),
             });
-        }
-        if tree.is_hidden_in_tree(group_id) {
+        };
+        if group_node.state.disabled || tree.is_hidden_in_tree(group_id) {
             return Err(A11yError::NotFocusable {
                 id: group_id.to_string(),
             });
@@ -327,9 +344,12 @@ impl FocusManager {
         order: &[A11yNodeId],
         forward: bool,
     ) -> A11yNodeId {
+        let scope_root = self.scope_root(tree);
         let mut dfs_order = Vec::new();
-        let mut visited = HashSet::new();
-        collect_visible_dfs(tree, self.scope_root(tree), &mut visited, &mut dfs_order);
+        if !tree.is_hidden_in_tree(scope_root) {
+            let mut visited = HashSet::new();
+            collect_visible_dfs(tree, scope_root, &mut visited, &mut dfs_order);
+        }
 
         let Some(current_pos) = dfs_order.iter().position(|id| id == current) else {
             return if forward {

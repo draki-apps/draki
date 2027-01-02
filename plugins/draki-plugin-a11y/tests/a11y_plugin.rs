@@ -919,9 +919,49 @@ fn live_region_announcer_bounds_history_clears_and_validates_inputs() {
 }
 
 #[test]
-#[should_panic(expected = "max_entries must be greater than 0")]
-fn live_region_announcer_rejects_zero_capacity() {
-    let _ = LiveRegionAnnouncer::new(0);
+fn live_region_announcer_and_backends_clamp_zero_and_oversized_capacities_without_panicking() {
+    let mut zero_announcer = LiveRegionAnnouncer::new(0);
+    assert_eq!(zero_announcer.capacity(), 1);
+    zero_announcer
+        .announce("First", A11yLivePoliteness::Polite)
+        .unwrap();
+    zero_announcer
+        .announce("Second", A11yLivePoliteness::Assertive)
+        .unwrap();
+    assert_eq!(zero_announcer.history().len(), 1);
+    assert_eq!(zero_announcer.latest().unwrap().message, "Second");
+
+    let huge_announcer =
+        LiveRegionAnnouncer::new(draki_plugin_a11y::MAX_ANNOUNCEMENTS_CAPACITY + 500);
+    assert_eq!(
+        huge_announcer.capacity(),
+        draki_plugin_a11y::MAX_ANNOUNCEMENTS_CAPACITY
+    );
+
+    let ak = AccessKitBackend::with_capacity(0, 0);
+    let mem = InMemoryA11yBackend::with_capacity(0, 0);
+    let web = draki_plugin_a11y::WebAriaBackend::with_capacity(0);
+    for seq in 1..=3u64 {
+        let tree = A11yTree::new(
+            A11yNode::new(id("root"), A11yRole::Window).with_label(format!("Tree {seq}")),
+        );
+        let rec = AnnouncementRecord {
+            sequence: seq,
+            message: format!("Msg {seq}"),
+            politeness: A11yLivePoliteness::Polite,
+        };
+        ak.push_tree_update(tree.to_accesskit_update()).unwrap();
+        ak.announce(&rec).unwrap();
+        mem.push_tree_update(tree.to_accesskit_update()).unwrap();
+        mem.announce(&rec).unwrap();
+        web.announce(&rec).unwrap();
+    }
+    assert_eq!(ak.drain_pending_updates().len(), 1);
+    assert_eq!(ak.announcements().len(), 1);
+    assert_eq!(ak.announcements()[0].message, "Msg 3");
+    assert_eq!(mem.updates().len(), 1);
+    assert_eq!(mem.announcements().len(), 1);
+    assert_eq!(web.announcements().len(), 1);
 }
 
 #[test]
@@ -2926,4 +2966,288 @@ fn web_aria_backend_removes_stale_attributes_alternates_repeated_announcements_a
             .all(|d| d.remove_keys.is_empty()),
         "synced_dom_keys must be empty after shutdown so fresh trees emit no stale removals"
     );
+}
+
+#[test]
+fn burst_announcements_and_tree_updates_stay_strictly_bounded_across_all_backends() {
+    use draki_plugin_a11y::{DEFAULT_MAX_ANNOUNCEMENTS, DEFAULT_MAX_UPDATES, WebAriaBackend};
+
+    let ak_plugin = A11yPlugin::new();
+    let web_plugin = A11yPlugin::web();
+    let mem_backend = Arc::new(InMemoryA11yBackend::with_capacity(12, 16));
+    let mem_plugin = A11yPlugin::with_backend(Arc::clone(&mem_backend));
+
+    for i in 1..=512u64 {
+        let politeness = if i % 3 == 0 {
+            A11yLivePoliteness::Assertive
+        } else {
+            A11yLivePoliteness::Polite
+        };
+        let msg = format!("Burst notification #{i}");
+        let r1 = ak_plugin.announce(&msg, politeness).unwrap();
+        let r2 = web_plugin.announce(&msg, politeness).unwrap();
+        let r3 = mem_plugin.announce(&msg, politeness).unwrap();
+        assert_eq!(r1.sequence, i);
+        assert_eq!(r2.sequence, i);
+        assert_eq!(r3.sequence, i);
+
+        if i <= 120 {
+            let tree = A11yTree::new(
+                A11yNode::new(id("root"), A11yRole::Window).with_label(format!("Frame {i}")),
+            );
+            ak_plugin.set_tree(tree.clone()).unwrap();
+            mem_plugin.set_tree(tree).unwrap();
+        }
+    }
+
+    assert_eq!(ak_plugin.announcements().len(), DEFAULT_MAX_ANNOUNCEMENTS);
+    assert_eq!(
+        ak_plugin.backend().announcements().len(),
+        DEFAULT_MAX_ANNOUNCEMENTS
+    );
+    assert_eq!(
+        ak_plugin.backend().drain_pending_updates().len(),
+        DEFAULT_MAX_UPDATES
+    );
+    assert_eq!(
+        ak_plugin.announcements().first().unwrap().sequence,
+        512 - 64 + 1
+    );
+    assert_eq!(ak_plugin.announcements().last().unwrap().sequence, 512);
+
+    let web_backend: &WebAriaBackend = web_plugin.backend();
+    assert_eq!(web_backend.announcements().len(), DEFAULT_MAX_ANNOUNCEMENTS);
+    assert_eq!(web_backend.announcements().last().unwrap().sequence, 512);
+
+    assert_eq!(mem_backend.announcements().len(), 16);
+    assert_eq!(
+        mem_backend.announcements().first().unwrap().sequence,
+        512 - 16 + 1
+    );
+    assert_eq!(mem_backend.updates().len(), 12);
+}
+
+#[test]
+fn sanitizes_control_chars_bidi_overrides_nul_bytes_and_oversized_payloads() {
+    use draki_plugin_a11y::{
+        MAX_A11Y_PAYLOAD_BYTES, MAX_ANNOUNCEMENT_BYTES, MAX_NODE_ID_BYTES,
+        sanitize_a11y_announcement,
+    };
+
+    // 1. Announcement NUL rejection, control/bidi stripping, whitespace normalization, and length cap.
+    assert!(matches!(
+        sanitize_a11y_announcement("hello\0world"),
+        Err(A11yError::InvalidPayload(ref msg)) if msg.contains("NUL")
+    ));
+    assert!(matches!(
+        sanitize_a11y_announcement(&"a".repeat(MAX_ANNOUNCEMENT_BYTES + 1)),
+        Err(A11yError::InvalidPayload(ref msg)) if msg.contains("maximum length")
+    ));
+    assert_eq!(
+        sanitize_a11y_announcement("\x07\x1b\u{202E}   \r\n\t"),
+        Err(A11yError::EmptyAnnouncement)
+    );
+    assert_eq!(
+        sanitize_a11y_announcement("  Build\r\n\tsucceeded\x07\x1b\u{202E}\u{2066}!  ").unwrap(),
+        "Build  succeeded!"
+    );
+
+    // 2. Node ID rejects NUL, control chars, bidi overrides, and > MAX_NODE_ID_BYTES.
+    for bad_id in [
+        "btn\0id".to_string(),
+        "btn\x07id".to_string(),
+        "btn\tid".to_string(),
+        "btn\u{202E}id".to_string(),
+        "n".repeat(MAX_NODE_ID_BYTES + 1),
+    ] {
+        assert!(
+            matches!(
+                A11yNodeId::new(bad_id.clone()),
+                Err(A11yError::InvalidNodeId { .. })
+            ),
+            "expected InvalidNodeId for {bad_id:?}"
+        );
+    }
+    // Valid node ID with quotes/backslashes produces a safely escaped CSS attribute selector.
+    let quoted_id = A11yNodeId::new(r#"card"main\slot"#).unwrap();
+    let web_plugin = A11yPlugin::web().with_tree(A11yTree::new(
+        A11yNode::new(quoted_id, A11yRole::Window).with_state(A11yState {
+            label: Some("Hello\0\x07\u{202E}\r\nWorld".to_string()),
+            description: Some("Line1\t\x1bLine2".to_string()),
+            value_text: Some("42\0%".to_string()),
+            ..Default::default()
+        }),
+    ));
+    let ak_update = web_plugin.to_accesskit_update();
+    assert_eq!(ak_update.nodes[0].1.label(), Some("Hello World"));
+    assert_eq!(ak_update.nodes[0].1.description(), Some("Line1 Line2"));
+    assert_eq!(ak_update.nodes[0].1.value(), Some("42%"));
+
+    web_plugin.backend().push_tree_update(ak_update).unwrap();
+    let diffs = web_plugin.backend().last_dom_diffs();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(
+        diffs[0].css_selector(),
+        r#"[data-a11y-id="card\"main\\slot"]"#
+    );
+
+    // 3. Oversized and NUL-containing plugin bus payloads emit structured `failed` events.
+    let mut host = AppLifecycle::with_target_and_capacity(
+        "SanitizeBus",
+        "dev.draki.a11y.sanitize",
+        EngineKind::Gpui,
+        TargetPlatform::Linux,
+        16,
+    );
+    let rx = host.command_receiver();
+    host.register_plugin(A11yPlugin::new()).unwrap();
+    host.boot().unwrap();
+
+    let oversized = "x".repeat(MAX_A11Y_PAYLOAD_BYTES + 1);
+    for (kind, bad_payload) in [
+        ("announce", oversized.as_str()),
+        ("announce", "bad\0msg\npolite"),
+        ("focus", "btn\0evil"),
+        ("set_reduced_motion", "true\0"),
+    ] {
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            kind,
+            bad_payload,
+        )));
+    }
+
+    let mut failed_count = 0;
+    while let Ok(cmd) = rx.try_recv() {
+        if let AppCommand::Plugin(pe) = cmd
+            && pe.plugin == PLUGIN_NAME
+            && pe.kind == "failed"
+        {
+            failed_count += 1;
+        }
+    }
+    assert_eq!(failed_count, 4);
+}
+
+#[test]
+fn enforces_focus_trap_bounds_disabled_containers_and_cross_platform_preference_queries() {
+    use draki_plugin_a11y::MAX_FOCUS_TRAP_DEPTH;
+
+    // Verify focus-trap and reduced-motion/high-contrast/screen-reader queries across all 4 targets.
+    for target in [
+        TargetPlatform::Macos,
+        TargetPlatform::Windows,
+        TargetPlatform::Linux,
+        TargetPlatform::Wasm,
+    ] {
+        let mut tree = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+        tree.insert_child(
+            &id("root"),
+            A11yNode::new(id("dialog"), A11yRole::Dialog).with_state(A11yState {
+                label: Some("Modal".to_string()),
+                modal: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        tree.insert_child(
+            &id("dialog"),
+            A11yNode::new(id("ok"), A11yRole::Button).with_label("OK"),
+        )
+        .unwrap();
+        tree.insert_child(
+            &id("root"),
+            A11yNode::new(id("disabled-dialog"), A11yRole::Dialog).with_state(A11yState {
+                label: Some("Disabled".to_string()),
+                disabled: true,
+                modal: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let backend = Arc::new(InMemoryA11yBackend::new());
+        let plugin = A11yPlugin::with_backend(Arc::clone(&backend)).with_tree(tree);
+        assert!(!plugin.is_focus_trapped());
+        assert!(!plugin.is_reduced_motion());
+        assert!(!plugin.is_high_contrast());
+        assert!(!plugin.is_screen_reader_active());
+
+        assert_eq!(
+            plugin.push_trap(id("disabled-dialog")),
+            Err(A11yError::NotFocusable {
+                id: "disabled-dialog".to_string()
+            })
+        );
+        assert!(!plugin.is_focus_trapped());
+
+        assert_eq!(plugin.push_trap(id("dialog")).unwrap(), Some(id("ok")));
+        assert!(plugin.is_focus_trapped());
+        assert_eq!(plugin.pop_trap().unwrap(), None);
+        assert!(!plugin.is_focus_trapped());
+
+        let mut host = AppLifecycle::with_target_and_capacity(
+            "PrefQuery",
+            "dev.draki.a11y.pref",
+            EngineKind::Gpui,
+            target,
+            16,
+        );
+        host.register_plugin(plugin).unwrap();
+        host.boot().unwrap();
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_reduced_motion",
+            "true",
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_high_contrast",
+            r#"{"enabled":true}"#,
+        )));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set_screen_reader_active",
+            r#"{"active":true}"#,
+        )));
+        assert_eq!(
+            backend.preferences(),
+            A11yPreferences {
+                reduced_motion: true,
+                high_contrast: true,
+                screen_reader_active: true,
+            },
+            "preference queries must match across {target}"
+        );
+    }
+
+    // Enforce MAX_FOCUS_TRAP_DEPTH so pathological push_trap loops cannot grow unboundedly.
+    let mut deep_tree =
+        A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
+    for idx in 0..=MAX_FOCUS_TRAP_DEPTH {
+        let modal_id = id(&format!("modal-{idx}"));
+        deep_tree
+            .insert_child(
+                &id("root"),
+                A11yNode::new(modal_id.clone(), A11yRole::Dialog).with_state(A11yState {
+                    label: Some(format!("Modal {idx}")),
+                    modal: true,
+                    tab_index: Some(-1),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+    }
+    let mut focus = FocusManager::new();
+    for idx in 0..MAX_FOCUS_TRAP_DEPTH {
+        focus
+            .push_trap(&mut deep_tree, id(&format!("modal-{idx}")))
+            .unwrap();
+    }
+    assert_eq!(focus.trap_depth(), MAX_FOCUS_TRAP_DEPTH);
+    assert!(matches!(
+        focus.push_trap(&mut deep_tree, id(&format!("modal-{MAX_FOCUS_TRAP_DEPTH}"))),
+        Err(A11yError::InvalidPayload(ref msg)) if msg.contains("focus trap stack depth")
+    ));
+    assert_eq!(focus.trap_depth(), MAX_FOCUS_TRAP_DEPTH);
 }

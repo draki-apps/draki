@@ -1,14 +1,53 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use crate::announcer::{A11yPreferences, AnnouncementRecord, DEFAULT_MAX_ANNOUNCEMENTS};
+use draki_runtime::sync::lock_or_recover;
+
+use crate::announcer::{
+    A11yPreferences, AnnouncementRecord, DEFAULT_MAX_ANNOUNCEMENTS, MAX_ANNOUNCEMENTS_CAPACITY,
+    sanitize_a11y_announcement,
+};
 use crate::error::A11yError;
 use crate::tree::A11yLivePoliteness;
 
 /// Default bounded capacity for recorded AccessKit tree updates.
 pub const DEFAULT_MAX_UPDATES: usize = 64;
 
+/// Hard upper bound on configurable AccessKit tree update queue capacity.
+pub const MAX_UPDATES_CAPACITY: usize = 4096;
+
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
+
+fn validate_and_sanitize_record(
+    record: &AnnouncementRecord,
+) -> Result<AnnouncementRecord, A11yError> {
+    if record.politeness == A11yLivePoliteness::Off {
+        return Err(A11yError::AnnouncementPolitenessOff);
+    }
+    let clean_msg = sanitize_a11y_announcement(&record.message)?;
+    Ok(AnnouncementRecord {
+        sequence: record.sequence,
+        message: clean_msg,
+        politeness: record.politeness,
+    })
+}
+
+/// Escapes a node identifier for safe interpolation inside a CSS `[data-a11y-id="..."]` selector.
+pub(crate) fn escape_css_attr_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Engine-agnostic accessibility delivery backend receiving AccessKit updates, announcements,
 /// and user preference changes.
@@ -60,22 +99,20 @@ impl AccessKitBackend {
         Self::with_capacity(DEFAULT_MAX_UPDATES, DEFAULT_MAX_ANNOUNCEMENTS)
     }
 
+    /// Creates an AccessKit backend with bounded update and announcement queues (clamping `0` to `1`
+    /// and capping at [`MAX_UPDATES_CAPACITY`] / [`MAX_ANNOUNCEMENTS_CAPACITY`]).
     pub fn with_capacity(max_pending_updates: usize, max_announcements: usize) -> Self {
-        assert!(
-            max_pending_updates > 0,
-            "max_pending_updates must be greater than 0"
-        );
-        assert!(
-            max_announcements > 0,
-            "max_announcements must be greater than 0"
-        );
+        let clamped_updates = max_pending_updates.clamp(1, MAX_UPDATES_CAPACITY);
+        let clamped_announcements = max_announcements.clamp(1, MAX_ANNOUNCEMENTS_CAPACITY);
         Self {
             state: Mutex::new(AccessKitBackendState {
                 latest_tree_update: None,
-                pending_updates: VecDeque::with_capacity(max_pending_updates),
-                max_pending_updates,
-                announcements: VecDeque::with_capacity(max_announcements),
-                max_announcements,
+                pending_updates: VecDeque::with_capacity(clamped_updates.min(DEFAULT_MAX_UPDATES)),
+                max_pending_updates: clamped_updates,
+                announcements: VecDeque::with_capacity(
+                    clamped_announcements.min(DEFAULT_MAX_ANNOUNCEMENTS),
+                ),
+                max_announcements: clamped_announcements,
                 preferences: A11yPreferences::default(),
             }),
         }
@@ -84,23 +121,23 @@ impl AccessKitBackend {
     /// Returns a cloned snapshot of the most recently pushed [`accesskit::TreeUpdate`]
     /// (for [`accesskit::ActivationHandler::request_initial_tree`]).
     pub fn latest_tree_update(&self) -> Option<accesskit::TreeUpdate> {
-        let guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.latest_tree_update.clone()
     }
 
     /// Drains all pending [`accesskit::TreeUpdate`]s queued since the last drain.
     pub fn drain_pending_updates(&self) -> Vec<accesskit::TreeUpdate> {
-        let mut guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.pending_updates.drain(..).collect()
     }
 
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.announcements.iter().cloned().collect()
     }
 
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.preferences
     }
 }
@@ -113,9 +150,9 @@ impl Default for AccessKitBackend {
 
 impl A11yBackend for AccessKitBackend {
     fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
-        let mut guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.latest_tree_update = Some(update.clone());
-        if guard.pending_updates.len() == guard.max_pending_updates {
+        while guard.pending_updates.len() >= guard.max_pending_updates {
             guard.pending_updates.pop_front();
         }
         guard.pending_updates.push_back(update);
@@ -123,16 +160,17 @@ impl A11yBackend for AccessKitBackend {
     }
 
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
-        let mut guard = self.state.lock().expect("accesskit backend mutex poisoned");
-        if guard.announcements.len() == guard.max_announcements {
+        let clean = validate_and_sanitize_record(record)?;
+        let mut guard = lock_or_recover(&self.state);
+        while guard.announcements.len() >= guard.max_announcements {
             guard.announcements.pop_front();
         }
-        guard.announcements.push_back(record.clone());
+        guard.announcements.push_back(clean);
         Ok(())
     }
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
-        let mut guard = self.state.lock().expect("accesskit backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.preferences = prefs;
         Ok(())
     }
@@ -156,52 +194,41 @@ impl InMemoryA11yBackend {
         Self::with_capacity(DEFAULT_MAX_UPDATES, DEFAULT_MAX_ANNOUNCEMENTS)
     }
 
+    /// Creates an in-memory backend with bounded update and announcement queues (clamping `0` to `1`
+    /// and capping at [`MAX_UPDATES_CAPACITY`] / [`MAX_ANNOUNCEMENTS_CAPACITY`]).
     pub fn with_capacity(max_updates: usize, max_announcements: usize) -> Self {
-        assert!(max_updates > 0, "max_updates must be greater than 0");
-        assert!(
-            max_announcements > 0,
-            "max_announcements must be greater than 0"
-        );
+        let clamped_updates = max_updates.clamp(1, MAX_UPDATES_CAPACITY);
+        let clamped_announcements = max_announcements.clamp(1, MAX_ANNOUNCEMENTS_CAPACITY);
         Self {
             state: Mutex::new(InMemoryBackendState {
-                updates: VecDeque::with_capacity(max_updates),
-                max_updates,
-                announcements: VecDeque::with_capacity(max_announcements),
-                max_announcements,
+                updates: VecDeque::with_capacity(clamped_updates.min(DEFAULT_MAX_UPDATES)),
+                max_updates: clamped_updates,
+                announcements: VecDeque::with_capacity(
+                    clamped_announcements.min(DEFAULT_MAX_ANNOUNCEMENTS),
+                ),
+                max_announcements: clamped_announcements,
                 preferences: A11yPreferences::default(),
             }),
         }
     }
 
     pub fn updates(&self) -> Vec<accesskit::TreeUpdate> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.updates.iter().cloned().collect()
     }
 
     pub fn latest_update(&self) -> Option<accesskit::TreeUpdate> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.updates.back().cloned()
     }
 
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.announcements.iter().cloned().collect()
     }
 
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.preferences
     }
 }
@@ -214,11 +241,8 @@ impl Default for InMemoryA11yBackend {
 
 impl A11yBackend for InMemoryA11yBackend {
     fn push_tree_update(&self, update: accesskit::TreeUpdate) -> Result<(), A11yError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
-        if guard.updates.len() == guard.max_updates {
+        let mut guard = lock_or_recover(&self.state);
+        while guard.updates.len() >= guard.max_updates {
             guard.updates.pop_front();
         }
         guard.updates.push_back(update);
@@ -226,22 +250,17 @@ impl A11yBackend for InMemoryA11yBackend {
     }
 
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
-        if guard.announcements.len() == guard.max_announcements {
+        let clean = validate_and_sanitize_record(record)?;
+        let mut guard = lock_or_recover(&self.state);
+        while guard.announcements.len() >= guard.max_announcements {
             guard.announcements.pop_front();
         }
-        guard.announcements.push_back(record.clone());
+        guard.announcements.push_back(clean);
         Ok(())
     }
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
-        let mut guard = self
-            .state
-            .lock()
-            .expect("in-memory a11y backend mutex poisoned");
+        let mut guard = lock_or_recover(&self.state);
         guard.preferences = prefs;
         Ok(())
     }
@@ -253,6 +272,16 @@ pub struct DomAriaSyncDiff {
     pub a11y_id: String,
     pub set_attrs: BTreeMap<String, String>,
     pub remove_keys: Vec<String>,
+}
+
+impl DomAriaSyncDiff {
+    /// Formats the escaped CSS attribute selector `[data-a11y-id="..."]` targeting this element.
+    pub fn css_selector(&self) -> String {
+        format!(
+            "[data-a11y-id=\"{}\"]",
+            escape_css_attr_value(&self.a11y_id)
+        )
+    }
 }
 
 fn compute_dom_aria_diffs(
@@ -330,11 +359,10 @@ impl WebAriaBackend {
         Self::with_capacity(DEFAULT_MAX_ANNOUNCEMENTS)
     }
 
+    /// Creates a web ARIA backend retaining at most `max_announcements` (clamped into
+    /// `1..=MAX_ANNOUNCEMENTS_CAPACITY`).
     pub fn with_capacity(max_announcements: usize) -> Self {
-        assert!(
-            max_announcements > 0,
-            "max_announcements must be greater than 0"
-        );
+        let clamped = max_announcements.clamp(1, MAX_ANNOUNCEMENTS_CAPACITY);
         Self {
             state: Mutex::new(WebAriaBackendState {
                 aria_snapshots: BTreeMap::new(),
@@ -344,8 +372,8 @@ impl WebAriaBackend {
                 last_live_polite_text: None,
                 last_live_assertive_text: None,
                 latest_tree_update: None,
-                announcements: VecDeque::with_capacity(max_announcements),
-                max_announcements,
+                announcements: VecDeque::with_capacity(clamped.min(DEFAULT_MAX_ANNOUNCEMENTS)),
+                max_announcements: clamped,
                 preferences: A11yPreferences::default(),
             }),
         }
@@ -353,7 +381,7 @@ impl WebAriaBackend {
 
     /// Returns the latest ARIA attribute snapshot keyed by [`accesskit::NodeId`].
     pub fn aria_snapshots(&self) -> BTreeMap<accesskit::NodeId, BTreeMap<String, String>> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.aria_snapshots.clone()
     }
 
@@ -362,13 +390,13 @@ impl WebAriaBackend {
         &self,
         node_id: accesskit::NodeId,
     ) -> Option<BTreeMap<String, String>> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.aria_snapshots.get(&node_id).cloned()
     }
 
     /// Returns the recorded ARIA attributes for the node matching `author_id` (`data-a11y-id`).
     pub fn author_aria_attributes(&self, author_id: &str) -> Option<BTreeMap<String, String>> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         let node_id = guard.author_index.get(author_id)?;
         guard.aria_snapshots.get(node_id).cloned()
     }
@@ -376,13 +404,13 @@ impl WebAriaBackend {
     /// Returns the DOM attribute diffs computed during the most recent `push_tree_update`,
     /// including removed stale attributes.
     pub fn last_dom_diffs(&self) -> Vec<DomAriaSyncDiff> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.last_dom_diffs.clone()
     }
 
     /// Returns the last text written to the DOM live region for `politeness`, if any.
     pub fn last_live_region_text(&self, politeness: A11yLivePoliteness) -> Option<String> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         match politeness {
             A11yLivePoliteness::Off => None,
             A11yLivePoliteness::Polite => guard.last_live_polite_text.clone(),
@@ -392,48 +420,40 @@ impl WebAriaBackend {
 
     /// Returns the most recently pushed [`accesskit::TreeUpdate`].
     pub fn latest_tree_update(&self) -> Option<accesskit::TreeUpdate> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.latest_tree_update.clone()
     }
 
     /// Returns bounded live-region announcements recorded by this backend.
     pub fn announcements(&self) -> Vec<AnnouncementRecord> {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.announcements.iter().cloned().collect()
     }
 
     /// Returns the latest accessibility preferences applied to this backend.
     pub fn preferences(&self) -> A11yPreferences {
-        let guard = self.state.lock().expect("web aria backend mutex poisoned");
+        let guard = lock_or_recover(&self.state);
         guard.preferences
     }
 
-    fn cleanup_state(&self, is_drop: bool) {
+    fn cleanup_state(&self) {
         let stale_targets = {
-            let maybe_guard = match self.state.lock() {
-                Ok(guard) => Some(guard),
-                Err(_) if is_drop && std::thread::panicking() => None,
-                Err(poisoned) => panic!("web aria backend mutex poisoned: {poisoned}"),
-            };
-            if let Some(mut guard) = maybe_guard {
-                let stale: Vec<DomAriaSyncDiff> = guard
-                    .synced_dom_keys
-                    .iter()
-                    .filter(|(_, keys)| !keys.is_empty())
-                    .map(|(a11y_id, keys)| DomAriaSyncDiff {
-                        a11y_id: a11y_id.clone(),
-                        set_attrs: BTreeMap::new(),
-                        remove_keys: keys.iter().cloned().collect(),
-                    })
-                    .collect();
-                guard.synced_dom_keys.clear();
-                guard.last_dom_diffs.clear();
-                guard.last_live_polite_text = None;
-                guard.last_live_assertive_text = None;
-                stale
-            } else {
-                Vec::new()
-            }
+            let mut guard = lock_or_recover(&self.state);
+            let stale: Vec<DomAriaSyncDiff> = guard
+                .synced_dom_keys
+                .iter()
+                .filter(|(_, keys)| !keys.is_empty())
+                .map(|(a11y_id, keys)| DomAriaSyncDiff {
+                    a11y_id: a11y_id.clone(),
+                    set_attrs: BTreeMap::new(),
+                    remove_keys: keys.iter().cloned().collect(),
+                })
+                .collect();
+            guard.synced_dom_keys.clear();
+            guard.last_dom_diffs.clear();
+            guard.last_live_polite_text = None;
+            guard.last_live_assertive_text = None;
+            stale
         };
 
         #[cfg(target_arch = "wasm32")]
@@ -454,7 +474,7 @@ impl Default for WebAriaBackend {
 
 impl Drop for WebAriaBackend {
     fn drop(&mut self) {
-        self.cleanup_state(true);
+        self.cleanup_state();
     }
 }
 
@@ -468,8 +488,9 @@ impl A11yBackend for WebAriaBackend {
         for (node_id, node) in &update.nodes {
             let attrs = accesskit_node_to_aria_attrs(node);
             let selector_id = if let Some(author_id) = node.author_id() {
-                author_index.insert(author_id.to_string(), *node_id);
-                author_id.to_string()
+                let clean_author = crate::tree::sanitize_a11y_inline_text(author_id);
+                author_index.insert(clean_author.clone(), *node_id);
+                clean_author
             } else {
                 node_id.0.to_string()
             };
@@ -478,7 +499,7 @@ impl A11yBackend for WebAriaBackend {
         }
 
         let dom_diffs = {
-            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             let diffs = compute_dom_aria_diffs(&mut guard.synced_dom_keys, &dom_targets);
             guard.aria_snapshots = aria_snapshots;
             guard.author_index = author_index;
@@ -499,31 +520,33 @@ impl A11yBackend for WebAriaBackend {
     }
 
     fn announce(&self, record: &AnnouncementRecord) -> Result<(), A11yError> {
+        let clean = validate_and_sanitize_record(record)?;
         let rendered_text = {
-            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
-            if guard.announcements.len() == guard.max_announcements {
+            let mut guard = lock_or_recover(&self.state);
+            while guard.announcements.len() >= guard.max_announcements {
                 guard.announcements.pop_front();
             }
-            guard.announcements.push_back(record.clone());
-            match record.politeness {
+            let rendered = match clean.politeness {
                 A11yLivePoliteness::Off => None,
                 A11yLivePoliteness::Polite => {
-                    let rendered = format_live_announcement_text(
-                        &record.message,
+                    let text = format_live_announcement_text(
+                        &clean.message,
                         guard.last_live_polite_text.as_deref(),
                     );
-                    guard.last_live_polite_text = Some(rendered.clone());
-                    Some(rendered)
+                    guard.last_live_polite_text = Some(text.clone());
+                    Some(text)
                 }
                 A11yLivePoliteness::Assertive => {
-                    let rendered = format_live_announcement_text(
-                        &record.message,
+                    let text = format_live_announcement_text(
+                        &clean.message,
                         guard.last_live_assertive_text.as_deref(),
                     );
-                    guard.last_live_assertive_text = Some(rendered.clone());
-                    Some(rendered)
+                    guard.last_live_assertive_text = Some(text.clone());
+                    Some(text)
                 }
-            }
+            };
+            guard.announcements.push_back(clean);
+            rendered
         };
 
         #[cfg(target_arch = "wasm32")]
@@ -538,7 +561,7 @@ impl A11yBackend for WebAriaBackend {
 
     fn set_preferences(&self, prefs: A11yPreferences) -> Result<(), A11yError> {
         {
-            let mut guard = self.state.lock().expect("web aria backend mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.preferences = prefs;
         }
 
@@ -549,7 +572,7 @@ impl A11yBackend for WebAriaBackend {
     }
 
     fn shutdown(&self) {
-        self.cleanup_state(false);
+        self.cleanup_state();
     }
 }
 
@@ -599,10 +622,16 @@ fn accesskit_node_to_aria_attrs(node: &accesskit::Node) -> BTreeMap<String, Stri
     );
 
     if let Some(label) = node.label() {
-        attrs.insert("aria-label".to_string(), label.to_string());
+        let clean = crate::tree::sanitize_a11y_inline_text(label);
+        if !clean.is_empty() {
+            attrs.insert("aria-label".to_string(), clean);
+        }
     }
     if let Some(description) = node.description() {
-        attrs.insert("aria-description".to_string(), description.to_string());
+        let clean = crate::tree::sanitize_a11y_inline_text(description);
+        if !clean.is_empty() {
+            attrs.insert("aria-description".to_string(), clean);
+        }
     }
     if node.is_disabled() {
         attrs.insert("aria-disabled".to_string(), "true".to_string());
@@ -659,7 +688,10 @@ fn accesskit_node_to_aria_attrs(node: &accesskit::Node) -> BTreeMap<String, Stri
         attrs.insert("aria-valuemax".to_string(), max.to_string());
     }
     if let Some(value_text) = node.value() {
-        attrs.insert("aria-valuetext".to_string(), value_text.to_string());
+        let clean = crate::tree::sanitize_a11y_inline_text(value_text);
+        if !clean.is_empty() {
+            attrs.insert("aria-valuetext".to_string(), clean);
+        }
     }
 
     attrs
@@ -677,21 +709,13 @@ const PREFERENCE_DOM_ATTRS: &[&str] = &[
 ];
 
 #[cfg(target_arch = "wasm32")]
-fn escape_css_attr_value(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-#[cfg(target_arch = "wasm32")]
 fn sync_aria_to_dom(diffs: &[DomAriaSyncDiff]) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
 
     for diff in diffs {
-        let selector = format!(
-            "[data-a11y-id=\"{}\"]",
-            escape_css_attr_value(&diff.a11y_id)
-        );
+        let selector = diff.css_selector();
         let Ok(Some(element)) = document.query_selector(&selector) else {
             continue;
         };
@@ -797,5 +821,101 @@ fn cleanup_web_dom() {
         for attr in PREFERENCE_DOM_ATTRS {
             let _ = doc_el.remove_attribute(attr);
         }
+    }
+}
+
+#[cfg(test)]
+mod poison_safety_tests {
+    use super::*;
+    use crate::tree::{A11yNode, A11yNodeId, A11yRole, A11yTree};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("simulated mutex poison");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn all_a11y_backends_recover_from_poisoned_mutexes_and_sanitize_direct_records() {
+        let tree = A11yTree::new(
+            A11yNode::new(A11yNodeId::new("root").unwrap(), A11yRole::Window).with_label("App"),
+        );
+        let rec = AnnouncementRecord {
+            sequence: 1,
+            message: "  Ready\r\n\tnow\x07\u{202E}  ".to_string(),
+            politeness: A11yLivePoliteness::Polite,
+        };
+        let prefs = A11yPreferences {
+            reduced_motion: true,
+            high_contrast: true,
+            screen_reader_active: true,
+        };
+
+        // 1. AccessKitBackend poison recovery
+        let ak = AccessKitBackend::with_capacity(0, 0);
+        poison_mutex(&ak.state);
+        ak.push_tree_update(tree.to_accesskit_update()).unwrap();
+        ak.announce(&rec).unwrap();
+        ak.set_preferences(prefs).unwrap();
+        assert!(ak.latest_tree_update().is_some());
+        assert_eq!(ak.drain_pending_updates().len(), 1);
+        assert_eq!(ak.announcements()[0].message, "Ready  now");
+        assert_eq!(ak.preferences(), prefs);
+        assert!(matches!(
+            ak.announce(&AnnouncementRecord {
+                sequence: 2,
+                message: "bad\0nul".to_string(),
+                politeness: A11yLivePoliteness::Polite,
+            }),
+            Err(A11yError::InvalidPayload(_))
+        ));
+
+        // 2. InMemoryA11yBackend poison recovery
+        let mem = InMemoryA11yBackend::with_capacity(0, 0);
+        poison_mutex(&mem.state);
+        mem.push_tree_update(tree.to_accesskit_update()).unwrap();
+        mem.announce(&rec).unwrap();
+        mem.set_preferences(prefs).unwrap();
+        assert_eq!(mem.updates().len(), 1);
+        assert!(mem.latest_update().is_some());
+        assert_eq!(mem.announcements()[0].message, "Ready  now");
+        assert_eq!(mem.preferences(), prefs);
+
+        // 3. WebAriaBackend poison recovery (including shutdown & Drop while poisoned)
+        let web = WebAriaBackend::with_capacity(0);
+        poison_mutex(&web.state);
+        web.push_tree_update(tree.to_accesskit_update()).unwrap();
+        web.announce(&rec).unwrap();
+        web.set_preferences(prefs).unwrap();
+        assert_eq!(web.aria_snapshots().len(), 1);
+        assert!(web.author_aria_attributes("root").is_some());
+        assert_eq!(web.announcements()[0].message, "Ready  now");
+        assert_eq!(
+            web.last_live_region_text(A11yLivePoliteness::Polite)
+                .as_deref(),
+            Some("Ready  now")
+        );
+        assert_eq!(web.preferences(), prefs);
+        poison_mutex(&web.state);
+        web.shutdown();
+        assert!(web.last_dom_diffs().is_empty());
+        poison_mutex(&web.state);
+        drop(web);
+    }
+
+    #[test]
+    fn css_selector_escapes_quotes_backslashes_and_control_chars() {
+        let diff = DomAriaSyncDiff {
+            a11y_id: "btn\"evil\\path\x07".to_string(),
+            set_attrs: BTreeMap::new(),
+            remove_keys: Vec::new(),
+        };
+        assert_eq!(
+            diff.css_selector(),
+            r#"[data-a11y-id="btn\"evil\\path\7 "]"#
+        );
     }
 }

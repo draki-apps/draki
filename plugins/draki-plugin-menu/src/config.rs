@@ -5,6 +5,23 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Accelerator, MenuError};
 
+/// Maximum permitted nested submenu depth (`1..=MAX_SUBMENU_DEPTH`).
+pub const MAX_SUBMENU_DEPTH: usize = 16;
+
+/// Maximum permitted total menu entries across menu bar and context menus.
+pub const MAX_MENU_ITEMS: usize = 2048;
+
+/// Maximum permitted byte length for a menu or menu-item identifier.
+pub const MAX_MENU_ID_BYTES: usize = 256;
+
+/// Maximum permitted byte length for a menu item or submenu label.
+pub const MAX_MENU_LABEL_BYTES: usize = 512;
+
+#[inline]
+pub(crate) const fn is_bidi_override(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// OS-native predefined menu item roles supported across desktop platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -268,16 +285,25 @@ impl MenuConfig {
         self
     }
 
-    /// Validates all menu IDs, item IDs, labels, and accelerators for the current platform.
+    /// Validates all menu IDs, item IDs, labels, nesting depth, total item bounds, and accelerators
+    /// for the current platform.
     pub fn validate(&self) -> Result<(), MenuError> {
         self.validate_for_platform(TargetPlatform::current())
     }
 
-    /// Validates all menu IDs, item IDs, labels, and accelerators for an explicit target platform.
+    /// Validates all menu IDs, item IDs, labels, nesting depth, total item bounds, and accelerators
+    /// for an explicit target platform.
     pub fn validate_for_platform(&self, platform: TargetPlatform) -> Result<(), MenuError> {
         let mut seen_item_ids = HashSet::new();
+        let mut total_items = 0usize;
         if let Some(menu_bar) = &self.menu_bar {
-            validate_items(&menu_bar.items, platform, &mut seen_item_ids)?;
+            validate_items(
+                &menu_bar.items,
+                platform,
+                0,
+                &mut total_items,
+                &mut seen_item_ids,
+            )?;
         }
 
         let mut seen_menu_ids = HashSet::new();
@@ -288,12 +314,19 @@ impl MenuConfig {
                     id: context_menu.id.clone(),
                 });
             }
-            validate_items(&context_menu.items, platform, &mut seen_item_ids)?;
+            validate_items(
+                &context_menu.items,
+                platform,
+                0,
+                &mut total_items,
+                &mut seen_item_ids,
+            )?;
         }
         Ok(())
     }
 
-    /// Collects all clickable action and check item IDs across the menu bar and context menus.
+    /// Collects all clickable action and check item IDs across the menu bar and context menus
+    /// using explicit heap-stack iteration (immune to deep-recursion stack overflow).
     pub fn collect_clickable_item_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         if let Some(menu_bar) = &self.menu_bar {
@@ -305,7 +338,8 @@ impl MenuConfig {
         ids
     }
 
-    /// Collects initial checked states for all [`MenuItem::Check`] entries.
+    /// Collects initial checked states for all [`MenuItem::Check`] entries using explicit
+    /// heap-stack iteration (immune to deep-recursion stack overflow).
     pub fn collect_check_item_states(&self) -> HashMap<String, bool> {
         let mut states = HashMap::new();
         if let Some(menu_bar) = &self.menu_bar {
@@ -321,9 +355,17 @@ impl MenuConfig {
 fn validate_items(
     items: &[MenuItem],
     platform: TargetPlatform,
+    depth: usize,
+    total_items: &mut usize,
     seen_ids: &mut HashSet<String>,
 ) -> Result<(), MenuError> {
     for item in items {
+        *total_items = total_items.saturating_add(1);
+        if *total_items > MAX_MENU_ITEMS {
+            return Err(MenuError::TooManyItems {
+                max_items: MAX_MENU_ITEMS,
+            });
+        }
         match item {
             MenuItem::Action {
                 id,
@@ -346,15 +388,30 @@ fn validate_items(
             MenuItem::Submenu {
                 id, label, items, ..
             } => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > MAX_SUBMENU_DEPTH {
+                    validate_identifier(id, false)?;
+                    return Err(MenuError::SubmenuDepthExceeded {
+                        id: id.clone(),
+                        max_depth: MAX_SUBMENU_DEPTH,
+                    });
+                }
                 validate_item_identity(id, label, seen_ids)?;
-                validate_items(items, platform, seen_ids)?;
+                validate_items(items, platform, next_depth, total_items, seen_ids)?;
             }
         }
     }
     Ok(())
 }
 
-fn validate_identifier(id: &str, is_menu: bool) -> Result<(), MenuError> {
+pub(crate) fn validate_identifier(id: &str, is_menu: bool) -> Result<(), MenuError> {
+    let kind = if is_menu { "menu_id" } else { "item_id" };
+    if id.chars().any(|ch| ch.is_control() || is_bidi_override(ch)) {
+        return Err(MenuError::InvalidPayload {
+            kind: kind.to_string(),
+            reason: "identifier must not contain control or bidi override characters".to_string(),
+        });
+    }
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err(if is_menu {
@@ -363,13 +420,49 @@ fn validate_identifier(id: &str, is_menu: bool) -> Result<(), MenuError> {
             MenuError::EmptyItemId
         });
     }
-    if trimmed.len() != id.len() || id.contains('\n') || id.contains('\r') || id.starts_with('{') {
+    if id.len() > MAX_MENU_ID_BYTES {
         return Err(MenuError::InvalidPayload {
-            kind: if is_menu { "menu_id" } else { "item_id" }.to_string(),
+            kind: kind.to_string(),
             reason: format!(
-                "identifier `{id}` must not have leading/trailing whitespace, newlines, or leading `{{`"
+                "identifier exceeds maximum length ({} > {MAX_MENU_ID_BYTES} bytes)",
+                id.len()
             ),
         });
+    }
+    if trimmed.len() != id.len() || id.starts_with('{') {
+        return Err(MenuError::InvalidPayload {
+            kind: kind.to_string(),
+            reason: format!(
+                "identifier `{id}` must not have leading/trailing whitespace or leading `{{`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_menu_label(id: &str, label: &str) -> Result<(), MenuError> {
+    if label
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_override(ch))
+    {
+        return Err(MenuError::InvalidPayload {
+            kind: "label".to_string(),
+            reason: format!(
+                "menu item `{id}` label must not contain control or bidi override characters"
+            ),
+        });
+    }
+    if label.len() > MAX_MENU_LABEL_BYTES {
+        return Err(MenuError::InvalidPayload {
+            kind: "label".to_string(),
+            reason: format!(
+                "menu item `{id}` label exceeds maximum length ({} > {MAX_MENU_LABEL_BYTES} bytes)",
+                label.len()
+            ),
+        });
+    }
+    if label.trim().is_empty() {
+        return Err(MenuError::EmptyLabel { id: id.to_string() });
     }
     Ok(())
 }
@@ -383,32 +476,36 @@ fn validate_item_identity(
     if !seen_ids.insert(id.to_string()) {
         return Err(MenuError::DuplicateItemId { id: id.to_string() });
     }
-    if label.trim().is_empty() {
-        return Err(MenuError::EmptyLabel { id: id.to_string() });
-    }
+    validate_menu_label(id, label)?;
     Ok(())
 }
 
-fn collect_clickable(items: &[MenuItem], out: &mut HashSet<String>) {
-    for item in items {
-        match item {
-            MenuItem::Action { id, .. } | MenuItem::Check { id, .. } => {
-                out.insert(id.clone());
+fn collect_clickable(root_items: &[MenuItem], out: &mut HashSet<String>) {
+    let mut stack = vec![root_items];
+    while let Some(items) = stack.pop() {
+        for item in items {
+            match item {
+                MenuItem::Action { id, .. } | MenuItem::Check { id, .. } => {
+                    out.insert(id.clone());
+                }
+                MenuItem::Submenu { items, .. } => stack.push(items),
+                MenuItem::Predefined(_) | MenuItem::Separator => {}
             }
-            MenuItem::Submenu { items, .. } => collect_clickable(items, out),
-            MenuItem::Predefined(_) | MenuItem::Separator => {}
         }
     }
 }
 
-fn collect_check_states(items: &[MenuItem], out: &mut HashMap<String, bool>) {
-    for item in items {
-        match item {
-            MenuItem::Check { id, checked, .. } => {
-                out.insert(id.clone(), *checked);
+fn collect_check_states(root_items: &[MenuItem], out: &mut HashMap<String, bool>) {
+    let mut stack = vec![root_items];
+    while let Some(items) = stack.pop() {
+        for item in items {
+            match item {
+                MenuItem::Check { id, checked, .. } => {
+                    out.insert(id.clone(), *checked);
+                }
+                MenuItem::Submenu { items, .. } => stack.push(items),
+                MenuItem::Action { .. } | MenuItem::Predefined(_) | MenuItem::Separator => {}
             }
-            MenuItem::Submenu { items, .. } => collect_check_states(items, out),
-            MenuItem::Action { .. } | MenuItem::Predefined(_) | MenuItem::Separator => {}
         }
     }
 }
