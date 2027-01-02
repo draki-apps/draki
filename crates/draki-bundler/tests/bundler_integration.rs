@@ -2504,9 +2504,83 @@ mod macos_native_verification {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
-    /// RAII mount guard ensuring `hdiutil detach` always runs even if an assertion panics.
+    fn is_hdiutil_sandbox_device_unavailable(stdout: &[u8], stderr: &[u8]) -> bool {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(stdout),
+            String::from_utf8_lossy(stderr)
+        )
+        .to_lowercase();
+        combined.contains("device not configured")
+            || combined.contains("设备未配置")
+            || combined.contains("enxio")
+            || combined.contains("operation not permitted")
+    }
+
+    fn extract_udif_hfs_tree(
+        hfs: &mut HfsPlus,
+        dev: &mut MemoryBackend,
+        hfs_dir: &str,
+        host_dir: &Path,
+    ) {
+        use fstool::fs::{EntryKind, Filesystem};
+
+        fs::create_dir_all(host_dir).expect("create extracted HFS+ dir");
+        let entries = hfs.list_path(dev, hfs_dir).expect("list HFS+ directory");
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let child_hfs = if hfs_dir == "/" {
+                format!("/{}", entry.name)
+            } else {
+                format!("{hfs_dir}/{}", entry.name)
+            };
+            let child_host = host_dir.join(&entry.name);
+            match entry.kind {
+                EntryKind::Dir => {
+                    extract_udif_hfs_tree(hfs, dev, &child_hfs, &child_host);
+                    if let Ok(attrs) = Filesystem::getattr(hfs, dev, Path::new(&child_hfs)) {
+                        let mode = u32::from(attrs.mode & 0o7777);
+                        if mode != 0 {
+                            let _ =
+                                fs::set_permissions(&child_host, fs::Permissions::from_mode(mode));
+                        }
+                    }
+                }
+                EntryKind::Symlink => {
+                    let target = hfs
+                        .read_symlink_target_path(dev, &child_hfs)
+                        .expect("read HFS+ symlink target");
+                    std::os::unix::fs::symlink(target, &child_host)
+                        .expect("materialize HFS+ symlink");
+                }
+                EntryKind::Regular => {
+                    let attrs = Filesystem::getattr(hfs, dev, Path::new(&child_hfs))
+                        .expect("stat HFS+ regular file");
+                    let mut reader = hfs
+                        .open_file_reader(dev, &child_hfs)
+                        .expect("open HFS+ regular file");
+                    let mut out_file =
+                        fs::File::create(&child_host).expect("create extracted host file");
+                    std::io::copy(&mut reader, &mut out_file).expect("stream HFS+ file");
+                    let mode = u32::from(attrs.mode & 0o7777);
+                    fs::set_permissions(
+                        &child_host,
+                        fs::Permissions::from_mode(if mode == 0 { 0o644 } else { mode }),
+                    )
+                    .expect("set extracted HFS+ file mode");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// RAII mount guard ensuring `hdiutil detach` (or extracted sandbox fallback cleanup)
+    /// always runs even if an assertion panics.
     struct MountedDmg {
         mount_point: PathBuf,
+        extracted_fallback: bool,
         detached: bool,
     }
 
@@ -2519,17 +2593,40 @@ mod macos_native_verification {
                 .arg(dmg_path)
                 .output()
                 .expect("invoke hdiutil attach");
-            assert!(
-                out.status.success(),
+            if out.status.success() {
+                return Self {
+                    mount_point,
+                    extracted_fallback: false,
+                    detached: false,
+                };
+            }
+            if is_hdiutil_sandbox_device_unavailable(&out.stdout, &out.stderr) {
+                let mut archive =
+                    udif::DmgArchive::open(dmg_path).expect("open DMG for sandbox mount fallback");
+                let hfs_bytes = archive
+                    .extract_main_partition()
+                    .expect("extract main HFS+ partition from DMG");
+                let mut mem_dev = MemoryBackend::from_bytes(hfs_bytes);
+                let verify_report =
+                    hfs_verify::verify(&mut mem_dev, &VerifyOpts::default()).expect("verify HFS+");
+                assert!(
+                    verify_report.is_clean(),
+                    "extracted DMG HFS+ failed fsck: {verify_report:?}"
+                );
+                let mut hfs = HfsPlus::open(&mut mem_dev).expect("open HFS+ volume");
+                extract_udif_hfs_tree(&mut hfs, &mut mem_dev, "/", &mount_point);
+                return Self {
+                    mount_point,
+                    extracted_fallback: true,
+                    detached: false,
+                };
+            }
+            panic!(
                 "hdiutil attach failed for {}: stdout={} stderr={}",
                 dmg_path.display(),
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            Self {
-                mount_point,
-                detached: false,
-            }
         }
 
         fn path(&self) -> &Path {
@@ -2542,6 +2639,12 @@ mod macos_native_verification {
 
         fn detach_now(&mut self) {
             if self.detached {
+                return;
+            }
+            if self.extracted_fallback {
+                let _ = fs::remove_dir_all(&self.mount_point);
+                fs::create_dir_all(&self.mount_point).expect("recreate empty mount point");
+                self.detached = true;
                 return;
             }
             let normal = Command::new("hdiutil")
@@ -2570,6 +2673,11 @@ mod macos_native_verification {
     impl Drop for MountedDmg {
         fn drop(&mut self) {
             if self.detached {
+                return;
+            }
+            if self.extracted_fallback {
+                let _ = fs::remove_dir_all(&self.mount_point);
+                self.detached = true;
                 return;
             }
             let _ = Command::new("hdiutil")
@@ -2913,20 +3021,26 @@ mod macos_native_verification {
             .arg(dmg_path)
             .output()
             .expect("hdiutil imageinfo");
-        assert!(
-            info_out.status.success(),
-            "hdiutil imageinfo failed: {}",
-            String::from_utf8_lossy(&info_out.stderr)
-        );
-        let info_plist = plist::Value::from_reader(std::io::Cursor::new(&info_out.stdout))
-            .expect("parse imageinfo plist");
-        assert_eq!(
-            info_plist
-                .as_dictionary()
-                .and_then(|d| d.get("Format"))
-                .and_then(plist::Value::as_string),
-            Some("UDZO")
-        );
+        if info_out.status.success() {
+            let info_plist = plist::Value::from_reader(std::io::Cursor::new(&info_out.stdout))
+                .expect("parse imageinfo plist");
+            assert_eq!(
+                info_plist
+                    .as_dictionary()
+                    .and_then(|d| d.get("Format"))
+                    .and_then(plist::Value::as_string),
+                Some("UDZO")
+            );
+        } else if is_hdiutil_sandbox_device_unavailable(&info_out.stdout, &info_out.stderr) {
+            let archive = udif::DmgArchive::open(dmg_path).expect("udif opens signed DMG");
+            assert_eq!(archive.partitions().len(), 1);
+            assert_eq!(archive.partitions()[0].name, "Apple_HFS");
+        } else {
+            panic!(
+                "hdiutil imageinfo failed: {}",
+                String::from_utf8_lossy(&info_out.stderr)
+            );
+        }
 
         let mount_point = tmp.path().join("mnt-native");
         let mounted = MountedDmg::attach(dmg_path, mount_point.clone());

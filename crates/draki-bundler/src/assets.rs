@@ -3,18 +3,104 @@
 //! Extracted from `crate::macos` so Linux, Windows, and WebAssembly packagers share a
 //! platform-neutral SSOT without importing `crate::macos::*`.
 
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Cursor};
+use std::io::{self, BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use image::imageops::FilterType;
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use tauri_icns::{IconFamily, PixelFormat};
 
 use crate::error::{BundlerError, Result};
 
-/// Loads an application icon from `icon_path` (relative to `project_dir` if not absolute)
-/// or synthesizes a clean 512x512 fallback RGBA icon when no icon file is configured.
+/// Maximum permitted raw icon file size (32 MiB) before decoding.
+pub const MAX_RAW_ICON_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum permitted decoded icon width or height (4096 px).
+pub const MAX_ICON_DIMENSION: u32 = 4096;
+/// Maximum memory allocation permitted while decoding an icon image (64 MiB).
+const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+static DEFAULT_ICON_512: OnceLock<RgbaImage> = OnceLock::new();
+static DEFAULT_ICO_256: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Resolves, deduplicates, validates, and deterministically sorts configured top-level
+/// bundle resource or framework paths within `project_dir`.
+///
+/// - Identical source paths listed more than once are deduplicated cleanly.
+/// - Distinct source paths that collide on the same top-level bundle entry name fail closed.
+pub(crate) fn resolve_bundle_entries(
+    project_dir: &Path,
+    entries: &[PathBuf],
+    field: &str,
+) -> Result<Vec<(OsString, PathBuf)>> {
+    let mut seen_sources = HashSet::with_capacity(entries.len());
+    let mut by_dest_name: BTreeMap<String, (OsString, PathBuf)> = BTreeMap::new();
+
+    for raw in entries {
+        let resolved = crate::paths::resolve_within_project(project_dir, raw, field)?;
+        let Some(file_name) = resolved.file_name() else {
+            return Err(BundlerError::InvalidConfig {
+                message: format!("{field} path has no file name: {}", resolved.display()),
+            });
+        };
+        if crate::paths::is_macos_metadata_junk(file_name) {
+            continue;
+        }
+        let source_key = fs::canonicalize(&resolved)
+            .unwrap_or_else(|_| crate::paths::absolute_lexical(&resolved));
+        if !seen_sources.insert(source_key) {
+            continue;
+        }
+
+        let dest_key = file_name.to_string_lossy().into_owned();
+        if let Some((_, existing_src)) = by_dest_name.get(&dest_key) {
+            return Err(BundlerError::InvalidConfig {
+                message: format!(
+                    "conflicting {field} entries `{}` and `{}` both map to bundle destination `{dest_key}`",
+                    existing_src.display(),
+                    resolved.display()
+                ),
+            });
+        }
+        by_dest_name.insert(dest_key, (file_name.to_os_string(), resolved));
+    }
+
+    let mut sorted: Vec<(OsString, PathBuf)> = by_dest_name.into_values().collect();
+    sorted.sort_by(|a, b| crate::paths::cmp_os_str_deterministic(&a.0, &b.0));
+    Ok(sorted)
+}
+
+/// Validates and resolves `raw_path` inside `project_dir`, verifying it is a regular file
+/// within [`MAX_RAW_ICON_BYTES`].
+pub(crate) fn resolve_validated_icon_file(project_dir: &Path, raw_path: &Path) -> Result<PathBuf> {
+    let resolved = crate::paths::resolve_within_project(project_dir, raw_path, "bundle.icon")?;
+    let meta = fs::metadata(&resolved).map_err(|err| BundlerError::io(&resolved, err))?;
+    if !meta.is_file() {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "bundle.icon at {} must be a regular file",
+                resolved.display()
+            ),
+        });
+    }
+    if meta.len() > MAX_RAW_ICON_BYTES {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "bundle.icon at {} exceeds maximum size of {} bytes (got {} bytes)",
+                resolved.display(),
+                MAX_RAW_ICON_BYTES,
+                meta.len()
+            ),
+        });
+    }
+    Ok(resolved)
+}
+
+/// Loads an application icon from `icon_path` (strictly within `project_dir`)
+/// or returns a cached 512x512 procedural fallback RGBA icon when `None`.
 pub fn load_or_generate_icon_rgba(
     project_dir: &Path,
     icon_path: Option<&Path>,
@@ -23,7 +109,7 @@ pub fn load_or_generate_icon_rgba(
         return Ok(generate_default_icon_rgba(512));
     };
 
-    let resolved = resolve_project_path(project_dir, raw_path);
+    let resolved = resolve_validated_icon_file(project_dir, raw_path)?;
 
     if resolved
         .extension()
@@ -32,7 +118,29 @@ pub fn load_or_generate_icon_rgba(
         return decode_icns_to_rgba(&resolved);
     }
 
-    let dyn_img = image::open(&resolved)?;
+    decode_raster_icon(&resolved)
+}
+
+fn icon_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_ICON_DIMENSION);
+    limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn decode_raster_icon(path: &Path) -> Result<RgbaImage> {
+    let file = File::open(path).map_err(|err| BundlerError::io(path, err))?;
+    let mut reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|err| BundlerError::io(path, err))?;
+    reader.limits(icon_decode_limits());
+    let dyn_img = reader.decode()?;
+    if dyn_img.width() == 0 || dyn_img.height() == 0 {
+        return Err(BundlerError::InvalidConfig {
+            message: format!("zero-dimension icon at {}", path.display()),
+        });
+    }
     Ok(dyn_img.to_rgba8())
 }
 
@@ -49,19 +157,26 @@ pub fn encode_png_resized(rgba: &RgbaImage, size: u32) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-/// Builds a Windows `.ico` file from `icon_path` (or the procedural fallback when `None`).
+/// Builds a Windows `.ico` file from `icon_path` (or the cached procedural fallback when `None`).
 ///
-/// If `icon_path` already points to a valid `.ico` file, its bytes are validated and reused verbatim;
-/// otherwise the decoded RGBA icon is resized to `<= 256x256` and encoded as `.ico`.
+/// If `icon_path` already points to a valid `.ico` file, its header and directory entry bounds
+/// are validated and its bytes are reused verbatim; otherwise the decoded RGBA icon is resized
+/// to `<= 256x256` and encoded as `.ico`.
 pub fn build_ico_bytes(project_dir: &Path, icon_path: Option<&Path>) -> Result<Vec<u8>> {
+    if icon_path.is_none()
+        && let Some(cached) = DEFAULT_ICO_256.get()
+    {
+        return Ok(cached.clone());
+    }
+
     if let Some(raw_path) = icon_path {
-        let resolved = resolve_project_path(project_dir, raw_path);
+        let resolved = resolve_validated_icon_file(project_dir, raw_path)?;
         if resolved
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
         {
             let bytes = fs::read(&resolved).map_err(|err| BundlerError::io(&resolved, err))?;
-            validate_ico_header(&bytes, &resolved)?;
+            validate_ico_bytes(&bytes, &resolved)?;
             return Ok(bytes);
         }
     }
@@ -76,16 +191,93 @@ pub fn build_ico_bytes(project_dir: &Path, icon_path: Option<&Path>) -> Result<V
 
     let mut out = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(resized).write_to(&mut out, ImageFormat::Ico)?;
-    Ok(out.into_inner())
+    let bytes = out.into_inner();
+    if icon_path.is_none() {
+        let _ = DEFAULT_ICO_256.set(bytes.clone());
+    }
+    Ok(bytes)
 }
 
-fn validate_ico_header(bytes: &[u8], path: &Path) -> Result<()> {
-    let valid = bytes.len() >= 6
+pub(crate) fn validate_ico_bytes(bytes: &[u8], path: &Path) -> Result<()> {
+    let header_ok = bytes.len() >= 6
         && bytes[0..4] == [0x00, 0x00, 0x01, 0x00]
         && u16::from_le_bytes([bytes[4], bytes[5]]) >= 1;
-    if !valid {
+    if !header_ok {
         return Err(BundlerError::InvalidConfig {
             message: format!("invalid .ico header in {}", path.display()),
+        });
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let Some(dir_end) = count.checked_mul(16).and_then(|n| n.checked_add(6)) else {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "invalid .ico header: entry count overflow in {}",
+                path.display()
+            ),
+        });
+    };
+    if bytes.len() < dir_end {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "invalid .ico header: truncated directory entries in {}",
+                path.display()
+            ),
+        });
+    }
+    for idx in 0..count {
+        let base = 6 + idx * 16;
+        let size = u32::from_le_bytes([
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            bytes[base + 12],
+            bytes[base + 13],
+            bytes[base + 14],
+            bytes[base + 15],
+        ]) as usize;
+        let valid_bounds = size > 0
+            && offset >= dir_end
+            && offset
+                .checked_add(size)
+                .is_some_and(|end| end <= bytes.len());
+        if !valid_bounds {
+            return Err(BundlerError::InvalidConfig {
+                message: format!(
+                    "invalid .ico header: out-of-bounds image entry {idx} in {}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_icns_bytes(bytes: &[u8], path: &Path) -> Result<()> {
+    if bytes.len() < 8 || &bytes[..4] != b"icns" {
+        return Err(BundlerError::InvalidConfig {
+            message: format!("invalid .icns header in {}", path.display()),
+        });
+    }
+    let declared_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if declared_len < 8 || declared_len > bytes.len() {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "invalid .icns header: truncated payload ({declared_len} > {}) in {}",
+                bytes.len(),
+                path.display()
+            ),
+        });
+    }
+    let family =
+        IconFamily::read(Cursor::new(bytes)).map_err(|err| BundlerError::InvalidConfig {
+            message: format!("invalid .icns payload in {}: {err}", path.display()),
+        })?;
+    if family.available_icons().is_empty() {
+        return Err(BundlerError::InvalidConfig {
+            message: format!("no decodable icons found inside {}", path.display()),
         });
     }
     Ok(())
@@ -93,6 +285,7 @@ fn validate_ico_header(bytes: &[u8], path: &Path) -> Result<()> {
 
 pub(crate) fn decode_icns_to_rgba(path: &Path) -> Result<RgbaImage> {
     let bytes = fs::read(path).map_err(|err| BundlerError::io(path, err))?;
+    validate_icns_bytes(&bytes, path)?;
     let family = IconFamily::read(Cursor::new(bytes)).map_err(|err| BundlerError::io(path, err))?;
     let best = family
         .available_icons()
@@ -106,6 +299,19 @@ pub(crate) fn decode_icns_to_rgba(path: &Path) -> Result<RgbaImage> {
         .map_err(|err| BundlerError::io(path, err))?
         .convert_to(PixelFormat::RGBA);
 
+    if decoded.width() > MAX_ICON_DIMENSION || decoded.height() > MAX_ICON_DIMENSION {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "decoded .icns dimensions {}x{} exceed maximum {}x{} in {}",
+                decoded.width(),
+                decoded.height(),
+                MAX_ICON_DIMENSION,
+                MAX_ICON_DIMENSION,
+                path.display()
+            ),
+        });
+    }
+
     RgbaImage::from_raw(
         decoded.width(),
         decoded.height(),
@@ -117,7 +323,18 @@ pub(crate) fn decode_icns_to_rgba(path: &Path) -> Result<RgbaImage> {
 }
 
 /// Synthesizes a crisp, rounded-square gradient badge icon so bundling succeeds with zero setup.
+///
+/// The standard `512x512` resolution is computed once and cached in a poison-free [`OnceLock`].
 pub fn generate_default_icon_rgba(size: u32) -> RgbaImage {
+    if size == 512 {
+        return DEFAULT_ICON_512
+            .get_or_init(|| synthesize_default_icon_rgba(512))
+            .clone();
+    }
+    synthesize_default_icon_rgba(size)
+}
+
+fn synthesize_default_icon_rgba(size: u32) -> RgbaImage {
     let mut img = RgbaImage::new(size, size);
     let dim = size as f32;
     let margin = dim * 0.08;
@@ -163,21 +380,46 @@ pub fn generate_default_icon_rgba(size: u32) -> RgbaImage {
     img
 }
 
-pub(crate) fn resolve_project_path(project_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project_dir.join(path)
-    }
-}
-
-/// Copies a regular file's data stream and Unix execute permission without copying macOS
-/// extended attributes (`com.apple.FinderInfo`, `com.apple.ResourceFork`, `com.apple.quarantine`)
-/// that would cause `codesign` to reject bundles with `"detritus not allowed"`.
+/// Copies a regular file's data stream and normalized Unix execute permission (`0o755` / `0o644`)
+/// without copying macOS extended attributes (`com.apple.FinderInfo`, `com.apple.ResourceFork`,
+/// `com.apple.quarantine`) that would cause `codesign` to reject bundles with `"detritus not allowed"`.
+///
+/// Unlinks any pre-existing file or symlink at `dst` first so read-only destination files (`0o444`)
+/// can be replaced cleanly and pre-existing symlinks are never written through.
 pub(crate) fn copy_file_clean(src: &Path, dst: &Path) -> Result<()> {
     let meta = fs::metadata(src).map_err(|err| BundlerError::io(src, err))?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
+    }
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+            return Err(BundlerError::InvalidConfig {
+                message: format!(
+                    "refusing to overwrite directory {} with file {}",
+                    dst.display(),
+                    src.display()
+                ),
+            });
+        }
+        if !dst_meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = dst_meta.permissions().mode() & 0o777;
+                if mode & 0o200 == 0 {
+                    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode | 0o200));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = dst_meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(dst, perms);
+                }
+            }
+        }
+        fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
     }
     let mut reader = File::open(src).map_err(|err| BundlerError::io(src, err))?;
     let mut writer = File::create(dst).map_err(|err| BundlerError::io(dst, err))?;
@@ -235,7 +477,8 @@ fn copy_path_recursive_inner(
                 }
                 if let Ok(dst_meta) = fs::symlink_metadata(dst) {
                     if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
-                        fs::remove_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+                        crate::paths::force_remove_dir_all(dst)
+                            .map_err(|err| BundlerError::io(dst, err))?;
                     } else {
                         fs::remove_file(dst).map_err(|err| BundlerError::io(dst, err))?;
                     }
@@ -252,11 +495,19 @@ fn copy_path_recursive_inner(
         }
         ClassifiedPath::Dir => {
             fs::create_dir_all(dst).map_err(|err| BundlerError::io(dst, err))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
+                    .map_err(|err| BundlerError::io(dst, err))?;
+            }
             let mut entries: Vec<_> = fs::read_dir(src)
                 .map_err(|err| BundlerError::io(src, err))?
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|err| BundlerError::io(src, err))?;
-            entries.sort_by_key(|entry| entry.file_name());
+            entries.sort_by(|a, b| {
+                crate::paths::cmp_os_str_deterministic(&a.file_name(), &b.file_name())
+            });
             for entry in entries {
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
@@ -292,6 +543,10 @@ mod tests {
         let decoded =
             image::load_from_memory_with_format(&fallback_ico, ImageFormat::Ico).expect("decode");
         assert_eq!((decoded.width(), decoded.height()), (256, 256));
+        assert_eq!(
+            build_ico_bytes(tmp.path(), None).expect("cached fallback .ico"),
+            fallback_ico
+        );
 
         // 2. PNG source icon converts to valid ICO.
         let png_bytes = encode_png_resized(&generate_default_icon_rgba(128), 128).unwrap();
@@ -326,12 +581,20 @@ mod tests {
             build_ico_bytes(tmp.path(), Some(Path::new("app.ICO"))).expect("reuse valid .ICO");
         assert_eq!(reused, custom_ico);
 
-        // 4. Corrupt / truncated / zero-count / `.cur` `.ico` files fail closed with `InvalidConfig`.
+        // 4. Corrupt / truncated / zero-count / `.cur` / truncated-directory / out-of-bounds `.ico`
+        //    files fail closed with `InvalidConfig`.
+        let mut oob_ico = vec![0u8; 22];
+        oob_ico[0..6].copy_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+        oob_ico[6 + 8..6 + 12].copy_from_slice(&1024u32.to_le_bytes());
+        oob_ico[6 + 12..6 + 16].copy_from_slice(&22u32.to_le_bytes());
+
         for (name, bad_bytes) in [
             ("empty.ico", &b""[..]),
             ("truncated.ico", &[0x00, 0x00, 0x01, 0x00, 0x01][..]),
             ("zero-count.ico", &[0x00, 0x00, 0x01, 0x00, 0x00, 0x00][..]),
             ("cursor.ico", &[0x00, 0x00, 0x02, 0x00, 0x01, 0x00][..]),
+            ("hdr-only.ico", &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00][..]),
+            ("oob-entry.ico", oob_ico.as_slice()),
             ("bad.ico", &b"not-an-ico"[..]),
         ] {
             fs::write(tmp.path().join(name), bad_bytes).unwrap();
@@ -347,9 +610,13 @@ mod tests {
             );
         }
 
-        // 5. Missing `.ico` file surfaces `BundlerError::Io`.
+        // 5. Missing `.ico` and missing `.png` files both surface `BundlerError::Io`.
         assert!(matches!(
             build_ico_bytes(tmp.path(), Some(Path::new("missing.ico"))),
+            Err(BundlerError::Io { .. })
+        ));
+        assert!(matches!(
+            load_or_generate_icon_rgba(tmp.path(), Some(Path::new("missing.png"))),
             Err(BundlerError::Io { .. })
         ));
     }

@@ -1,8 +1,8 @@
-//! Windows packager: pure-Rust portable `.zip`, NSIS `.nsi`/`makensis`, and WiX v4 `.wxs`/`wix`.
+//! Windows packager: pure-Rust streaming portable `.zip`, NSIS `.nsi`/`makensis`, and WiX v4 `.wxs`/`wix`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,11 +15,14 @@ use crate::rsyncable::RsyncableDeflateWriter;
 use crate::runner::{arch_from_triple, find_tool};
 use crate::{BundleArtifact, BundleOptions};
 
+const ZIP_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
 /// Produces all requested Windows bundle formats (`PortableZip`, `Nsis`, `Msi`).
 pub fn bundle_windows(
     options: &BundleOptions,
     formats: &[BundleFormat],
 ) -> Result<Vec<BundleArtifact>> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let mut artifacts = Vec::new();
     for &format in formats {
@@ -81,6 +84,23 @@ fn checked_pkzip32_u16(val: usize, context: &str) -> Result<u16> {
     Ok(val as u16)
 }
 
+struct CountingWriter<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 struct RsyncableZipCentralEntry {
     name_bytes: Vec<u8>,
     flags: u16,
@@ -90,14 +110,16 @@ struct RsyncableZipCentralEntry {
     local_header_offset: u32,
 }
 
-/// Minimal deterministic PKZIP writer compressing every file entry with [`RsyncableDeflateWriter`].
-struct RsyncableZipWriter<W: Write> {
+/// Deterministic streaming PKZIP writer compressing every entry with [`RsyncableDeflateWriter`]
+/// and patching the 12-byte `(crc32, compressed_size, uncompressed_size)` Local File Header tuple
+/// via [`Seek`] without buffering uncompressed or compressed entry payloads in heap memory.
+struct RsyncableZipWriter<W: Write + Seek> {
     writer: W,
     offset: u64,
     entries: Vec<RsyncableZipCentralEntry>,
 }
 
-impl<W: Write> RsyncableZipWriter<W> {
+impl<W: Write + Seek> RsyncableZipWriter<W> {
     fn new(writer: W) -> Self {
         Self {
             writer,
@@ -106,10 +128,20 @@ impl<W: Write> RsyncableZipWriter<W> {
         }
     }
 
+    #[cfg(test)]
     fn write_file_entry(
         &mut self,
         entry_name: &str,
         raw_bytes: &[u8],
+        zip_path: &Path,
+    ) -> Result<()> {
+        self.write_reader_entry(entry_name, &mut std::io::Cursor::new(raw_bytes), zip_path)
+    }
+
+    fn write_reader_entry(
+        &mut self,
+        entry_name: &str,
+        reader: &mut dyn Read,
         zip_path: &Path,
     ) -> Result<()> {
         let normalized_name = if entry_name.contains('\\') {
@@ -122,31 +154,10 @@ impl<W: Write> RsyncableZipWriter<W> {
             name_bytes.len(),
             &format!("ZIP entry path length for {normalized_name}"),
         )?;
-        let uncompressed_size = checked_pkzip32_u32(
-            raw_bytes.len() as u64,
-            &format!("ZIP entry size for {normalized_name}"),
-        )?;
-
-        let mut deflate = RsyncableDeflateWriter::new(Vec::new(), Compression::default());
-        deflate
-            .write_all(raw_bytes)
-            .map_err(|err| BundlerError::io(zip_path, err))?;
-        let compressed = deflate
-            .finish()
-            .map_err(|err| BundlerError::io(zip_path, err))?;
-        let compressed_size = checked_pkzip32_u32(
-            compressed.len() as u64,
-            &format!("compressed ZIP entry size for {normalized_name}"),
-        )?;
-
         let local_header_offset = checked_pkzip32_u32(
             self.offset,
             &format!("ZIP archive offset at {normalized_name}"),
         )?;
-
-        let mut crc = Crc::new();
-        crc.update(raw_bytes);
-        let crc32 = crc.sum();
         let flags = if normalized_name.is_ascii() {
             0
         } else {
@@ -160,15 +171,69 @@ impl<W: Write> RsyncableZipWriter<W> {
         lfh[8..10].copy_from_slice(&ZIP_METHOD_DEFLATE.to_le_bytes());
         lfh[10..12].copy_from_slice(&DETERMINISTIC_DOS_TIME.to_le_bytes());
         lfh[12..14].copy_from_slice(&DETERMINISTIC_DOS_DATE.to_le_bytes());
-        lfh[14..18].copy_from_slice(&crc32.to_le_bytes());
-        lfh[18..22].copy_from_slice(&compressed_size.to_le_bytes());
-        lfh[22..26].copy_from_slice(&uncompressed_size.to_le_bytes());
         lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
         lfh[28..30].copy_from_slice(&0u16.to_le_bytes());
 
         self.write_raw(&lfh, zip_path)?;
         self.write_raw(name_bytes, zip_path)?;
-        self.write_raw(&compressed, zip_path)?;
+
+        let mut crc = Crc::new();
+        let mut uncompressed_len = 0u64;
+        let compressed_len = {
+            let counting = CountingWriter {
+                inner: &mut self.writer,
+                written: 0,
+            };
+            let mut deflate = RsyncableDeflateWriter::new(counting, Compression::default());
+            let mut chunk = [0u8; ZIP_STREAM_BUF_CAPACITY];
+            loop {
+                let n = reader
+                    .read(&mut chunk)
+                    .map_err(|err| BundlerError::io(zip_path, err))?;
+                if n == 0 {
+                    break;
+                }
+                uncompressed_len = uncompressed_len.saturating_add(n as u64);
+                checked_pkzip32_u32(
+                    uncompressed_len,
+                    &format!("ZIP entry size for {normalized_name}"),
+                )?;
+                crc.update(&chunk[..n]);
+                deflate
+                    .write_all(&chunk[..n])
+                    .map_err(|err| BundlerError::io(zip_path, err))?;
+            }
+            let finished = deflate
+                .finish()
+                .map_err(|err| BundlerError::io(zip_path, err))?;
+            finished.written
+        };
+
+        self.offset += compressed_len;
+        let uncompressed_size = checked_pkzip32_u32(
+            uncompressed_len,
+            &format!("ZIP entry size for {normalized_name}"),
+        )?;
+        let compressed_size = checked_pkzip32_u32(
+            compressed_len,
+            &format!("compressed ZIP entry size for {normalized_name}"),
+        )?;
+        let crc32 = crc.sum();
+
+        let mut descriptor_patch = [0u8; 12];
+        descriptor_patch[0..4].copy_from_slice(&crc32.to_le_bytes());
+        descriptor_patch[4..8].copy_from_slice(&compressed_size.to_le_bytes());
+        descriptor_patch[8..12].copy_from_slice(&uncompressed_size.to_le_bytes());
+
+        self.writer
+            .seek(SeekFrom::Start(u64::from(local_header_offset) + 14))
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        self.writer
+            .write_all(&descriptor_patch)
+            .map_err(|err| BundlerError::io(zip_path, err))?;
+        self.writer
+            .seek(SeekFrom::Start(self.offset))
+            .map_err(|err| BundlerError::io(zip_path, err))?;
 
         self.entries.push(RsyncableZipCentralEntry {
             name_bytes: name_bytes.to_vec(),
@@ -235,9 +300,21 @@ impl<W: Write> RsyncableZipWriter<W> {
 }
 
 /// Builds a pure-Rust portable `.zip` archive containing external resources first and
-/// `<Product>/<bin>.exe` last, compressing every entry via [`RsyncableDeflateWriter`].
+/// `<Product>/<bin>.exe` last, streaming every entry via [`RsyncableDeflateWriter`].
 pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    let resolved_resources = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+    if !options.binary_path.is_file() {
+        return Err(BundlerError::MissingBinary {
+            path: options.binary_path.clone(),
+        });
+    }
+
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);
@@ -248,39 +325,26 @@ pub fn build_portable_zip(options: &BundleOptions) -> Result<PathBuf> {
     let zip_path = zip_dir.join(format!("{product_name}_{version}_{arch}.zip"));
 
     let file = File::create(&zip_path).map_err(|err| BundlerError::io(&zip_path, err))?;
-    let mut zip = RsyncableZipWriter::new(BufWriter::new(file));
+    let mut zip = RsyncableZipWriter::new(BufWriter::with_capacity(ZIP_STREAM_BUF_CAPACITY, file));
 
-    let mut sorted_resources: Vec<(String, PathBuf)> =
-        Vec::with_capacity(options.config.resources.len());
-    for res in &options.config.resources {
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
-        };
-        let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        if crate::paths::is_macos_metadata_junk(name) {
-            continue;
-        }
-        sorted_resources.push((format!("{product_name}/{}", name.to_string_lossy()), src));
-    }
-    sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (entry_name, src) in sorted_resources {
-        add_path_to_zip(&mut zip, &src, &entry_name, &zip_path)?;
+    for (name, src) in &resolved_resources {
+        let entry_name = format!("{product_name}/{}", name.to_string_lossy());
+        add_path_to_zip(&mut zip, src, &entry_name, &zip_path)?;
     }
 
-    let bin_bytes = fs::read(&options.binary_path)
+    let mut bin_file = File::open(&options.binary_path)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
-    zip.write_file_entry(&format!("{product_name}/{exe_name}"), &bin_bytes, &zip_path)?;
+    zip.write_reader_entry(
+        &format!("{product_name}/{exe_name}"),
+        &mut bin_file,
+        &zip_path,
+    )?;
 
     zip.finish(&zip_path)?;
     Ok(zip_path)
 }
 
-fn add_path_to_zip<W: Write>(
+fn add_path_to_zip<W: Write + Seek>(
     zip: &mut RsyncableZipWriter<W>,
     src: &Path,
     entry_name: &str,
@@ -290,27 +354,22 @@ fn add_path_to_zip<W: Write>(
     add_path_to_zip_inner(zip, src, entry_name, zip_path, &root, &mut Vec::new())
 }
 
-fn add_path_to_zip_inner<W: Write>(
+fn add_path_to_zip_inner<W: Write + Seek>(
     zip: &mut RsyncableZipWriter<W>,
     src: &Path,
     entry_name: &str,
     zip_path: &Path,
     root: &Path,
-    stack: &mut Vec<std::path::PathBuf>,
+    stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    use crate::paths::{ClassifiedPath, classify_within};
+    use crate::paths::{ClassifiedPath, classify_within, cmp_os_str_deterministic};
     match classify_within(root, src, stack)? {
         ClassifiedPath::Dir => {
             let mut entries: Vec<_> = fs::read_dir(src)
                 .map_err(|err| BundlerError::io(src, err))?
-                .collect::<std::io::Result<Vec<_>>>()
+                .collect::<io::Result<Vec<_>>>()
                 .map_err(|err| BundlerError::io(src, err))?;
-            entries.sort_by(|a, b| {
-                a.file_name()
-                    .to_string_lossy()
-                    .cmp(&b.file_name().to_string_lossy())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
-            });
+            entries.sort_by(|a, b| cmp_os_str_deterministic(&a.file_name(), &b.file_name()));
             for entry in entries {
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
@@ -326,8 +385,8 @@ fn add_path_to_zip_inner<W: Write>(
         }
         ClassifiedPath::File => {
             stack.pop();
-            let bytes = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-            zip.write_file_entry(entry_name, &bytes, zip_path)?;
+            let mut file = File::open(src).map_err(|err| BundlerError::io(src, err))?;
+            zip.write_reader_entry(entry_name, &mut file, zip_path)?;
         }
         ClassifiedPath::Symlink {
             link_target,
@@ -341,7 +400,7 @@ fn add_path_to_zip_inner<W: Write>(
     Ok(())
 }
 
-fn walk_root(src: &Path) -> std::path::PathBuf {
+fn walk_root(src: &Path) -> PathBuf {
     match fs::symlink_metadata(src) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => src.to_path_buf(),
         _ => src.parent().unwrap_or(src).to_path_buf(),
@@ -351,6 +410,15 @@ fn walk_root(src: &Path) -> std::path::PathBuf {
 /// Generates a complete NSIS `.nsi` script including custom URL scheme registry keys
 /// from `PluginBundleMetadata::windows_url_schemes` and configured file associations.
 pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> String {
+    let staged_icon = resolve_or_stage_windows_icon_for_manifest(options, "nsis");
+    generate_nsis_script_with_icon(options, installer_out, staged_icon.as_deref())
+}
+
+fn generate_nsis_script_with_icon(
+    options: &BundleOptions,
+    installer_out: &Path,
+    staged_icon: Option<&Path>,
+) -> String {
     let raw_product_name = options.config.resolved_product_name(&options.binary_name);
     let product_name = nsis_escape(&raw_product_name);
     let version = nsis_escape(&options.config.resolved_version());
@@ -392,14 +460,16 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
     let mut assoc_reg_install = String::new();
     let mut assoc_reg_uninstall = String::new();
+    let mut seen_exts = BTreeSet::new();
     for (idx, assoc) in options.config.file_associations.iter().enumerate() {
-        let exts: Vec<String> = assoc
-            .ext
-            .iter()
-            .map(|e| e.trim().trim_start_matches('.'))
-            .filter(|e| !e.is_empty())
-            .map(|e| format!(".{e}"))
-            .collect();
+        let mut exts = Vec::new();
+        for raw_ext in &assoc.ext {
+            if let Some(cleaned) = sanitize_wix_extension(raw_ext)
+                && seen_exts.insert(cleaned.to_ascii_lowercase())
+            {
+                exts.push(format!(".{cleaned}"));
+            }
+        }
         if exts.is_empty() {
             continue;
         }
@@ -434,6 +504,7 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
     }
 
     let mut sorted_nsis_resources: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_nsis_sources = BTreeSet::new();
     for res in &options.config.resources {
         let candidate = if res.is_absolute() {
             res.strip_prefix(&options.project_dir).unwrap_or(res)
@@ -443,10 +514,9 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
         if crate::codemap::is_forbidden_bundle_resource(candidate) {
             continue;
         }
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
+        let Ok(src) = crate::paths::resolve_within_project(&options.project_dir, res, "resource")
+        else {
+            continue;
         };
         if src
             .file_name()
@@ -458,6 +528,9 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
             .ok()
             .is_some_and(|target| crate::codemap::is_forbidden_bundle_resource(&target))
         {
+            continue;
+        }
+        if !seen_nsis_sources.insert(src.clone()) {
             continue;
         }
         let sort_key = src
@@ -482,11 +555,9 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
     let bin_path_str = nsis_host_path(&options.binary_path);
     let out_path_str = nsis_host_path(installer_out);
-    let (mui_icon_defines, display_icon_reg) = match resolve_or_stage_windows_icon_for_manifest(
-        options, "nsis",
-    ) {
+    let (mui_icon_defines, display_icon_reg) = match staged_icon {
         Some(ico_path) => {
-            let esc_ico = nsis_host_path(&ico_path);
+            let esc_ico = nsis_host_path(ico_path);
             (
                 format!(
                     "!define MUI_ICON \"{esc_ico}\"\n\
@@ -551,7 +622,14 @@ pub fn generate_nsis_script(options: &BundleOptions, installer_out: &Path) -> St
 
 /// Writes `<Product>.nsi` and compiles it via `makensis` (returns `MissingExternalTool` if absent).
 pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let arch = arch_from_triple(&options.target_triple);
@@ -559,16 +637,26 @@ pub fn build_nsis_installer(options: &BundleOptions) -> Result<PathBuf> {
     let nsis_dir = options.out_dir.join("nsis");
     fs::create_dir_all(&nsis_dir).map_err(|err| BundlerError::io(&nsis_dir, err))?;
 
-    if options.config.icon.is_some() {
-        let ico_bytes =
-            crate::assets::build_ico_bytes(&options.project_dir, options.config.icon.as_deref())?;
-        let ico_path = nsis_dir.join("icon.ico");
-        fs::write(&ico_path, ico_bytes).map_err(|err| BundlerError::io(&ico_path, err))?;
-    }
+    let staged_icon = if let Some(icon_rel) = options.config.icon.as_deref() {
+        let resolved = crate::assets::resolve_validated_icon_file(&options.project_dir, icon_rel)?;
+        let ico_bytes = crate::assets::build_ico_bytes(&options.project_dir, Some(icon_rel))?;
+        if resolved
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+        {
+            Some(resolved)
+        } else {
+            let ico_path = nsis_dir.join("icon.ico");
+            fs::write(&ico_path, ico_bytes).map_err(|err| BundlerError::io(&ico_path, err))?;
+            Some(ico_path)
+        }
+    } else {
+        None
+    };
 
     let installer_path = nsis_dir.join(format!("{product_name}_{version}_{arch}-setup.exe"));
     let script_path = nsis_dir.join(format!("{product_name}.nsi"));
-    let script = generate_nsis_script(options, &installer_path);
+    let script = generate_nsis_script_with_icon(options, &installer_path, staged_icon.as_deref());
     fs::write(&script_path, script).map_err(|err| BundlerError::io(&script_path, err))?;
 
     let Some(makensis) = find_tool("makensis", options.tool_search_paths.as_deref()) else {
@@ -603,7 +691,8 @@ fn resolve_or_stage_windows_icon_for_manifest(
     subdir: &str,
 ) -> Option<PathBuf> {
     let icon_rel = options.config.icon.as_deref()?;
-    let src = crate::assets::resolve_project_path(&options.project_dir, icon_rel);
+    let src = crate::assets::resolve_validated_icon_file(&options.project_dir, icon_rel).ok()?;
+    let bytes = crate::assets::build_ico_bytes(&options.project_dir, Some(icon_rel)).ok()?;
     if src
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
@@ -612,12 +701,8 @@ fn resolve_or_stage_windows_icon_for_manifest(
     }
     let staged_dir = options.out_dir.join(subdir);
     let staged_ico = staged_dir.join("icon.ico");
-    if src.is_file()
-        && let Ok(bytes) = crate::assets::build_ico_bytes(&options.project_dir, Some(icon_rel))
-        && fs::create_dir_all(&staged_dir).is_ok()
-    {
-        let _ = fs::write(&staged_ico, bytes);
-    }
+    fs::create_dir_all(&staged_dir).ok()?;
+    fs::write(&staged_ico, bytes).ok()?;
     Some(staged_ico)
 }
 
@@ -905,10 +990,11 @@ fn collect_wix_resource_tree(
         if crate::codemap::is_forbidden_bundle_resource(candidate) {
             continue;
         }
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
+        let src = match crate::paths::resolve_within_project(&options.project_dir, res, "resource")
+        {
+            Ok(resolved) => resolved,
+            Err(err) if strict => return Err(err),
+            Err(_) => continue,
         };
         let Some(name_os) = src.file_name() else {
             continue;
@@ -920,9 +1006,8 @@ fn collect_wix_resource_tree(
         if name.is_empty() {
             continue;
         }
-        if fs::symlink_metadata(&src).is_err() {
+        if let Err(err) = fs::symlink_metadata(&src) {
             if strict {
-                let err = fs::symlink_metadata(&src).unwrap_err();
                 return Err(BundlerError::io(&src, err));
             }
             let key = name.to_ascii_lowercase();
@@ -951,7 +1036,7 @@ fn collect_wix_entry_within(
     stack: &mut Vec<PathBuf>,
     strict: bool,
 ) -> Result<()> {
-    use crate::paths::{ClassifiedPath, classify_within};
+    use crate::paths::{ClassifiedPath, classify_within, cmp_os_str_deterministic};
 
     if name.is_empty() || crate::paths::is_macos_metadata_junk(std::ffi::OsStr::new(&name)) {
         return Ok(());
@@ -972,7 +1057,7 @@ fn collect_wix_entry_within(
             let entries_res = fs::read_dir(path)
                 .map_err(|err| BundlerError::io(path, err))
                 .and_then(|rd| {
-                    rd.collect::<std::io::Result<Vec<_>>>()
+                    rd.collect::<io::Result<Vec<_>>>()
                         .map_err(|err| BundlerError::io(path, err))
                 });
             let mut entries = match entries_res {
@@ -987,7 +1072,7 @@ fn collect_wix_entry_within(
                     .to_string_lossy()
                     .to_ascii_lowercase()
                     .cmp(&b.file_name().to_string_lossy().to_ascii_lowercase())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
+                    .then_with(|| cmp_os_str_deterministic(&a.file_name(), &b.file_name()))
             });
 
             for entry in entries {
@@ -1057,7 +1142,11 @@ fn sanitize_wix_prog_id(raw: &str) -> String {
     if out.is_empty() || out.chars().all(|c| matches!(c, '_' | '.')) {
         return "DrakiApp".to_string();
     }
-    if !out.as_bytes()[0].is_ascii_alphabetic() && out.as_bytes()[0] != b'_' {
+    if !out
+        .as_bytes()
+        .first()
+        .is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
+    {
         out.insert(0, '_');
     }
     out
@@ -1167,6 +1256,7 @@ fn render_wix_file_associations(
 /// Writes `<Product>.wxs`, stages `icon.ico`, validates resource containment via `classify_within`,
 /// and builds `<Product>_<ver>_<arch>.msi` via WiX v4 (`wix`).
 pub fn build_msi_installer(options: &BundleOptions) -> Result<PathBuf> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     let raw_exe_name = ensure_exe_suffix(&options.binary_name);
     collect_wix_resource_tree(options, &raw_exe_name, true)?;
@@ -1243,7 +1333,8 @@ fn ensure_exe_suffix(bin_name: &str) -> String {
 }
 
 fn normalize_msi_version(version: &str) -> String {
-    let core = version.split(['-', '+']).next().unwrap_or("0.1.0");
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("0.1.0");
     let parts: Vec<u32> = core
         .split('.')
         .take(3)
@@ -1347,8 +1438,8 @@ mod tests {
         );
         let unc = Path::new("\\\\server\\share/sub/file.exe");
         assert_eq!(nsis_host_path(unc), "\\\\server\\share\\sub\\file.exe");
-        let with_dollar = Path::new("C:\\Users\\a$b/app");
-        assert_eq!(nsis_host_path(with_dollar), "C:\\Users\\a$$b\\app");
+        let with_dollar = Path::new("C:\\admin\\a$b/app");
+        assert_eq!(nsis_host_path(with_dollar), "C:\\admin\\a$$b\\app");
         #[cfg(not(windows))]
         assert_eq!(
             nsis_host_path(Path::new("/tmp/dist/bundle-resources/bin")),
@@ -1417,7 +1508,6 @@ mod tests {
 
         let per_user = generate_wix_manifest(&opts);
 
-        // perUser components MUST use deterministic GUIDs (never Guid="*", which fails WIX0230 with HKCU KeyPath).
         assert!(
             !per_user.contains("Guid=\"*\""),
             "perUser manifest must not emit Guid=\"*\""
@@ -1438,7 +1528,6 @@ mod tests {
             "<Component Id=\"ResourceComponent_2\" Guid=\"{}\">",
             deterministic_guid("draki-component:dev.draki.test:file:assets/nested/theme.css")
         )));
-        // Intermediate `container` has no direct files -> emits synthetic RemoveFolder-only component.
         assert!(per_user.contains(&format!(
             "<Component Id=\"ResourceComponent_3\" Guid=\"{}\">",
             deterministic_guid("draki-component:dev.draki.test:dir:container")
@@ -1448,7 +1537,6 @@ mod tests {
             deterministic_guid("draki-component:dev.draki.test:file:container/deep/data.bin")
         )));
 
-        // Verify directory nesting order and RemoveFolder placement.
         let assets_pos = per_user
             .find("<Directory Id=\"ResourceDir_0\" Name=\"assets\">")
             .expect("assets dir");
@@ -1503,7 +1591,6 @@ mod tests {
             );
         }
 
-        // perMachine mode uses Guid="*", KeyPath="yes" on every resource File, and no synthetic dir components.
         opts.config.windows = WindowsBundleConfig {
             install_mode: Some("perMachine".to_string()),
             ..WindowsBundleConfig::default()
@@ -1538,7 +1625,6 @@ mod tests {
         let tmp = TempDir::new().expect("temp dir");
         let mut opts = sample_wix_options(&tmp);
 
-        // Use Windows-legal characters (`&` and `'`) for NTFS directory/file names; test `<`/`>` on metadata.
         let special_dir = opts.project_dir.join("R&D 'Assets'");
         fs::create_dir_all(&special_dir).unwrap();
         let special_file = special_dir.join("a&b'c.txt");
@@ -1586,7 +1672,6 @@ mod tests {
             },
         ];
 
-        // 1. perUser mode uses HKCU Software\Classes registry entries (no mixed-scope <ProgId>).
         let per_user = generate_wix_manifest(&opts);
         assert!(
             per_user
@@ -1627,7 +1712,6 @@ mod tests {
         assert!(!per_user.contains("has space"));
         assert!(!per_user.contains("assoc.3"));
 
-        // 2. perMachine mode uses WiX v4 <ProgId> / <Extension> / <Verb>.
         opts.config.windows.install_mode = Some("perMachine".to_string());
         let per_machine = generate_wix_manifest(&opts);
         assert!(per_machine.contains(&format!(
@@ -1648,12 +1732,10 @@ mod tests {
         assert!(per_machine.contains(
             "<Verb Id=\"open\" Command=\"Open\" TargetFile=\"MainExecutable\" Argument=\"&quot;%1&quot;\" />"
         ));
-        // Whitespace-only mime_type omits ContentType; name fallback used when description is None.
         assert!(per_machine.contains(
             "<ProgId Id=\"dev.draki.test.assoc.1\" Description=\"Named Fallback\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
         ));
         assert!(per_machine.contains("<Extension Id=\"notes\">"));
-        // Product name fallback escaped once.
         assert!(per_machine.contains(
             "<ProgId Id=\"dev.draki.test.assoc.2\" Description=\"Draki &amp; &quot;Co&quot; &lt;Pro&gt;\" Icon=\"MainExecutable\" IconIndex=\"0\" Advertise=\"no\">"
         ));
@@ -1679,18 +1761,14 @@ mod tests {
         fs::create_dir_all(&dir_b).unwrap();
         fs::create_dir_all(&res_sub).unwrap();
 
-        // Two distinct resource paths resolving to the same root filename differing only by ASCII case.
         fs::write(dir_a.join("Readme.txt"), b"first").unwrap();
         fs::write(dir_b.join("readme.txt"), b"second").unwrap();
-        // Root file colliding case-insensitively with MainExecutable (`sample.exe`) must be skipped.
         fs::write(dir_a.join("SAMPLE.EXE"), b"collide").unwrap();
-        // Root file colliding case-insensitively with sibling subdir (`data`) must be skipped.
         fs::write(dir_a.join("DATA"), b"collide-dir").unwrap();
         fs::write(res_sub.join("inside.txt"), b"ok").unwrap();
 
         #[cfg(unix)]
         {
-            // Directory symlink cycle pointing back to parent and file symlink must both be skipped cleanly.
             std::os::unix::fs::symlink(&res_sub, res_sub.join("loop_back")).unwrap();
             std::os::unix::fs::symlink(dir_a.join("Readme.txt"), res_sub.join("link.txt")).unwrap();
         }
@@ -1721,9 +1799,6 @@ mod tests {
         assert!(!wxs.contains("loop_back"));
         assert!(!wxs.contains("link.txt"));
 
-        // Valid relative in-tree symlinks resolve via `classify_within`, `.DS_Store` is stripped,
-        // `bundle.icon` wires `<Icon Id="ProductIcon">` + `ARPPRODUCTICON`, and `build_msi_installer`
-        // fails closed on escaping symlinks.
         let clean_dir = opts.project_dir.join("clean_res");
         fs::create_dir_all(&clean_dir).unwrap();
         fs::write(clean_dir.join("real.txt"), b"real").unwrap();
@@ -1751,7 +1826,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Escaping relative symlink fails closed in `build_msi_installer`.
             std::os::unix::fs::symlink("../brand.png", clean_dir.join("escape.png")).unwrap();
             let err = build_msi_installer(&opts)
                 .expect_err("escaping symlink in WiX resources must fail closed");
@@ -1764,8 +1838,6 @@ mod tests {
 
     #[test]
     fn rsyncable_zip_writer_handles_empty_utf8_backslash_entries_and_rejects_zip64_sentinels() {
-        use std::io::Read;
-
         assert!(checked_pkzip32_u32(u64::from(u32::MAX) - 1, "size").is_ok());
         assert!(checked_pkzip32_u32(u64::from(u32::MAX), "size").is_err());
         assert!(checked_pkzip32_u16(usize::from(u16::MAX) - 1, "count").is_ok());

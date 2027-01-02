@@ -3,7 +3,9 @@
 #[cfg(any(target_os = "macos", test))]
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use draki_runtime::PluginBundleMetadata;
@@ -31,11 +33,25 @@ const MAX_FAT_ARCH_COUNT: u32 = 20;
 
 /// Builds `<Product>.app` under `parent_dir`, returning the `.app` bundle path and raw `.icns` bytes.
 pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     crate::codemap::validate_bundle_resources(
         &options.project_dir,
         &options.config.macos.frameworks,
     )?;
+    let resolved_resources = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+    let resolved_frameworks = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.macos.frameworks,
+        "macos.frameworks",
+    )?;
+    if let Some(ent_path) = options.config.macos.entitlements.as_deref() {
+        crate::paths::resolve_within_project(&options.project_dir, ent_path, "macos.entitlements")?;
+    }
 
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let app_dir = parent_dir.join(format!("{product_name}.app"));
@@ -56,30 +72,16 @@ pub fn build_app_bundle(options: &BundleOptions, parent_dir: &Path) -> Result<(P
     let icns_path = resources_dir.join(ICON_FILE_NAME);
     fs::write(&icns_path, &icns_bytes).map_err(|err| BundlerError::io(&icns_path, err))?;
 
-    for res in &options.config.resources {
-        let src = resolve_project_path(&options.project_dir, res);
-        let file_name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        if crate::paths::is_macos_metadata_junk(file_name) {
-            continue;
-        }
-        copy_path_recursive(&src, &resources_dir.join(file_name))?;
+    for (file_name, src) in &resolved_resources {
+        copy_path_recursive(src, &resources_dir.join(file_name))?;
     }
 
-    if !options.config.macos.frameworks.is_empty() {
+    if !resolved_frameworks.is_empty() {
         let frameworks_dir = contents_dir.join("Frameworks");
         fs::create_dir_all(&frameworks_dir)
             .map_err(|err| BundlerError::io(&frameworks_dir, err))?;
-        for fw in &options.config.macos.frameworks {
-            let src = resolve_project_path(&options.project_dir, fw);
-            let file_name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-                message: format!("framework path has no file name: {}", src.display()),
-            })?;
-            if crate::paths::is_macos_metadata_junk(file_name) {
-                continue;
-            }
-            copy_path_recursive(&src, &frameworks_dir.join(file_name))?;
+        for (file_name, src) in &resolved_frameworks {
+            copy_path_recursive(src, &frameworks_dir.join(file_name))?;
         }
     }
 
@@ -124,7 +126,10 @@ pub fn pack_app_tarball(app_dir: &Path, tarball_path: &Path) -> Result<()> {
     }
 
     let file = File::create(tarball_path).map_err(|err| BundlerError::io(tarball_path, err))?;
-    let encoder = RsyncableGzipWriter::new(file, Compression::default());
+    let encoder = RsyncableGzipWriter::new(
+        BufWriter::with_capacity(64 * 1024, file),
+        Compression::default(),
+    );
     let mut tar = tar::Builder::new(encoder);
     append_app_path_sorted(
         &mut tar,
@@ -163,27 +168,25 @@ fn append_app_path_sorted<W: io::Write>(
 ) -> Result<()> {
     use crate::paths::{ClassifiedPath, bundled_file_mode, classify_within};
 
-    let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.file_type().is_symlink() {
-        let ClassifiedPath::Symlink { link_target, .. } = classify_within(root, src, stack)? else {
-            return Err(BundlerError::InvalidConfig {
-                message: format!("expected symlink at {}", src.display()),
-            });
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_mode(0o777);
-        header.set_size(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_cksum();
-        tar.append_link(&mut header, tar_path, &link_target)
-            .map_err(|err| BundlerError::io(tarball_path, err))?;
-        return Ok(());
-    }
-
     match classify_within(root, src, stack)? {
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                return Ok(());
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_link(&mut header, tar_path, &link_target)
+                .map_err(|err| BundlerError::io(tarball_path, err))
+        }
         ClassifiedPath::Dir => {
             let dir_path = if tar_path.ends_with('/') {
                 tar_path.to_string()
@@ -217,35 +220,38 @@ fn append_app_path_sorted<W: io::Write>(
                 } else {
                     std::cmp::Ordering::Equal
                 };
-                tier_cmp
-                    .then_with(|| a_lossy.cmp(&b_lossy))
-                    .then_with(|| a_name.cmp(&b_name))
+                tier_cmp.then_with(|| crate::paths::cmp_os_str_deterministic(&a_name, &b_name))
             });
             for entry in entries {
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
                 }
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
                 let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
-                append_app_path_sorted(tar, &entry.path(), &child_tar, tarball_path, root, stack)?;
+                append_app_path_sorted(tar, &child_src, &child_tar, tarball_path, root, stack)?;
             }
             stack.pop();
             Ok(())
         }
         ClassifiedPath::File => {
             stack.pop();
-            let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
+            let file = File::open(src).map_err(|err| BundlerError::io(src, err))?;
+            let opened_meta = file.metadata().map_err(|err| BundlerError::io(src, err))?;
+            let len = opened_meta.len();
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(bundled_file_mode(&meta));
-            header.set_size(data.len() as u64);
+            header.set_mode(bundled_file_mode(&opened_meta));
+            header.set_size(len);
             header.set_uid(0);
             header.set_gid(0);
             header.set_mtime(0);
             header.set_cksum();
-            tar.append_data(&mut header, tar_path, Cursor::new(&data))
+            tar.append_data(&mut header, tar_path, file.take(len))
                 .map_err(|err| BundlerError::io(tarball_path, err))
         }
-        ClassifiedPath::Symlink { .. } => Ok(()),
     }
 }
 
@@ -463,7 +469,10 @@ fn merge_entitlements_dict(options: &BundleOptions) -> Result<Option<Dictionary>
         .macos
         .entitlements
         .as_deref()
-        .map(|path| resolve_project_path(&options.project_dir, path));
+        .map(|path| {
+            crate::paths::resolve_within_project(&options.project_dir, path, "macos.entitlements")
+        })
+        .transpose()?;
 
     if user_path.is_none() && !has_plugin_ents {
         return Ok(None);
@@ -914,7 +923,7 @@ pub(crate) fn scrub_macos_metadata_junk(root: &Path) -> Result<()> {
     Ok(())
 }
 
-use crate::assets::{copy_file_clean, copy_path_recursive, resolve_project_path};
+use crate::assets::{copy_file_clean, copy_path_recursive};
 
 #[cfg(unix)]
 fn set_executable_permissions(path: &Path) -> Result<()> {

@@ -17,6 +17,9 @@ pub fn bundle_linux(
     options: &BundleOptions,
     formats: &[BundleFormat],
 ) -> Result<Vec<BundleArtifact>> {
+    crate::validate_bundle_identity(options)?;
+    crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+
     let icon_rgba =
         load_or_generate_icon_rgba(&options.project_dir, options.config.icon.as_deref())?;
     let icon_256 = encode_png_resized(&icon_rgba, 256)?;
@@ -71,19 +74,18 @@ pub fn render_desktop_entry(options: &BundleOptions) -> String {
     let product_name = desktop_field(&options.config.resolved_product_name(&options.binary_name));
     let comment = desktop_field(&options.config.resolved_description(&options.binary_name));
     let categories = {
-        let values = options.config.resolved_linux_categories();
-        if values.is_empty() {
+        let cleaned: Vec<String> = options
+            .config
+            .resolved_linux_categories()
+            .into_iter()
+            .map(|value| desktop_field(&value))
+            .map(|value| value.trim().trim_matches(';').trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if cleaned.is_empty() {
             "Utility;".to_string()
         } else {
-            let mut joined = values
-                .iter()
-                .map(|value| desktop_field(value))
-                .collect::<Vec<_>>()
-                .join(";");
-            if !joined.ends_with(';') {
-                joined.push(';');
-            }
-            joined
+            format!("{};", cleaned.join(";"))
         }
     };
 
@@ -114,13 +116,25 @@ fn desktop_field(value: &str) -> String {
     crate::paths::strip_line_breaks(value)
 }
 
+/// Escapes an `Exec=` program token per the freedesktop.org Desktop Entry Specification:
+/// wraps in double quotes, escapes `\`, `"`, `$`, and `` ` ``, and doubles `%` to `%%` so literal
+/// percent characters in binary names are never misinterpreted as Desktop Entry field codes.
 fn desktop_exec(bin: &str) -> String {
-    format!(
-        "\"{}\"",
-        desktop_field(bin)
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    )
+    let cleaned = desktop_field(bin);
+    let mut out = String::with_capacity(cleaned.len() + 4);
+    out.push('"');
+    for ch in cleaned.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub(crate) fn collect_linux_mime_types(options: &BundleOptions) -> Vec<String> {
@@ -128,7 +142,11 @@ pub(crate) fn collect_linux_mime_types(options: &BundleOptions) -> Vec<String> {
     let mut ordered = Vec::new();
 
     let mut push = |mime: String| {
-        let trimmed = desktop_field(&mime).trim().to_string();
+        let trimmed = desktop_field(&mime)
+            .trim()
+            .trim_matches(';')
+            .trim()
+            .to_string();
         if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
             ordered.push(trimmed);
         }
@@ -210,5 +228,11 @@ mod tests {
         assert_eq!(sanitize_linux_package_name("   "), "draki-app");
         assert_eq!(sanitize_linux_package_name(".hidden"), "draki-.hidden");
         assert_eq!(sanitize_linux_package_name("My_Cool App!"), "my-cool-app");
+    }
+
+    #[test]
+    fn desktop_exec_escapes_shell_and_freedesktop_field_codes() {
+        assert_eq!(desktop_exec("draki-app"), "\"draki-app\"");
+        assert_eq!(desktop_exec("a\"b$c`d%f\\e"), "\"a\\\"b\\$c\\`d%%f\\\\e\"");
     }
 }

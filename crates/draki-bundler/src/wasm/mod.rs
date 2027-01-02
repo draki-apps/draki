@@ -26,7 +26,7 @@ impl RemoveDirGuard {
 impl Drop for RemoveDirGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(path);
+            let _ = crate::paths::force_remove_dir_all(&path);
         }
     }
 }
@@ -37,12 +37,38 @@ impl Drop for RemoveDirGuard {
 /// generate JS glue bindings, optionally runs `wasm-opt` when present, writes `index.html` and
 /// PWA `manifest.json`, generates app icons, and copies static assets.
 pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
     if let Some(public_dir) = &options.config.wasm.public_dir {
         crate::codemap::validate_bundle_resources(
             &options.project_dir,
             std::slice::from_ref(public_dir),
         )?;
+    }
+    let resolved_resources = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+    let resolved_public_dir = options
+        .config
+        .wasm
+        .public_dir
+        .as_deref()
+        .map(|dir| {
+            crate::paths::resolve_within_project(&options.project_dir, dir, "wasm.publicDir")
+        })
+        .transpose()?;
+    if let Some(ref pub_dir) = resolved_public_dir
+        && pub_dir.exists()
+        && !pub_dir.is_dir()
+    {
+        return Err(BundlerError::InvalidConfig {
+            message: format!(
+                "wasm.publicDir at {} must be a directory",
+                pub_dir.display()
+            ),
+        });
     }
 
     let search_paths = options.tool_search_paths.as_deref();
@@ -52,6 +78,12 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
             purpose: "generating WebAssembly JS bindings for the web bundle; install it with `cargo install wasm-bindgen-cli`".to_string(),
         });
     };
+
+    if !options.binary_path.is_file() {
+        return Err(BundlerError::MissingBinary {
+            path: options.binary_path.clone(),
+        });
+    }
 
     let wasm_dir = options.out_dir.join("wasm");
     crate::paths::remove_dir_within(&options.out_dir, &wasm_dir)?;
@@ -145,18 +177,13 @@ pub fn bundle_wasm(options: &BundleOptions) -> Result<BundleArtifact> {
     fs::write(wasm_dir.join("icon-512.png"), &icon_512)
         .map_err(|err| BundlerError::io(wasm_dir.join("icon-512.png"), err))?;
 
-    if let Some(public_dir) = &options.config.wasm.public_dir {
-        let src = resolve_path(&options.project_dir, public_dir);
-        if src.is_dir() {
-            copy_dir_contents(&src, &wasm_dir)?;
-        }
+    if let Some(src) = resolved_public_dir
+        && src.is_dir()
+    {
+        copy_dir_contents(&src, &wasm_dir)?;
     }
-    for res in &options.config.resources {
-        let src = resolve_path(&options.project_dir, res);
-        let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        copy_path_recursive(&src, &wasm_dir.join(name))?;
+    for (name, src) in &resolved_resources {
+        copy_path_recursive(src, &wasm_dir.join(name))?;
     }
 
     let manifest_json = render_pwa_manifest(options)?;
@@ -338,7 +365,7 @@ fn sanitize_module_stem(raw: &str) -> String {
     if out.is_empty() || out.chars().all(|c| c == '_') {
         return "draki_app".to_string();
     }
-    if out.as_bytes()[0].is_ascii_digit() {
+    if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         out.insert(0, '_');
     }
     out
@@ -362,17 +389,16 @@ fn html_escape(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn resolve_path(project_dir: &Path, path: &Path) -> std::path::PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project_dir.join(path)
-    }
-}
-
 fn copy_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(src_dir).map_err(|err| BundlerError::io(src_dir, err))? {
-        let entry = entry.map_err(|err| BundlerError::io(src_dir, err))?;
+    let mut entries: Vec<_> = fs::read_dir(src_dir)
+        .map_err(|err| BundlerError::io(src_dir, err))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|err| BundlerError::io(src_dir, err))?;
+    entries.sort_by(|a, b| crate::paths::cmp_os_str_deterministic(&a.file_name(), &b.file_name()));
+    for entry in entries {
+        if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+            continue;
+        }
         let child_src = entry.path();
         if crate::codemap::is_forbidden_nested_entry(src_dir, &child_src) {
             continue;
@@ -391,8 +417,8 @@ mod tests {
 
     fn wasm_options(
         tmp: &TempDir,
-        wasm_bin: std::path::PathBuf,
-        tool_search_paths: Option<Vec<std::path::PathBuf>>,
+        wasm_bin: PathBuf,
+        tool_search_paths: Option<Vec<PathBuf>>,
     ) -> BundleOptions {
         BundleOptions {
             project_dir: tmp.path().join("project"),
@@ -499,7 +525,6 @@ mod tests {
             dir
         };
 
-        // 1. Non-zero exit with stderr cleans up partial output.
         let tools_fail = write_script(
             "tools-fail",
             "#!/bin/sh\necho 'schema version mismatch' >&2\nexit 1\n",
@@ -514,7 +539,6 @@ mod tests {
         ));
         assert!(!fail_opts.out_dir.join("wasm").exists());
 
-        // 2. Non-zero exit with EMPTY stderr after writing a partial file cleans up `wasm/`.
         let tools_empty_err = write_script(
             "tools-empty-err",
             "#!/bin/sh\n\
@@ -535,7 +559,6 @@ mod tests {
         ));
         assert!(!empty_err_opts.out_dir.join("wasm").exists());
 
-        // 3. Zero exit with only `.js` (missing `_bg.wasm`) fails and cleans up.
         let tools_js_only = write_script(
             "tools-js-only",
             "#!/bin/sh\n\
@@ -559,7 +582,6 @@ mod tests {
         ));
         assert!(!js_only_opts.out_dir.join("wasm").exists());
 
-        // 4. Zero exit with only `_bg.wasm` (missing `.js`) fails and cleans up.
         let tools_wasm_only = write_script(
             "tools-wasm-only",
             "#!/bin/sh\n\
@@ -618,7 +640,6 @@ mod tests {
         .unwrap();
         fs::set_permissions(&bindgen, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Failing wasm-opt writes garbage to -o staging file and exits 1; original must remain intact.
         let wasm_opt = tools_dir.join("wasm-opt");
         fs::write(
             &wasm_opt,
@@ -644,7 +665,6 @@ mod tests {
         assert!(!artifact.path.join("demo_app_bg.opt.wasm").exists());
         assert!(artifact.notes.iter().any(|n| n.contains("opt failed")));
 
-        // Successful wasm-opt atomically replaces demo_app_bg.wasm from staging and leaves no `.opt.wasm`.
         fs::write(
             &wasm_opt,
             "#!/bin/sh\n\

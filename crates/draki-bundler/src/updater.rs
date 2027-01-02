@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
@@ -13,6 +13,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use draki_runtime::{BundleFormat, TargetPlatform};
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use updater_plus::{BlockMap, ChunkerConfig};
 
 use crate::error::{BundlerError, Result};
@@ -176,9 +177,75 @@ pub fn write_update_manifest(
     fs::create_dir_all(&options.out_dir).map_err(|err| BundlerError::io(&options.out_dir, err))?;
     let manifest_path = options.out_dir.join("update-manifest.json");
     let json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
-    fs::write(&manifest_path, json).map_err(|err| BundlerError::io(&manifest_path, err))?;
+    write_bytes_atomic(&manifest_path, json.as_bytes())?;
 
     Ok(manifest_path)
+}
+
+struct Sha256TeeReader<R> {
+    inner: R,
+    ctx: digest::Context,
+    total_size: u64,
+}
+
+impl<R: Read> Sha256TeeReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            ctx: digest::Context::new(&digest::SHA256),
+            total_size: 0,
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        (encode_hex(self.ctx.finish().as_ref()), self.total_size)
+    }
+}
+
+impl<R: Read> Read for Sha256TeeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.ctx.update(&buf[..read]);
+            self.total_size += read as u64;
+        }
+        Ok(read)
+    }
+}
+
+/// Computes both the artifact SHA-256 digest and its FastCDC v2 [`BlockMap`] in a single
+/// sequential buffered file pass.
+fn hash_and_blockmap_single_pass(path: &Path) -> Result<((String, u64), BlockMap)> {
+    let file = File::open(path).map_err(|err| BundlerError::io(path, err))?;
+    let reader = BufReader::with_capacity(128 * 1024, file);
+    let mut tee = Sha256TeeReader::new(reader);
+    let bm_artifact = BlockMap::generate(&mut tee, "file", ChunkerConfig::default())?;
+    io::copy(&mut tee, &mut io::sink()).map_err(|err| BundlerError::io(path, err))?;
+    let file_hash = tee.finish();
+    Ok((file_hash, bm_artifact.blockmap))
+}
+
+fn write_bytes_atomic(dest_path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| BundlerError::io(parent, err))?;
+    let mut temp = NamedTempFile::new_in(parent).map_err(|err| BundlerError::io(parent, err))?;
+    temp.write_all(contents)
+        .map_err(|err| BundlerError::io(dest_path, err))?;
+    temp.flush()
+        .map_err(|err| BundlerError::io(dest_path, err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|err| BundlerError::io(dest_path, err))?;
+    }
+    temp.persist(dest_path)
+        .map_err(|err| BundlerError::io(dest_path, err.error))?;
+    Ok(())
 }
 
 fn format_manifest_rel_path(path: &Path, out_dir: &Path, flat_urls: bool) -> String {
@@ -215,13 +282,11 @@ fn build_update_manifest(
                 None,
             )
         } else {
-            let file_hash = sha256_file(&artifact.path)?;
-            let bm_artifact =
-                BlockMap::generate_from_path(&artifact.path, ChunkerConfig::default())?;
-            let bm_bytes = bm_artifact.blockmap.to_gzip_bytes()?;
+            let (file_hash, blockmap) = hash_and_blockmap_single_pass(&artifact.path)?;
+            let bm_bytes = blockmap.to_gzip_bytes()?;
             let bm_path = blockmap_path_for(&artifact.path);
             if write_blockmaps {
-                fs::write(&bm_path, &bm_bytes).map_err(|err| BundlerError::io(&bm_path, err))?;
+                write_bytes_atomic(&bm_path, &bm_bytes)?;
             }
             let bm_sha256 = sha256_bytes(&bm_bytes);
             let bm_rel = format_manifest_rel_path(&bm_path, &options.out_dir, flat_urls);
@@ -449,7 +514,7 @@ fn collect_hash_entries(root: &Path, current: &Path, out: &mut Vec<HashEntry>) -
         .map_err(|err| BundlerError::io(current, err))?
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(|err| BundlerError::io(current, err))?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by(|a, b| crate::paths::cmp_os_str_deterministic(&a.file_name(), &b.file_name()));
 
     for entry in entries {
         if crate::paths::is_macos_metadata_junk(&entry.file_name()) {

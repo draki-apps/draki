@@ -1,10 +1,11 @@
 //! macOS `.dmg` disk image packager: native `hdiutil create -format UDZO` on macOS hosts
 //! with a pure-Rust `fstool` + `udif` cross-compilation fallback.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use memmap2::MmapOptions;
 use tempfile::TempDir;
 use udif::{CompressionMethod, DmgWriter};
 
@@ -44,8 +45,11 @@ pub fn build_dmg_bundle(
     #[cfg(target_os = "macos")]
     if let Some(hdiutil) = crate::runner::find_tool("hdiutil", options.tool_search_paths.as_deref())
     {
-        build_dmg_with_hdiutil(&hdiutil, options, app_dir, volume_icon_icns, &spec)?;
-        return Ok(spec.dmg_path);
+        match build_dmg_with_hdiutil(&hdiutil, options, app_dir, volume_icon_icns, &spec) {
+            Ok(HdiutilOutcome::Created) => return Ok(spec.dmg_path),
+            Ok(HdiutilOutcome::DeviceUnavailableFallback) => {}
+            Err(err) => return Err(err),
+        }
     }
 
     build_dmg_pure_rust_with_spec(options, app_dir, volume_icon_icns, &spec)?;
@@ -77,6 +81,7 @@ struct DmgBuildSpec {
 
 impl DmgBuildSpec {
     fn resolve(options: &BundleOptions, app_dir: &Path) -> Result<Self> {
+        crate::validate_bundle_identity(options)?;
         let product_name = options.config.resolved_product_name(&options.binary_name);
         let version = options.config.resolved_version();
         let arch = arch_from_triple(&options.target_triple).to_string();
@@ -89,6 +94,7 @@ impl DmgBuildSpec {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| product_name.clone());
+        crate::paths::validate_macos_volume_name(&volume_name)?;
         let app_entry_name = app_dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -96,6 +102,7 @@ impl DmgBuildSpec {
                 message: format!("invalid .app bundle path: {}", app_dir.display()),
             })?
             .to_string();
+        crate::paths::validate_bundle_component("app_entry_name", &app_entry_name)?;
         let dmg_dir = options.out_dir.join("dmg");
         let dmg_path = dmg_dir.join(format!("{product_name}_{version}_{arch}.dmg"));
 
@@ -149,12 +156,26 @@ fn build_dmg_pure_rust_with_spec(
         &hfs_path,
     )?;
 
-    let raw_hfs = fs::read(&hfs_path).map_err(|err| BundlerError::io(&hfs_path, err))?;
+    let hfs_file = File::open(&hfs_path).map_err(|err| BundlerError::io(&hfs_path, err))?;
+    let hfs_len = hfs_file
+        .metadata()
+        .map_err(|err| BundlerError::io(&hfs_path, err))?
+        .len();
+    // SAFETY: `hfs_file` is a freshly finalized private temp image inside `hfs_dir` that is not
+    // modified while UDIF compresses its 1 MiB blocks; read-only mmap avoids multi-hundred-MiB heap spikes.
+    let hfs_mmap = if hfs_len > 0 {
+        Some(
+            unsafe { MmapOptions::new().map(&hfs_file) }
+                .map_err(|err| BundlerError::io(&hfs_path, err))?,
+        )
+    } else {
+        None
+    };
 
     let mut writer = DmgWriter::create(&spec.dmg_path)?
         .compression(CompressionMethod::Zlib)
         .compression_level(6);
-    writer.add_partition("Apple_HFS", &raw_hfs)?;
+    writer.add_partition("Apple_HFS", hfs_mmap.as_deref().unwrap_or(&[]))?;
     writer.finish()?;
 
     patch_udif_single_volume_variant(&spec.dmg_path)?;
@@ -201,6 +222,13 @@ fn patch_udif_single_volume_variant(dmg_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdiutilOutcome {
+    Created,
+    DeviceUnavailableFallback,
+}
+
 #[cfg(target_os = "macos")]
 fn build_dmg_with_hdiutil(
     hdiutil: &Path,
@@ -208,7 +236,7 @@ fn build_dmg_with_hdiutil(
     app_dir: &Path,
     volume_icon_icns: Option<&[u8]>,
     spec: &DmgBuildSpec,
-) -> Result<()> {
+) -> Result<HdiutilOutcome> {
     use std::time::Duration;
 
     let stage_dir = TempDir::new().map_err(|err| BundlerError::io(&spec.dmg_dir, err))?;
@@ -321,7 +349,7 @@ fn run_hdiutil_create_with_retries(
     stage_dir: &Path,
     spec: &DmgBuildSpec,
     initial_backoff: std::time::Duration,
-) -> Result<()> {
+) -> Result<HdiutilOutcome> {
     use std::process::Command;
     use std::thread;
 
@@ -354,11 +382,15 @@ fn run_hdiutil_create_with_retries(
             .map_err(|err| BundlerError::io(hdiutil, err))?;
 
         if output.status.success() && spec.dmg_path.is_file() {
-            return Ok(());
+            return Ok(HdiutilOutcome::Created);
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if is_hdiutil_device_unavailable(&stderr, &stdout) {
+            let _ = fs::remove_file(&spec.dmg_path);
+            return Ok(HdiutilOutcome::DeviceUnavailableFallback);
+        }
         if attempt < HDIUTIL_MAX_ATTEMPTS && is_transient_hdiutil_busy(&stderr, &stdout) {
             if !backoff.is_zero() {
                 thread::sleep(backoff);
@@ -430,6 +462,20 @@ pub(crate) fn is_transient_hdiutil_busy(stderr: &str, stdout: &str) -> bool {
         || lower.contains("49168")
         || lower.contains("-5341")
         || combined.contains('忙')
+}
+
+/// Detects sandboxed / container environments (such as `sandbox-exec`, Nix, or Bazel) where
+/// macOS kernel `IOHDIXController` virtual disk creation returns `ENXIO` (`Device not configured`)
+/// or `EPERM` (`Operation not permitted`), allowing clean fallback to pure-Rust HFS+ + UDIF.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_hdiutil_device_unavailable(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}");
+    let lower = combined.to_ascii_lowercase();
+    lower.contains("device not configured")
+        || lower.contains("enxio")
+        || lower.contains("operation not permitted")
+        || combined.contains("设备未配置")
+        || combined.contains("不允许的操作")
 }
 
 #[cfg(test)]

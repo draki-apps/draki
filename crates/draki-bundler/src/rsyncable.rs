@@ -68,18 +68,14 @@ impl<W: Write> RsyncableDeflateWriter<W> {
         }
     }
 
-    /// Returns a shared reference to the underlying writer.
-    pub fn get_ref(&self) -> &W {
-        self.inner
-            .as_ref()
-            .expect("inner writer present until consumed by finish")
+    /// Returns a shared reference to the underlying writer, if not yet consumed.
+    pub fn get_ref(&self) -> Option<&W> {
+        self.inner.as_ref()
     }
 
-    /// Returns a mutable reference to the underlying writer.
-    pub fn get_mut(&mut self) -> &mut W {
-        self.inner
-            .as_mut()
-            .expect("inner writer present until consumed by finish")
+    /// Returns a mutable reference to the underlying writer, if not yet consumed.
+    pub fn get_mut(&mut self) -> Option<&mut W> {
+        self.inner.as_mut()
     }
 
     /// Completes the DEFLATE stream with a final `BFINAL=1` block without taking ownership.
@@ -100,7 +96,7 @@ impl<W: Write> RsyncableDeflateWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         self.try_finish()?;
         self.flush_inner()?;
-        Ok(self.take_inner())
+        self.take_inner()
     }
 
     fn flush_segment(&mut self) -> io::Result<()> {
@@ -192,10 +188,10 @@ impl<W: Write> RsyncableDeflateWriter<W> {
         self.inner.is_some()
     }
 
-    pub(crate) fn take_inner(&mut self) -> W {
+    pub(crate) fn take_inner(&mut self) -> io::Result<W> {
         self.inner
             .take()
-            .expect("inner writer present until consumed by finish")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "writer already consumed"))
     }
 }
 
@@ -282,13 +278,13 @@ impl<W: Write> RsyncableGzipWriter<W> {
         }
     }
 
-    /// Returns a shared reference to the underlying writer.
-    pub fn get_ref(&self) -> &W {
+    /// Returns a shared reference to the underlying writer, if not yet consumed.
+    pub fn get_ref(&self) -> Option<&W> {
         self.deflate.get_ref()
     }
 
-    /// Returns a mutable reference to the underlying writer.
-    pub fn get_mut(&mut self) -> &mut W {
+    /// Returns a mutable reference to the underlying writer, if not yet consumed.
+    pub fn get_mut(&mut self) -> Option<&mut W> {
         self.deflate.get_mut()
     }
 
@@ -312,7 +308,7 @@ impl<W: Write> RsyncableGzipWriter<W> {
     /// Finishes the GZIP stream and returns the underlying writer.
     pub fn finish(mut self) -> io::Result<W> {
         self.try_finish()?;
-        Ok(self.deflate.take_inner())
+        self.deflate.take_inner()
     }
 
     fn ensure_header(&mut self) -> io::Result<()> {

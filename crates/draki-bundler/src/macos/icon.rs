@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use image::RgbaImage;
 use image::imageops::FilterType;
@@ -21,28 +22,37 @@ const ICNS_SIZES: &[(u32, IconType)] = &[
     (512, IconType::RGBA32_512x512),
 ];
 
-/// Builds a multi-resolution Apple `.icns` file from `icon_path` (or the procedural fallback).
+static DEFAULT_ICNS_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Builds a multi-resolution Apple `.icns` file from `icon_path` (or the cached procedural fallback).
 ///
-/// If `icon_path` already points to an `.icns` file, its bytes are validated and reused verbatim.
+/// If `icon_path` already points to a valid `.icns` file, its header, declared size, and icon
+/// directory are validated and its bytes are reused verbatim.
 pub fn build_icns_bytes(project_dir: &Path, icon_path: Option<&Path>) -> Result<Vec<u8>> {
+    if icon_path.is_none()
+        && let Some(cached) = DEFAULT_ICNS_BYTES.get()
+    {
+        return Ok(cached.clone());
+    }
+
     if let Some(raw_path) = icon_path {
-        let resolved = crate::assets::resolve_project_path(project_dir, raw_path);
+        let resolved = crate::assets::resolve_validated_icon_file(project_dir, raw_path)?;
         if resolved
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
         {
             let bytes = fs::read(&resolved).map_err(|err| BundlerError::io(&resolved, err))?;
-            if bytes.len() < 8 || &bytes[..4] != b"icns" {
-                return Err(BundlerError::InvalidConfig {
-                    message: format!("invalid .icns header in {}", resolved.display()),
-                });
-            }
+            crate::assets::validate_icns_bytes(&bytes, &resolved)?;
             return Ok(bytes);
         }
     }
 
     let base = load_or_generate_icon_rgba(project_dir, icon_path)?;
-    encode_rgba_to_icns(&base)
+    let encoded = encode_rgba_to_icns(&base)?;
+    if icon_path.is_none() {
+        let _ = DEFAULT_ICNS_BYTES.set(encoded.clone());
+    }
+    Ok(encoded)
 }
 
 /// Encodes an RGBA image into an `.icns` family containing 16..=512 px RGBA icon entries.

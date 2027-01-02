@@ -14,6 +14,7 @@ use rpm::{
 use crate::BundleOptions;
 use crate::error::{BundlerError, Result};
 use crate::linux::{LinuxPackageAssets, rpm_arch_from_triple, sanitize_linux_package_name};
+use crate::paths::strip_line_breaks;
 use crate::rsyncable::RsyncableGzipWriter;
 use crate::updater::sha256_bytes;
 
@@ -27,14 +28,27 @@ pub fn build_rpm_package(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<PathBuf> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    let resolved_resources = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+
+    if !options.binary_path.is_file() {
+        return Err(BundlerError::MissingBinary {
+            path: options.binary_path.clone(),
+        });
+    }
 
     let pkg_name = sanitize_linux_package_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
-    let version = options.config.resolved_version();
+    let rpm_version = sanitize_rpm_version(&options.config.resolved_version());
     let arch = rpm_arch_from_triple(&options.target_triple);
-    let license = options.config.linux.license.as_deref().unwrap_or("MIT");
-    let summary = options.config.resolved_description(&options.binary_name);
+    let license = strip_line_breaks(options.config.linux.license.as_deref().unwrap_or("MIT"));
+    let summary = strip_line_breaks(&options.config.resolved_description(&options.binary_name));
+    let vendor = strip_line_breaks(&options.config.resolved_publisher());
 
     let binary_bytes = fs::read(&options.binary_path)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
@@ -42,18 +56,22 @@ pub fn build_rpm_package(
     let build_config = BuildConfig::v4()
         .compression(CompressionWithLevel::Gzip(1))
         .source_date(0u32);
-    let mut builder = PackageBuilder::new(&pkg_name, &version, license, arch, &summary);
+    let mut builder = PackageBuilder::new(&pkg_name, &rpm_version, &license, arch, &summary);
     builder
         .using_config(build_config)
         .release("1")
         .description(summary)
-        .vendor(options.config.resolved_publisher());
+        .vendor(vendor);
 
     if let Some(homepage) = &options.config.homepage {
-        builder.url(homepage.clone());
+        builder.url(strip_line_breaks(homepage));
     }
     for dep in &options.config.linux.depends {
-        builder.requires(Dependency::any(dep.clone()));
+        let cleaned_dep = strip_line_breaks(dep);
+        let trimmed_dep = cleaned_dep.trim();
+        if !trimmed_dep.is_empty() {
+            builder.requires(Dependency::any(trimmed_dep));
+        }
     }
 
     let bin = &options.binary_name;
@@ -73,26 +91,9 @@ pub fn build_rpm_package(
             .permissions(0o644),
     )?;
 
-    let mut sorted_resources: Vec<(String, PathBuf)> =
-        Vec::with_capacity(options.config.resources.len());
-    for res in &options.config.resources {
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
-        };
-        let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        if crate::paths::is_macos_metadata_junk(name) {
-            continue;
-        }
-        sorted_resources.push((format!("/usr/share/{bin}/{}", name.to_string_lossy()), src));
-    }
-    sorted_resources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (dst_path, src) in sorted_resources {
-        add_resource_recursive(&mut builder, &src, &dst_path)?;
+    for (name, src) in &resolved_resources {
+        let dst_path = format!("/usr/share/{bin}/{}", name.to_string_lossy());
+        add_resource_recursive(&mut builder, src, &dst_path)?;
     }
 
     builder.with_file_contents(
@@ -102,13 +103,37 @@ pub fn build_rpm_package(
 
     let rpm_dir = options.out_dir.join("rpm");
     fs::create_dir_all(&rpm_dir).map_err(|err| BundlerError::io(&rpm_dir, err))?;
-    let rpm_path = rpm_dir.join(format!("{pkg_name}-{version}-1.{arch}.rpm"));
+    let rpm_path = rpm_dir.join(format!("{pkg_name}-{rpm_version}-1.{arch}.rpm"));
 
     let mut pkg = builder.build()?;
     repack_rpm_payload_static_first(&mut pkg, bin)?;
     pkg.write_file(&rpm_path)?;
 
     Ok(rpm_path)
+}
+
+/// Normalizes a SemVer version string into a valid RPM `Version` field (`RPMTAG_VERSION`):
+/// hyphens (`-`, illegal in RPM `Version`) map to `~` per Fedora/RPM pre-release EVR conventions
+/// (`1.4.2-rc.1` -> `1.4.2~rc.1`), and `+` build metadata maps to `^` (`1.4.2+build.7` -> `1.4.2^build.7`).
+pub(crate) fn sanitize_rpm_version(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '~' | '^') {
+            out.push(ch);
+        } else if ch == '-' {
+            out.push('~');
+        } else if ch == '+' {
+            out.push('^');
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(['_', '~', '^', '.']);
+    if trimmed.is_empty() {
+        "0.1.0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Reorders CPIO payload entries so static `/usr/share/**` assets precede `/usr/bin/<bin>`,
@@ -231,7 +256,6 @@ fn reorder_cpio_records_static_first(
     while offset < raw_cpio.len() {
         let rem = &raw_cpio[offset..];
         if rem.len() < 6 {
-            // Trailing zero block padding after TRAILER!!! if present.
             if trailer_record.is_some() && rem.iter().all(|&b| b == 0) {
                 break;
             }
@@ -357,14 +381,11 @@ fn reorder_cpio_records_static_first(
 
     let mut out = Vec::with_capacity(raw_cpio.len());
     for (_, _, record_bytes) in records {
-        out.write_all(record_bytes)
-            .expect("writing to Vec<u8> cannot fail");
+        out.extend_from_slice(record_bytes);
     }
-    out.write_all(trailer)
-        .expect("writing trailer to Vec<u8> cannot fail");
+    out.extend_from_slice(trailer);
     if offset < raw_cpio.len() {
-        out.write_all(&raw_cpio[offset..])
-            .expect("writing trailing CPIO padding cannot fail");
+        out.extend_from_slice(&raw_cpio[offset..]);
     }
     Ok(out)
 }
@@ -386,21 +407,18 @@ fn add_resource_recursive_inner(
     src: &Path,
     dst: &str,
     root: &Path,
-    stack: &mut Vec<std::path::PathBuf>,
+    stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    use crate::paths::{ClassifiedPath, bundled_file_mode, classify_within};
+    use crate::paths::{
+        ClassifiedPath, bundled_file_mode, classify_within, cmp_os_str_deterministic,
+    };
     match classify_within(root, src, stack)? {
         ClassifiedPath::Dir => {
             let mut entries: Vec<_> = fs::read_dir(src)
                 .map_err(|err| BundlerError::io(src, err))?
                 .collect::<std::io::Result<Vec<_>>>()
                 .map_err(|err| BundlerError::io(src, err))?;
-            entries.sort_by(|a, b| {
-                a.file_name()
-                    .to_string_lossy()
-                    .cmp(&b.file_name().to_string_lossy())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
-            });
+            entries.sort_by(|a, b| cmp_os_str_deterministic(&a.file_name(), &b.file_name()));
             for entry in entries {
                 if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
                     continue;
@@ -418,12 +436,8 @@ fn add_resource_recursive_inner(
             stack.pop();
             let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
             let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-            builder.with_file_contents(
-                data,
-                FileOptions::new(dst).permissions(
-                    u16::try_from(bundled_file_mode(&meta)).expect("file mode fits in u16"),
-                ),
-            )?;
+            let mode = (bundled_file_mode(&meta) & 0o7777) as u16;
+            builder.with_file_contents(data, FileOptions::new(dst).permissions(mode))?;
         }
         ClassifiedPath::Symlink {
             link_target,
@@ -441,12 +455,21 @@ fn add_resource_recursive_inner(
 mod tests {
     use super::*;
 
+    #[test]
+    fn sanitize_rpm_version_maps_semver_prerelease_and_build_metadata() {
+        assert_eq!(sanitize_rpm_version("1.4.2"), "1.4.2");
+        assert_eq!(sanitize_rpm_version("1.4.2-rc.1"), "1.4.2~rc.1");
+        assert_eq!(
+            sanitize_rpm_version("1.4.2-beta.2+build.9"),
+            "1.4.2~beta.2^build.9"
+        );
+        assert_eq!(sanitize_rpm_version("---"), "0.1.0");
+    }
+
     fn synth_newc_record(name: &str, data: &[u8]) -> Vec<u8> {
         let name_len = name.len() + 1;
         let mut out = Vec::new();
         out.extend_from_slice(b"070701");
-        // 13 x 8-hex fields: ino, mode, uid, gid, nlink, mtime, filesize, devmajor, devminor,
-        // rdevmajor, rdevminor, namesize, check
         for val in [
             1u32,
             0o100644,
@@ -480,7 +503,7 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(b"07070X");
         out.extend_from_slice(format!("{file_index:08x}").as_bytes());
-        out.extend_from_slice(&[0u8; 2]); // Pad 14-byte header to 16 bytes
+        out.extend_from_slice(&[0u8; 2]);
         out.extend_from_slice(data);
         while !out.len().is_multiple_of(4) {
             out.push(0);
@@ -512,7 +535,6 @@ mod tests {
             })
             .unwrap();
 
-        // Put `/usr/bin/demo` FIRST in a stripped 07070X archive, then `/usr/share/demo/hero.bin`, then TRAILER!!!
         let mut stripped_stream = Vec::new();
         stripped_stream.extend_from_slice(&synth_stripped_record(bin_idx as u32, b"BIN!"));
         stripped_stream.extend_from_slice(&synth_stripped_record(res_idx as u32, b"RES_DATA!"));
@@ -532,16 +554,13 @@ mod tests {
         );
         assert_eq!(&reordered[44..48], b"BIN!");
 
-        // Out-of-bounds stripped index rejected.
         let mut oob = synth_stripped_record(99, b"X");
         oob.extend_from_slice(&synth_newc_record(CPIO_TRAILER_NAME, b""));
         assert!(reorder_cpio_records_static_first(&oob, &entries, "demo").is_err());
 
-        // Missing TRAILER!!! rejected.
         let no_trailer = synth_newc_record("./usr/bin/demo", b"BIN!");
         assert!(reorder_cpio_records_static_first(&no_trailer, &entries, "demo").is_err());
 
-        // Truncated header & unknown magic rejected.
         assert!(reorder_cpio_records_static_first(b"070701short", &entries, "demo").is_err());
         assert!(reorder_cpio_records_static_first(b"BADMAG000000", &entries, "demo").is_err());
     }

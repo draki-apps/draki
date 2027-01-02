@@ -321,7 +321,7 @@ fn wasm_build_layout(
     (false, fallback_name.to_string())
 }
 
-fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {
+pub(crate) fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {
     let product = options.config.resolved_product_name(&options.binary_name);
     let version = options.config.resolved_version();
     let identifier = options.config.resolved_identifier(&options.binary_name);
@@ -329,6 +329,9 @@ fn validate_bundle_identity(options: &BundleOptions) -> Result<()> {
     paths::validate_bundle_component("version", &version)?;
     paths::validate_bundle_component("binary_name", &options.binary_name)?;
     paths::validate_bundle_component("identifier", &identifier)?;
+    if let Some(volume_name) = options.config.macos.volume_name.as_deref() {
+        paths::validate_macos_volume_name(volume_name)?;
+    }
     for scheme in options
         .config
         .url_schemes

@@ -1,16 +1,16 @@
 //! Linux AppImage builder: constructs a compliant `<Product>.AppDir`, invokes
 //! `appimagetool` or `uruntime` when available on PATH, and falls back cleanly
-//! to a self-contained `.AppDir.tar.gz` archive on non-Linux hosts.
+//! to a self-contained, static-first `.AppDir.tar.gz` archive on non-Linux hosts.
 
 use std::fs::{self, File};
-use std::io::Cursor;
-use std::path::Path;
+use std::io::{self, BufWriter, Read};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use draki_runtime::BundleFormat;
 use flate2::Compression;
 
-use crate::assets::copy_path_recursive;
+use crate::assets::{copy_file_clean, copy_path_recursive};
 use crate::error::{BundlerError, Result};
 use crate::linux::LinuxPackageAssets;
 use crate::rsyncable::RsyncableGzipWriter;
@@ -22,7 +22,19 @@ pub fn build_appimage(
     options: &BundleOptions,
     assets: &LinuxPackageAssets<'_>,
 ) -> Result<BundleArtifact> {
+    crate::validate_bundle_identity(options)?;
     crate::codemap::validate_bundle_resources(&options.project_dir, &options.config.resources)?;
+    let resolved_resources = crate::assets::resolve_bundle_entries(
+        &options.project_dir,
+        &options.config.resources,
+        "resource",
+    )?;
+
+    if !options.binary_path.is_file() {
+        return Err(BundlerError::MissingBinary {
+            path: options.binary_path.clone(),
+        });
+    }
 
     let product_name = options.config.resolved_product_name(&options.binary_name);
     let identifier = options.config.resolved_identifier(&options.binary_name);
@@ -49,8 +61,7 @@ pub fn build_appimage(
     }
 
     let bin_dest = usr_bin.join(bin);
-    fs::copy(&options.binary_path, &bin_dest)
-        .map_err(|err| BundlerError::io(&options.binary_path, err))?;
+    copy_file_clean(&options.binary_path, &bin_dest)?;
     set_exec_mode(&bin_dest)?;
 
     let app_run_path = app_dir.join("AppRun");
@@ -79,19 +90,8 @@ pub fn build_appimage(
         fs::write(&icon_path, assets.icon_256).map_err(|err| BundlerError::io(&icon_path, err))?;
     }
 
-    for res in &options.config.resources {
-        let src = if res.is_absolute() {
-            res.clone()
-        } else {
-            options.project_dir.join(res)
-        };
-        let name = src.file_name().ok_or_else(|| BundlerError::InvalidConfig {
-            message: format!("resource path has no file name: {}", src.display()),
-        })?;
-        copy_path_recursive(
-            &src,
-            &app_dir.join("usr").join("share").join(bin).join(name),
-        )?;
+    for (name, src) in &resolved_resources {
+        copy_path_recursive(src, &app_dir.join("usr").join("share").join(bin).join(name))?;
     }
 
     let appimage_out = appimage_dir.join(format!("{product_name}_{version}_{arch}.AppImage"));
@@ -153,7 +153,10 @@ fn run_appimage_tool(
 
 fn pack_appdir_tarball(app_dir: &Path, root_name: &str, tarball_path: &Path) -> Result<()> {
     let file = File::create(tarball_path).map_err(|err| BundlerError::io(tarball_path, err))?;
-    let encoder = RsyncableGzipWriter::new(file, Compression::default());
+    let encoder = RsyncableGzipWriter::new(
+        BufWriter::with_capacity(64 * 1024, file),
+        Compression::default(),
+    );
     let mut tar = tar::Builder::new(encoder);
     append_appdir_path_sorted(
         &mut tar,
@@ -172,83 +175,116 @@ fn pack_appdir_tarball(app_dir: &Path, root_name: &str, tarball_path: &Path) -> 
     Ok(())
 }
 
-fn append_appdir_path_sorted<W: std::io::Write>(
+fn appdir_entry_tier(is_root: bool, is_usr_dir: bool, name: &str) -> u8 {
+    if is_root {
+        // Place `usr/` last so root icons, `.desktop`, and `AppRun` precede `usr/bin/<bin>`.
+        u8::from(name == "usr")
+    } else if is_usr_dir {
+        // Inside `usr/`, place static `share/**` before changing `bin/<bin>`.
+        match name {
+            "share" => 0,
+            "bin" => 2,
+            _ => 1,
+        }
+    } else {
+        0
+    }
+}
+
+fn append_appdir_path_sorted<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src: &Path,
     tar_path: &str,
     tarball_path: &Path,
     root: &Path,
-    stack: &mut Vec<std::path::PathBuf>,
+    stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    use crate::paths::{ClassifiedPath, classify_within};
-    let meta = fs::symlink_metadata(src).map_err(|err| BundlerError::io(src, err))?;
-    if meta.file_type().is_symlink() {
-        let ClassifiedPath::Symlink { link_target, .. } = classify_within(root, src, stack)? else {
-            return Err(BundlerError::InvalidConfig {
-                message: format!("expected symlink at {}", src.display()),
-            });
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_mode(0o777);
-        header.set_size(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_cksum();
-        tar.append_link(&mut header, tar_path, &link_target)
-            .map_err(|err| BundlerError::io(tarball_path, err))?;
-        return Ok(());
-    }
+    use crate::paths::{ClassifiedPath, classify_within, cmp_os_str_deterministic};
 
-    if meta.is_dir() {
-        let dir_path = if tar_path.ends_with('/') {
-            tar_path.to_string()
-        } else {
-            format!("{tar_path}/")
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_mode(0o755);
-        header.set_size(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_cksum();
-        tar.append_data(&mut header, &dir_path, std::io::empty())
-            .map_err(|err| BundlerError::io(tarball_path, err))?;
-
-        let mut entries: Vec<_> = fs::read_dir(src)
-            .map_err(|err| BundlerError::io(src, err))?
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|err| BundlerError::io(src, err))?;
-        entries.sort_by(|a, b| {
-            a.file_name()
-                .to_string_lossy()
-                .cmp(&b.file_name().to_string_lossy())
-                .then_with(|| a.file_name().cmp(&b.file_name()))
-        });
-        for entry in entries {
-            if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
-                continue;
+    match classify_within(root, src, stack)? {
+        ClassifiedPath::Symlink {
+            link_target,
+            resolved,
+        } => {
+            if crate::codemap::is_forbidden_symlink_within(root, &link_target, &resolved) {
+                return Ok(());
             }
-            let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
-            append_appdir_path_sorted(tar, &entry.path(), &child_tar, tarball_path, root, stack)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_link(&mut header, tar_path, &link_target)
+                .map_err(|err| BundlerError::io(tarball_path, err))
         }
-        return Ok(());
-    }
+        ClassifiedPath::Dir => {
+            let dir_path = if tar_path.ends_with('/') {
+                tar_path.to_string()
+            } else {
+                format!("{tar_path}/")
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_data(&mut header, &dir_path, io::empty())
+                .map_err(|err| BundlerError::io(tarball_path, err))?;
 
-    let data = fs::read(src).map_err(|err| BundlerError::io(src, err))?;
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_mode(normalized_file_mode(tar_path, &meta));
-    header.set_size(data.len() as u64);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(0);
-    header.set_cksum();
-    tar.append_data(&mut header, tar_path, Cursor::new(&data))
-        .map_err(|err| BundlerError::io(tarball_path, err))
+            let is_root = src == root;
+            let is_usr_dir = src.parent() == Some(root)
+                && src.file_name().and_then(|s| s.to_str()) == Some("usr");
+
+            let mut entries: Vec<_> = fs::read_dir(src)
+                .map_err(|err| BundlerError::io(src, err))?
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|err| BundlerError::io(src, err))?;
+            entries.sort_by(|a, b| {
+                let a_name = a.file_name();
+                let b_name = b.file_name();
+                let a_lossy = a_name.to_string_lossy();
+                let b_lossy = b_name.to_string_lossy();
+                appdir_entry_tier(is_root, is_usr_dir, &a_lossy)
+                    .cmp(&appdir_entry_tier(is_root, is_usr_dir, &b_lossy))
+                    .then_with(|| cmp_os_str_deterministic(&a_name, &b_name))
+            });
+            for entry in entries {
+                if crate::paths::is_macos_metadata_junk(&entry.file_name()) {
+                    continue;
+                }
+                let child_src = entry.path();
+                if crate::codemap::is_forbidden_nested_entry(root, &child_src) {
+                    continue;
+                }
+                let child_tar = format!("{dir_path}{}", entry.file_name().to_string_lossy());
+                append_appdir_path_sorted(tar, &child_src, &child_tar, tarball_path, root, stack)?;
+            }
+            stack.pop();
+            Ok(())
+        }
+        ClassifiedPath::File => {
+            stack.pop();
+            let file = File::open(src).map_err(|err| BundlerError::io(src, err))?;
+            let opened_meta = file.metadata().map_err(|err| BundlerError::io(src, err))?;
+            let len = opened_meta.len();
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(normalized_file_mode(tar_path, &opened_meta));
+            header.set_size(len);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_data(&mut header, tar_path, file.take(len))
+                .map_err(|err| BundlerError::io(tarball_path, err))
+        }
+    }
 }
 
 #[cfg(unix)]
