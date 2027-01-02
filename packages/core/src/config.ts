@@ -1,6 +1,10 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
-import { evaluateModuleWithEsbuild, withBarrelImportWarningScope } from "./esbuild_eval.ts";
+import { lstat, mkdir, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  evaluateModuleWithEsbuild,
+  notifyAssetRegistriesCleared,
+  withBarrelImportWarningScope,
+} from "./esbuild_eval.ts";
 import { clearRegisteredFonts } from "./fonts.ts";
 import { clearRegisteredImages } from "./images.ts";
 import { clearRegisteredLotties } from "./lottie/bake.ts";
@@ -28,6 +32,7 @@ export function clearRegisteredAssets(): void {
   clearRegisteredFonts();
   clearRegisteredImages();
   clearRegisteredLotties();
+  notifyAssetRegistriesCleared();
 }
 
 function normalizeTargets(target: DrakiTarget | DrakiTarget[]): DrakiTarget[] {
@@ -101,6 +106,7 @@ export async function buildProject(
       ...(config.stylePlugin ? { stylePlugin: config.stylePlugin } : {}),
     });
     const writtenFiles: GeneratedFile[] = [];
+    const candidateDrakiAssetsDirs = new Set<string>();
     const preRegisteredPlugins = getCompilerPlugins();
 
     for (const target of targets) {
@@ -126,14 +132,30 @@ export async function buildProject(
             : {}),
         });
       });
+      if (files[0] && !files[0].path.toLowerCase().endsWith(".draki-codemap.json")) {
+        candidateDrakiAssetsDirs.add(join(dirname(resolve(files[0].path)), "draki-assets"));
+      }
       for (const rawFile of files) {
         const file =
           absCodemapOut && rawFile.path.toLowerCase().endsWith(".draki-codemap.json")
             ? { ...rawFile, path: absCodemapOut }
             : rawFile;
+        const absFilePath = resolve(file.path);
+        const normalized = absFilePath.replace(/\\/g, "/");
+        const markerIdx = normalized.indexOf("/draki-assets/");
+        if (markerIdx !== -1) {
+          candidateDrakiAssetsDirs.add(
+            resolve(absFilePath.slice(0, markerIdx + "/draki-assets".length)),
+          );
+        }
         await writeGeneratedFile(file);
         writtenFiles.push(file);
       }
+    }
+
+    const activePaths = new Set(writtenFiles.map((f) => resolve(f.path)));
+    for (const assetsDir of candidateDrakiAssetsDirs) {
+      await pruneStaleExternalizedAssets(assetsDir, activePaths);
     }
 
     return {
@@ -142,6 +164,59 @@ export async function buildProject(
       files: writtenFiles,
     };
   });
+}
+
+async function pruneStaleExternalizedAssets(
+  dir: string,
+  activePaths: ReadonlySet<string>,
+): Promise<boolean> {
+  let st;
+  try {
+    st = await lstat(dir);
+  } catch {
+    return true;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return false;
+  }
+
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+
+  let remaining = 0;
+  for (const entry of entries) {
+    const fullPath = resolve(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      remaining += 1;
+      continue;
+    }
+    if (entry.isDirectory()) {
+      const removedDir = await pruneStaleExternalizedAssets(fullPath, activePaths);
+      if (!removedDir) {
+        remaining += 1;
+      }
+    } else if (!activePaths.has(fullPath)) {
+      await unlink(fullPath).catch(() => {
+        remaining += 1;
+      });
+    } else {
+      remaining += 1;
+    }
+  }
+
+  if (remaining === 0) {
+    try {
+      await rmdir(dir);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 async function writeGeneratedFile(file: GeneratedFile): Promise<void> {

@@ -345,8 +345,16 @@ mod tests {
         let project_dir = tmp.path().join("project");
         let assets_dir = project_dir.join("assets");
         fs::create_dir_all(&assets_dir).unwrap();
-        fs::write(assets_dir.join("01-fonts.bin"), pseudo_payload(16 * 1024, 0x1111)).unwrap();
-        fs::write(assets_dir.join("02-icons.svg"), b"<svg viewBox=\"0 0 24 24\"/>").unwrap();
+        fs::write(
+            assets_dir.join("01-fonts.bin"),
+            pseudo_payload(16 * 1024, 0x1111),
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("02-icons.svg"),
+            b"<svg viewBox=\"0 0 24 24\"/>",
+        )
+        .unwrap();
 
         let bin_unix = project_dir.join("draki-order");
         let bin_win = project_dir.join("draki-order.exe");
@@ -375,11 +383,7 @@ mod tests {
             out_dir: mac_out.clone(),
             target_triple: "aarch64-apple-darwin".to_string(),
             target_platform: TargetPlatform::Macos,
-            formats: vec![
-                BundleFormat::App,
-                BundleFormat::AppTarGz,
-                BundleFormat::Dmg,
-            ],
+            formats: vec![BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg],
             config: base_cfg.clone(),
             plugin_metadata: PluginBundleMetadata::default(),
             no_sign: true,
@@ -389,12 +393,12 @@ mod tests {
         .expect("macOS bundle with AppTarGz");
 
         assert_eq!(
-            mac_res.artifacts.iter().map(|a| a.format).collect::<Vec<_>>(),
-            vec![
-                BundleFormat::App,
-                BundleFormat::AppTarGz,
-                BundleFormat::Dmg,
-            ]
+            mac_res
+                .artifacts
+                .iter()
+                .map(|a| a.format)
+                .collect::<Vec<_>>(),
+            vec![BundleFormat::App, BundleFormat::AppTarGz, BundleFormat::Dmg,]
         );
         let manifest: UpdateManifest = serde_json::from_str(
             &fs::read_to_string(mac_res.updater_manifest.as_ref().unwrap()).unwrap(),
@@ -458,7 +462,9 @@ mod tests {
             .position(|p| p.contains("/Contents/_CodeSignature"))
             .expect("Contents/_CodeSignature entry present");
         assert!(
-            last_res_idx < plist_idx && plist_idx < macos_bin_idx && macos_bin_idx < codesig_dir_idx,
+            last_res_idx < plist_idx
+                && plist_idx < macos_bin_idx
+                && macos_bin_idx < codesig_dir_idx,
             "expected Resources ({last_res_idx}) < Info.plist ({plist_idx}) < MacOS/<bin> ({macos_bin_idx}) < _CodeSignature ({codesig_dir_idx}) in {mac_entries:?}"
         );
 
@@ -513,21 +519,88 @@ mod tests {
             ".deb resources ({deb_last_res}) must precede ./usr/bin/draki-order ({deb_bin_idx}): {deb_paths:?}"
         );
 
-        let parsed_rpm = rpm::Package::open(&linux_res.artifacts[1].path).expect("open rpm");
-        let mut cpio_bytes = Vec::new();
-        GzDecoder::new(Cursor::new(&parsed_rpm.payload))
-            .read_to_end(&mut cpio_bytes)
-            .expect("decompress rpm payload");
-        let cpio_lossy = String::from_utf8_lossy(&cpio_bytes);
-        let rpm_res_pos = cpio_lossy
-            .rfind("usr/share/draki-order/")
+        let mut parsed_rpm = rpm::Package::open(&linux_res.artifacts[1].path).expect("open rpm");
+        parsed_rpm
+            .check_digests()
+            .expect("check repacked rpm digests")
+            .result()
+            .expect("repacked .rpm header and compressed payload SHA-256 digests must verify");
+        assert_eq!(
+            parsed_rpm
+                .metadata
+                .header
+                .get_entry_data_as_string(rpm::IndexTag::RPMTAG_PAYLOADFLAGS)
+                .expect("RPMTAG_PAYLOADFLAGS present"),
+            "6"
+        );
+
+        let rpm_extract_dir = tmp.path().join("extracted-rpm");
+        parsed_rpm
+            .extract(&rpm_extract_dir)
+            .expect("rpm::Package::extract must unpack repacked CPIO archive cleanly");
+        assert_eq!(
+            fs::read(rpm_extract_dir.join("usr/bin/draki-order")).unwrap(),
+            pseudo_payload(32 * 1024, 0x2222)
+        );
+        assert_eq!(
+            fs::read(rpm_extract_dir.join("usr/share/draki-order/assets/02-icons.svg")).unwrap(),
+            b"<svg viewBox=\"0 0 24 24\"/>"
+        );
+
+        // Also verify uncompressed ALT payload digest (`RPMTAG_PAYLOADSHA256ALT`) and real SVR4
+        // `070701` CPIO record structure + ordering.
+        parsed_rpm
+            .decompress_payload()
+            .expect("decompress repacked rpm payload");
+        parsed_rpm
+            .check_digests()
+            .expect("check decompressed rpm ALT digests")
+            .result()
+            .expect("repacked .rpm uncompressed payload ALT SHA-256 digest must verify");
+
+        let cpio_bytes = &parsed_rpm.payload;
+        let mut cpio_paths = Vec::new();
+        let mut off = 0usize;
+        let mut saw_trailer = false;
+        while off < cpio_bytes.len() {
+            let rem = &cpio_bytes[off..];
+            if saw_trailer && rem.iter().all(|&b| b == 0) {
+                break;
+            }
+            assert_eq!(
+                &rem[..6],
+                b"070701",
+                "expected SVR4 newc CPIO magic at {off}"
+            );
+            let file_size =
+                usize::from_str_radix(std::str::from_utf8(&rem[54..62]).unwrap(), 16).unwrap();
+            let name_len =
+                usize::from_str_radix(std::str::from_utf8(&rem[94..102]).unwrap(), 16).unwrap();
+            let hdr_end = (110 + name_len + 3) & !3;
+            let rec_end = hdr_end + ((file_size + 3) & !3);
+            let name = std::str::from_utf8(&rem[110..110 + name_len - 1]).unwrap();
+            off += rec_end;
+            if name == "TRAILER!!!" {
+                saw_trailer = true;
+                break;
+            }
+            cpio_paths.push(name.to_string());
+        }
+        assert!(
+            saw_trailer,
+            "repacked RPM CPIO stream must end with TRAILER!!!"
+        );
+        let rpm_res_idx = cpio_paths
+            .iter()
+            .rposition(|p| p.contains("usr/share/draki-order/"))
             .expect("rpm cpio resource entry");
-        let rpm_bin_pos = cpio_lossy
-            .find("usr/bin/draki-order")
+        let rpm_bin_idx = cpio_paths
+            .iter()
+            .position(|p| p.ends_with("usr/bin/draki-order"))
             .expect("rpm cpio binary entry");
         assert!(
-            rpm_res_pos < rpm_bin_pos,
-            ".rpm CPIO resources ({rpm_res_pos}) must precede /usr/bin/draki-order ({rpm_bin_pos})"
+            rpm_res_idx < rpm_bin_idx,
+            ".rpm CPIO resources ({rpm_res_idx}) must precede /usr/bin/draki-order ({rpm_bin_idx}): {cpio_paths:?}"
         );
 
         // 3. Windows portable `.zip` (rsyncable DEFLATE) & NSIS `.nsi`: resources precede `.exe`.

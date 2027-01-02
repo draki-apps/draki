@@ -546,25 +546,34 @@ impl UpdaterEngine {
             Err(err) => return Err(self.report_error(err)),
         };
 
-        let mut cached_baseline = if local_baseline.is_none() {
-            self.config.baseline_cache_dir.as_deref().and_then(|dir| {
-                load_baseline_package(dir, &self.config.current_version, &update.platform_key)
+        let diff_artifact = {
+            let mut cached_baseline = if local_baseline.is_none() {
+                self.config.baseline_cache_dir.as_deref().and_then(|dir| {
+                    differential::load_baseline_package_limited(
+                        dir,
+                        &self.config.current_version,
+                        &update.platform_key,
+                        Some(self.config.max_artifact_bytes),
+                    )
                     .ok()
                     .flatten()
-            })
-        } else {
-            None
-        };
-        let effective_baseline = match local_baseline {
-            Some(file) => Some(file),
-            None => cached_baseline.as_mut(),
-        };
+                })
+            } else {
+                None
+            };
+            let effective_baseline = match local_baseline {
+                Some(file) => Some(file),
+                None => cached_baseline.as_mut(),
+            };
 
-        let diff_artifact = effective_baseline.and_then(|baseline_file| {
-            let blockmap_url = prepared.blockmap_url.as_ref()?;
-            self.try_differential_download_file(update, &prepared, blockmap_url, baseline_file)
-                .ok()
-        });
+            effective_baseline.and_then(|baseline_file| {
+                let blockmap_url = prepared.blockmap_url.as_ref()?;
+                self.try_differential_download_file(update, &prepared, blockmap_url, baseline_file)
+                    .ok()
+            })
+            // `cached_baseline` drops here before installation and `store_baseline_package` so
+            // Windows never holds an open file handle onto a baseline entry being replaced/pruned.
+        };
 
         let mut artifact = match diff_artifact {
             Some(diff) => {
@@ -589,7 +598,10 @@ impl UpdaterEngine {
             }),
         );
 
-        if let Err(err) = self.installer.install_package_file(update, &mut artifact.file) {
+        if let Err(err) = self
+            .installer
+            .install_package_file(update, &mut artifact.file)
+        {
             return Err(self.report_error(err));
         }
 
@@ -798,6 +810,19 @@ impl UpdaterEngine {
             .download_artifact(&prepared.download_url, &|progress| {
                 self.emit_progress(progress)
             })?;
+        let actual_len = bytes.len() as u64;
+        if actual_len > self.config.max_artifact_bytes {
+            return Err(UpdaterError::SizeMismatch {
+                expected: update.release.size,
+                actual: actual_len,
+            });
+        }
+        if actual_len != update.release.size {
+            return Err(UpdaterError::SizeMismatch {
+                expected: update.release.size,
+                actual: actual_len,
+            });
+        }
         let mut out_file = tempfile::tempfile().map_err(|err| {
             UpdaterError::Transport(format!(
                 "failed creating temporary file for downloaded artifact: {err}"
@@ -981,9 +1006,11 @@ impl DrakiPlugin for UpdaterPlugin {
                             let _ = self.engine.download_and_install(&update);
                         }
                         Err(err) => {
-                            let _ = self.engine.report_error(UpdaterError::InvalidManifest(
-                                format!("invalid download_and_install payload: {err}"),
-                            ));
+                            let _ =
+                                self.engine
+                                    .report_error(UpdaterError::InvalidManifest(format!(
+                                        "invalid download_and_install payload: {err}"
+                                    )));
                         }
                     }
                 }
@@ -2899,8 +2926,16 @@ mod tests {
             vec!["2.0.0", "2.0.0"]
         );
         let journal = hub.journal();
-        assert!(journal.iter().any(|e| e.plugin == "updater" && e.op == "fetch_manifest"));
-        assert!(journal.iter().any(|e| e.plugin == "updater" && e.op == "fetch_artifact"));
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "updater" && e.op == "fetch_manifest")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "updater" && e.op == "fetch_artifact")
+        );
         assert_eq!(
             journal
                 .iter()
@@ -2929,6 +2964,9 @@ mod tests {
         assert_eq!(transport.fetch_count(), 1);
         assert_eq!(transport.download_count(), 1);
         assert_eq!(installer.call_count(), 1);
-        assert_eq!(installer.payloads(), vec![(Version::new(2, 0, 0), artifact)]);
+        assert_eq!(
+            installer.payloads(),
+            vec![(Version::new(2, 0, 0), artifact)]
+        );
     }
 }

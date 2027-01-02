@@ -111,13 +111,21 @@ impl<W: Write> RsyncableDeflateWriter<W> {
         Ok(())
     }
 
-    fn compress_segment(&mut self, compress: &mut Compress, final_flush: FlushCompress) -> io::Result<()> {
+    fn compress_segment(
+        &mut self,
+        compress: &mut Compress,
+        final_flush: FlushCompress,
+    ) -> io::Result<()> {
         let mut offset = 0;
         while offset < self.segment_buf.len() {
             self.out_buf.clear();
             let before_in = compress.total_in();
             let status = compress
-                .compress_vec(&self.segment_buf[offset..], &mut self.out_buf, FlushCompress::None)
+                .compress_vec(
+                    &self.segment_buf[offset..],
+                    &mut self.out_buf,
+                    FlushCompress::None,
+                )
                 .map_err(io::Error::other)?;
             let consumed = (compress.total_in() - before_in) as usize;
             if !self.out_buf.is_empty() {
@@ -354,11 +362,11 @@ fn rfc1952_header(level: Compression) -> [u8; 10] {
     };
     [
         0x1f, 0x8b, // ID1, ID2
-        0x08,       // CM = DEFLATE
-        0x00,       // FLG = 0
+        0x08, // CM = DEFLATE
+        0x00, // FLG = 0
         0x00, 0x00, 0x00, 0x00, // MTIME = 0 (deterministic)
-        xfl,        // XFL
-        0x03,       // OS = Unix
+        xfl,  // XFL
+        0x03, // OS = Unix
     ]
 }
 
@@ -435,7 +443,10 @@ mod tests {
             DeflateDecoder::new(Cursor::new(&compressed))
                 .read_to_end(&mut decoded)
                 .expect("DeflateDecoder must decode rsyncable raw DEFLATE stream");
-            assert_eq!(decoded, input, "raw deflate roundtrip mismatch at size {size}");
+            assert_eq!(
+                decoded, input,
+                "raw deflate roundtrip mismatch at size {size}"
+            );
         }
 
         let mut writer = RsyncableDeflateWriter::new(Vec::new(), Compression::default());
@@ -515,7 +526,10 @@ mod tests {
 
             assert_eq!(&compressed[..4], &[0x1f, 0x8b, 0x08, 0x00]);
             assert_eq!(&compressed[4..8], &[0, 0, 0, 0], "MTIME must be zeroed");
-            assert_eq!(compressed[8], expected_xfl, "XFL must reflect compression level");
+            assert_eq!(
+                compressed[8], expected_xfl,
+                "XFL must reflect compression level"
+            );
             assert_eq!(compressed[9], 0x03, "OS must be Unix (3)");
 
             let mut decoded = Vec::new();
@@ -552,7 +566,11 @@ mod tests {
             let mut crc = Crc::new();
             crc.update(&input);
             let trailer = &compressed[compressed.len() - 8..];
-            assert_eq!(&trailer[..4], &crc.sum().to_le_bytes(), "CRC32 trailer mismatch");
+            assert_eq!(
+                &trailer[..4],
+                &crc.sum().to_le_bytes(),
+                "CRC32 trailer mismatch"
+            );
             assert_eq!(
                 &trailer[4..8],
                 &crc.amount().to_le_bytes(),
@@ -667,12 +685,14 @@ mod tests {
         let cont_new_512k = compress_continuous(&mutated_512k);
 
         let default_cfg = ChunkerConfig::default();
-        let rsync_old_512k_map = BlockMap::generate(Cursor::new(&rsync_old_512k), "file", default_cfg)
-            .unwrap()
-            .blockmap;
-        let cont_old_512k_map = BlockMap::generate(Cursor::new(&cont_old_512k), "file", default_cfg)
-            .unwrap()
-            .blockmap;
+        let rsync_old_512k_map =
+            BlockMap::generate(Cursor::new(&rsync_old_512k), "file", default_cfg)
+                .unwrap()
+                .blockmap;
+        let cont_old_512k_map =
+            BlockMap::generate(Cursor::new(&cont_old_512k), "file", default_cfg)
+                .unwrap()
+                .blockmap;
 
         let rsync_plan_512k = DownloadPlan::build(
             &rsync_old_512k_map,

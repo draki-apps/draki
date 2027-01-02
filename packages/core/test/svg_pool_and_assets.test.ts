@@ -39,12 +39,31 @@ describe("content-hashed sorted SVG pool & inlineAssetMaxBytes resolution", () =
     assert.equal(internSvgPoolIcon("<svg id='a'/>", pool, fakeDigest), "SVG_ICON_DEADBEEF");
     assert.equal(internSvgPoolIcon("<svg id='b'/>", pool, fakeDigest), "SVG_ICON_DEADBEEF3333");
 
-    // Full 64-hex collision falls back to deterministic _2, _3 suffixes.
+    // Exhaust all 15 prefix widths (8, 12, ..., 64) on a full 64-hex digest collision,
+    // then verify the 16th and 17th colliding SVGs fall back to `_2` and `_3`.
+    const fullPool = new Map<string, string>();
     const fullCollide = () => "A".repeat(64);
-    assert.equal(internSvgPoolIcon("<svg id='c1'/>", pool, fullCollide), "SVG_ICON_AAAAAAAA");
+    let idx = 0;
+    for (let expectedLen = 8; expectedLen <= 64; expectedLen += 4) {
+      assert.equal(
+        internSvgPoolIcon(`<svg id='c${idx++}'/>`, fullPool, fullCollide),
+        `SVG_ICON_${"A".repeat(expectedLen)}`,
+      );
+    }
     assert.equal(
-      internSvgPoolIcon("<svg id='c2'/>", pool, fullCollide),
-      `SVG_ICON_${"A".repeat(12)}`,
+      internSvgPoolIcon(`<svg id='c${idx++}'/>`, fullPool, fullCollide),
+      `SVG_ICON_${"A".repeat(64)}_2`,
+    );
+    assert.equal(
+      internSvgPoolIcon(`<svg id='c${idx++}'/>`, fullPool, fullCollide),
+      `SVG_ICON_${"A".repeat(64)}_3`,
+    );
+
+    const nonHexPool = new Map<string, string>();
+    const nonHexExpected = `SVG_ICON_${createHash("sha256").update("NOT-HEX!", "utf8").digest("hex").slice(0, 8).toUpperCase()}`;
+    assert.equal(
+      internSvgPoolIcon("<svg id='nh'/>", nonHexPool, () => "NOT-HEX!"),
+      nonHexExpected,
     );
 
     const smallPool = new Map<string, string>();
@@ -63,20 +82,28 @@ describe("content-hashed sorted SVG pool & inlineAssetMaxBytes resolution", () =
     );
   });
 
-  test("sortSvgPoolEntries produces identical lexicographical order regardless of insertion order", () => {
-    const icons = [
-      '<svg viewBox="0 0 24 24"><path d="M3 12h18"/></svg>',
-      '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
-      '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"/></svg>',
+  test("sortSvgPoolEntries sorts ascending by constName (not XML) regardless of insertion order", () => {
+    const entries: Array<[string, string]> = [
+      ["<svg id='a-first-xml'/>", "FFFFFFFF" + "0".repeat(56)],
+      ["<svg id='m-mid-xml'/>", "88888888" + "0".repeat(56)],
+      ["<svg id='z-last-xml'/>", "11111111" + "0".repeat(56)],
     ];
+    const digestMap = new Map(entries);
+    const lookupDigest = (xml: string) => digestMap.get(xml)!;
 
     const forward = new Map<string, string>();
-    for (const xml of icons) internSvgPoolIcon(xml, forward);
+    for (const [xml] of entries) internSvgPoolIcon(xml, forward, lookupDigest);
 
     const reverse = new Map<string, string>();
-    for (const xml of [...icons].reverse()) internSvgPoolIcon(xml, reverse);
+    for (const [xml] of [...entries].reverse()) internSvgPoolIcon(xml, reverse, lookupDigest);
 
-    assert.deepEqual(sortSvgPoolEntries(forward), sortSvgPoolEntries(reverse));
+    const expected: Array<[string, string]> = [
+      ["<svg id='z-last-xml'/>", "SVG_ICON_11111111"],
+      ["<svg id='m-mid-xml'/>", "SVG_ICON_88888888"],
+      ["<svg id='a-first-xml'/>", "SVG_ICON_FFFFFFFF"],
+    ];
+    assert.deepEqual(sortSvgPoolEntries(forward), expected);
+    assert.deepEqual(sortSvgPoolEntries(reverse), expected);
   });
 
   test("resolveInlineAssetMaxBytes honors draki.json, engine overrides, WASM exemption, and validation", () => {

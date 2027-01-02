@@ -285,9 +285,7 @@ fn resolve_bundle_execution_with_target_dir(
         );
     }
 
-    if effective_devtools
-        && let Some(build_cmd) = plan.build_command.as_mut()
-    {
+    if effective_devtools && let Some(build_cmd) = plan.build_command.as_mut() {
         let devtools_feature = match config.engine {
             Engine::Iced => "draki-iced-core/devtools",
             Engine::Gpui => "draki-gpui-core/devtools",
@@ -442,7 +440,11 @@ pub fn discover_sidecar_codemap(
         _ => {
             let names: Vec<String> = discovered
                 .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned))
+                .filter_map(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                })
                 .collect();
             bail!(
                 "multiple sidecar CodeMaps found in {} ({}); pass `--codemap <PATH>` to select one",
@@ -483,7 +485,12 @@ fn planned_dry_run_codemap_path(resolved: &ResolvedBundleExecution) -> Option<Pa
     )
     .ok()
     .flatten()
-    .or_else(|| Some(resolve_codemap_path(&resolved.project_dir, resolved.config.engine)))
+    .or_else(|| {
+        Some(resolve_codemap_path(
+            &resolved.project_dir,
+            resolved.config.engine,
+        ))
+    })
 }
 
 fn execute_bundle_build_step(
@@ -602,11 +609,8 @@ fn cmd_bundle_with_tool_paths(
         tool_search_paths,
     };
 
-    let output = bundle_project_with_codemap(
-        &options,
-        codemap_path.as_deref(),
-        resolved.strip_abs_paths,
-    )?;
+    let output =
+        bundle_project_with_codemap(&options, codemap_path.as_deref(), resolved.strip_abs_paths)?;
     for artifact in &output.artifacts {
         println!("[{}] {}", artifact.format, artifact.path.display());
         for note in &artifact.notes {
@@ -1392,8 +1396,8 @@ fn main() {
                 skip_codegen: true,
                 debug: true,
                 devtools: false,
-            codemap: None,
-            no_sign: true,
+                codemap: None,
+                no_sign: true,
                 updater: false,
                 dry_run: false,
             },
@@ -1470,8 +1474,8 @@ fn main() {
                 skip_codegen: false,
                 debug: false,
                 devtools: false,
-            codemap: None,
-            no_sign: true,
+                codemap: None,
+                no_sign: true,
                 updater: false,
                 dry_run: true,
             })
@@ -1743,8 +1747,8 @@ fn main() {
                     skip_codegen: false,
                     debug,
                     devtools: false,
-            codemap: None,
-            no_sign: true,
+                    codemap: None,
+                    no_sign: true,
                     updater: false,
                     dry_run: true,
                 })
@@ -1860,8 +1864,6 @@ fn main() {
             gpui_msg.contains("WebAssembly") && gpui_msg.contains("\"devtools\": true"),
             "unexpected wasm devtools error for gpui: {gpui_msg}"
         );
-
-
     }
 
     #[test]
@@ -2306,7 +2308,10 @@ edition = "2024"
                 .any(|w| w == ["--features", "draki-gpui-core/devtools"])
         );
         let dry_text = format_dry_run_plan(&dry_resolved, &dry_args);
-        assert!(dry_text.contains("--devtools"), "dry-run missing --devtools:\n{dry_text}");
+        assert!(
+            dry_text.contains("--devtools"),
+            "dry-run missing --devtools:\n{dry_text}"
+        );
         assert!(
             dry_text.contains("[dry-run] symbols:")
                 && dry_text.contains("studio-app.draki-codemap.json")
@@ -2365,8 +2370,16 @@ edition = "2024"
         let expected_sha = out_dir.join(
             "symbols/studio-app-1.2.0-aarch64-apple-darwin-0123456789abcdef.draki-codemap.json.sha256",
         );
-        assert!(expected_sym.is_file(), "expected symbol file at {}", expected_sym.display());
-        assert!(expected_sha.is_file(), "expected sha256 file at {}", expected_sha.display());
+        assert!(
+            expected_sym.is_file(),
+            "expected symbol file at {}",
+            expected_sym.display()
+        );
+        assert!(
+            expected_sha.is_file(),
+            "expected sha256 file at {}",
+            expected_sha.display()
+        );
         let sym_contents = fs::read_to_string(&expected_sym).unwrap();
         assert!(!sym_contents.contains("absFile"));
         assert!(!sym_contents.contains("/Users/secret"));
@@ -2470,7 +2483,7 @@ edition = "2024"
             target: Some("aarch64-apple-darwin".to_string()),
             bundles: Some(vec![BundleFormat::App]),
             out_dir: Some(out_dir.clone()),
-            binary: Some(fake_bin),
+            binary: Some(fake_bin.clone()),
             skip_codegen: true,
             no_sign: true,
             ..BundleCliArgs::default()
@@ -2480,6 +2493,135 @@ edition = "2024"
             out_dir
                 .join("macos/ExtAssets.app/Contents/Resources/draki-assets/images/hero.png")
                 .is_file()
+        );
+
+        // Deduplication when `bundle.resources` already lists `src/generated/draki-assets`,
+        // and non-inclusion on WASM targets (`!target_platform.is_desktop()`).
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "iced", "bundle": {"identifier": "dev.draki.extassets", "productName": "ExtAssets", "inlineAssetMaxBytes": 16384, "resources": ["src/generated/draki-assets"]}}"#,
+        )
+        .unwrap();
+        let dedup_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            binary: Some(fake_bin.clone()),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("deduplicated draki-assets resolution");
+        assert_eq!(dedup_resolved.bundle_config.resources.len(), 1);
+
+        fs::write(
+            project.join("draki.json"),
+            r#"{"engine": "iced", "bundle": {"identifier": "dev.draki.extassets", "productName": "ExtAssets", "inlineAssetMaxBytes": 16384}}"#,
+        )
+        .unwrap();
+        let wasm_resolved = resolve_bundle_execution(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("wasm".to_string()),
+            bundles: Some(vec![BundleFormat::Wasm]),
+            binary: Some(fake_bin.clone()),
+            skip_codegen: true,
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("WASM bundle resolution");
+        assert!(
+            wasm_resolved.bundle_config.resources.is_empty(),
+            "WASM targets must not auto-include desktop draki-assets"
+        );
+
+        // Explicit `--codemap` happy path + traversal/directory/symlink/ambiguity guards.
+        for (bad_path, expected_msg) in [
+            (PathBuf::from("   "), "must not be empty"),
+            (
+                PathBuf::from("../escape.draki-codemap.json"),
+                "containing `..` traversal",
+            ),
+            (project.join("src/generated"), "must be a regular file"),
+        ] {
+            let err = resolve_bundle_execution(&BundleCliArgs {
+                config: project.join("draki.json"),
+                target: Some("aarch64-apple-darwin".to_string()),
+                bundles: Some(vec![BundleFormat::App]),
+                codemap: Some(bad_path),
+                dry_run: true,
+                no_sign: true,
+                ..BundleCliArgs::default()
+            })
+            .expect_err("unsafe --codemap path must be rejected");
+            assert!(
+                err.to_string().contains(expected_msg),
+                "expected `{expected_msg}`, got `{err}`"
+            );
+        }
+
+        let explicit_cm = project.join("custom/explicit.draki-codemap.json");
+        fs::create_dir_all(explicit_cm.parent().unwrap()).unwrap();
+        fs::write(
+            &explicit_cm,
+            r#"{"version":1,"buildId":"fedcba9876543210","engine":"iced","routes":[],"nodes":[]}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let link_cm = project.join("custom/link.draki-codemap.json");
+            std::os::unix::fs::symlink(&explicit_cm, &link_cm).unwrap();
+            let err = resolve_bundle_execution(&BundleCliArgs {
+                config: project.join("draki.json"),
+                target: Some("aarch64-apple-darwin".to_string()),
+                bundles: Some(vec![BundleFormat::App]),
+                codemap: Some(link_cm),
+                dry_run: true,
+                no_sign: true,
+                ..BundleCliArgs::default()
+            })
+            .expect_err("symlinked --codemap must fail");
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked sidecar CodeMap")
+            );
+        }
+
+        let out_explicit_cm = tmp.path().join("dist-explicit-cm");
+        cmd_bundle(&BundleCliArgs {
+            config: project.join("draki.json"),
+            target: Some("aarch64-apple-darwin".to_string()),
+            bundles: Some(vec![BundleFormat::App]),
+            out_dir: Some(out_explicit_cm.clone()),
+            binary: Some(fake_bin),
+            skip_codegen: true,
+            codemap: Some(explicit_cm),
+            no_sign: true,
+            ..BundleCliArgs::default()
+        })
+        .expect("explicit --codemap must package sidecar symbols");
+        assert!(
+            out_explicit_cm
+                .join(
+                    "symbols/extassets-0.2.0-aarch64-apple-darwin-fedcba9876543210.draki-codemap.json"
+                )
+                .is_file()
+        );
+
+        let ambig_dir = project.join(".draki/iced");
+        fs::create_dir_all(&ambig_dir).unwrap();
+        fs::write(ambig_dir.join("alpha.draki-codemap.json"), "{}").unwrap();
+        fs::write(ambig_dir.join("beta.draki-codemap.json"), "{}").unwrap();
+        let ambig_err = discover_sidecar_codemap(
+            &project,
+            Engine::Iced,
+            "ext-assets-app",
+            Some("ext-assets-app"),
+        )
+        .expect_err("multiple non-preferred codemaps must fail closed");
+        assert!(
+            ambig_err
+                .to_string()
+                .contains("multiple sidecar CodeMaps found")
         );
     }
 }

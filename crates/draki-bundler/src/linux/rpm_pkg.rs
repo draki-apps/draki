@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use rpm::{
-    BuildConfig, CompressionType, Dependency, FileEntry, FileOptions, Header, HeaderEntry,
+    BuildConfig, CompressionWithLevel, Dependency, FileEntry, FileOptions, Header, HeaderEntry,
     IndexData, IndexTag, Package, PackageBuilder, SignatureHeaderBuilder,
 };
 
@@ -39,8 +39,8 @@ pub fn build_rpm_package(
     let binary_bytes = fs::read(&options.binary_path)
         .map_err(|err| BundlerError::io(&options.binary_path, err))?;
 
-    let build_config = BuildConfig::default()
-        .compression(CompressionType::Gzip)
+    let build_config = BuildConfig::v4()
+        .compression(CompressionWithLevel::Gzip(1))
         .source_date(0u32);
     let mut builder = PackageBuilder::new(&pkg_name, &version, license, arch, &summary);
     builder
@@ -142,6 +142,8 @@ fn repack_rpm_payload_static_first(pkg: &mut Package, bin_name: &str) -> Result<
     let payload_sha256_alt_tag = IndexTag::RPMTAG_PAYLOADSHA256ALT as u32;
     let payload_size_tag = IndexTag::RPMTAG_PAYLOADSIZE as u32;
     let payload_size_alt_tag = IndexTag::RPMTAG_PAYLOADSIZEALT as u32;
+    let payload_flags_tag = IndexTag::RPMTAG_PAYLOADFLAGS as u32;
+    let rsyncable_gzip_level = Compression::default().level().to_string();
 
     let updated_entries: Vec<HeaderEntry> = pkg
         .metadata
@@ -151,13 +153,15 @@ fn repack_rpm_payload_static_first(pkg: &mut Package, bin_name: &str) -> Result<
         .filter(|(tag, _)| *tag != region_tag_u32)
         .map(|(tag, data)| {
             let new_data = if tag == payload_sha256_tag {
-                IndexData::StringArray(vec![payload_sha256.clone()])
+                replace_digest_index_data(data, payload_sha256.clone())
             } else if tag == payload_sha256_alt_tag {
-                IndexData::StringArray(vec![raw_sha256.clone()])
+                replace_digest_index_data(data, raw_sha256.clone())
             } else if tag == payload_size_tag {
                 IndexData::Int64(vec![compressed_payload.len() as u64])
             } else if tag == payload_size_alt_tag {
                 IndexData::Int64(vec![reordered_cpio.len() as u64])
+            } else if tag == payload_flags_tag {
+                IndexData::StringTag(rsyncable_gzip_level.clone())
             } else {
                 data
             };
@@ -178,8 +182,19 @@ fn repack_rpm_payload_static_first(pkg: &mut Package, bin_name: &str) -> Result<
     Ok(())
 }
 
-fn align4(len: usize) -> usize {
-    (len + 3) & !3
+fn replace_digest_index_data(existing: IndexData, hex_digest: String) -> IndexData {
+    match existing {
+        IndexData::StringTag(_) => IndexData::StringTag(hex_digest),
+        _ => IndexData::StringArray(vec![hex_digest]),
+    }
+}
+
+fn checked_align4(len: usize) -> Result<usize> {
+    len.checked_add(3)
+        .map(|sum| sum & !3)
+        .ok_or_else(|| BundlerError::InvalidConfig {
+            message: "CPIO entry length overflows 4-byte alignment in RPM payload".to_string(),
+        })
 }
 
 fn parse_cpio_hex_u32(field: &[u8]) -> Result<u32> {
@@ -235,15 +250,33 @@ fn reorder_cpio_records_static_first(
                     message: "truncated SVR4 CPIO header in RPM payload".to_string(),
                 });
             }
-            let file_size = parse_cpio_hex_u32(&rem[54..62])? as usize;
-            let name_len = parse_cpio_hex_u32(&rem[94..102])? as usize;
+            let file_size = usize::try_from(parse_cpio_hex_u32(&rem[54..62])?).map_err(|_| {
+                BundlerError::InvalidConfig {
+                    message: "CPIO entry file size exceeds addressable memory".to_string(),
+                }
+            })?;
+            let name_len = usize::try_from(parse_cpio_hex_u32(&rem[94..102])?).map_err(|_| {
+                BundlerError::InvalidConfig {
+                    message: "CPIO entry name length exceeds addressable memory".to_string(),
+                }
+            })?;
             if name_len == 0 {
                 return Err(BundlerError::InvalidConfig {
                     message: "zero-length CPIO entry name in RPM payload".to_string(),
                 });
             }
-            let header_plus_name = align4(CPIO_NEWC_HEADER_LEN + name_len);
-            let record_len = header_plus_name + align4(file_size);
+            let header_plus_name = CPIO_NEWC_HEADER_LEN
+                .checked_add(name_len)
+                .ok_or_else(|| BundlerError::InvalidConfig {
+                    message: "CPIO header + name length overflow in RPM payload".to_string(),
+                })
+                .and_then(checked_align4)?;
+            let data_padded = checked_align4(file_size)?;
+            let record_len = header_plus_name.checked_add(data_padded).ok_or_else(|| {
+                BundlerError::InvalidConfig {
+                    message: "CPIO record length overflow in RPM payload".to_string(),
+                }
+            })?;
             if rem.len() < record_len {
                 return Err(BundlerError::InvalidConfig {
                     message: "truncated SVR4 CPIO entry payload in RPM archive".to_string(),
@@ -271,22 +304,32 @@ fn reorder_cpio_records_static_first(
             let rank = cpio_entry_rank(&normalized, &app_share_prefix);
             records.push((rank, normalized, slice));
         } else if magic == b"07070X" {
-            let header_padded = align4(CPIO_STRIPPED_HEADER_LEN);
+            let header_padded = checked_align4(CPIO_STRIPPED_HEADER_LEN)?;
             if rem.len() < header_padded {
                 return Err(BundlerError::InvalidConfig {
                     message: "truncated stripped 07070X CPIO header in RPM payload".to_string(),
                 });
             }
-            let file_index = parse_cpio_hex_u32(&rem[6..14])? as usize;
-            let entry = file_entries
-                .get(file_index)
-                .ok_or_else(|| BundlerError::InvalidConfig {
-                    message: format!(
-                        "stripped CPIO file index {file_index} out of bounds ({})",
-                        file_entries.len()
-                    ),
-                })?;
-            let record_len = header_padded + align4(entry.size());
+            let file_index = usize::try_from(parse_cpio_hex_u32(&rem[6..14])?).map_err(|_| {
+                BundlerError::InvalidConfig {
+                    message: "stripped CPIO file index exceeds addressable range".to_string(),
+                }
+            })?;
+            let entry =
+                file_entries
+                    .get(file_index)
+                    .ok_or_else(|| BundlerError::InvalidConfig {
+                        message: format!(
+                            "stripped CPIO file index {file_index} out of bounds ({})",
+                            file_entries.len()
+                        ),
+                    })?;
+            let data_padded = checked_align4(entry.size())?;
+            let record_len = header_padded.checked_add(data_padded).ok_or_else(|| {
+                BundlerError::InvalidConfig {
+                    message: "stripped CPIO record length overflow in RPM payload".to_string(),
+                }
+            })?;
             if rem.len() < record_len {
                 return Err(BundlerError::InvalidConfig {
                     message: "truncated stripped CPIO entry data in RPM payload".to_string(),
@@ -392,4 +435,114 @@ fn add_resource_recursive_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_newc_record(name: &str, data: &[u8]) -> Vec<u8> {
+        let name_len = name.len() + 1;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"070701");
+        // 13 x 8-hex fields: ino, mode, uid, gid, nlink, mtime, filesize, devmajor, devminor,
+        // rdevmajor, rdevminor, namesize, check
+        for val in [
+            1u32,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name_len as u32,
+            0,
+        ] {
+            out.extend_from_slice(format!("{val:08x}").as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out
+    }
+
+    fn synth_stripped_record(file_index: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"07070X");
+        out.extend_from_slice(format!("{file_index:08x}").as_bytes());
+        out.extend_from_slice(&[0u8; 2]); // Pad 14-byte header to 16 bytes
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn reorder_cpio_handles_stripped_07070x_and_rejects_malformed_or_truncated_streams() {
+        let pkg = PackageBuilder::new("demo", "1.0.0", "MIT", "x86_64", "demo")
+            .with_file_contents(b"BIN!", FileOptions::new("/usr/bin/demo"))
+            .unwrap()
+            .with_file_contents(b"RES_DATA!", FileOptions::new("/usr/share/demo/hero.bin"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let entries = pkg.metadata.get_file_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        let bin_idx = entries
+            .iter()
+            .position(|e| e.path().to_string_lossy().ends_with("/usr/bin/demo"))
+            .unwrap();
+        let res_idx = entries
+            .iter()
+            .position(|e| {
+                e.path()
+                    .to_string_lossy()
+                    .ends_with("/usr/share/demo/hero.bin")
+            })
+            .unwrap();
+
+        // Put `/usr/bin/demo` FIRST in a stripped 07070X archive, then `/usr/share/demo/hero.bin`, then TRAILER!!!
+        let mut stripped_stream = Vec::new();
+        stripped_stream.extend_from_slice(&synth_stripped_record(bin_idx as u32, b"BIN!"));
+        stripped_stream.extend_from_slice(&synth_stripped_record(res_idx as u32, b"RES_DATA!"));
+        stripped_stream.extend_from_slice(&synth_newc_record(CPIO_TRAILER_NAME, b""));
+
+        let reordered =
+            reorder_cpio_records_static_first(&stripped_stream, &entries, "demo").unwrap();
+        assert_eq!(
+            &reordered[..14],
+            format!("07070X{res_idx:08x}").as_bytes(),
+            "static /usr/share/demo/** entry must move ahead of /usr/bin/demo in stripped 07070X payload"
+        );
+        assert_eq!(&reordered[16..25], b"RES_DATA!");
+        assert_eq!(
+            &reordered[28..42],
+            format!("07070X{bin_idx:08x}").as_bytes()
+        );
+        assert_eq!(&reordered[44..48], b"BIN!");
+
+        // Out-of-bounds stripped index rejected.
+        let mut oob = synth_stripped_record(99, b"X");
+        oob.extend_from_slice(&synth_newc_record(CPIO_TRAILER_NAME, b""));
+        assert!(reorder_cpio_records_static_first(&oob, &entries, "demo").is_err());
+
+        // Missing TRAILER!!! rejected.
+        let no_trailer = synth_newc_record("./usr/bin/demo", b"BIN!");
+        assert!(reorder_cpio_records_static_first(&no_trailer, &entries, "demo").is_err());
+
+        // Truncated header & unknown magic rejected.
+        assert!(reorder_cpio_records_static_first(b"070701short", &entries, "demo").is_err());
+        assert!(reorder_cpio_records_static_first(b"BADMAG000000", &entries, "demo").is_err());
+    }
 }

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -98,9 +106,9 @@ describe("Iced updater-plus friendly SVG pooling & bundle.inlineAssetMaxBytes", 
       mkdirSync(assetsDir, { recursive: true });
       mkdirSync(appDir, { recursive: true });
 
-      const smallPng = Buffer.alloc(1024, 0x44);
+      const smallPng = Buffer.alloc(16384, 0x44);
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(smallPng, 0);
-      const largePng = Buffer.alloc(24576, 0x55);
+      const largePng = Buffer.alloc(16385, 0x55);
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(largePng, 0);
       const largeTtf = Buffer.alloc(20480, 0x66);
       Buffer.from([0x00, 0x01, 0x00, 0x00]).copy(largeTtf, 0);
@@ -144,19 +152,29 @@ describe("Iced updater-plus friendly SVG pooling & bundle.inlineAssetMaxBytes", 
         tmp,
       );
       const desktopRs = readFileSync(join(tmp, "src/gen-desktop/mod.rs"), "utf8");
-      assert.match(desktopRs, /include_bytes!\("images\/mini-[0-9a-f]{8}\.png"\)/);
-      assert.match(
-        desktopRs,
-        /draki_runtime::resource_path\("draki-assets\/images\/splash-[0-9a-f]{8}\.png"\)/,
-      );
+      const miniMatch = /include_bytes!\("(images\/mini-[0-9a-f]{8}\.png)"\)/.exec(desktopRs);
+      const splashMatch =
+        /draki_runtime::resource_path\("(draki-assets\/images\/splash-[0-9a-f]{8}\.png)"\)/.exec(
+          desktopRs,
+        );
+      assert.ok(miniMatch, "at-threshold 16384 B image must stay inlined");
+      assert.ok(splashMatch, "over-threshold 16385 B image must externalize");
       assert.match(
         desktopRs,
         /draki_runtime::resource_path\("draki-assets\/fonts\/display\.ttf"\)/,
       );
-      assert.ok(existsSync(join(tmp, "src/gen-desktop/draki-assets/images")));
-      assert.ok(existsSync(join(tmp, "src/gen-desktop/draki-assets/fonts/display.ttf")));
+      assert.deepEqual(readFileSync(join(tmp, "src/gen-desktop", miniMatch[1]!)), smallPng);
+      assert.deepEqual(readFileSync(join(tmp, "src/gen-desktop", splashMatch[1]!)), largePng);
+      assert.deepEqual(
+        readFileSync(join(tmp, "src/gen-desktop/draki-assets/fonts/display.ttf")),
+        largeTtf,
+      );
+      assert.equal(readdirSync(join(tmp, "src/gen-desktop/images")).length, 1);
+      assert.equal(readdirSync(join(tmp, "src/gen-desktop/draki-assets/images")).length, 1);
+      assert.ok(!existsSync(join(tmp, "src/gen-desktop/fonts/display.ttf")));
 
-      // 2. WASM-only bundle.targets = ["wasm"] keeps 100% inline behavior!
+      // 2. WASM-only bundle.targets = ["wasm"] keeps 100% inline behavior, retains top-level
+      //    `localFont` across consecutive builds, and prunes stale `draki-assets/` when re-emitting!
       writeFileSync(
         join(tmp, "draki.json"),
         JSON.stringify({
@@ -167,13 +185,18 @@ describe("Iced updater-plus friendly SVG pooling & bundle.inlineAssetMaxBytes", 
       await buildProject(
         defineConfig({
           appDir: "./app",
-          target: iced({ outDir: "./src/gen-wasm", format: false }),
+          target: iced({ outDir: "./src/gen-desktop", format: false }),
         }),
         tmp,
       );
-      const wasmRs = readFileSync(join(tmp, "src/gen-wasm/mod.rs"), "utf8");
+      const wasmRs = readFileSync(join(tmp, "src/gen-desktop/mod.rs"), "utf8");
       assert.ok(!wasmRs.includes("draki_runtime::resource_path"));
-      assert.ok(!existsSync(join(tmp, "src/gen-wasm/draki-assets")));
+      assert.match(wasmRs, /include_bytes!\("fonts\/display\.ttf"\)/);
+      assert.deepEqual(readFileSync(join(tmp, "src/gen-desktop/fonts/display.ttf")), largeTtf);
+      assert.ok(
+        !existsSync(join(tmp, "src/gen-desktop/draki-assets")),
+        "stale draki-assets/ directory must be pruned when assets transition back to inline",
+      );
     } finally {
       clearRegisteredAssets();
       rmSync(tmp, { recursive: true, force: true });

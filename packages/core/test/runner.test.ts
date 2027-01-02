@@ -396,7 +396,8 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
       const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
       const coreJsxUrl = pathToFileURL(resolve(THIS_DIR, "../src/jsx-runtime.ts")).href;
 
-      // Component intentionally calls `console.log(...)` during render to prove stdout stays pure NDJSON!
+      // Component intentionally calls `console.log`, `console.dir`, AND raw `process.stdout.write`
+      // (without trailing newline!) during render to prove stdout stays 100% pure NDJSON!
       writeFileSync(
         join(dir, "app/page.tsx"),
         [
@@ -404,6 +405,8 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
           `import { jsx } from ${JSON.stringify(coreJsxUrl)};`,
           "export default function Page() {",
           '  console.log("USER_COMPONENT_CONSOLE_LOG_NOISE");',
+          '  console.dir({ leakProbe: "CONSOLE_DIR_NOISE" });',
+          '  process.stdout.write("RAW_STDOUT_PARTIAL_BYTES");',
           '  return jsx(Text, { children: "Pure NDJSON Output" });',
           "}",
         ].join("\n"),
@@ -437,14 +440,31 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
           stderrText += chunk;
         });
 
-        child.stdin.write(`${JSON.stringify({ id: 10, rootDir: dir })}\n`);
-        child.stdin.write(`${JSON.stringify({ id: 11, config: join(dir, "missing.json") })}\n`);
-        child.stdin.end();
+        let exitCode: number | null = null;
+        try {
+          child.stdin.write(`${JSON.stringify({ id: 10, rootDir: dir })}\n`);
+          child.stdin.write(`${JSON.stringify({ id: 11, config: join(dir, "missing.json") })}\n`);
+          child.stdin.end();
 
-        const exitCode = await new Promise<number | null>((res, rej) => {
-          child.once("error", rej);
-          child.once("close", (code) => res(code));
-        });
+          exitCode = await new Promise<number | null>((res, rej) => {
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              rej(new Error(`daemon subprocess (${mode}) hung after stdin EOF`));
+            }, 15_000);
+            child.once("error", (err) => {
+              clearTimeout(timer);
+              rej(err);
+            });
+            child.once("close", (code) => {
+              clearTimeout(timer);
+              res(code);
+            });
+          });
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+        }
 
         assert.equal(
           exitCode,
@@ -469,15 +489,218 @@ describe("draki runner draki.json parsing & native engine codegen", () => {
         if (!second.ok) assert.equal(second.id, 11);
 
         assert.ok(
-          stderrText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE"),
-          "console.log during daemon build must be routed to stderr",
+          stderrText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE") &&
+            stderrText.includes("CONSOLE_DIR_NOISE") &&
+            stderrText.includes("RAW_STDOUT_PARTIAL_BYTES"),
+          "console.log, console.dir, and raw process.stdout.write must all route to stderr",
         );
         assert.ok(
-          !stdoutText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE"),
-          "console.log must never leak onto NDJSON stdout",
+          !stdoutText.includes("USER_COMPONENT_CONSOLE_LOG_NOISE") &&
+            !stdoutText.includes("CONSOLE_DIR_NOISE") &&
+            !stdoutText.includes("RAW_STDOUT_PARTIAL_BYTES"),
+          "no console or raw process.stdout.write bytes may ever leak onto NDJSON stdout",
         );
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runRunnerDaemon preserves top-level localFont, localLottie, and localImage across warm rebuilds, isolates ambient DRAKI_RELEASE, and honors custom --config inlineAssetMaxBytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "draki-runner-daemon-assets-"));
+    const prevStylePlugin = getActiveStylePlugin();
+    const prevReleaseEnv = process.env.DRAKI_RELEASE;
+    const prevIncludeAbsEnv = process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+    process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = "1";
+    // Simulate ambient DRAKI_RELEASE=1 in caller shell; non-release daemon requests must NOT inherit it!
+    process.env.DRAKI_RELEASE = "1";
+    try {
+      scaffoldTempIcedProject(dir, "Asset Pass 1");
+      const coreIndexUrl = pathToFileURL(resolve(THIS_DIR, "../src/index.ts")).href;
+      mkdirSync(join(dir, "assets"), { recursive: true });
+
+      const pngV1 = Buffer.alloc(4096, 0x21);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngV1, 0);
+      const pngV2 = Buffer.alloc(4096, 0x42);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngV2, 0);
+      const fontTtf = Buffer.alloc(3072, 0x33);
+      Buffer.from([0x00, 0x01, 0x00, 0x00]).copy(fontTtf, 0);
+      const lottieJson = {
+        v: "5.7.4",
+        fr: 30,
+        ip: 0,
+        op: 15,
+        w: 64,
+        h: 64,
+        layers: [
+          {
+            ty: 1,
+            ip: 0,
+            op: 15,
+            sw: 32,
+            sh: 32,
+            sc: "#ff5500",
+            ks: {},
+          },
+        ],
+      };
+
+      writeFileSync(join(dir, "assets/hero.png"), pngV1);
+      writeFileSync(join(dir, "assets/brand.ttf"), fontTtf);
+      writeFileSync(join(dir, "assets/spin.json"), JSON.stringify(lottieJson));
+
+      // Remove default draki.json and use a custom-named `draki.custom.json` with inlineAssetMaxBytes = 2048.
+      rmSync(join(dir, "draki.json"), { force: true });
+      const customCfg = join(dir, "draki.custom.json");
+      writeFileSync(
+        customCfg,
+        JSON.stringify(
+          {
+            engine: "iced",
+            appDir: "./app",
+            outDir: "./src/generated",
+            format: false,
+            bundle: { inlineAssetMaxBytes: 2048 },
+          },
+          null,
+          2,
+        ),
+      );
+
+      // Declare localFont, localLottie, and localImage at TOP LEVEL of `app/page.tsx`!
+      writeFileSync(
+        join(dir, "app/page.tsx"),
+        [
+          `import { Column, Image, Lottie, Text, localFont, localImage, localLottie } from ${JSON.stringify(coreIndexUrl)};`,
+          'const hero = localImage("../assets/hero.png");',
+          'const brandFont = localFont({ family: "Daemon Brand", files: "../assets/brand.ttf" });',
+          'const spinner = localLottie("../assets/spin.json");',
+          "export default function Page() {",
+          "  return (",
+          "    <Column>",
+          "      <Image src={hero} />",
+          "      <Lottie src={spinner} />",
+          '      <Text style={{ fontFamily: brandFont.family }}>Warm Assets</Text>',
+          "    </Column>",
+          "  );",
+          "}",
+        ].join("\n"),
+      );
+
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const errorOutput = new PassThrough();
+      const responses: RunnerDaemonResponse[] = [];
+      let waiter: ((r: RunnerDaemonResponse) => void) | null = null;
+      let rem = "";
+      output.setEncoding("utf8");
+      output.on("data", (chunk: string) => {
+        rem += chunk;
+        let idx = rem.indexOf("\n");
+        while (idx !== -1) {
+          const parsed = JSON.parse(rem.slice(0, idx)) as RunnerDaemonResponse;
+          rem = rem.slice(idx + 1);
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w(parsed);
+          } else {
+            responses.push(parsed);
+          }
+          idx = rem.indexOf("\n");
+        }
+      });
+      const next = (): Promise<RunnerDaemonResponse> =>
+        responses.length > 0
+          ? Promise.resolve(responses.shift()!)
+          : new Promise((res) => {
+              waiter = res;
+            });
+
+      const loop = runRunnerDaemon({ input, output, errorOutput });
+
+      // Build #1: custom config externalizes > 2048 B assets AND retains absFile despite ambient DRAKI_RELEASE=1.
+      input.write(
+        `${JSON.stringify({
+          id: 1,
+          rootDir: dir,
+          config: "draki.custom.json",
+          devtools: true,
+        })}\n`,
+      );
+      const r1 = await next();
+      assert.equal(r1.ok, true, r1.ok ? "" : r1.error);
+      const rs1 = readFileSync(join(dir, "src/generated/mod.rs"), "utf8");
+      const heroMatch1 =
+        /draki_runtime::resource_path\("(draki-assets\/images\/hero-[0-9a-f]{8}\.png)"\)/.exec(
+          rs1,
+        );
+      assert.ok(heroMatch1, "custom --config inlineAssetMaxBytes must externalize hero.png");
+      assert.match(rs1, /draki_runtime::resource_path\("draki-assets\/fonts\/brand\.ttf"\)/);
+      assert.match(rs1, /LOTTIE_ASSET_0/);
+      if (!r1.ok) throw new Error(r1.error);
+      const codemapRel = r1.files.find((f) => f.endsWith(".draki-codemap.json"));
+      assert.ok(codemapRel, `expected devtools codemap in r1.files, got: ${r1.files.join(", ")}`);
+      const codemapDev = readFileSync(join(dir, codemapRel), "utf8");
+      assert.ok(
+        codemapDev.includes("absFile"),
+        "ambient DRAKI_RELEASE=1 must not leak into daemon dev requests omitting release",
+      );
+
+      // Build #2: overwrite `assets/hero.png` on disk WITHOUT editing `app/page.tsx`!
+      // Top-level localFont, localLottie, and updated localImage must all re-register cleanly,
+      // and stale hero-<oldhash>.png in draki-assets/images/ must be pruned!
+      writeFileSync(join(dir, "assets/hero.png"), pngV2);
+      input.write(
+        `${JSON.stringify({
+          id: 2,
+          rootDir: dir,
+          config: "draki.custom.json",
+          devtools: true,
+        })}\n`,
+      );
+      const r2 = await next();
+      assert.equal(r2.ok, true, r2.ok ? "" : r2.error);
+      const rs2 = readFileSync(join(dir, "src/generated/mod.rs"), "utf8");
+      const heroMatch2 =
+        /draki_runtime::resource_path\("(draki-assets\/images\/hero-[0-9a-f]{8}\.png)"\)/.exec(
+          rs2,
+        );
+      assert.ok(heroMatch2);
+      assert.notEqual(
+        heroMatch2[1],
+        heroMatch1[1],
+        "on-disk asset replacement must update content-hashed filename without editing page.tsx",
+      );
+      assert.ok(
+        !existsSync(join(dir, "src/generated", heroMatch1[1]!)),
+        "superseded externalized asset must be pruned from draki-assets/",
+      );
+      assert.deepEqual(readFileSync(join(dir, "src/generated", heroMatch2[1]!)), pngV2);
+      assert.match(
+        rs2,
+        /draki_runtime::resource_path\("draki-assets\/fonts\/brand\.ttf"\)/,
+        "top-level localFont must survive consecutive warm daemon rebuilds",
+      );
+      assert.match(rs2, /LOTTIE_ASSET_0/, "top-level localLottie must survive warm rebuilds");
+
+      input.end();
+      await loop;
+      assert.equal(process.env.DRAKI_RELEASE, "1", "ambient DRAKI_RELEASE must be restored");
+    } finally {
+      if (prevIncludeAbsEnv === undefined) {
+        delete process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS;
+      } else {
+        process.env.DRAKI_DEVTOOLS_INCLUDE_ABS_PATHS = prevIncludeAbsEnv;
+      }
+      if (prevReleaseEnv === undefined) {
+        delete process.env.DRAKI_RELEASE;
+      } else {
+        process.env.DRAKI_RELEASE = prevReleaseEnv;
+      }
+      setActiveStylePlugin(prevStylePlugin);
+      clearStylePluginCache();
+      clearCompilerPluginCache();
       rmSync(dir, { recursive: true, force: true });
     }
   });

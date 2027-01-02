@@ -188,15 +188,20 @@ fn format_manifest_rel_path(path: &Path, out_dir: &Path, flat_urls: bool) -> Str
         .replace('\\', "/")
 }
 
+fn resolve_flat_urls(options: &BundleOptions) -> bool {
+    options.config.updater.flat_asset_urls.unwrap_or_else(|| {
+        std::env::var("DRAKI_UPDATER_FLAT_URLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
 fn build_update_manifest(
     options: &BundleOptions,
     artifacts: &[BundleArtifact],
     write_blockmaps: bool,
 ) -> Result<UpdateManifest> {
-    let flat_urls = options.config.updater.flat_asset_urls.unwrap_or(false)
-        || std::env::var("DRAKI_UPDATER_FLAT_URLS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let flat_urls = resolve_flat_urls(options);
     let mut entries = Vec::with_capacity(artifacts.len());
 
     for artifact in artifacts {
@@ -504,10 +509,7 @@ fn artifact_path_for(
     artifacts: &[BundleArtifact],
     entry: &UpdateArtifactEntry,
 ) -> Result<PathBuf> {
-    let flat_urls = options.config.updater.flat_asset_urls.unwrap_or(false)
-        || std::env::var("DRAKI_UPDATER_FLAT_URLS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let flat_urls = resolve_flat_urls(options);
     artifacts
         .iter()
         .find(|artifact| {

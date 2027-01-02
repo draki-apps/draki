@@ -54,14 +54,48 @@ pub fn find_runner_script(project_dir: &Path) -> Result<PathBuf> {
     let abs = resolve_abs_dir(project_dir);
     for ancestor in abs.ancestors() {
         let candidates = [
-            ancestor.join("node_modules").join("@draki").join("core").join("src").join("runner.ts"),
-            ancestor.join("node_modules").join("@draki").join("core").join("dist").join("runner.js"),
-            ancestor.join("node_modules").join("draki").join("src").join("runner.ts"),
-            ancestor.join("node_modules").join("draki").join("dist").join("runner.js"),
-            ancestor.join("packages").join("core").join("src").join("runner.ts"),
-            ancestor.join("packages").join("core").join("dist").join("runner.js"),
-            ancestor.join("packages").join("draki").join("src").join("runner.ts"),
-            ancestor.join("packages").join("draki").join("dist").join("runner.js"),
+            ancestor
+                .join("node_modules")
+                .join("@draki")
+                .join("core")
+                .join("src")
+                .join("runner.ts"),
+            ancestor
+                .join("node_modules")
+                .join("@draki")
+                .join("core")
+                .join("dist")
+                .join("runner.js"),
+            ancestor
+                .join("node_modules")
+                .join("draki")
+                .join("src")
+                .join("runner.ts"),
+            ancestor
+                .join("node_modules")
+                .join("draki")
+                .join("dist")
+                .join("runner.js"),
+            ancestor
+                .join("packages")
+                .join("core")
+                .join("src")
+                .join("runner.ts"),
+            ancestor
+                .join("packages")
+                .join("core")
+                .join("dist")
+                .join("runner.js"),
+            ancestor
+                .join("packages")
+                .join("draki")
+                .join("src")
+                .join("runner.ts"),
+            ancestor
+                .join("packages")
+                .join("draki")
+                .join("dist")
+                .join("runner.js"),
         ];
         for candidate in candidates {
             if candidate.is_file() {
@@ -95,19 +129,60 @@ pub fn find_local_tool(project_dir: &Path, tool: &str) -> Option<PathBuf> {
                 }
             }
         }
-        let direct = bin_dir.join(tool);
-        if direct.is_file() {
-            return Some(direct);
+        #[cfg(not(windows))]
+        {
+            let direct = bin_dir.join(tool);
+            if direct.is_file() {
+                return Some(direct);
+            }
         }
     }
     None
 }
 
-/// Prefers a local package-manager shim and falls back to the bare program name.
+/// Prefers a local `node_modules/.bin` shim, resolves Windows `.exe`/`.cmd`/`.bat` shims on `PATH`,
+/// and falls back to the bare program name.
 pub fn resolve_local_program(project_dir: &Path, program: &str) -> String {
-    find_local_tool(project_dir, program)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| program.to_string())
+    if let Some(local) = find_local_tool(project_dir, program) {
+        return local.to_string_lossy().into_owned();
+    }
+    #[cfg(windows)]
+    if let Some(on_path) = find_windows_path_program(program) {
+        return on_path.to_string_lossy().into_owned();
+    }
+    program.to_string()
+}
+
+#[cfg(any(windows, test))]
+fn find_windows_path_program_in_dirs<'a>(
+    program: &str,
+    dirs: impl IntoIterator<Item = &'a Path>,
+) -> Option<PathBuf> {
+    if Path::new(program).extension().is_some() {
+        for dir in dirs {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        return None;
+    }
+    for dir in dirs {
+        for ext in ["exe", "cmd", "bat"] {
+            let candidate = dir.join(format!("{program}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_windows_path_program(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    find_windows_path_program_in_dirs(program, dirs.iter().map(PathBuf::as_path))
 }
 
 /// Resolves `(abs_project_dir, program, base_args)` used to invoke `@draki/core`'s runner
@@ -240,8 +315,15 @@ impl Drop for ResolvedCodegenConfig {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodegenRunnerBundleJson {
+    inline_asset_max_bytes: u64,
+}
+
 /// Minimal single-engine JSON payload matching `@draki/core/src/runner.ts`'s `parseDrakiJson`.
-/// Omits `targets` and bundler-only fields.
+/// Omits `targets` and packaging-only bundler fields while forwarding `bundle.inlineAssetMaxBytes`
+/// when configured for non-WASM-only targets.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CodegenRunnerJson<'a> {
@@ -264,6 +346,8 @@ struct CodegenRunnerJson<'a> {
     css: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style_plugin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle: Option<CodegenRunnerBundleJson>,
 }
 
 /// Prepares the config path to pass to `@draki/core`'s `runner.ts`, reusing `abs_config` directly
@@ -290,6 +374,21 @@ pub fn prepare_resolved_codegen_config(
         });
     }
 
+    let codegen_bundle = resolved.bundle.as_ref().and_then(|b| {
+        let wasm_only = !b.targets.is_empty()
+            && b.targets
+                .iter()
+                .all(|fmt| *fmt == draki_runtime::BundleFormat::Wasm);
+        if wasm_only {
+            None
+        } else {
+            b.inline_asset_max_bytes
+                .map(|inline_asset_max_bytes| CodegenRunnerBundleJson {
+                    inline_asset_max_bytes,
+                })
+        }
+    });
+
     let payload = CodegenRunnerJson {
         engine: resolved.engine,
         engine_package: resolved.engine_package.as_deref(),
@@ -304,6 +403,7 @@ pub fn prepare_resolved_codegen_config(
         mdx: resolved.mdx.as_ref(),
         css: resolved.css.as_deref(),
         style_plugin: resolved.style_plugin.as_deref(),
+        bundle: codegen_bundle,
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .context("failed to serialize resolved codegen draki.json")?;
@@ -463,7 +563,7 @@ pub fn parse_warm_build_response(raw_line: &str) -> Result<WarmBuildResponse> {
         .with_context(|| format!("invalid NDJSON response from warm TS runner: {trimmed}"))
 }
 
-const WARM_RUNNER_EOF_GRACE: Duration = Duration::from_millis(250);
+const WARM_RUNNER_EOF_GRACE: Duration = Duration::from_millis(1500);
 
 struct WarmRunnerProcess {
     child: Child,
@@ -549,7 +649,8 @@ impl WarmRunner {
             .as_mut()
             .is_some_and(|proc| !matches!(proc.child.try_wait(), Ok(None)));
         if exited {
-            self.shutdown();
+            // `try_wait()` already reaped the direct child; drop handles without signaling old PID.
+            self.active = None;
         }
         self.active.is_some()
     }
@@ -788,6 +889,7 @@ impl Drop for WarmRunner {
 
 fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
     const POLL_STEP: Duration = Duration::from_millis(5);
+    const TERM_GRACE: Duration = Duration::from_millis(50);
 
     let deadline = Instant::now() + eof_grace;
     let mut reaped = false;
@@ -803,23 +905,39 @@ fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
         std::thread::sleep(remaining.min(POLL_STEP));
     }
 
+    if reaped {
+        return;
+    }
+
     #[cfg(unix)]
     {
         if let Ok(pgid) = libc::pid_t::try_from(child.id())
             && pgid > 1
         {
-            // SAFETY: `pgid > 1`, so `-pgid <= -2` targets only the runner's process group.
-            if unsafe { libc::kill(-pgid, 0) == 0 } {
-                // SAFETY: `pgid > 1`, sending SIGTERM then SIGKILL to remaining group members.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
+            // SAFETY: `child` has not been reaped yet (`reaped == false`), so POSIX pins `pgid`
+            // in the kernel process table and `-pgid <= -2` targets only the runner's group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            let term_deadline = Instant::now() + TERM_GRACE;
+            loop {
+                if !reaped && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    reaped = true;
                 }
-                std::thread::sleep(Duration::from_millis(20));
-                // SAFETY: `pgid > 1`, cleaning up any surviving process group members.
-                if unsafe { libc::kill(-pgid, 0) == 0 } {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
+                let group_alive = unsafe { libc::kill(-pgid, 0) == 0 };
+                if reaped && !group_alive {
+                    return;
+                }
+                let remaining = term_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(POLL_STEP));
+            }
+            // SAFETY: either `child` is still unreaped or `-pgid` still has live group members.
+            if !reaped || unsafe { libc::kill(-pgid, 0) == 0 } {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
                 }
             }
         }
@@ -827,15 +945,13 @@ fn shutdown_warm_runner_child(child: &mut Child, eof_grace: Duration) {
 
     #[cfg(windows)]
     {
-        if !reaped {
-            let pid = child.id();
-            if pid > 0 {
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+        let pid = child.id();
+        if pid > 0 {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -1663,18 +1779,151 @@ writeFileSync("clean_eof.txt", `eof:${inMemoryBuildCount}`);
 
         let spawns = fs::read_to_string(project.path().join("spawns.log")).unwrap();
         assert_eq!(spawns.lines().count(), 1);
+        assert!(daemon_pid > 0);
         assert_eq!(
             fs::read_to_string(project.path().join("clean_eof.txt")).unwrap(),
             "eof:4",
             "Drop must close stdin first so the warm daemon exits cleanly on EOF"
         );
+    }
 
-        #[cfg(unix)]
-        if let Ok(pid) = libc::pid_t::try_from(daemon_pid)
-            && pid > 1
+    #[test]
+    fn warm_runner_recovers_from_id_mismatch_terminates_wedged_process_group_and_forwards_inline_asset_limit()
+     {
+        // 1. Windows PATH shim lookup prefers `.exe` > `.cmd` > `.bat` and ignores bare POSIX shims.
+        let win_bins = tempfile::tempdir().expect("temp win bins");
+        fs::write(win_bins.path().join("pnpm"), b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            find_windows_path_program_in_dirs("pnpm", [win_bins.path()]),
+            None
+        );
+        let pnpm_cmd = win_bins.path().join("pnpm.cmd");
+        fs::write(&pnpm_cmd, b"@echo off\r\n").unwrap();
+        assert_eq!(
+            find_windows_path_program_in_dirs("pnpm", [win_bins.path()]),
+            Some(pnpm_cmd)
+        );
+        let node_exe = win_bins.path().join("node.exe");
+        fs::write(&node_exe, b"MZ").unwrap();
+        fs::write(win_bins.path().join("node.cmd"), b"@echo off\r\n").unwrap();
+        assert_eq!(
+            find_windows_path_program_in_dirs("node", [win_bins.path()]),
+            Some(node_exe)
+        );
+
+        // 2. Materialized multi-engine codegen config forwards `bundle.inlineAssetMaxBytes` while
+        //    omitting it for WASM-only targets.
+        let cfg_dir = tempfile::tempdir().expect("temp cfg dir");
+        let cfg_file = cfg_dir.path().join("draki.json");
+        let multi_with_limit = DrakiConfig::parse_str(
+            r#"{
+                "engine": "iced",
+                "bundle": { "inlineAssetMaxBytes": 16384 },
+                "targets": {
+                    "iced": { "outDir": "./src/gen/iced", "bundle": { "targets": ["wasm"] } },
+                    "gpui": { "outDir": "./src/gen/gpui", "bundle": { "inlineAssetMaxBytes": 4096 } }
+                }
+            }"#,
+            &cfg_file,
+        )
+        .unwrap();
+        let gpui_res = multi_with_limit
+            .resolve_for_engine(Some(Engine::Gpui))
+            .unwrap();
         {
-            // SAFETY: signal 0 only checks process existence after Drop reaped child.
-            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+            let guard = prepare_resolved_codegen_config(
+                cfg_dir.path(),
+                &cfg_file,
+                Some(&multi_with_limit),
+                Some(&gpui_res),
+            )
+            .unwrap();
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+            assert_eq!(val["bundle"]["inlineAssetMaxBytes"], 4096);
+        }
+        let iced_wasm_res = multi_with_limit
+            .resolve_for_engine(Some(Engine::Iced))
+            .unwrap();
+        {
+            let guard = prepare_resolved_codegen_config(
+                cfg_dir.path(),
+                &cfg_file,
+                Some(&multi_with_limit),
+                Some(&iced_wasm_res),
+            )
+            .unwrap();
+            let val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+            assert!(
+                val.get("bundle").is_none(),
+                "WASM-only target must omit inlineAssetMaxBytes in materialized codegen JSON"
+            );
+        }
+
+        // 3. Response ID mismatch triggers transport shutdown + single respawn recovery.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dist_dir = dir.path().join("node_modules/@draki/core/dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        let cfg = dir.path().join("draki.json");
+        fs::write(&cfg, r#"{"engine":"iced"}"#).unwrap();
+        fs::write(
+            dist_dir.join("runner.js"),
+            r#"import { existsSync, writeFileSync } from "node:fs";
+import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  if (!existsSync("bad_id_once.flag")) {
+    writeFileSync("bad_id_once.flag", "1");
+    process.stdout.write(JSON.stringify({ ok: true, id: 999999, targets: ["iced"], files: [] }) + "\n");
+    continue;
+  }
+  process.stdout.write(JSON.stringify({ ok: true, id: req.id, targets: ["iced"], files: ["ok.rs"] }) + "\n");
+}
+"#,
+        )
+        .unwrap();
+
+        let mut warm = WarmRunner::new(dir.path());
+        let resp = warm
+            .build(&WarmBuildRequest {
+                config: Some(cfg.to_string_lossy().into_owned()),
+                ..WarmBuildRequest::default()
+            })
+            .expect("WarmRunner must discard desynchronized daemon and retry on fresh spawn");
+        assert_eq!(resp.files, vec!["ok.rs"]);
+        assert_eq!(warm.spawn_count(), 2);
+        drop(warm);
+
+        // 4. Unix: wedged daemon ignoring stdin EOF & SIGTERM + background grandchild is reaped via -pgid.
+        #[cfg(unix)]
+        {
+            let hang_dir = tempfile::tempdir().expect("temp hang dir");
+            let mut hung = WarmRunner::with_custom_command(
+                hang_dir.path(),
+                "sh",
+                vec![
+                    "-c".to_string(),
+                    r#"trap '' TERM; sleep 30 & read -r _line; printf '{"ok":true,"id":1,"targets":["iced"],"files":[]}\n'; sleep 30"#.to_string(),
+                ],
+                Vec::new(),
+            );
+            hung.build(&WarmBuildRequest::default())
+                .expect("initial reply before hang");
+            let pgid = libc::pid_t::try_from(hung.child_pid().unwrap()).unwrap();
+            hung.shutdown();
+            assert!(!hung.is_warm());
+            let wait_deadline = Instant::now() + Duration::from_secs(1);
+            while unsafe { libc::kill(-pgid, 0) } == 0 && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                unsafe { libc::kill(-pgid, 0) },
+                -1,
+                "entire warm-runner process group (including grandchild) must be terminated"
+            );
         }
     }
 

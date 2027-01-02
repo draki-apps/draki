@@ -81,7 +81,7 @@ fn sanitize_relative_resource_path(rel_path: &Path) -> PathBuf {
     let mut cleaned = PathBuf::new();
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(seg) => cleaned.push(seg),
+            Component::Normal(seg) => push_sanitized_segment(&mut cleaned, seg),
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
             Component::ParentDir => {
                 cleaned.pop();
@@ -89,6 +89,61 @@ fn sanitize_relative_resource_path(rel_path: &Path) -> PathBuf {
         }
     }
     cleaned
+}
+
+fn push_sanitized_segment(cleaned: &mut PathBuf, seg: &OsStr) {
+    let Some(text) = seg.to_str() else {
+        cleaned.push(seg);
+        return;
+    };
+    if !text.contains('\\') && !looks_like_windows_drive_segment(text) {
+        cleaned.push(text);
+        return;
+    }
+
+    let mut normalized = text;
+    if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\"))
+        .or_else(|| normalized.strip_prefix(r"\\.\"))
+    {
+        normalized = rest;
+    }
+    normalized = normalized.trim_start_matches(['/', '\\']);
+
+    let mut first_non_empty = true;
+    for part in normalized.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if first_non_empty {
+            first_non_empty = false;
+            if let Some(rest) = strip_windows_drive_prefix(part) {
+                if !rest.is_empty() && rest != "." {
+                    if rest == ".." {
+                        cleaned.pop();
+                    } else {
+                        cleaned.push(rest);
+                    }
+                }
+                continue;
+            }
+        }
+        if part == ".." {
+            cleaned.pop();
+            continue;
+        }
+        cleaned.push(part);
+    }
+}
+
+fn looks_like_windows_drive_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_windows_drive_prefix(segment: &str) -> Option<&str> {
+    looks_like_windows_drive_segment(segment).then(|| &segment[2..])
 }
 
 fn bundled_candidates(exe: &Path, exe_dir: &Path, clean_rel: &Path) -> Vec<PathBuf> {
@@ -107,6 +162,13 @@ fn probe_workspace_dir(base: &Path, clean_rel: &Path) -> Option<PathBuf> {
     let direct_gen = base.join("src").join("generated").join(clean_rel);
     if direct_gen.exists() {
         return Some(direct_gen);
+    }
+
+    for custom_out in configured_workspace_out_dirs(base) {
+        let cand = base.join(custom_out).join(clean_rel);
+        if cand.exists() {
+            return Some(cand);
+        }
     }
 
     let direct = base.join(clean_rel);
@@ -131,6 +193,36 @@ fn probe_workspace_dir(base: &Path, clean_rel: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+fn configured_workspace_out_dirs(base: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = fs::read_to_string(base.join("draki.json")) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return Vec::new();
+    };
+
+    let mut dirs = Vec::new();
+    let mut push_out_dir = |val: Option<&serde_json::Value>| {
+        if let Some(dir_str) = val.and_then(serde_json::Value::as_str) {
+            let clean = sanitize_relative_resource_path(Path::new(dir_str.trim()));
+            if !clean.as_os_str().is_empty() && !dirs.contains(&clean) {
+                dirs.push(clean);
+            }
+        }
+    };
+
+    push_out_dir(obj.get("outDir"));
+    if let Some(targets) = obj.get("targets").and_then(serde_json::Value::as_object) {
+        for entry in targets.values() {
+            push_out_dir(entry.as_object().and_then(|t| t.get("outDir")));
+        }
+    }
+    dirs
 }
 
 fn fallback_bundled_path(current_exe: Option<&Path>, clean_rel: &Path) -> PathBuf {
@@ -192,18 +284,72 @@ mod tests {
     }
 
     #[test]
-    fn env_override_takes_highest_precedence_and_sanitizes_traversal() {
+    fn env_override_takes_highest_precedence_and_sanitizes_posix_and_windows_traversals() {
         let tmp = TempDir::new().unwrap();
         let override_dir = tmp.path().join("custom-res");
-        let resolved = resolve_resource_path_with(
-            Path::new("../draki-assets/images/hero.png"),
-            Some(&override_dir),
-            None,
-            None,
-        );
+        for raw in [
+            "../draki-assets/images/hero.png",
+            "/evil/../../draki-assets/sub/../images/./hero.png",
+            r"..\..\draki-assets\images\hero.png",
+            r"C:\evil\..\draki-assets\images\hero.png",
+            r"C:draki-assets\sub\..\images\hero.png",
+            r"\\?\D:\bundle\..\..\draki-assets\images\hero.png",
+        ] {
+            let resolved =
+                resolve_resource_path_with(Path::new(raw), Some(&override_dir), None, None);
+            assert_eq!(
+                resolved,
+                override_dir
+                    .join("draki-assets")
+                    .join("images")
+                    .join("hero.png"),
+                "failed sanitizing resource path `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_strict_tier_precedence_and_discovers_custom_draki_json_out_dir() {
+        let tmp = TempDir::new().unwrap();
+        let rel = Path::new("draki-assets/images/hero.png");
+
+        let mac_app = tmp.path().join("Spark.app/Contents");
+        let mac_exe = mac_app.join("MacOS/spark");
+        let bundled_asset = mac_app.join("Resources").join(rel);
+        fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(bundled_asset.parent().unwrap()).unwrap();
+        fs::write(&mac_exe, b"bin").unwrap();
+        fs::write(&bundled_asset, b"bundled").unwrap();
+
+        let dev_ws = tmp.path().join("custom-out-workspace");
+        fs::create_dir_all(&dev_ws).unwrap();
+        fs::write(
+            dev_ws.join("draki.json"),
+            r#"{"engine":"gpui","targets":{"gpui":{"outDir":"./src/gen/gpui"}}}"#,
+        )
+        .unwrap();
+        let custom_dev_asset = dev_ws.join("src/gen/gpui").join(rel);
+        fs::create_dir_all(custom_dev_asset.parent().unwrap()).unwrap();
+        fs::write(&custom_dev_asset, b"dev").unwrap();
+
+        // Tier 1 (non-empty env) beats Tier 2 (existing bundled) and Tier 3 (existing dev workspace).
+        let override_dir = tmp.path().join("env-res");
         assert_eq!(
-            resolved,
-            override_dir.join("draki-assets/images/hero.png")
+            resolve_resource_path_with(rel, Some(&override_dir), Some(&mac_exe), Some(&dev_ws)),
+            override_dir.join(rel)
+        );
+
+        // Empty DRAKI_RESOURCE_DIR ("") falls through; Tier 2 (bundled) beats Tier 3 (cwd).
+        assert_eq!(
+            resolve_resource_path_with(rel, Some(Path::new("")), Some(&mac_exe), Some(&dev_ws)),
+            bundled_asset
+        );
+
+        // When bundled resource is absent, Tier 3 finds custom `targets.gpui.outDir` from `draki.json`.
+        fs::remove_file(&bundled_asset).unwrap();
+        assert_eq!(
+            resolve_resource_path_with(rel, None, Some(&mac_exe), Some(&dev_ws)),
+            custom_dev_asset
         );
     }
 

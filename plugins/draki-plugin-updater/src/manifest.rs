@@ -123,9 +123,9 @@ pub(crate) fn verify_sha256_reader(
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_bytes = 0u64;
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| UpdaterError::DifferentialFailed(format!("failed reading artifact stream: {err}")))?;
+        let n = reader.read(&mut buf).map_err(|err| {
+            UpdaterError::DifferentialFailed(format!("failed reading artifact stream: {err}"))
+        })?;
         if n == 0 {
             break;
         }

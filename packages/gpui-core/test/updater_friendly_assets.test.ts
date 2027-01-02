@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -122,10 +130,10 @@ describe("GPUI updater-plus friendly SVG pooling & bundle.inlineAssetMaxBytes", 
       mkdirSync(assetsDir, { recursive: true });
       mkdirSync(appDir, { recursive: true });
 
-      // 2 KiB small icon (<= 16384) vs 20 KiB large banner (> 16384)
-      const smallPng = Buffer.alloc(2048, 0x11);
+      // Exact boundary: 16384 B (<= 16384) stays inlined vs 16385 B (> 16384) externalizes
+      const smallPng = Buffer.alloc(16384, 0x11);
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(smallPng, 0);
-      const largePng = Buffer.alloc(20480, 0x22);
+      const largePng = Buffer.alloc(16385, 0x22);
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(largePng, 0);
 
       // 24 KiB TTF font (> 16384)
@@ -185,17 +193,26 @@ describe("GPUI updater-plus friendly SVG pooling & bundle.inlineAssetMaxBytes", 
         tmp,
       );
       const thresholdRs = readFileSync(join(tmp, "src/gen-threshold/mod.rs"), "utf8");
-      assert.match(thresholdRs, /include_bytes!\("images\/small-[0-9a-f]{8}\.png"\)/);
-      assert.match(
-        thresholdRs,
-        /draki_runtime::resource_path\("draki-assets\/images\/hero-[0-9a-f]{8}\.png"\)/,
-      );
+      const smallMatch = /include_bytes!\("(images\/small-[0-9a-f]{8}\.png)"\)/.exec(thresholdRs);
+      const heroMatch =
+        /draki_runtime::resource_path\("(draki-assets\/images\/hero-[0-9a-f]{8}\.png)"\)/.exec(
+          thresholdRs,
+        );
+      assert.ok(smallMatch, "at-threshold 16384 B image must stay inlined");
+      assert.ok(heroMatch, "over-threshold 16385 B image must externalize");
       assert.match(
         thresholdRs,
         /draki_runtime::resource_path\("draki-assets\/fonts\/brand\.ttf"\)/,
       );
-      assert.ok(existsSync(join(tmp, "src/gen-threshold/draki-assets/images")));
-      assert.ok(existsSync(join(tmp, "src/gen-threshold/draki-assets/fonts/brand.ttf")));
+      assert.deepEqual(readFileSync(join(tmp, "src/gen-threshold", smallMatch[1]!)), smallPng);
+      assert.deepEqual(readFileSync(join(tmp, "src/gen-threshold", heroMatch[1]!)), largePng);
+      assert.deepEqual(
+        readFileSync(join(tmp, "src/gen-threshold/draki-assets/fonts/brand.ttf")),
+        largeTtf,
+      );
+      assert.equal(readdirSync(join(tmp, "src/gen-threshold/images")).length, 1);
+      assert.equal(readdirSync(join(tmp, "src/gen-threshold/draki-assets/images")).length, 1);
+      assert.ok(!existsSync(join(tmp, "src/gen-threshold/fonts/brand.ttf")));
     } finally {
       clearRegisteredAssets();
       rmSync(tmp, { recursive: true, force: true });

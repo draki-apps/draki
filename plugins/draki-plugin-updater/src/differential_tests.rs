@@ -236,6 +236,26 @@ impl UpdateTransport for DifferentialMockTransport {
     }
 }
 
+fn sign_release_manifest(
+    target_version: &Version,
+    pub_date: Option<&str>,
+    platform_key: &str,
+    release: &mut PlatformRelease,
+    key_pair: &Ed25519KeyPair,
+) {
+    let payload = crate::canonical_manifest_signing_payload(
+        &target_version.to_string(),
+        platform_key,
+        &release.url,
+        &release.sha256,
+        release.size,
+        release.blockmap_url.as_deref(),
+        release.blockmap_sha256.as_deref(),
+        pub_date,
+    );
+    release.manifest_signature = Some(encode_base64_std(key_pair.sign(&payload).as_ref()));
+}
+
 fn build_signed_update(
     target_bytes: &[u8],
     blockmap_url: Option<&str>,
@@ -244,21 +264,31 @@ fn build_signed_update(
 ) -> AvailableUpdate {
     let sha256 = compute_sha256_hex(target_bytes);
     let signature = encode_base64_std(key_pair.sign(target_bytes).as_ref());
+    let target_version = Version::new(2, 0, 0);
+    let pub_date = Some("2026-12-26T00:00:00Z".to_string());
+    let mut release = PlatformRelease {
+        url: ARTIFACT_URL.to_string(),
+        sha256,
+        size: target_bytes.len() as u64,
+        blockmap_url: blockmap_url.map(str::to_string),
+        blockmap_sha256,
+        signature: Some(signature),
+        manifest_signature: None,
+    };
+    sign_release_manifest(
+        &target_version,
+        pub_date.as_deref(),
+        PLATFORM,
+        &mut release,
+        key_pair,
+    );
     AvailableUpdate {
         current_version: Version::new(1, 0, 0),
-        target_version: Version::new(2, 0, 0),
+        target_version,
         notes: "Differential release".to_string(),
-        pub_date: Some("2026-12-26T00:00:00Z".to_string()),
+        pub_date,
         platform_key: PLATFORM.to_string(),
-        release: PlatformRelease {
-            url: ARTIFACT_URL.to_string(),
-            sha256,
-            size: target_bytes.len() as u64,
-            blockmap_url: blockmap_url.map(str::to_string),
-            blockmap_sha256,
-            signature: Some(signature),
-            manifest_signature: None,
-        },
+        release,
     }
 }
 
@@ -301,7 +331,6 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
     let config = UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
         .unwrap()
         .with_platform_key(PLATFORM)
-        .allow_legacy_unsigned_manifest(true)
         .with_verifying_key(pub_key);
     let engine = UpdaterEngine::new(
         config,
@@ -389,7 +418,6 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&shifted_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&shifted_installer) as Arc<dyn UpdateInstaller>,
@@ -425,7 +453,6 @@ fn end_to_end_differential_update_on_512kib_artifact_reuses_blocks_and_verifies_
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&zero_delta_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&zero_delta_installer) as Arc<dyn UpdateInstaller>,
@@ -459,11 +486,19 @@ fn differential_update_rejects_missing_and_forged_ed25519_signatures_fail_closed
     let bm_gzip = v2_map.blockmap.to_gzip_bytes().unwrap();
     let bm_sha = compute_sha256_hex(&bm_gzip);
 
-    let (_expected_kp, expected_pub_key) = deterministic_keypair();
+    let (expected_kp, expected_pub_key) = deterministic_keypair();
     let wrong_kp = Ed25519KeyPair::from_seed_unchecked(&[0x44u8; 32]).unwrap();
 
-    // 1. Valid SHA-256 & valid differential reconstruction, but forged Ed25519 signature.
-    let forged_update = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha), &wrong_kp);
+    // 1. Valid manifest signature & valid differential reconstruction, but forged ARTIFACT Ed25519 signature.
+    let mut forged_update =
+        build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha.clone()), &wrong_kp);
+    sign_release_manifest(
+        &forged_update.target_version,
+        forged_update.pub_date.as_deref(),
+        &forged_update.platform_key,
+        &mut forged_update.release,
+        &expected_kp,
+    );
     let transport = Arc::new(DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()));
     let installer = Arc::new(RecordingInstaller::new());
     let listener = Arc::new(RecordingUpdateListener::new());
@@ -505,15 +540,14 @@ fn differential_update_rejects_missing_and_forged_ed25519_signatures_fail_closed
     );
 
     // 2. Missing signature when verifying_key is set must fail upfront before any network call.
-    let mut missing_sig_update = forged_update;
+    let mut missing_sig_update = forged_update.clone();
     missing_sig_update.release.signature = None;
-    let upfront_transport = Arc::new(DifferentialMockTransport::new(bm_gzip, v2));
+    let upfront_transport = Arc::new(DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()));
     let upfront_installer = Arc::new(RecordingInstaller::new());
     let upfront_engine = UpdaterEngine::new(
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(expected_pub_key),
         Arc::clone(&upfront_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&upfront_installer) as Arc<dyn UpdateInstaller>,
@@ -527,6 +561,37 @@ fn differential_update_rejects_missing_and_forged_ed25519_signatures_fail_closed
     assert_eq!(upfront_transport.range_count(), 0);
     assert_eq!(upfront_transport.full_download_count(), 0);
     assert_eq!(upfront_installer.call_count(), 0);
+
+    // 3. Tampering with `blockmap_url` or stripping `blockmap_sha256` on a signed manifest fails
+    //    closed under default `allow_legacy_unsigned_manifest == false` with zero network fetches.
+    let genuine = build_signed_update(&v2, Some(BLOCKMAP_URL), Some(bm_sha), &expected_kp);
+    let mut tampered_bm_url = genuine.clone();
+    tampered_bm_url.release.blockmap_url =
+        Some("https://releases.draki.dev/evil.blockmap".to_string());
+    let mut stripped_bm_sha = genuine;
+    stripped_bm_sha.release.blockmap_sha256 = None;
+
+    for bad_manifest_update in [tampered_bm_url, stripped_bm_sha] {
+        let t = Arc::new(DifferentialMockTransport::new(bm_gzip.clone(), v2.clone()));
+        let inst = Arc::new(RecordingInstaller::new());
+        let eng = UpdaterEngine::new(
+            UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
+                .unwrap()
+                .with_platform_key(PLATFORM)
+                .with_verifying_key(expected_pub_key),
+            Arc::clone(&t) as Arc<dyn UpdateTransport>,
+            Arc::clone(&inst) as Arc<dyn UpdateInstaller>,
+            Arc::new(DummyUpdateListener),
+        );
+        assert!(matches!(
+            eng.download_and_install_differential(&bad_manifest_update, Some(&v1)),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+        assert_eq!(t.blockmap_count(), 0);
+        assert_eq!(t.range_count(), 0);
+        assert_eq!(t.full_download_count(), 0);
+        assert_eq!(inst.call_count(), 0);
+    }
 }
 
 #[test]
@@ -559,7 +624,6 @@ fn high_delta_artifact_triggers_automatic_fallback_and_max_range_gap_coalesces_r
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&installer) as Arc<dyn UpdateInstaller>,
@@ -623,7 +687,6 @@ fn high_delta_artifact_triggers_automatic_fallback_and_max_range_gap_coalesces_r
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key(PLATFORM)
-                .allow_legacy_unsigned_manifest(true)
                 .with_verifying_key(pub_key)
                 .with_max_range_gap(max_gap),
             Arc::clone(&transport) as Arc<dyn UpdateTransport>,
@@ -697,7 +760,6 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&fallback_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&fallback_installer) as Arc<dyn UpdateInstaller>,
@@ -745,7 +807,6 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&double_tampered_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&double_tampered_installer) as Arc<dyn UpdateInstaller>,
@@ -782,7 +843,6 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&legacy_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&legacy_installer) as Arc<dyn UpdateInstaller>,
@@ -874,7 +934,6 @@ fn tampered_range_and_transport_failures_fall_back_and_double_tamper_fails_close
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::new(DifferentialMockTransport::new(bm_gzip, v2)),
         Arc::new(RecordingInstaller::failing("disk full")),
@@ -926,7 +985,6 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&blocked_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&blocked_installer) as Arc<dyn UpdateInstaller>,
@@ -954,7 +1012,6 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .allow_insecure_http(true),
         Arc::clone(&insecure_ok_transport) as Arc<dyn UpdateTransport>,
@@ -991,7 +1048,6 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&malformed_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&malformed_installer) as Arc<dyn UpdateInstaller>,
@@ -1023,7 +1079,6 @@ fn plaintext_http_blockmap_url_rejected_upfront_and_bad_blockmap_sha256_falls_ba
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key),
         Arc::clone(&fallback_transport) as Arc<dyn UpdateTransport>,
         Arc::clone(&fallback_installer) as Arc<dyn UpdateInstaller>,
@@ -1072,7 +1127,6 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         let cfg = UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_full_download_threshold(bad_threshold);
         assert!(
@@ -1119,7 +1173,6 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_full_download_threshold(0.30),
         Arc::clone(&strict_transport) as Arc<dyn UpdateTransport>,
@@ -1144,7 +1197,6 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
             UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
                 .unwrap()
                 .with_platform_key(PLATFORM)
-                .allow_legacy_unsigned_manifest(true)
                 .with_verifying_key(pub_key)
                 .with_full_download_threshold(permissive_threshold),
             Arc::clone(&transport) as Arc<dyn UpdateTransport>,
@@ -1178,7 +1230,6 @@ fn full_download_threshold_validation_and_runtime_enforcement() {
 
 #[test]
 fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_reconstruction() {
-    use std::io::Write;
     use tempfile::TempDir;
 
     let tmp = TempDir::new().unwrap();
@@ -1195,19 +1246,42 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
         *byte ^= 0xa5;
     }
 
-    // Seed v1 into the baseline cache via `store_baseline_package`.
-    let mut v1_file = tempfile::tempfile().unwrap();
-    v1_file.write_all(&v1).unwrap();
-    let v1_cached = crate::store_baseline_package(
-        &cache_dir,
-        &Version::new(1, 0, 0),
-        PLATFORM,
-        &mut v1_file,
-    )
-    .unwrap();
-    assert!(v1_cached.is_file());
-
+    // Cold-start Step 0: Upgrade 0.9.0 -> 1.0.0 with an empty `baseline_cache_dir` —
+    // falls back to verified full download and automatically seeds `1.0.0` into `baseline_cache_dir`!
     let (key_pair, pub_key) = deterministic_keypair();
+    let v1_map = BlockMap::generate(Cursor::new(&v1), "file", ChunkerConfig::default()).unwrap();
+    let v1_bm_gz = v1_map.blockmap.to_gzip_bytes().unwrap();
+    let v1_bm_sha = compute_sha256_hex(&v1_bm_gz);
+    let mut update_v1 = build_signed_update(&v1, Some(BLOCKMAP_URL), Some(v1_bm_sha), &key_pair);
+    update_v1.current_version = Version::new(0, 9, 0);
+    update_v1.target_version = Version::new(1, 0, 0);
+    sign_release_manifest(
+        &update_v1.target_version,
+        update_v1.pub_date.as_deref(),
+        &update_v1.platform_key,
+        &mut update_v1.release,
+        &key_pair,
+    );
+
+    let transport_v1 = Arc::new(DifferentialMockTransport::new(v1_bm_gz, v1.clone()));
+    let installer_v1 = Arc::new(RecordingInstaller::new());
+    let engine_v1 = UpdaterEngine::new(
+        UpdaterConfig::new("0.9.0", "https://releases.draki.dev/latest.json")
+            .unwrap()
+            .with_platform_key(PLATFORM)
+            .with_verifying_key(pub_key)
+            .with_baseline_cache_dir(&cache_dir),
+        Arc::clone(&transport_v1) as Arc<dyn UpdateTransport>,
+        Arc::clone(&installer_v1) as Arc<dyn UpdateInstaller>,
+        Arc::new(DummyUpdateListener),
+    );
+    let summary_v1 = engine_v1
+        .download_and_install_differential(&update_v1, None)
+        .expect("0.9.0 -> 1.0.0 cold-start full download should seed baseline cache");
+    assert!(!summary_v1.used_differential);
+    assert_eq!(transport_v1.full_download_count(), 1);
+    let v1_cached = cache_dir.join(format!("baseline-{PLATFORM}-1.0.0.pkg"));
+    assert!(v1_cached.is_file());
 
     // Step 1: Upgrade 1.0.0 -> 2.0.0 via `download_and_install_differential(..., None)` —
     // automatically loads cached 1.0.0 baseline, applies streaming differential patch, and promotes 2.0.0!
@@ -1222,7 +1296,6 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
         UpdaterConfig::new("1.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_baseline_cache_dir(&cache_dir),
         Arc::clone(&transport_v2) as Arc<dyn UpdateTransport>,
@@ -1258,6 +1331,13 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
     let mut update_v3 = build_signed_update(&v3, Some(BLOCKMAP_URL), Some(v3_bm_sha), &key_pair);
     update_v3.current_version = Version::new(2, 0, 0);
     update_v3.target_version = Version::new(3, 0, 0);
+    sign_release_manifest(
+        &update_v3.target_version,
+        update_v3.pub_date.as_deref(),
+        &update_v3.platform_key,
+        &mut update_v3.release,
+        &key_pair,
+    );
 
     let transport_v3 = Arc::new(DifferentialMockTransport::new(v3_bm_gz, v3.clone()));
     let installer_v3 = Arc::new(RecordingInstaller::new());
@@ -1265,7 +1345,6 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
         UpdaterConfig::new("2.0.0", "https://releases.draki.dev/latest.json")
             .unwrap()
             .with_platform_key(PLATFORM)
-            .allow_legacy_unsigned_manifest(true)
             .with_verifying_key(pub_key)
             .with_baseline_cache_dir(&cache_dir),
         Arc::clone(&transport_v3) as Arc<dyn UpdateTransport>,
@@ -1279,8 +1358,5 @@ fn chained_differential_updates_via_baseline_package_cache_and_streaming_file_re
     assert!(summary_v3.used_differential);
     assert!(summary_v3.reused_bytes > (chained_len as u64 * 85) / 100);
     assert_eq!(transport_v3.full_download_count(), 0);
-    assert_eq!(
-        installer_v3.payloads(),
-        vec![(Version::new(3, 0, 0), v3)]
-    );
+    assert_eq!(installer_v3.payloads(), vec![(Version::new(3, 0, 0), v3)]);
 }

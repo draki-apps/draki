@@ -39,8 +39,26 @@ const EVAL_BUNDLE_DIR = join(
   `draki-esbuild-eval-${process.pid}`,
 );
 const EVAL_BUNDLE_CACHE_LIMIT = 32;
-const loadedEvalBundles = new Map<string, string>();
+interface CachedEvalBundle {
+  filePath: string;
+  epoch: number;
+}
+const loadedEvalBundles = new Map<string, CachedEvalBundle>();
 let evalBundleCleanupRegistered = false;
+let assetRegistryEpoch = 0;
+
+const HOST_STATE_SIDE_EFFECT_RE =
+  /\b(?:localFont|fontsource|localImage|registerImageFromPath|localLottie|bakeLottieJson|registerCompilerPlugin|setActiveStylePlugin)\b|\*\s+as\s+|process\.(?:env|cwd)\b/;
+
+/**
+ * Notifies the ESM bundle evaluator that compile-time asset registries were cleared,
+ * forcing modules with top-level asset/env side effects (`localFont`, `localLottie`,
+ * `localImage`, etc.) to re-execute on the next build while keeping pure component
+ * bundles cached across daemon rebuilds.
+ */
+export function notifyAssetRegistriesCleared(): void {
+  assetRegistryEpoch += 1;
+}
 
 function ensureEvalBundleCleanup(): void {
   if (evalBundleCleanupRegistered) return;
@@ -54,19 +72,23 @@ function ensureEvalBundleCleanup(): void {
   });
 }
 
-function rememberEvalBundle(hash: string, filePath: string): void {
-  if (loadedEvalBundles.has(hash)) {
+function rememberEvalBundle(hash: string, entry: CachedEvalBundle): void {
+  const prev = loadedEvalBundles.get(hash);
+  if (prev) {
     loadedEvalBundles.delete(hash);
-    loadedEvalBundles.set(hash, filePath);
+    if (prev.filePath !== entry.filePath) {
+      void unlink(prev.filePath).catch(() => {});
+    }
+    loadedEvalBundles.set(hash, entry);
     return;
   }
-  loadedEvalBundles.set(hash, filePath);
+  loadedEvalBundles.set(hash, entry);
   while (loadedEvalBundles.size > EVAL_BUNDLE_CACHE_LIMIT) {
     const oldest = loadedEvalBundles.keys().next().value;
     if (!oldest) break;
-    const oldPath = loadedEvalBundles.get(oldest);
+    const oldEntry = loadedEvalBundles.get(oldest);
     loadedEvalBundles.delete(oldest);
-    if (oldPath) void unlink(oldPath).catch(() => {});
+    if (oldEntry) void unlink(oldEntry.filePath).catch(() => {});
   }
 }
 
@@ -405,7 +427,13 @@ function isVirtualMetafileInput(inputKey: string): boolean {
 
 function formatEntryForWarning(absEntry: string, baseDir: string): string {
   const rel = relative(baseDir, absEntry);
-  if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+  if (
+    rel &&
+    rel !== ".." &&
+    !rel.startsWith("../") &&
+    !rel.startsWith("..\\") &&
+    !isAbsolute(rel)
+  ) {
     return rel.replace(/\\/g, "/");
   }
   return absEntry;
@@ -868,10 +896,19 @@ export async function evaluateModuleWithEsbuild<T = Record<string, unknown>>(
   ensureSourceMapsEnabled();
   ensureEvalBundleCleanup();
   const artifact = await bundleWithEsbuild(options);
-  const hash = createHash("sha256").update(artifact.code).digest("hex");
-  const filePath = join(EVAL_BUNDLE_DIR, `${hash}.mjs`);
+  const releaseTag = process.env.DRAKI_RELEASE ?? "";
+  const hash = createHash("sha256")
+    .update(releaseTag)
+    .update("\0")
+    .update(artifact.code)
+    .digest("hex");
+  const hasHostSideEffects = HOST_STATE_SIDE_EFFECT_RE.test(artifact.code);
+  const targetEpoch = hasHostSideEffects ? assetRegistryEpoch : 0;
+  const cached = loadedEvalBundles.get(hash);
+  const reused = cached !== undefined && cached.epoch === targetEpoch;
+  const fileName = targetEpoch > 0 ? `${hash}-e${targetEpoch}.mjs` : `${hash}.mjs`;
+  const filePath = reused ? cached.filePath : join(EVAL_BUNDLE_DIR, fileName);
   await mkdir(EVAL_BUNDLE_DIR, { recursive: true });
-  const reused = loadedEvalBundles.has(hash);
   let wrote = false;
   try {
     if (!reused) {
@@ -882,7 +919,7 @@ export async function evaluateModuleWithEsbuild<T = Record<string, unknown>>(
       artifact.baseDir,
       () => import(pathToFileURL(filePath).href),
     )) as T;
-    rememberEvalBundle(hash, filePath);
+    rememberEvalBundle(hash, { filePath, epoch: targetEpoch });
     wrote = false;
     return {
       module: mod,

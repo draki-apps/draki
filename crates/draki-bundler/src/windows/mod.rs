@@ -60,6 +60,26 @@ const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
 const ZIP_VERSION_DEFLATE: u16 = 20;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_FLAG_UTF8: u16 = 1 << 11;
+const PKZIP32_MAX_U32: u64 = (u32::MAX - 1) as u64;
+const PKZIP32_MAX_U16: usize = (u16::MAX - 1) as usize;
+
+fn checked_pkzip32_u32(val: u64, context: &str) -> Result<u32> {
+    if val > PKZIP32_MAX_U32 {
+        return Err(BundlerError::InvalidConfig {
+            message: format!("{context} ({val}) reaches 4 GiB PKZIP32/ZIP64 sentinel limit"),
+        });
+    }
+    Ok(val as u32)
+}
+
+fn checked_pkzip32_u16(val: usize, context: &str) -> Result<u16> {
+    if val > PKZIP32_MAX_U16 {
+        return Err(BundlerError::InvalidConfig {
+            message: format!("{context} ({val}) reaches 65535 PKZIP32/ZIP64 sentinel limit"),
+        });
+    }
+    Ok(val as u16)
+}
 
 struct RsyncableZipCentralEntry {
     name_bytes: Vec<u8>,
@@ -86,15 +106,26 @@ impl<W: Write> RsyncableZipWriter<W> {
         }
     }
 
-    fn write_file_entry(&mut self, entry_name: &str, raw_bytes: &[u8], zip_path: &Path) -> Result<()> {
-        let name_bytes = entry_name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len()).map_err(|_| BundlerError::InvalidConfig {
-            message: format!("ZIP entry path exceeds 65535 bytes: {entry_name}"),
-        })?;
-        let uncompressed_size =
-            u32::try_from(raw_bytes.len()).map_err(|_| BundlerError::InvalidConfig {
-                message: format!("ZIP entry exceeds 4 GiB PKZIP32 limit: {entry_name}"),
-            })?;
+    fn write_file_entry(
+        &mut self,
+        entry_name: &str,
+        raw_bytes: &[u8],
+        zip_path: &Path,
+    ) -> Result<()> {
+        let normalized_name = if entry_name.contains('\\') {
+            std::borrow::Cow::Owned(entry_name.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(entry_name)
+        };
+        let name_bytes = normalized_name.as_bytes();
+        let name_len = checked_pkzip32_u16(
+            name_bytes.len(),
+            &format!("ZIP entry path length for {normalized_name}"),
+        )?;
+        let uncompressed_size = checked_pkzip32_u32(
+            raw_bytes.len() as u64,
+            &format!("ZIP entry size for {normalized_name}"),
+        )?;
 
         let mut deflate = RsyncableDeflateWriter::new(Vec::new(), Compression::default());
         deflate
@@ -103,20 +134,20 @@ impl<W: Write> RsyncableZipWriter<W> {
         let compressed = deflate
             .finish()
             .map_err(|err| BundlerError::io(zip_path, err))?;
-        let compressed_size =
-            u32::try_from(compressed.len()).map_err(|_| BundlerError::InvalidConfig {
-                message: format!("compressed ZIP entry exceeds 4 GiB PKZIP32 limit: {entry_name}"),
-            })?;
+        let compressed_size = checked_pkzip32_u32(
+            compressed.len() as u64,
+            &format!("compressed ZIP entry size for {normalized_name}"),
+        )?;
 
-        let local_header_offset =
-            u32::try_from(self.offset).map_err(|_| BundlerError::InvalidConfig {
-                message: format!("ZIP archive offset exceeds 4 GiB PKZIP32 limit at {entry_name}"),
-            })?;
+        let local_header_offset = checked_pkzip32_u32(
+            self.offset,
+            &format!("ZIP archive offset at {normalized_name}"),
+        )?;
 
         let mut crc = Crc::new();
         crc.update(raw_bytes);
         let crc32 = crc.sum();
-        let flags = if entry_name.is_ascii() {
+        let flags = if normalized_name.is_ascii() {
             0
         } else {
             ZIP_FLAG_UTF8
@@ -151,16 +182,8 @@ impl<W: Write> RsyncableZipWriter<W> {
     }
 
     fn finish(mut self, zip_path: &Path) -> Result<()> {
-        let entry_count =
-            u16::try_from(self.entries.len()).map_err(|_| BundlerError::InvalidConfig {
-                message: format!(
-                    "ZIP archive entry count ({}) exceeds 65535 PKZIP32 limit",
-                    self.entries.len()
-                ),
-            })?;
-        let cd_offset = u32::try_from(self.offset).map_err(|_| BundlerError::InvalidConfig {
-            message: "ZIP central directory offset exceeds 4 GiB PKZIP32 limit".to_string(),
-        })?;
+        let entry_count = checked_pkzip32_u16(self.entries.len(), "ZIP archive entry count")?;
+        let cd_offset = checked_pkzip32_u32(self.offset, "ZIP central directory offset")?;
 
         let entries = std::mem::take(&mut self.entries);
         for entry in &entries {
@@ -183,11 +206,10 @@ impl<W: Write> RsyncableZipWriter<W> {
             self.write_raw(&entry.name_bytes, zip_path)?;
         }
 
-        let cd_size = u32::try_from(self.offset - u64::from(cd_offset)).map_err(|_| {
-            BundlerError::InvalidConfig {
-                message: "ZIP central directory size exceeds 4 GiB PKZIP32 limit".to_string(),
-            }
-        })?;
+        let cd_size = checked_pkzip32_u32(
+            self.offset - u64::from(cd_offset),
+            "ZIP central directory size",
+        )?;
 
         let mut eocd = [0u8; 22];
         eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
@@ -1558,5 +1580,76 @@ mod tests {
         assert!(wxs.contains("Name=\"inside.txt\""));
         assert!(!wxs.contains("loop_back"));
         assert!(!wxs.contains("link.txt"));
+    }
+
+    #[test]
+    fn rsyncable_zip_writer_handles_empty_utf8_backslash_entries_and_rejects_zip64_sentinels() {
+        use std::io::Read;
+
+        assert!(checked_pkzip32_u32(u64::from(u32::MAX) - 1, "size").is_ok());
+        assert!(checked_pkzip32_u32(u64::from(u32::MAX), "size").is_err());
+        assert!(checked_pkzip32_u16(usize::from(u16::MAX) - 1, "count").is_ok());
+        assert!(checked_pkzip32_u16(usize::from(u16::MAX), "count").is_err());
+
+        let tmp = TempDir::new().expect("temp dir");
+        let zip_path = tmp.path().join("compliance.zip");
+        let multi_window: Vec<u8> = (0..(96 * 1024))
+            .map(|i| ((i * 19 + 7) & 0xff) as u8)
+            .collect();
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = RsyncableZipWriter::new(BufWriter::new(file));
+            writer
+                .write_file_entry(r"Demo\assets\empty.txt", b"", &zip_path)
+                .unwrap();
+            writer
+                .write_file_entry("Demo/assets/图标-café.svg", b"<svg/>", &zip_path)
+                .unwrap();
+            writer
+                .write_file_entry("Demo/demo.exe", &multi_window, &zip_path)
+                .unwrap();
+            writer.finish(&zip_path).unwrap();
+        }
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 3);
+        for (idx, expected_name, expected_bytes) in [
+            (0usize, "Demo/assets/empty.txt", &b""[..]),
+            (1usize, "Demo/assets/图标-café.svg", &b"<svg/>"[..]),
+            (2usize, "Demo/demo.exe", multi_window.as_slice()),
+        ] {
+            let mut entry = archive.by_index(idx).unwrap();
+            assert_eq!(entry.name().unwrap(), expected_name);
+            let mut out = Vec::new();
+            entry.read_to_end(&mut out).unwrap();
+            assert_eq!(out, expected_bytes);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let ditto_out = tmp.path().join("ditto-extracted");
+            let status = Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(&zip_path)
+                .arg(&ditto_out)
+                .status()
+                .expect("invoke macOS ditto -x -k");
+            assert!(
+                status.success(),
+                "macOS ditto failed extracting RsyncableZipWriter output"
+            );
+            assert_eq!(
+                fs::read(ditto_out.join("Demo/assets/empty.txt")).unwrap(),
+                b""
+            );
+            assert_eq!(
+                fs::read(ditto_out.join("Demo/assets/图标-café.svg")).unwrap(),
+                b"<svg/>"
+            );
+            assert_eq!(
+                fs::read(ditto_out.join("Demo/demo.exe")).unwrap(),
+                multi_window
+            );
+        }
     }
 }

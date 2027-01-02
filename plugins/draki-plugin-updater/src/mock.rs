@@ -187,9 +187,12 @@ impl UpdateTransport for MockIoUpdateTransport {
         url: &Url,
         on_progress: &dyn Fn(UpdateProgress),
     ) -> Result<Vec<u8>, UpdaterError> {
-        let raw = self.hub.updater_fetch_artifact(url.as_str()).ok_or_else(|| {
-            UpdaterError::Transport(format!("no mock updater artifact for `{url}`"))
-        })?;
+        let raw = self
+            .hub
+            .updater_fetch_artifact(url.as_str())
+            .ok_or_else(|| {
+                UpdaterError::Transport(format!("no mock updater artifact for `{url}`"))
+            })?;
         let bytes = raw.into_bytes();
         let total = bytes.len() as u64;
         on_progress(UpdateProgress {
@@ -222,8 +225,7 @@ impl UpdateInstaller for MockIoUpdateInstaller {
         update: &AvailableUpdate,
         _artifact_bytes: &[u8],
     ) -> Result<(), UpdaterError> {
-        self.hub
-            .updater_install(&update.target_version.to_string());
+        self.hub.updater_install(&update.target_version.to_string());
         Ok(())
     }
 }

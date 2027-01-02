@@ -1,16 +1,18 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { format as formatUtil } from "node:util";
 import { buildProject, clearRegisteredAssets, loadDrakiConfig } from "./config.ts";
 import { evaluatePageFile } from "./eval.ts";
 import { tryPrepareMdxFile, tryPrepareMdxProject } from "./mdx_hook.ts";
 import { type DrakiEngine } from "./plugin.ts";
 import { prepareCompilerPluginsForProject } from "./plugin_loader.ts";
 import { findNearestProjectDir, prepareStylePluginForProject } from "./style/loader.ts";
+import { parseInlineAssetMaxBytes } from "./svg_pool.ts";
 import {
   StaticEvalError,
   type DrakiConfig,
@@ -43,6 +45,7 @@ export interface ResolvedDrakiJson {
   mdx?: DrakiMdxConfig;
   css?: string;
   stylePlugin?: string;
+  inlineAssetMaxBytes?: number;
 }
 
 export interface EngineTargetOptions {
@@ -60,6 +63,7 @@ export interface EngineTargetOptions {
   mdx?: DrakiMdxConfig;
   css?: string;
   stylePlugin?: string;
+  inlineAssetMaxBytes?: number;
 }
 
 type TargetFactory = (options: EngineTargetOptions) => DrakiTarget;
@@ -250,6 +254,45 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
       ? obj.stylePlugin.trim()
       : undefined;
 
+  let inlineAssetMaxBytes: number | undefined;
+  if (obj.bundle && typeof obj.bundle === "object" && !Array.isArray(obj.bundle)) {
+    const rootBundle = obj.bundle as Record<string, unknown>;
+    let engineBundle: Record<string, unknown> | undefined;
+    if (obj.targets && typeof obj.targets === "object" && !Array.isArray(obj.targets)) {
+      const engineEntry = (obj.targets as Record<string, unknown>)[obj.engine];
+      if (engineEntry && typeof engineEntry === "object" && !Array.isArray(engineEntry)) {
+        const ovBundle = (engineEntry as Record<string, unknown>).bundle;
+        if (ovBundle && typeof ovBundle === "object" && !Array.isArray(ovBundle)) {
+          engineBundle = ovBundle as Record<string, unknown>;
+        }
+      }
+    }
+    const configuredTargets =
+      Array.isArray(engineBundle?.targets) && engineBundle.targets.length > 0
+        ? engineBundle.targets
+        : Array.isArray(rootBundle.targets) && rootBundle.targets.length > 0
+          ? rootBundle.targets
+          : undefined;
+    const wasmOnly =
+      configuredTargets !== undefined &&
+      configuredTargets.every(
+        (item) => typeof item === "string" && item.trim().toLowerCase() === "wasm",
+      );
+    if (!wasmOnly) {
+      if (engineBundle && "inlineAssetMaxBytes" in engineBundle) {
+        inlineAssetMaxBytes = parseInlineAssetMaxBytes(
+          engineBundle.inlineAssetMaxBytes,
+          `targets.${obj.engine}.bundle.inlineAssetMaxBytes`,
+        );
+      } else if ("inlineAssetMaxBytes" in rootBundle) {
+        inlineAssetMaxBytes = parseInlineAssetMaxBytes(
+          rootBundle.inlineAssetMaxBytes,
+          "bundle.inlineAssetMaxBytes",
+        );
+      }
+    }
+  }
+
   return {
     engine: obj.engine,
     ...(enginePackage ? { enginePackage } : {}),
@@ -265,6 +308,7 @@ export async function parseDrakiJson(absConfig: string): Promise<ResolvedDrakiJs
     ...(mdx ? { mdx } : {}),
     ...(css ? { css } : {}),
     ...(stylePlugin ? { stylePlugin } : {}),
+    ...(inlineAssetMaxBytes !== undefined ? { inlineAssetMaxBytes } : {}),
   };
 }
 
@@ -376,6 +420,9 @@ async function loadJsonConfig(
     format: jsonCfg.format,
     devtools,
     ...(jsonCfg.window ? { window: jsonCfg.window } : {}),
+    ...(jsonCfg.inlineAssetMaxBytes !== undefined
+      ? { inlineAssetMaxBytes: jsonCfg.inlineAssetMaxBytes }
+      : {}),
   });
 
   return {
@@ -386,6 +433,9 @@ async function loadJsonConfig(
     ...(jsonCfg.mdx ? { mdx: jsonCfg.mdx } : {}),
     ...(jsonCfg.css ? { css: jsonCfg.css } : {}),
     ...(jsonCfg.stylePlugin ? { stylePlugin: jsonCfg.stylePlugin } : {}),
+    ...(jsonCfg.inlineAssetMaxBytes !== undefined
+      ? { bundle: { inlineAssetMaxBytes: jsonCfg.inlineAssetMaxBytes } }
+      : {}),
   };
 }
 
@@ -439,26 +489,42 @@ interface ExecutedBuildSummary {
   files: string[];
 }
 
-async function withScopedReleaseEnv<T>(
-  release: boolean | undefined,
+async function withScopedBuildEnv<T>(
+  options: { release: boolean | undefined; projectDir: string },
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (release === undefined) {
-    return fn();
+  const prevRelease = process.env.DRAKI_RELEASE;
+  const prevCwd = process.cwd();
+  if (options.release !== undefined) {
+    if (options.release) {
+      process.env.DRAKI_RELEASE = "1";
+    } else {
+      delete process.env.DRAKI_RELEASE;
+    }
   }
-  const prev = process.env.DRAKI_RELEASE;
-  if (release) {
-    process.env.DRAKI_RELEASE = "1";
-  } else {
-    delete process.env.DRAKI_RELEASE;
+  if (existsSync(options.projectDir)) {
+    try {
+      process.chdir(options.projectDir);
+    } catch {
+      // Keep current working directory if chdir is unavailable.
+    }
   }
   try {
     return await fn();
   } finally {
-    if (prev === undefined) {
-      delete process.env.DRAKI_RELEASE;
-    } else {
-      process.env.DRAKI_RELEASE = prev;
+    if (options.release !== undefined) {
+      if (prevRelease === undefined) {
+        delete process.env.DRAKI_RELEASE;
+      } else {
+        process.env.DRAKI_RELEASE = prevRelease;
+      }
+    }
+    if (process.cwd() !== prevCwd) {
+      try {
+        process.chdir(prevCwd);
+      } catch {
+        // Best-effort cwd restoration if previous directory was deleted.
+      }
     }
   }
 }
@@ -466,14 +532,17 @@ async function withScopedReleaseEnv<T>(
 async function executeBuildRequest(
   req: RunnerDaemonRequest,
   logLine: (line: string) => void,
+  options: { isolateReleaseDefaultFalse?: boolean } = {},
 ): Promise<ExecutedBuildSummary> {
   const explicitRoot = req.rootDir !== undefined ? resolve(req.rootDir) : undefined;
   const configArg = req.config ?? "draki.json";
   const absConfig = explicitRoot ? resolve(explicitRoot, configArg) : resolve(configArg);
   const projectDir = explicitRoot ?? dirname(absConfig);
   const forceDevtools = Boolean(req.devtools);
+  const scopedRelease =
+    options.isolateReleaseDefaultFalse ? Boolean(req.release) : req.release;
 
-  return withScopedReleaseEnv(req.release, async () => {
+  return withScopedBuildEnv({ release: scopedRelease, projectDir }, async () => {
     let config = absConfig.endsWith(".json")
       ? await loadJsonConfig(absConfig, projectDir, forceDevtools)
       : await loadDrakiConfig(absConfig);
@@ -569,9 +638,11 @@ function parseDaemonRequestLine(rawLine: string): RunnerDaemonRequest {
 async function writeNdjsonLine(
   stream: NodeJS.WritableStream,
   payload: RunnerDaemonResponse,
+  rawWrite?: (chunk: string) => boolean,
 ): Promise<void> {
   const line = `${JSON.stringify(payload)}\n`;
-  if (!stream.write(line)) {
+  const wrote = rawWrite ? rawWrite(line) : stream.write(line);
+  if (!wrote) {
     await new Promise<void>((resolveDrain) => stream.once("drain", resolveDrain));
   }
 }
@@ -589,18 +660,46 @@ export async function runRunnerDaemon(
   const output = options.output ?? process.stdout;
   const errorOutput = options.errorOutput ?? process.stderr;
 
-  const interceptConsole = output === process.stdout;
+  const interceptProcessStdout = output === process.stdout;
+  const origStdoutWrite = process.stdout.write;
+  const rawProtocolWrite = interceptProcessStdout
+    ? (chunk: string) => origStdoutWrite.call(process.stdout, chunk)
+    : undefined;
+
   const origLog = console.log;
   const origInfo = console.info;
   const origDebug = console.debug;
-  if (interceptConsole) {
-    const redirectToStderr = (...args: unknown[]) => {
-      console.error(...args);
-    };
-    console.log = redirectToStderr;
-    console.info = redirectToStderr;
-    console.debug = redirectToStderr;
+  const origWarn = console.warn;
+  const origDir = console.dir;
+
+  if (interceptProcessStdout) {
+    process.stdout.write = ((
+      chunk: Uint8Array | string,
+      encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
+      cb?: (err?: Error | null) => void,
+    ): boolean => {
+      if (typeof encodingOrCb === "function") {
+        return errorOutput.write(chunk, encodingOrCb);
+      }
+      if (typeof chunk === "string" && encodingOrCb !== undefined) {
+        return errorOutput.write(chunk, encodingOrCb, cb);
+      }
+      return errorOutput.write(chunk, cb);
+    }) as typeof process.stdout.write;
   }
+
+  const redirectToErrorOutput = (...args: unknown[]) => {
+    errorOutput.write(`${formatUtil(...args)}\n`);
+  };
+  console.log = redirectToErrorOutput;
+  console.info = redirectToErrorOutput;
+  console.debug = redirectToErrorOutput;
+  if (errorOutput !== process.stderr) {
+    console.warn = redirectToErrorOutput;
+  }
+  console.dir = (item: unknown) => {
+    errorOutput.write(`${formatUtil("%O", item)}\n`);
+  };
 
   const rl = readline.createInterface({
     input,
@@ -620,9 +719,13 @@ export async function runRunnerDaemon(
       try {
         const req = parseDaemonRequestLine(trimmed);
         reqId = req.id;
-        const summary = await executeBuildRequest(req, (msg) => {
-          errorOutput.write(`${msg}\n`);
-        });
+        const summary = await executeBuildRequest(
+          req,
+          (msg) => {
+            errorOutput.write(`${msg}\n`);
+          },
+          { isolateReleaseDefaultFalse: true },
+        );
         response = {
           ok: true,
           ...(reqId !== undefined ? { id: reqId } : {}),
@@ -648,15 +751,18 @@ export async function runRunnerDaemon(
         };
       }
 
-      await writeNdjsonLine(output, response);
+      await writeNdjsonLine(output, response, rawProtocolWrite);
     }
   } finally {
     rl.close();
-    if (interceptConsole) {
-      console.log = origLog;
-      console.info = origInfo;
-      console.debug = origDebug;
+    if (interceptProcessStdout) {
+      process.stdout.write = origStdoutWrite;
     }
+    console.log = origLog;
+    console.info = origInfo;
+    console.debug = origDebug;
+    console.warn = origWarn;
+    console.dir = origDir;
   }
 }
 
