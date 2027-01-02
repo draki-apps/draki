@@ -373,7 +373,12 @@ fn window_command_for_label_to_task<M: Send + 'static>(
             }
             if options.label == PRIMARY_WINDOW_LABEL && !state.primary_window_closed {
                 return if options.focus_if_exists {
-                    dispatch_for_label(PRIMARY_WINDOW_LABEL, false, state.primary_window, iced::window::gain_focus)
+                    dispatch_for_label(
+                        PRIMARY_WINDOW_LABEL,
+                        false,
+                        state.primary_window,
+                        iced::window::gain_focus,
+                    )
                 } else {
                     iced::Task::none()
                 };
@@ -443,7 +448,12 @@ fn window_command_for_label_to_task<M: Send + 'static>(
             if label == PRIMARY_WINDOW_LABEL && primary_closed && target.is_none() {
                 iced::Task::none()
             } else if state.apply_decorations_for(label, desired) {
-                dispatch_for_label(label, primary_closed, target, iced::window::toggle_decorations)
+                dispatch_for_label(
+                    label,
+                    primary_closed,
+                    target,
+                    iced::window::toggle_decorations,
+                )
             } else {
                 iced::Task::none()
             }
@@ -1295,7 +1305,8 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn closed_primary_window_rejects_stale_primary_mutations_and_duplicate_open_without_focus_keeps_existing_id() {
+    fn closed_primary_window_rejects_stale_primary_mutations_and_duplicate_open_without_focus_keeps_existing_id()
+     {
         let lc = AppLifecycle::with_target_and_capacity(
             "ClosedPrimary",
             "dev.draki.closedprimary",
@@ -1339,22 +1350,18 @@ mod tests {
         );
         assert!(host.window_state().is_primary_window_closed());
         let prev_dec = host.window_state().decorations_enabled();
-        let stale_title: iced::Task<()> = host.handle_window_command(
-            WindowCommand::SetTitle("Ghost Main".to_string()),
-            None,
-        );
+        let stale_title: iced::Task<()> =
+            host.handle_window_command(WindowCommand::SetTitle("Ghost Main".to_string()), None);
         let stale_dec: iced::Task<()> =
             host.handle_window_command(WindowCommand::SetDecorations(!prev_dec), None);
-        let stale_blur: iced::Task<()> =
-            host.handle_window_command(WindowCommand::BlurInput, None);
+        let stale_blur: iced::Task<()> = host.handle_window_command(WindowCommand::BlurInput, None);
         let stale_focus_input: iced::Task<()> = host.handle_window_command(
             WindowCommand::FocusInput {
                 id: "q".to_string(),
             },
             None,
         );
-        let stale_close: iced::Task<()> =
-            host.handle_window_command(WindowCommand::Close, None);
+        let stale_close: iced::Task<()> = host.handle_window_command(WindowCommand::Close, None);
         assert_eq!(stale_title.units(), 0);
         assert_eq!(stale_dec.units(), 0);
         assert_eq!(stale_blur.units(), 0);

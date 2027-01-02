@@ -259,7 +259,9 @@ impl DrakiPlugin for I18nPlugin {
             } else {
                 "error"
             };
-            let _ = ctx.handle().emit_plugin_event(PLUGIN_NAME, error_kind, body);
+            let _ = ctx
+                .handle()
+                .emit_plugin_event(PLUGIN_NAME, error_kind, body);
         }
     }
 
@@ -481,8 +483,9 @@ fn parse_resolve_payload(payload: &str) -> Result<ResolvePayload, I18nError> {
                 _ => {
                     return Err(I18nError::InvalidEventPayload {
                         command: "resolve".to_string(),
-                        message: "JSON field `args` must be an object or array of [key, value] pairs"
-                            .to_string(),
+                        message:
+                            "JSON field `args` must be an object or array of [key, value] pairs"
+                                .to_string(),
                     });
                 }
             }

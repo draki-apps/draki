@@ -101,9 +101,19 @@ fn normalize_newlines(raw: &str) -> String {
     }
 }
 
-fn format_err(locale_label: &str, format: CatalogFormat, line: Option<usize>, msg: impl AsRef<str>) -> I18nError {
+fn format_err(
+    locale_label: &str,
+    format: CatalogFormat,
+    line: Option<usize>,
+    msg: impl AsRef<str>,
+) -> I18nError {
     let reason = match line {
-        Some(line_no) => format!("{} line {}: {}", format.as_str().to_ascii_uppercase(), line_no, msg.as_ref()),
+        Some(line_no) => format!(
+            "{} line {}: {}",
+            format.as_str().to_ascii_uppercase(),
+            line_no,
+            msg.as_ref()
+        ),
         None => format!("{}: {}", format.as_str().to_ascii_uppercase(), msg.as_ref()),
     };
     I18nError::CatalogFormat {
@@ -120,12 +130,12 @@ pub(crate) fn parse_catalog_document(
 ) -> Result<ParsedCatalog, I18nError> {
     validate_prefix(locale_label, prefix)?;
     let root_val = match format {
-        CatalogFormat::Json => serde_json::from_str::<Value>(strip_bom(raw)).map_err(|err| {
-            I18nError::InvalidJson {
+        CatalogFormat::Json => {
+            serde_json::from_str::<Value>(strip_bom(raw)).map_err(|err| I18nError::InvalidJson {
                 locale: locale_label.to_string(),
                 message: err.to_string(),
-            }
-        })?,
+            })?
+        }
         CatalogFormat::Yaml => parse_yaml_value(locale_label, raw)?,
         CatalogFormat::Toml => parse_toml_value(locale_label, raw)?,
     };
@@ -133,7 +143,10 @@ pub(crate) fn parse_catalog_document(
     let Value::Object(mut root_map) = root_val else {
         return Err(I18nError::CatalogFormat {
             locale: locale_label.to_string(),
-            reason: format!("catalog root must be a {} object/mapping", format.as_str().to_ascii_uppercase()),
+            reason: format!(
+                "catalog root must be a {} object/mapping",
+                format.as_str().to_ascii_uppercase()
+            ),
         });
     };
 
@@ -149,7 +162,8 @@ pub(crate) fn parse_catalog_document(
                 if !prefix.is_empty() {
                     return Err(I18nError::CatalogFormat {
                         locale: locale_label.to_string(),
-                        reason: "namespaced locale files must not use multi-locale `_version: 2`".to_string(),
+                        reason: "namespaced locale files must not use multi-locale `_version: 2`"
+                            .to_string(),
                     });
                 }
                 let mut by_locale: BTreeMap<Locale, BTreeMap<String, String>> = BTreeMap::new();
@@ -159,7 +173,9 @@ pub(crate) fn parse_catalog_document(
             _ => {
                 return Err(I18nError::CatalogFormat {
                     locale: locale_label.to_string(),
-                    reason: format!("unsupported `_version` value `{version_val}` (expected 1 or 2)"),
+                    reason: format!(
+                        "unsupported `_version` value `{version_val}` (expected 1 or 2)"
+                    ),
                 });
             }
         }
@@ -311,7 +327,12 @@ fn insert_nested_path(
     val: Value,
 ) -> Result<(), I18nError> {
     let Some((leaf, parents)) = segments.split_last() else {
-        return Err(format_err(locale_label, format, Some(line), "empty key path"));
+        return Err(format_err(
+            locale_label,
+            format,
+            Some(line),
+            "empty key path",
+        ));
     };
     let mut cursor = target;
     for (idx, seg) in parents.iter().enumerate() {
@@ -684,11 +705,7 @@ fn is_yaml_non_string_scalar(raw: &str) -> bool {
             && clean.bytes().any(|b| b.is_ascii_digit()))
 }
 
-fn parse_yaml_flow_map(
-    locale_label: &str,
-    line_no: usize,
-    raw: &str,
-) -> Result<Value, I18nError> {
+fn parse_yaml_flow_map(locale_label: &str, line_no: usize, raw: &str) -> Result<Value, I18nError> {
     let inner = raw[1..raw.len() - 1].trim();
     let mut out = Map::new();
     if inner.is_empty() {
@@ -814,7 +831,10 @@ fn parse_yaml_inline_value(
         }
         return Ok(Value::String(parsed));
     }
-    if is_root && key == "_version" && let Ok(ver) = raw_val.parse::<u64>() {
+    if is_root
+        && key == "_version"
+        && let Ok(ver) = raw_val.parse::<u64>()
+    {
         return Ok(Value::Number(ver.into()));
     }
     if is_yaml_non_string_scalar(raw_val) {
@@ -822,7 +842,9 @@ fn parse_yaml_inline_value(
             locale_label,
             CatalogFormat::Yaml,
             Some(line_no),
-            format!("key `{key}` has non-string scalar `{raw_val}` (quote it if you intended a literal string)"),
+            format!(
+                "key `{key}` has non-string scalar `{raw_val}` (quote it if you intended a literal string)"
+            ),
         ));
     }
     Ok(Value::String(raw_val.to_string()))
@@ -1051,7 +1073,8 @@ fn parse_yaml_value(locale_label: &str, raw_input: &str) -> Result<Value, I18nEr
                 &raw_lines,
                 idx + 1,
             )?;
-            let encoded = serde_json::to_string(&block_str).unwrap_or_else(|_| format!("\"{block_str}\""));
+            let encoded =
+                serde_json::to_string(&block_str).unwrap_or_else(|_| format!("\"{block_str}\""));
             tokens.push(YamlToken::Entry {
                 line_no,
                 indent,
@@ -1158,7 +1181,9 @@ fn parse_yaml_block(
                     locale_label,
                     CatalogFormat::Yaml,
                     Some(line_no),
-                    format!("key `{key}` has an empty value; use `\"\"` for an empty string or indent nested keys"),
+                    format!(
+                        "key `{key}` has an empty value; use `\"\"` for an empty string or indent nested keys"
+                    ),
                 ));
             };
             if next_indent <= expected_indent {
@@ -1166,7 +1191,9 @@ fn parse_yaml_block(
                     locale_label,
                     CatalogFormat::Yaml,
                     Some(line_no),
-                    format!("key `{key}` has an empty value; use `\"\"` for an empty string or indent nested keys"),
+                    format!(
+                        "key `{key}` has an empty value; use `\"\"` for an empty string or indent nested keys"
+                    ),
                 ));
             }
             let child = parse_yaml_block(locale_label, entries, cursor, next_indent, false)?;
@@ -1376,10 +1403,9 @@ impl<'a> TomlParser<'a> {
                         self.advance_ascii(8);
                     }
                     other => {
-                        return Err(self.err(
-                            self.line,
-                            format!("unsupported TOML escape `\\{other}`"),
-                        ));
+                        return Err(
+                            self.err(self.line, format!("unsupported TOML escape `\\{other}`"))
+                        );
                     }
                 }
                 continue;
@@ -1439,13 +1465,17 @@ impl<'a> TomlParser<'a> {
         match self.peek() {
             Some('"') => {
                 if self.starts_with("\"\"\"") {
-                    return Err(self.err(self.line, "multiline strings cannot be used as TOML keys"));
+                    return Err(
+                        self.err(self.line, "multiline strings cannot be used as TOML keys")
+                    );
                 }
                 self.parse_basic_string(false)
             }
             Some('\'') => {
                 if self.starts_with("'''") {
-                    return Err(self.err(self.line, "multiline strings cannot be used as TOML keys"));
+                    return Err(
+                        self.err(self.line, "multiline strings cannot be used as TOML keys")
+                    );
                 }
                 self.parse_literal_string(false)
             }
@@ -1502,7 +1532,10 @@ impl<'a> TomlParser<'a> {
             if self.peek() != Some('=') {
                 return Err(self.err(
                     self.line,
-                    format!("expected `=` after key `{}` in inline table", key_path.join(".")),
+                    format!(
+                        "expected `=` after key `{}` in inline table",
+                        key_path.join(".")
+                    ),
                 ));
             }
             let _ = self.next_char();
@@ -1527,10 +1560,9 @@ impl<'a> TomlParser<'a> {
                     return Ok(Value::Object(out));
                 }
                 _ => {
-                    return Err(self.err(
-                        table_line,
-                        "expected `,` or `}` inside TOML inline table",
-                    ));
+                    return Err(
+                        self.err(table_line, "expected `,` or `}` inside TOML inline table")
+                    );
                 }
             }
         }
@@ -1544,9 +1576,10 @@ impl<'a> TomlParser<'a> {
         is_top_level_version: bool,
     ) -> Result<Value, I18nError> {
         match self.peek() {
-            None | Some('\n' | '#') => {
-                Err(self.err(self.line, format!("missing value for key `{}`", full_path.join("."))))
-            }
+            None | Some('\n' | '#') => Err(self.err(
+                self.line,
+                format!("missing value for key `{}`", full_path.join(".")),
+            )),
             Some('"') => {
                 let multi = self.starts_with("\"\"\"");
                 Ok(Value::String(self.parse_basic_string(multi)?))
@@ -1589,7 +1622,10 @@ impl<'a> TomlParser<'a> {
     fn ensure_table(&mut self, path: &[String], line_no: usize) -> Result<(), I18nError> {
         let joined = path.join("\0");
         if self.defined_tables.contains(&joined) || self.inline_tables.contains(&joined) {
-            return Err(self.err(line_no, format!("duplicate TOML table `[{}]`", path.join("."))));
+            return Err(self.err(
+                line_no,
+                format!("duplicate TOML table `[{}]`", path.join(".")),
+            ));
         }
         self.defined_tables.insert(joined);
 
@@ -1657,7 +1693,10 @@ impl<'a> TomlParser<'a> {
             let rel_key = self.parse_key_path()?;
             self.skip_horizontal_ws();
             if self.peek() != Some('=') {
-                return Err(self.err(line_no, format!("expected `=` after key `{}`", rel_key.join("."))));
+                return Err(self.err(
+                    line_no,
+                    format!("expected `=` after key `{}`", rel_key.join(".")),
+                ));
             }
             let _ = self.next_char(); // '='
             self.skip_horizontal_ws();

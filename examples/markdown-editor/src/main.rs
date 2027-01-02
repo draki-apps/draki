@@ -19,9 +19,7 @@ mod tests {
 
     impl WorkspaceGuard {
         fn lock() -> Self {
-            let guard = STORE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             crate::actions::reset_store();
             Self(guard)
         }
@@ -170,14 +168,20 @@ mod tests {
         assert_eq!(projects.total_words(), word_sum);
         assert!(projects.is_pinned("draki-docs"));
         assert!(!projects.is_pinned("product-specs"));
-        assert_eq!(projects.project_path("draki-docs"), "~/workspaces/draki-docs");
+        assert_eq!(
+            projects.project_path("draki-docs"),
+            "~/workspaces/draki-docs"
+        );
         assert_eq!(
             projects.project_description("draki-docs"),
             "Core architecture guides, RFCs, and release notes for Draki."
         );
         assert_eq!(
             projects.project_meta("draki-docs"),
-            format!("4 files · {} words · Pinned", projects.word_counts()[0] as usize)
+            format!(
+                "4 files · {} words · Pinned",
+                projects.word_counts()[0] as usize
+            )
         );
 
         projects.toggle_pin_project("product-specs".to_string());
@@ -264,9 +268,7 @@ mod tests {
             page_settings_combined::Message::Data(page_settings_msg::Message::SetShowStats(false)),
         ));
         let _ = app.update(AppMessage::PageSettings(
-            page_settings_combined::Message::Data(
-                page_settings_msg::Message::SyncHighlightTheme,
-            ),
+            page_settings_combined::Message::Data(page_settings_msg::Message::SyncHighlightTheme),
         ));
 
         // 2. Navigate to /projects, create a new workspace, and return to `/`.
@@ -280,7 +282,9 @@ mod tests {
                 "Technical RFC".to_string(),
             )),
         ));
-        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        let _ = app.update(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/",
+        ))));
 
         match &app.page {
             PageState::Home(s) => {
@@ -333,7 +337,9 @@ mod tests {
                 .add_listener(Arc::new(EventLog(Arc::clone(&events))))
                 .build_app()
                 .expect("boot app with draki.json window config");
-            let handle = app.handle().expect("built app must attach lifecycle handle");
+            let handle = app
+                .handle()
+                .expect("built app must attach lifecycle handle");
             assert_eq!(handle.engine(), EngineKind::Iced);
             assert_eq!(app.router.pathname(), "/");
             assert_eq!(app.title(), "DrakiMark · README.md");
@@ -367,7 +373,9 @@ mod tests {
 
         let mut element = app.view();
         let mut tree = Tree::new(&element);
-        let mut node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
         let mut now = iced::time::Instant::now();
 
         fn collapsible_layout<'a>(node: &'a iced::advanced::layout::Node) -> Layout<'a> {
@@ -490,7 +498,9 @@ mod tests {
             for ev in [
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pt }),
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
             ] {
                 let mut shell = Shell::new(&mut messages);
                 element.as_widget_mut().update(
@@ -550,16 +560,29 @@ mod tests {
 
         // 1. Initial boot: 48px Studio Dock rail must animate via NextFrame, settle to Wait,
         // keep Dock unmounted, and render visible clickable buttons.
-        let (boot_widths, boot_settled) =
-            advance_until_settled(&mut element, &mut tree, &mut node, &mut now, 120, &renderer, &mut clipboard);
-        assert!(boot_settled, "initial animations must settle to RedrawRequest::Wait");
+        let (boot_widths, boot_settled) = advance_until_settled(
+            &mut element,
+            &mut tree,
+            &mut node,
+            &mut now,
+            120,
+            &renderer,
+            &mut clipboard,
+        );
+        assert!(
+            boot_settled,
+            "initial animations must settle to RedrawRequest::Wait"
+        );
         assert!((*boot_widths.last().unwrap() - 48.0).abs() < 0.5);
         let (rail_boot, dock_boot) = stack_children(&node);
         assert_eq!(dock_boot.bounds().size(), iced::Size::ZERO);
         assert!(rail_boot.bounds().width >= 44.0);
         let rgba_boot = render_frame(&element, &tree, &node, &mut renderer);
         let rail_px = count_dark_pixels(&rgba_boot, rail_boot.bounds());
-        assert!(rail_px > 200, "compact rail buttons must be rendered (got {rail_px} px)");
+        assert!(
+            rail_px > 200,
+            "compact rail buttons must be rendered (got {rail_px} px)"
+        );
 
         let expand_pt = expand_btn_center(&node);
         assert_eq!(
@@ -572,9 +595,19 @@ mod tests {
             ),
             iced::mouse::Interaction::Pointer
         );
-        let msgs = click_at(&mut element, &mut tree, &node, expand_pt, &renderer, &mut clipboard);
+        let msgs = click_at(
+            &mut element,
+            &mut tree,
+            &node,
+            expand_pt,
+            &renderer,
+            &mut clipboard,
+        );
         assert_eq!(msgs.len(), 1);
-        assert!(is_toggle_sidebar(&msgs[0]), "expected ToggleSidebarOpen, got {msgs:?}");
+        assert!(
+            is_toggle_sidebar(&msgs[0]),
+            "expected ToggleSidebarOpen, got {msgs:?}"
+        );
         drop(element);
         for m in msgs {
             let _ = app.update(m);
@@ -584,10 +617,22 @@ mod tests {
         // 2. Re-view + diff preserves MotionController state, springs 48 -> 224, unmounts Rail, and settles.
         let mut element = app.view();
         tree.diff(element.as_widget());
-        node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let (expand_widths, expand_settled) =
-            advance_until_settled(&mut element, &mut tree, &mut node, &mut now, 120, &renderer, &mut clipboard);
-        assert!(expand_settled, "expand animation must settle to RedrawRequest::Wait");
+        node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let (expand_widths, expand_settled) = advance_until_settled(
+            &mut element,
+            &mut tree,
+            &mut node,
+            &mut now,
+            120,
+            &renderer,
+            &mut clipboard,
+        );
+        assert!(
+            expand_settled,
+            "expand animation must settle to RedrawRequest::Wait"
+        );
         assert!(
             expand_widths.iter().any(|&w| w > 70.0 && w < 200.0),
             "sidebar must animate smoothly through intermediate widths: {expand_widths:?}"
@@ -602,12 +647,25 @@ mod tests {
         assert!(dock_open.bounds().width >= 220.0);
         let rgba_open = render_frame(&element, &tree, &node, &mut renderer);
         let dock_px = count_dark_pixels(&rgba_open, dock_open.bounds());
-        assert!(dock_px > 1000, "expanded studio dock content must be rendered (got {dock_px} px)");
+        assert!(
+            dock_px > 1000,
+            "expanded studio dock content must be rendered (got {dock_px} px)"
+        );
 
         let collapse_pt = collapse_btn_center(&node);
-        let close_msgs = click_at(&mut element, &mut tree, &node, collapse_pt, &renderer, &mut clipboard);
+        let close_msgs = click_at(
+            &mut element,
+            &mut tree,
+            &node,
+            collapse_pt,
+            &renderer,
+            &mut clipboard,
+        );
         assert_eq!(close_msgs.len(), 1);
-        assert!(is_toggle_sidebar(&close_msgs[0]), "expected ToggleSidebarOpen, got {close_msgs:?}");
+        assert!(
+            is_toggle_sidebar(&close_msgs[0]),
+            "expected ToggleSidebarOpen, got {close_msgs:?}"
+        );
         drop(element);
         for m in close_msgs {
             let _ = app.update(m);
@@ -617,10 +675,22 @@ mod tests {
         // 3. Collapses smoothly 224 -> 48, unmounts Dock, settles, and restores clickable rail buttons.
         let mut element = app.view();
         tree.diff(element.as_widget());
-        node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let (collapse_widths, collapse_settled) =
-            advance_until_settled(&mut element, &mut tree, &mut node, &mut now, 120, &renderer, &mut clipboard);
-        assert!(collapse_settled, "collapse animation must settle to RedrawRequest::Wait");
+        node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let (collapse_widths, collapse_settled) = advance_until_settled(
+            &mut element,
+            &mut tree,
+            &mut node,
+            &mut now,
+            120,
+            &renderer,
+            &mut clipboard,
+        );
+        assert!(
+            collapse_settled,
+            "collapse animation must settle to RedrawRequest::Wait"
+        );
         assert!(
             collapse_widths.iter().any(|&w| w > 70.0 && w < 200.0),
             "sidebar must animate smoothly back to 48px: {collapse_widths:?}"
@@ -635,12 +705,24 @@ mod tests {
         assert!(rail_closed.bounds().width >= 44.0);
         let rgba_closed = render_frame(&element, &tree, &node, &mut renderer);
         let rail_px_after = count_dark_pixels(&rgba_closed, rail_closed.bounds());
-        assert!(rail_px_after > 200, "rail buttons must re-appear after collapsing (got {rail_px_after} px)");
+        assert!(
+            rail_px_after > 200,
+            "rail buttons must re-appear after collapsing (got {rail_px_after} px)"
+        );
 
-        let reopen_msgs =
-            click_at(&mut element, &mut tree, &node, expand_btn_center(&node), &renderer, &mut clipboard);
+        let reopen_msgs = click_at(
+            &mut element,
+            &mut tree,
+            &node,
+            expand_btn_center(&node),
+            &renderer,
+            &mut clipboard,
+        );
         assert_eq!(reopen_msgs.len(), 1);
-        assert!(is_toggle_sidebar(&reopen_msgs[0]), "expected ToggleSidebarOpen, got {reopen_msgs:?}");
+        assert!(
+            is_toggle_sidebar(&reopen_msgs[0]),
+            "expected ToggleSidebarOpen, got {reopen_msgs:?}"
+        );
         drop(element);
         for m in reopen_msgs {
             let _ = app.update(m);

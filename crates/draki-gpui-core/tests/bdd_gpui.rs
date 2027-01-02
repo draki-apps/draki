@@ -16,9 +16,7 @@ struct GpuiGlobalGuard {
 
 impl GpuiGlobalGuard {
     fn acquire() -> Self {
-        let lock = GPUI_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let lock = GPUI_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         Self::reset_globals();
         Self { _lock: lock }
     }
@@ -142,7 +140,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 blurred_background: false,
                 ..Default::default()
             };
-            world.cfg_frameless = Some(WindowConfig::from_host_config(&frameless_host, "Frameless"));
+            world.cfg_frameless =
+                Some(WindowConfig::from_host_config(&frameless_host, "Frameless"));
 
             let open_opts = WindowOpenOptions::new("inspector")
                 .title("Inspector Pane")
@@ -152,7 +151,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 .transparent_titlebar(false);
             world.cfg_positioned = Some(WindowConfig::from_open_options(&open_opts, "Fallback"));
         }
-        "transparent, opaque, frameless, and positioned configs preserve dimensions, min_size, chrome, and traffic light coordinates" => {
+        "transparent, opaque, frameless, and positioned configs preserve dimensions, min_size, chrome, and traffic light coordinates" =>
+        {
             let t = world.cfg_transparent.as_ref().expect("cfg_transparent");
             assert_eq!(t.title, "Draki Studio");
             assert_eq!(t.app_id.as_deref(), Some("dev.draki.studio"));
@@ -196,7 +196,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 ));
             });
         }
-        "the resulting GPUI WindowOptions match PopUp vs Normal kind, Blurred vs Opaque background, and TitlebarOptions" => {
+        "the resulting GPUI WindowOptions match PopUp vs Normal kind, Blurred vs Opaque background, and TitlebarOptions" =>
+        {
             let t = world.opts_transparent.as_ref().expect("opts_transparent");
             #[cfg(target_os = "linux")]
             assert_eq!(t.kind, WindowKind::Floating);
@@ -228,7 +229,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                         && bounds.size == size(px(540.0), px(420.0))
             ));
         }
-        "GPUI theme mode and window appearance conversions run across light, dark, and vibrant modes" => {
+        "GPUI theme mode and window appearance conversions run across light, dark, and vibrant modes" =>
+        {
             world.theme_roundtrips = vec![
                 (
                     ThemeMode::Light,
@@ -246,7 +248,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 from_window_appearance(WindowAppearance::VibrantDark),
             ];
         }
-        "to_gpui_theme_mode and from_gpui_theme_mode roundtrip cleanly and vibrant appearances map to Light and Dark" => {
+        "to_gpui_theme_mode and from_gpui_theme_mode roundtrip cleanly and vibrant appearances map to Light and Dark" =>
+        {
             for &(expected, actual) in &world.theme_roundtrips {
                 assert_eq!(actual, expected);
             }
@@ -284,7 +287,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             let end = world.lerp_samples[2];
             assert!((end.b - 1.0).abs() < 0.005 && (end.a - 0.8).abs() < 0.005);
         }
-        "image_from_bytes infers PNG, JPEG, WebP, SVG, and fallback image formats from filenames" => {
+        "image_from_bytes infers PNG, JPEG, WebP, SVG, and fallback image formats from filenames" =>
+        {
             assert_eq!(image_from_bytes("a.png", &[1]).format, ImageFormat::Png);
             assert_eq!(image_from_bytes("a.jpg", &[1]).format, ImageFormat::Jpeg);
             assert_eq!(image_from_bytes("a.webp", &[1]).format, ImageFormat::Webp);
@@ -305,7 +309,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             assert_eq!(buf.as_ref(), "# Updated\n\nBody text");
             assert_eq!(buf.to_string(), "# Updated\n\nBody text");
         }
-        "parse_markdown_blocks parses headings, fenced code, blockquotes, lists, dividers, and paragraphs" => {
+        "parse_markdown_blocks parses headings, fenced code, blockquotes, lists, dividers, and paragraphs" =>
+        {
             let md = "# Title\n\n> Quote line\n\n- Bullet item\n1. Ordered item\n\n---\n\n```rust\nfn main() {}\n```\n\nFinal paragraph";
             world.markdown_blocks = parse_markdown_blocks(md);
         }
@@ -373,7 +378,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             assert!(active_hub().is_none());
             clear_active_hub();
         }
-        "node metadata resolves in O(1) for direct IDs, bracket/dash/underscore loop suffixes, and dot-separated ID paths" => {
+        "node metadata resolves in O(1) for direct IDs, bracket/dash/underscore loop suffixes, and dot-separated ID paths" =>
+        {
             assert_eq!(normalize_debug_node_id("page:Home#1[0]"), "page:Home#1");
             assert_eq!(normalize_debug_node_id("page:Home#1[2,3]"), "page:Home#1");
             assert_eq!(normalize_debug_node_id("page:Home#1-4"), "page:Home#1");
@@ -425,7 +431,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 GpuiDevToolsAction::Refresh
             );
         }
-        "apply_node_devtools_style and apply_stateful_devtools_style apply overrides, highlight ring, and layout-explain outlines" => {
+        "apply_node_devtools_style and apply_stateful_devtools_style apply overrides, highlight ring, and layout-explain outlines" =>
+        {
             let hub = DevToolsHub::new("gpui", "Style BDD", SAMPLE_MANIFEST);
             hub.apply_command(DevToolsCommand::SetStyleOverride {
                 node_id: "page:Home#1".into(),
@@ -449,7 +456,10 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 st.padding.top,
                 Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.0))))
             );
-            assert_eq!(st.corner_radii.top_left, Some(AbsoluteLength::Pixels(px(8.0))));
+            assert_eq!(
+                st.corner_radii.top_left,
+                Some(AbsoluteLength::Pixels(px(8.0)))
+            );
             assert_eq!(st.border_widths.top, Some(AbsoluteLength::Pixels(px(3.0))));
 
             hub.apply_command(DevToolsCommand::SelectElement {
@@ -485,7 +495,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
             };
             world.formatted_mods = format_gpui_modifiers(&mods);
         }
-        "mouse buttons map to Left, Right, Middle, and Other and modifiers format in Ctrl, Alt, Shift, Cmd, Fn order" => {
+        "mouse buttons map to Left, Right, Middle, and Other and modifiers format in Ctrl, Alt, Shift, Cmd, Fn order" =>
+        {
             assert_eq!(
                 world.mapped_buttons,
                 vec![
@@ -500,7 +511,8 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 vec!["Ctrl", "Alt", "Shift", "Cmd", "Fn"]
             );
         }
-        "select_target_window matches exact, case-insensitive, partial, app-name, zero-dimension, and unmatched candidates" => {
+        "select_target_window matches exact, case-insensitive, partial, app-name, zero-dimension, and unmatched candidates" =>
+        {
             use draki_gpui_core::recorder::WindowCaptureInfo;
 
             let windows = vec![
@@ -542,13 +554,17 @@ fn exec_gpui_step(world: &mut GpuiWorld, step: &Step) {
                 select_target_window(&windows, "unrelated-title"),
             ];
         }
-        "non-zero matching windows win over zero-dimension duplicates, zero-only matches still resolve, and unmatched titles return None" => {
+        "non-zero matching windows win over zero-dimension duplicates, zero-only matches still resolve, and unmatched titles return None" =>
+        {
             assert_eq!(
                 world.selected_windows,
                 vec![Some(30), Some(30), Some(20), Some(20), Some(11), None]
             );
         }
-        other => panic!("Unrecognized @gpui-rs BDD step (line {}): {other}", step.line),
+        other => panic!(
+            "Unrecognized @gpui-rs BDD step (line {}): {other}",
+            step.line
+        ),
     }
 }
 
@@ -583,56 +599,58 @@ fn bdd_gpui_motion_scenarios() {
         "tests/bdd/specs/core_engines_iced_gpui_web.feature",
     );
     let feature = parse_feature_file(path);
-    let executed =
-        run_feature_with_tag::<GpuiMotionWorld>(&feature, "@gpui-rs-motion", |w, step| {
-            match step.text.as_str() {
-                "a GPUI MotionController with initial, animate, and exit poses" => {
-                    w.config = MotionConfig {
-                        initial: MotionPose {
-                            y: 16.0,
-                            opacity: 0.0,
-                            ..MotionPose::default()
-                        },
-                        animate: MotionPose::default(),
-                        exit: Some(MotionPose {
-                            y: -12.0,
-                            opacity: 0.0,
-                            ..MotionPose::default()
-                        }),
-                        unmount_on_exit: true,
-                        ..MotionConfig::default()
-                    };
-                    w.controller = Some(MotionController::new(w.config, true));
-                }
-                "the controller ticks through enter and then transitions to exit with unmount_on_exit" => {
-                    let ctrl = w.controller.as_mut().expect("controller");
-                    for _ in 0..180 {
-                        if !ctrl.tick(w.config, 1.0 / 60.0) {
-                            break;
-                        }
-                    }
-                    w.settled_enter = Some(ctrl.current_pose());
-
-                    ctrl.set_active_when(w.config, false);
-                    for _ in 0..180 {
-                        if !ctrl.tick(w.config, 1.0 / 60.0) {
-                            break;
-                        }
-                    }
-                    w.mounted_after_exit = Some(ctrl.is_mounted(w.config));
-                }
-                "the pose settles at animate and unmounts once the exit transition completes" => {
-                    let pose = w.settled_enter.expect("settled_enter");
-                    assert!(pose.y.abs() < 0.5);
-                    assert!((pose.opacity - 1.0).abs() < 0.05);
-                    assert_eq!(w.mounted_after_exit, Some(false));
-                }
-                other => panic!(
-                    "Unrecognized @gpui-rs-motion step (line {}): {other}",
-                    step.line
-                ),
+    let executed = run_feature_with_tag::<GpuiMotionWorld>(
+        &feature,
+        "@gpui-rs-motion",
+        |w, step| match step.text.as_str() {
+            "a GPUI MotionController with initial, animate, and exit poses" => {
+                w.config = MotionConfig {
+                    initial: MotionPose {
+                        y: 16.0,
+                        opacity: 0.0,
+                        ..MotionPose::default()
+                    },
+                    animate: MotionPose::default(),
+                    exit: Some(MotionPose {
+                        y: -12.0,
+                        opacity: 0.0,
+                        ..MotionPose::default()
+                    }),
+                    unmount_on_exit: true,
+                    ..MotionConfig::default()
+                };
+                w.controller = Some(MotionController::new(w.config, true));
             }
-        });
+            "the controller ticks through enter and then transitions to exit with unmount_on_exit" =>
+            {
+                let ctrl = w.controller.as_mut().expect("controller");
+                for _ in 0..180 {
+                    if !ctrl.tick(w.config, 1.0 / 60.0) {
+                        break;
+                    }
+                }
+                w.settled_enter = Some(ctrl.current_pose());
+
+                ctrl.set_active_when(w.config, false);
+                for _ in 0..180 {
+                    if !ctrl.tick(w.config, 1.0 / 60.0) {
+                        break;
+                    }
+                }
+                w.mounted_after_exit = Some(ctrl.is_mounted(w.config));
+            }
+            "the pose settles at animate and unmounts once the exit transition completes" => {
+                let pose = w.settled_enter.expect("settled_enter");
+                assert!(pose.y.abs() < 0.5);
+                assert!((pose.opacity - 1.0).abs() < 0.05);
+                assert_eq!(w.mounted_after_exit, Some(false));
+            }
+            other => panic!(
+                "Unrecognized @gpui-rs-motion step (line {}): {other}",
+                step.line
+            ),
+        },
+    );
     assert_eq!(executed, 1);
 }
 
@@ -729,7 +747,10 @@ fn bdd_gpui_chart_scenarios() {
                     svg.contains(&dark_muted),
                     "expected dark axis/muted color {dark_muted} in SVG"
                 );
-                assert_ne!(svg, light_svg, "dark mode SVG must differ from light mode SVG");
+                assert_ne!(
+                    svg, light_svg,
+                    "dark mode SVG must differ from light mode SVG"
+                );
             }
             other => panic!(
                 "Unrecognized @gpui-rs-chart step (line {}): {other}",

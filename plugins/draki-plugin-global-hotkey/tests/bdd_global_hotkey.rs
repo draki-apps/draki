@@ -146,8 +146,7 @@ fn parse_target(raw: &str) -> TargetPlatform {
 }
 
 fn parse_key(raw: &str) -> KeyCode {
-    KeyCode::parse_token(&raw.to_ascii_uppercase())
-        .unwrap_or_else(|| panic!("unknown key `{raw}`"))
+    KeyCode::parse_token(&raw.to_ascii_uppercase()).unwrap_or_else(|| panic!("unknown key `{raw}`"))
 }
 
 #[derive(Default)]
@@ -173,11 +172,12 @@ impl HotkeyWorld {
         let (seen_tx, seen_rx) = flume::bounded(16);
         let backend = Arc::new(MockHotkeyBackend::new(event_rx, fail_on_key));
         self.recorded_events = Arc::new(Mutex::new(Vec::new()));
-        let plugin = GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>)
-            .with_listener(Arc::new(RecordingHotkeyListener {
-                events: Arc::clone(&self.recorded_events),
-                notify_tx: seen_tx,
-            }));
+        let plugin =
+            GlobalHotkeyPlugin::with_backend(Arc::clone(&backend) as Arc<dyn HotkeyBackend>)
+                .with_listener(Arc::new(RecordingHotkeyListener {
+                    events: Arc::clone(&self.recorded_events),
+                    notify_tx: seen_tx,
+                }));
         self.mock_backend = Some(backend);
         self.web_backend = None;
         self.plugin = Some(plugin);
@@ -212,7 +212,7 @@ impl HotkeyWorld {
                 let backend = Arc::new(WebHotkeyBackend::new());
                 self.recorded_events = Arc::new(Mutex::new(Vec::new()));
                 let plugin = GlobalHotkeyPlugin::with_backend(
-                    Arc::clone(&backend) as Arc<dyn HotkeyBackend>,
+                    Arc::clone(&backend) as Arc<dyn HotkeyBackend>
                 )
                 .with_listener(Arc::new(RecordingHotkeyListener {
                     events: Arc::clone(&self.recorded_events),
@@ -271,12 +271,7 @@ impl HotkeyWorld {
                     } else {
                         let id = &row["target"];
                         let native_id = self.native_id_for_logical_id(id);
-                        let shortcut = self
-                            .staged_order
-                            .iter()
-                            .find(|(k, _)| k == id)
-                            .unwrap()
-                            .1;
+                        let shortcut = self.staged_order.iter().find(|(k, _)| k == id).unwrap().1;
                         tx.send(RawHotkeyEvent { native_id, state }).unwrap();
                         self.expected_events.push(HotkeyEvent {
                             id: id.clone(),
@@ -322,7 +317,8 @@ impl HotkeyWorld {
                 self.host.take();
                 return;
             }
-            "teardown stopped the hotkey pump strictly before unregistering hotkeys in reverse order" => {
+            "teardown stopped the hotkey pump strictly before unregistering hotkeys in reverse order" =>
+            {
                 let backend = self.mock_backend.as_ref().expect("mock backend");
                 let reg_ids: Vec<u32> = backend
                     .registered_log
@@ -364,7 +360,10 @@ impl HotkeyWorld {
             }
             "the direct hotkey plugin shuts down" => {
                 let ctx = self.direct_ctx.as_ref().expect("direct ctx");
-                self.plugin.as_mut().expect("direct plugin").on_shutdown(ctx);
+                self.plugin
+                    .as_mut()
+                    .expect("direct plugin")
+                    .on_shutdown(ctx);
                 return;
             }
             "WebHotkeyBackend has 0 registered shortcuts remaining" => {
@@ -372,7 +371,8 @@ impl HotkeyWorld {
                 assert!(web.registered_shortcuts().is_empty());
                 return;
             }
-            "GlobalHotkeyPlugin accepts engines \"Iced\" and \"Gpui\" across desktop and Wasm and rejects Wasm on native backends" => {
+            "GlobalHotkeyPlugin accepts engines \"Iced\" and \"Gpui\" across desktop and Wasm and rejects Wasm on native backends" =>
+            {
                 let probe = GlobalHotkeyPlugin::web();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), GUI_ENGINES);
@@ -427,7 +427,8 @@ impl HotkeyWorld {
             return;
         }
 
-        if text.starts_with("staging hotkey id \"") && text.ends_with(" fails with InvalidShortcut") {
+        if text.starts_with("staging hotkey id \"") && text.ends_with(" fails with InvalidShortcut")
+        {
             let quoted: Vec<&str> = text.split('"').collect();
             let err = self
                 .plugin
@@ -562,7 +563,11 @@ impl HotkeyWorld {
                 Ok(())
             });
             host.boot().unwrap();
-            let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+            let ctx = booted_ctx
+                .lock()
+                .expect("ctx mutex poisoned")
+                .take()
+                .unwrap();
             self.plugin
                 .as_mut()
                 .expect("direct plugin")
@@ -600,8 +605,8 @@ impl HotkeyWorld {
         }
 
         if let Some(rest) = text.strip_prefix("unregister_by_id \"")
-            && let Some(id) =
-                rest.strip_suffix("\" fails with RegistrationFailed while keeping the registry intact")
+            && let Some(id) = rest
+                .strip_suffix("\" fails with RegistrationFailed while keeping the registry intact")
         {
             let err = self
                 .plugin
@@ -697,7 +702,10 @@ impl HotkeyWorld {
                 assert_eq!(recorded[0].id, expected_id);
                 recorded[0].clone()
             };
-            match rx.try_recv().expect("expected inline triggered plugin event") {
+            match rx
+                .try_recv()
+                .expect("expected inline triggered plugin event")
+            {
                 AppCommand::Plugin(pe) => {
                     assert_eq!(pe.plugin, PLUGIN_NAME);
                     assert_eq!(pe.kind, "triggered");
@@ -726,7 +734,10 @@ impl HotkeyWorld {
                 vec![inline_event, dispatched.clone()],
                 "direct dispatch_raw_event must append a second listener event"
             );
-            match rx.try_recv().expect("expected direct triggered plugin event") {
+            match rx
+                .try_recv()
+                .expect("expected direct triggered plugin event")
+            {
                 AppCommand::Plugin(pe) => {
                     assert_eq!(pe.plugin, PLUGIN_NAME);
                     assert_eq!(pe.kind, "triggered");
@@ -754,5 +765,8 @@ fn bdd_plugin_global_hotkey_scenarios() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<HotkeyWorld>(&feature, |world, step| world.exec_step(step));
-    assert_eq!(executed, 6, "expected all 6 global-hotkey BDD scenarios to execute");
+    assert_eq!(
+        executed, 6,
+        "expected all 6 global-hotkey BDD scenarios to execute"
+    );
 }

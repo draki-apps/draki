@@ -149,9 +149,20 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
                     .window_state_mut()
                     .set_title_for("inspector", "Live Inspector".to_string())
             );
-            assert!(!host.window_state_mut().apply_decorations_for("inspector", true));
-            assert!(host.window_state_mut().apply_decorations_for("inspector", false));
-            assert!(!host.window_state_mut().apply_decorations_for("inspector", false));
+            assert!(
+                !host
+                    .window_state_mut()
+                    .apply_decorations_for("inspector", true)
+            );
+            assert!(
+                host.window_state_mut()
+                    .apply_decorations_for("inspector", false)
+            );
+            assert!(
+                !host
+                    .window_state_mut()
+                    .apply_decorations_for("inspector", false)
+            );
         }
         "mark_window_ready fires at most once per window" => {
             let host = world.host.as_mut().expect("host");
@@ -193,9 +204,13 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
         "shutdown hooks execute exactly once and system events record Booted and ShuttingDown" => {
             assert_eq!(world.shutdown_count.load(Ordering::SeqCst), 1);
             let recorded = world.events.lock().expect("events lock");
-            assert_eq!(*recorded, vec![SystemEvent::Booted, SystemEvent::ShuttingDown]);
+            assert_eq!(
+                *recorded,
+                vec![SystemEvent::Booted, SystemEvent::ShuttingDown]
+            );
         }
-        "window_settings_from_host converts default, transparent-titlebar, and blurred-frameless configs" => {
+        "window_settings_from_host converts default, transparent-titlebar, and blurred-frameless configs" =>
+        {
             world.settings_default = Some(window_settings_from_host(&HostWindowConfig::default()));
             world.settings_titlebar = Some(window_settings_from_host(&HostWindowConfig {
                 transparent_titlebar: true,
@@ -224,7 +239,8 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
             assert!(!s.blur);
             assert_eq!(s.level, iced::window::Level::Normal);
         }
-        "transparent-titlebar config keeps blur disabled while enabling frameless chrome where supported" => {
+        "transparent-titlebar config keeps blur disabled while enabling frameless chrome where supported" =>
+        {
             let s = world.settings_titlebar.as_ref().expect("titlebar settings");
             assert!(!s.transparent);
             assert!(!s.blur);
@@ -235,7 +251,8 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
                 assert!(s.platform_specific.fullsize_content_view);
             }
         }
-        "blurred-frameless config sets transparent, blur, non-decorated, non-resizable, AlwaysOnTop, and min_size" => {
+        "blurred-frameless config sets transparent, blur, non-decorated, non-resizable, AlwaysOnTop, and min_size" =>
+        {
             let s = world.settings_blur.as_ref().expect("blur settings");
             assert_eq!(s.size, iced::Size::new(1440.0, 900.0));
             assert_eq!(s.min_size, Some(iced::Size::new(800.0, 600.0)));
@@ -264,7 +281,8 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
             state.set_primary_window(iced::window::Id::unique());
             world.window_state = Some(state);
         }
-        "window_command_to_task dispatches Open, Target SetTitle, Target SetDecorations, Resize, Position, Visibility, AlwaysOnTop, Focus, Screenshot, and Close commands" => {
+        "window_command_to_task dispatches Open, Target SetTitle, Target SetDecorations, Resize, Position, Visibility, AlwaysOnTop, Focus, Screenshot, and Close commands" =>
+        {
             fn on_shot(id: u64, _shot: iced::window::Screenshot) -> u64 {
                 id
             }
@@ -391,7 +409,8 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
             assert!(close_primary.units() > 0);
             assert_eq!(state.primary_window(), Some(main_id));
         }
-        r#"the secondary window "preview" is registered with its updated title and toggled decorations"# => {
+        r#"the secondary window "preview" is registered with its updated title and toggled decorations"# =>
+        {
             let state = world.window_state.as_ref().expect("window_state");
             let preview_id = world.preview_id.expect("preview_id");
             assert_eq!(state.window_id_for("preview"), Some(preview_id));
@@ -408,7 +427,10 @@ fn exec_iced_step(world: &mut IcedWorld, step: &Step) {
             assert_eq!(world.redundant_toggle_changed, Some(false));
             assert_eq!(world.redundant_toggle_units, Some(0));
         }
-        other => panic!("Unrecognized @iced-rs BDD step (line {}): {other}", step.line),
+        other => panic!(
+            "Unrecognized @iced-rs BDD step (line {}): {other}",
+            step.line
+        ),
     }
 }
 
@@ -458,9 +480,11 @@ fn bdd_iced_motion_scenarios() {
                 };
                 w.controller = Some(MotionController::new(w.config, true));
             }
-            "pose_to_transform computes the Iced 2D affine transform and the controller ticks forward" => {
+            "pose_to_transform computes the Iced 2D affine transform and the controller ticks forward" =>
+            {
                 let ctrl = w.controller.as_mut().expect("controller");
-                let bounds = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(200.0, 80.0));
+                let bounds =
+                    iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(200.0, 80.0));
                 let flip = LayoutDelta {
                     dx: 10.0,
                     dy: -4.0,
@@ -477,14 +501,21 @@ fn bdd_iced_motion_scenarios() {
             "the animation progresses toward the target pose and settles cleanly" => {
                 assert!(w.transform.is_some());
                 let pose = w.controller.as_ref().expect("controller").current_pose();
-                assert!(pose.y.abs() < 0.5, "expected settled y near 0, got {}", pose.y);
+                assert!(
+                    pose.y.abs() < 0.5,
+                    "expected settled y near 0, got {}",
+                    pose.y
+                );
                 assert!(
                     (pose.opacity - 1.0).abs() < 0.05,
                     "expected settled opacity near 1, got {}",
                     pose.opacity
                 );
             }
-            other => panic!("Unrecognized @iced-rs-motion step (line {}): {other}", step.line),
+            other => panic!(
+                "Unrecognized @iced-rs-motion step (line {}): {other}",
+                step.line
+            ),
         }
     });
     assert_eq!(executed, 1);
@@ -526,7 +557,8 @@ fn bdd_iced_chart_scenarios() {
                     ..ChartSpec::default()
                 });
             }
-            r#"DrakiChartProgram is configured with debug ID "iced-revenue" and rendered into a ChartScene"# => {
+            r#"DrakiChartProgram is configured with debug ID "iced-revenue" and rendered into a ChartScene"# =>
+            {
                 let spec = w.spec.clone().expect("spec");
                 let mut state = ChartState::default();
                 state.sync_spec(&spec);
@@ -534,7 +566,8 @@ fn bdd_iced_chart_scenarios() {
                 w.svg = Some(scene_to_svg(&scene));
                 w.program = Some(DrakiChartProgram::new(spec).with_debug_id("iced-revenue"));
             }
-            r#"the program stores debug ID "iced-revenue" and scene_to_svg produces a valid SVG document"# => {
+            r#"the program stores debug ID "iced-revenue" and scene_to_svg produces a valid SVG document"# =>
+            {
                 let prog = w.program.as_ref().expect("program");
                 assert_eq!(prog.debug_id.as_deref(), Some("iced-revenue"));
                 let svg = w.svg.as_deref().expect("svg");
@@ -551,7 +584,10 @@ fn bdd_iced_chart_scenarios() {
                 );
                 assert!(svg.contains(">Jan<") && svg.contains(">Feb<"));
             }
-            other => panic!("Unrecognized @iced-rs-chart step (line {}): {other}", step.line),
+            other => panic!(
+                "Unrecognized @iced-rs-chart step (line {}): {other}",
+                step.line
+            ),
         }
     });
     assert_eq!(executed, 1);
@@ -609,7 +645,10 @@ fn bdd_iced_lottie_scenarios() {
                 assert_eq!(w.loop_frame, Some((1, true)));
                 assert_eq!(w.oneshot_frame, Some((3, false)));
             }
-            other => panic!("Unrecognized @iced-rs-lottie step (line {}): {other}", step.line),
+            other => panic!(
+                "Unrecognized @iced-rs-lottie step (line {}): {other}",
+                step.line
+            ),
         }
     });
     assert_eq!(executed, 1);
@@ -633,123 +672,125 @@ fn bdd_iced_devtools_scenarios() {
         "tests/bdd/specs/core_engines_iced_gpui_web.feature",
     );
     let feature = parse_feature_file(path);
-    let executed =
-        run_feature_with_tag::<DevToolsWorld>(&feature, "@iced-rs-devtools", |w, step| {
-            match step.text.as_str() {
-                "IcedDevTools maps RouterPush, RouterBack, ThemeSet, InjectInput, and RecordStart commands" => {
-                    w.mapped = vec![
-                        map_command(DevToolsCommand::RouterPush {
-                            url: "/docs".into(),
-                        }),
-                        map_command(DevToolsCommand::RouterBack),
-                        map_command(DevToolsCommand::ThemeSet {
-                            mode: "light".into(),
-                        }),
-                        map_command(DevToolsCommand::InjectInput {
-                            event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
-                            window_label: None,
-                            test_id: None,
-                        }),
-                        map_command(DevToolsCommand::RecordStart {
-                            fps: Some(15),
-                            show_overlay: Some(true),
-                        }),
-                        map_command(DevToolsCommand::FocusWindow {
-                            label: "inspector".into(),
-                        }),
-                        map_command(DevToolsCommand::CloseWindow {
-                            label: "notes".into(),
-                        }),
-                        map_command(DevToolsCommand::FocusInput {
-                            id: "search".into(),
-                            window_label: None,
-                        }),
-                        map_command(DevToolsCommand::ClickNode {
-                            test_id: "save-btn".into(),
-                            button: Some("right".into()),
-                            window_label: Some("main".into()),
-                        }),
-                        map_command(DevToolsCommand::TypeInto {
-                            test_id: "search".into(),
-                            text: "hello".into(),
-                            clear: None,
-                            window_label: None,
-                        }),
-                        map_command(DevToolsCommand::ClickNode {
-                            test_id: "default-btn".into(),
-                            button: None,
-                            window_label: None,
-                        }),
-                    ];
-                }
-                "every DevToolsCommand translates into the expected IcedDevToolsPoll variant" => {
-                    use draki_iced_core::draki_devtools::PointerButton;
-
-                    assert_eq!(
-                        w.mapped[0],
-                        IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse("/docs")))
-                    );
-                    assert_eq!(w.mapped[1], IcedDevToolsPoll::Router(RouterMessage::Back));
-                    assert_eq!(w.mapped[2], IcedDevToolsPoll::Theme(ThemeMessage::SetLight));
-                    assert_eq!(
-                        w.mapped[3],
-                        IcedDevToolsPoll::Input {
-                            event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
-                            window_label: None,
-                            test_id: None,
-                        }
-                    );
-                    assert_eq!(w.mapped[4], IcedDevToolsPoll::Refresh);
-                    assert_eq!(
-                        w.mapped[5],
-                        IcedDevToolsPoll::FocusWindow {
-                            label: "inspector".into(),
-                        }
-                    );
-                    assert_eq!(
-                        w.mapped[6],
-                        IcedDevToolsPoll::CloseWindow {
-                            label: "notes".into(),
-                        }
-                    );
-                    assert_eq!(
-                        w.mapped[7],
-                        IcedDevToolsPoll::FocusInput {
-                            id: "search".into(),
-                            window_label: None,
-                        }
-                    );
-                    assert_eq!(
-                        w.mapped[8],
-                        IcedDevToolsPoll::ClickNode {
-                            test_id: "save-btn".into(),
-                            button: PointerButton::Right,
-                            window_label: Some("main".into()),
-                        }
-                    );
-                    assert_eq!(
-                        w.mapped[9],
-                        IcedDevToolsPoll::TypeInto {
-                            test_id: "search".into(),
-                            text: "hello".into(),
-                            clear: true,
-                            window_label: None,
-                        }
-                    );
-                    assert_eq!(
-                        w.mapped[10],
-                        IcedDevToolsPoll::ClickNode {
-                            test_id: "default-btn".into(),
-                            button: PointerButton::Left,
-                            window_label: None,
-                        }
-                    );
-                }
-                other => panic!(
-                    "Unrecognized @iced-rs-devtools step (line {}): {other}",
-                    step.line
-                ),
+    let executed = run_feature_with_tag::<DevToolsWorld>(
+        &feature,
+        "@iced-rs-devtools",
+        |w, step| match step.text.as_str() {
+            "IcedDevTools maps RouterPush, RouterBack, ThemeSet, InjectInput, and RecordStart commands" =>
+            {
+                w.mapped = vec![
+                    map_command(DevToolsCommand::RouterPush {
+                        url: "/docs".into(),
+                    }),
+                    map_command(DevToolsCommand::RouterBack),
+                    map_command(DevToolsCommand::ThemeSet {
+                        mode: "light".into(),
+                    }),
+                    map_command(DevToolsCommand::InjectInput {
+                        event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
+                        window_label: None,
+                        test_id: None,
+                    }),
+                    map_command(DevToolsCommand::RecordStart {
+                        fps: Some(15),
+                        show_overlay: Some(true),
+                    }),
+                    map_command(DevToolsCommand::FocusWindow {
+                        label: "inspector".into(),
+                    }),
+                    map_command(DevToolsCommand::CloseWindow {
+                        label: "notes".into(),
+                    }),
+                    map_command(DevToolsCommand::FocusInput {
+                        id: "search".into(),
+                        window_label: None,
+                    }),
+                    map_command(DevToolsCommand::ClickNode {
+                        test_id: "save-btn".into(),
+                        button: Some("right".into()),
+                        window_label: Some("main".into()),
+                    }),
+                    map_command(DevToolsCommand::TypeInto {
+                        test_id: "search".into(),
+                        text: "hello".into(),
+                        clear: None,
+                        window_label: None,
+                    }),
+                    map_command(DevToolsCommand::ClickNode {
+                        test_id: "default-btn".into(),
+                        button: None,
+                        window_label: None,
+                    }),
+                ];
             }
-        });
+            "every DevToolsCommand translates into the expected IcedDevToolsPoll variant" => {
+                use draki_iced_core::draki_devtools::PointerButton;
+
+                assert_eq!(
+                    w.mapped[0],
+                    IcedDevToolsPoll::Router(RouterMessage::Push(Location::parse("/docs")))
+                );
+                assert_eq!(w.mapped[1], IcedDevToolsPoll::Router(RouterMessage::Back));
+                assert_eq!(w.mapped[2], IcedDevToolsPoll::Theme(ThemeMessage::SetLight));
+                assert_eq!(
+                    w.mapped[3],
+                    IcedDevToolsPoll::Input {
+                        event: DevToolsInputEvent::MouseMove { x: 120.0, y: 80.0 },
+                        window_label: None,
+                        test_id: None,
+                    }
+                );
+                assert_eq!(w.mapped[4], IcedDevToolsPoll::Refresh);
+                assert_eq!(
+                    w.mapped[5],
+                    IcedDevToolsPoll::FocusWindow {
+                        label: "inspector".into(),
+                    }
+                );
+                assert_eq!(
+                    w.mapped[6],
+                    IcedDevToolsPoll::CloseWindow {
+                        label: "notes".into(),
+                    }
+                );
+                assert_eq!(
+                    w.mapped[7],
+                    IcedDevToolsPoll::FocusInput {
+                        id: "search".into(),
+                        window_label: None,
+                    }
+                );
+                assert_eq!(
+                    w.mapped[8],
+                    IcedDevToolsPoll::ClickNode {
+                        test_id: "save-btn".into(),
+                        button: PointerButton::Right,
+                        window_label: Some("main".into()),
+                    }
+                );
+                assert_eq!(
+                    w.mapped[9],
+                    IcedDevToolsPoll::TypeInto {
+                        test_id: "search".into(),
+                        text: "hello".into(),
+                        clear: true,
+                        window_label: None,
+                    }
+                );
+                assert_eq!(
+                    w.mapped[10],
+                    IcedDevToolsPoll::ClickNode {
+                        test_id: "default-btn".into(),
+                        button: PointerButton::Left,
+                        window_label: None,
+                    }
+                );
+            }
+            other => panic!(
+                "Unrecognized @iced-rs-devtools step (line {}): {other}",
+                step.line
+            ),
+        },
+    );
     assert_eq!(executed, 1);
 }

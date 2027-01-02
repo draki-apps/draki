@@ -96,7 +96,8 @@ impl DeepLinkWorld {
                 if let Some(loc) = &self.web_location {
                     plugin = plugin.with_web_location(loc.clone());
                 }
-                host.register_plugin(plugin).expect("register DeepLinkPlugin");
+                host.register_plugin(plugin)
+                    .expect("register DeepLinkPlugin");
                 host.boot().expect("boot DeepLinkPlugin");
                 self.host = Some(host);
                 self.cmd_rx = Some(rx);
@@ -144,7 +145,8 @@ impl DeepLinkWorld {
                 assert_eq!(observed[2].raw, "draki://projects/alpha");
                 return;
             }
-            "parse_web_location extracts query and hash routes while rejecting disallowed schemes:" => {
+            "parse_web_location extracts query and hash routes while rejecting disallowed schemes:" =>
+            {
                 let schemes = vec!["draki".to_string(), "drakimark".to_string()];
                 for row in step.table_maps() {
                     let href = &row["href"];
@@ -185,7 +187,9 @@ impl DeepLinkWorld {
             let url_raw = quoted[3];
             let cfg = DeepLinkConfig::with_http_policy([scheme], true).unwrap();
             let plugin = DeepLinkPlugin::from_config(cfg);
-            let parsed = plugin.parse_url(url_raw).expect("allowed https URL must parse");
+            let parsed = plugin
+                .parse_url(url_raw)
+                .expect("allowed https URL must parse");
             assert_eq!(parsed.scheme, scheme.to_ascii_lowercase());
             assert_eq!(parsed.query_param("v"), Some("2"));
             assert_eq!(parsed.fragment.as_deref(), Some("install"));
@@ -318,5 +322,8 @@ fn bdd_plugin_deep_link_scenarios() {
     );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<DeepLinkWorld>(&feature, |world, step| world.exec_step(step));
-    assert_eq!(executed, 4, "expected all 4 deep-link BDD scenarios to execute");
+    assert_eq!(
+        executed, 4,
+        "expected all 4 deep-link BDD scenarios to execute"
+    );
 }

@@ -172,9 +172,8 @@ fn owned_string_arguments_do_not_add_allocations() {
     assert_eq!(allocs_ref, 0);
 
     // Also exercise by-value owned `String` arguments (`impl AsRef<str>`).
-    let (got_owned, allocs_owned) = allocs_during(|| {
-        str_eq_ci(std::hint::black_box(hay), std::hint::black_box(same_ci))
-    });
+    let (got_owned, allocs_owned) =
+        allocs_during(|| str_eq_ci(std::hint::black_box(hay), std::hint::black_box(same_ci)));
     assert!(got_owned);
     assert_eq!(allocs_owned, 0);
 }
@@ -286,9 +285,8 @@ fn num_fmt_allocates_at_most_once_for_int_frac_and_specials() {
     ];
 
     for &(val, suffix, expected) in cases {
-        let (formatted, allocs) = allocs_during(|| {
-            num_fmt(std::hint::black_box(val), std::hint::black_box(suffix))
-        });
+        let (formatted, allocs) =
+            allocs_during(|| num_fmt(std::hint::black_box(val), std::hint::black_box(suffix)));
         assert_eq!(formatted, expected, "num_fmt({val:?}, {suffix:?})");
         assert_eq!(
             allocs, 1,
@@ -297,9 +295,8 @@ fn num_fmt_allocates_at_most_once_for_int_frac_and_specials() {
     }
 
     for extreme in [f32::MAX, f32::MIN] {
-        let (formatted, allocs) = allocs_during(|| {
-            num_fmt(std::hint::black_box(extreme), std::hint::black_box("px"))
-        });
+        let (formatted, allocs) =
+            allocs_during(|| num_fmt(std::hint::black_box(extreme), std::hint::black_box("px")));
         assert!(
             formatted.ends_with("px") && !formatted.contains('.') && formatted.len() >= 41,
             "unexpected extreme format: {formatted}"

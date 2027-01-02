@@ -321,7 +321,8 @@ impl Element for DndContext {
         let cfg = self.config.clone();
         let state_rc = if let Some(gid) = global_id {
             window.with_element_state(gid, |prev: Option<SharedGpuiContext>, _win| {
-                let rc = prev.unwrap_or_else(|| Rc::new(RefCell::new(GpuiDndState::new(cfg.clone()))));
+                let rc =
+                    prev.unwrap_or_else(|| Rc::new(RefCell::new(GpuiDndState::new(cfg.clone()))));
                 (Rc::clone(&rc), rc)
             })
         } else {
@@ -336,7 +337,10 @@ impl Element for DndContext {
             st.callbacks.on_drag_over = self.on_drag_over.clone();
             st.callbacks.on_drag_end = self.on_drag_end.clone();
             st.callbacks.on_drag_cancel = self.on_drag_cancel.clone();
-            let fh = st.focus_handle.get_or_insert_with(|| cx.focus_handle()).clone();
+            let fh = st
+                .focus_handle
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
             let ms = st.now_ms();
             let evs = st.engine.on_tick(ms);
             if st.engine.has_pending_delay() {
@@ -611,7 +615,8 @@ impl Element for Draggable {
             box_div = box_div.child(child);
         }
         let mut wrapper = box_div.into_any_element();
-        let layout_id = with_draggable_scope(self.id.clone(), || wrapper.request_layout(window, cx));
+        let layout_id =
+            with_draggable_scope(self.id.clone(), || wrapper.request_layout(window, cx));
         (layout_id, DraggableLayoutState { wrapper })
     }
 
@@ -936,11 +941,13 @@ impl Element for SortableContext {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         if let Some(ctx) = current_context() {
-            ctx.borrow_mut().engine.register_sortable(SortableContainer::new(
-                self.id.clone(),
-                self.items.clone(),
-                self.strategy,
-            ));
+            ctx.borrow_mut()
+                .engine
+                .register_sortable(SortableContainer::new(
+                    self.id.clone(),
+                    self.items.clone(),
+                    self.strategy,
+                ));
         }
         let mut wrapper = self
             .child
@@ -960,11 +967,13 @@ impl Element for SortableContext {
         cx: &mut App,
     ) -> Self::PrepaintState {
         if let Some(ctx) = current_context() {
-            ctx.borrow_mut().engine.register_sortable(SortableContainer::new(
-                self.id.clone(),
-                self.items.clone(),
-                self.strategy,
-            ));
+            ctx.borrow_mut()
+                .engine
+                .register_sortable(SortableContainer::new(
+                    self.id.clone(),
+                    self.items.clone(),
+                    self.strategy,
+                ));
         }
         with_sortable_scope(self.id.clone(), || {
             layout_state.wrapper.prepaint(window, cx);
@@ -1073,17 +1082,17 @@ impl Element for DragOverlay {
         });
 
         let mut wrapper = if let (Some(pos), Some(child)) = (overlay_pos, self.child.take()) {
-            let floating = div()
-                .absolute()
-                .left(px(pos.x))
-                .top(px(pos.y))
-                .child(child);
+            let floating = div().absolute().left(px(pos.x)).top(px(pos.y)).child(child);
             Some(deferred(floating).with_priority(10).into_any_element())
         } else {
             None
         };
 
-        let mut zero_box = div().w(px(0.0)).h(px(0.0)).flex_shrink_0().into_any_element();
+        let mut zero_box = div()
+            .w(px(0.0))
+            .h(px(0.0))
+            .flex_shrink_0()
+            .into_any_element();
         let layout_id = zero_box.request_layout(window, cx);
         if let Some(el) = wrapper.as_mut() {
             let _ = el.request_layout(window, cx);

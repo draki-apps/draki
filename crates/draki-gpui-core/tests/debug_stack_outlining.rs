@@ -411,15 +411,23 @@ fn gpui_outlined_40_branch_and_mdx_views_fit_on_512kb_debug_stack() {
             }
 
             let expected_mdx_ids: Vec<String> = (0..15)
-                .flat_map(|i| [format!("mdx_{i}_a"), format!("mdx_{i}_b"), format!("mdx_{i}_c")])
+                .flat_map(|i| {
+                    [
+                        format!("mdx_{i}_a"),
+                        format!("mdx_{i}_b"),
+                        format!("mdx_{i}_c"),
+                    ]
+                })
                 .collect();
             for theme in [light, dark] {
                 let mut mdx_probe = StackProbe::new_from_current_sp();
-                let _el =
-                    std::hint::black_box(view_60_section_mdx_outlined(theme, &mut mdx_probe));
+                let _el = std::hint::black_box(view_60_section_mdx_outlined(theme, &mut mdx_probe));
                 assert_eq!(mdx_probe.cards_built, 45);
-                let actual_mdx_ids: Vec<String> =
-                    mdx_probe.built_ids.iter().map(|s| (*s).to_string()).collect();
+                let actual_mdx_ids: Vec<String> = mdx_probe
+                    .built_ids
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
                 assert_eq!(actual_mdx_ids, expected_mdx_ids);
                 #[cfg(all(debug_assertions, not(miri)))]
                 assert!(
@@ -494,8 +502,9 @@ fn gpui_outlined_debug_stack_frame_is_strictly_smaller_than_inline_baseline() {
                 items: Vec::new(),
             };
             let mut probe = StackProbe::new_from_current_sp();
-            let _el =
-                std::hint::black_box(view_40_branch_show_inline_baseline(&state, dark, &mut probe));
+            let _el = std::hint::black_box(view_40_branch_show_inline_baseline(
+                &state, dark, &mut probe,
+            ));
             assert_eq!(probe.cards_built, 2);
             probe.peak_bytes
         })
@@ -531,22 +540,21 @@ fn gpui_outlined_debug_stack_frame_is_strictly_smaller_than_inline_baseline() {
     );
 }
 
-const SAMPLE_SVG_BYTES: &[u8] = b"<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg>";
+const SAMPLE_SVG_BYTES: &[u8] =
+    b"<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg>";
 
 macro_rules! repeat_165 {
     ($macro_name:ident) => {
         $macro_name!(
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
-            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-            30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-            60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
-            75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-            90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
-            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
-            120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
-            135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
-            150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
+            126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
+            143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+            160, 161, 162, 163, 164
         );
     };
 }
@@ -745,11 +753,7 @@ fn gpui_apply_devtools_style_in_place_avoids_large_styled_element_stack_bloat() 
     }
 
     #[inline(never)]
-    fn call_in_place_16x(
-        mock: &mut LargeTextViewMock,
-        hub: &DevToolsHub,
-        probe: &mut StackProbe,
-    ) {
+    fn call_in_place_16x(mock: &mut LargeTextViewMock, hub: &DevToolsHub, probe: &mut StackProbe) {
         for _ in 0..16 {
             apply_devtools_style_uid_in_place(mock, 42, true, hub);
         }
@@ -823,7 +827,9 @@ fn gpui_apply_devtools_style_in_place_avoids_large_styled_element_stack_bloat() 
             assert!((bg.g - 0x22 as f32 / 255.0).abs() < 0.01);
             assert!((bg.b - 0x33 as f32 / 255.0).abs() < 0.01);
             let fg = Rgba::from(mock.style.text.color.expect("text color set"));
-            assert!((fg.r - 1.0).abs() < 0.01 && (fg.g - 1.0).abs() < 0.01 && (fg.b - 1.0).abs() < 0.01);
+            assert!(
+                (fg.r - 1.0).abs() < 0.01 && (fg.g - 1.0).abs() < 0.01 && (fg.b - 1.0).abs() < 0.01
+            );
             let border = Rgba::from(mock.style.border_color.expect("border color set"));
             assert!((border.r - 1.0).abs() < 0.01);
             assert!(border.g.abs() < 0.01);

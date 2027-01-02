@@ -1742,14 +1742,7 @@ impl InputHost {
         on_select: Option<SelectConfirmCallback<A>>,
     ) -> Entity<SelectState<DrakiSelectDelegate>> {
         self.ensure_select_with_query(
-            key,
-            options,
-            selected,
-            searchable,
-            window,
-            cx,
-            on_select,
-            None,
+            key, options, selected, searchable, window, cx, on_select, None,
         )
     }
 
@@ -3198,7 +3191,9 @@ mod tests {
 
     #[test]
     fn gpui_slider_drag_updates_exact_quantized_value() {
-        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui::{
+            Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px,
+        };
         use gpui_component::slider::Slider;
 
         struct SliderApp {
@@ -3229,7 +3224,11 @@ mod tests {
                     .h(px(60.0))
                     .flex()
                     .flex_col()
-                    .child(DrakiSlider::new(Slider::new(&slider_state).w_full(), &slider_state, false))
+                    .child(DrakiSlider::new(
+                        Slider::new(&slider_state).w_full(),
+                        &slider_state,
+                        false,
+                    ))
             }
         }
 
@@ -3264,30 +3263,27 @@ mod tests {
         for step in 1..=10 {
             let t = step as f32 / 10.0;
             let x = start_x + (end_x - start_x) * t;
-            visual_cx.simulate_mouse_move(
-                point(x, cy),
-                gpui::MouseButton::Left,
-                Modifiers::none(),
-            );
+            visual_cx.simulate_mouse_move(point(x, cy), gpui::MouseButton::Left, Modifiers::none());
             visual_cx.run_until_parked();
         }
-        visual_cx.simulate_mouse_up(
-            point(end_x, cy),
-            gpui::MouseButton::Left,
-            Modifiers::none(),
-        );
+        visual_cx.simulate_mouse_up(point(end_x, cy), gpui::MouseButton::Left, Modifiers::none());
         visual_cx.run_until_parked();
 
         visual_cx.update(|_, app| {
             let app_ref = view.read(app);
-            eprintln!("volume after drag = {}, events = {:?}", app_ref.volume, app_ref.events);
+            eprintln!(
+                "volume after drag = {}, events = {:?}",
+                app_ref.volume, app_ref.events
+            );
             assert_eq!(app_ref.volume, 75.0);
         });
     }
 
     #[test]
     fn gpui_slider_single_step_thumb_drag_and_disabled_behavior() {
-        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui::{
+            Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px,
+        };
         use gpui_component::slider::Slider;
 
         struct SliderEdgeApp {
@@ -3314,13 +3310,16 @@ mod tests {
                     })),
                 );
                 self.host.end_frame();
-                div().w(px(200.0)).h(px(60.0)).flex().flex_col().child(
-                    DrakiSlider::new(
+                div()
+                    .w(px(200.0))
+                    .h(px(60.0))
+                    .flex()
+                    .flex_col()
+                    .child(DrakiSlider::new(
                         Slider::new(&slider_state).w_full().disabled(self.disabled),
                         &slider_state,
                         self.disabled,
-                    ),
-                )
+                    ))
             }
         }
 
@@ -3352,17 +3351,9 @@ mod tests {
             Modifiers::none(),
         );
         visual_cx.run_until_parked();
-        visual_cx.simulate_mouse_move(
-            point(end_x, cy),
-            gpui::MouseButton::Left,
-            Modifiers::none(),
-        );
+        visual_cx.simulate_mouse_move(point(end_x, cy), gpui::MouseButton::Left, Modifiers::none());
         visual_cx.run_until_parked();
-        visual_cx.simulate_mouse_up(
-            point(end_x, cy),
-            gpui::MouseButton::Left,
-            Modifiers::none(),
-        );
+        visual_cx.simulate_mouse_up(point(end_x, cy), gpui::MouseButton::Left, Modifiers::none());
         visual_cx.run_until_parked();
 
         visual_cx.update(|_, app| {
@@ -3404,7 +3395,9 @@ mod tests {
 
     #[test]
     fn gpui_combobox_on_query_change_fires_only_when_query_changes() {
-        use gpui::{Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px};
+        use gpui::{
+            Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px,
+        };
         use gpui_component::select::Select;
 
         struct ComboQueryApp {

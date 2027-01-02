@@ -85,7 +85,11 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         if spec.show_legend && !is_spark {
             draw_legend(scene, legend_entries, spec.legend_position, palette, 16.0);
         }
-        draw_empty_state(scene, palette, Some("All series hidden (click legend to show)"));
+        draw_empty_state(
+            scene,
+            palette,
+            Some("All series hidden (click legend to show)"),
+        );
         return;
     }
 
@@ -118,12 +122,22 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
         vis_end,
         percent_mode,
     );
-    let include_zero_left = matches!(spec.kind, ChartKind::Bar | ChartKind::Area | ChartKind::Combo)
-        || spec.stacking != StackingMode::None
+    let include_zero_left = matches!(
+        spec.kind,
+        ChartKind::Bar | ChartKind::Area | ChartKind::Combo
+    ) || spec.stacking != StackingMode::None
         || (spec.y_axis.min.is_none() && left_min >= 0.0 && !is_spark);
 
     let left_scale = if percent_mode {
-        NumericScale::from_range(0.0, 100.0, 5, true, spec.y_axis.scale, Some(0.0), Some(100.0))
+        NumericScale::from_range(
+            0.0,
+            100.0,
+            5,
+            true,
+            spec.y_axis.scale,
+            Some(0.0),
+            Some(100.0),
+        )
     } else {
         NumericScale::from_range(
             left_min,
@@ -186,7 +200,11 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
             .fold(28.0_f32, f32::max)
             .clamp(30.0, 76.0)
             + 12.0
-            + if spec.y_axis.title.is_some() { 14.0 } else { 0.0 }
+            + if spec.y_axis.title.is_some() {
+                14.0
+            } else {
+                0.0
+            }
     } else if is_spark {
         3.0
     } else {
@@ -224,13 +242,22 @@ pub(crate) fn render_cartesian(rctx: &RenderContext<'_>, scene: &mut ChartScene)
     let pad_t = if is_spark {
         4.0
     } else {
-        12.0 + legend_insets.top + if spec.y_axis.title.is_some() { 12.0 } else { 0.0 }
+        12.0 + legend_insets.top
+            + if spec.y_axis.title.is_some() {
+                12.0
+            } else {
+                0.0
+            }
     };
     let pad_b = if is_spark {
         4.0
     } else {
         let axis_h = if show_x_labels { 24.0 } else { 10.0 };
-        let title_h = if spec.x_axis.title.is_some() { 16.0 } else { 0.0 };
+        let title_h = if spec.x_axis.title.is_some() {
+            16.0
+        } else {
+            0.0
+        };
         axis_h + title_h + legend_insets.bottom
     };
 
@@ -537,9 +564,7 @@ fn draw_cartesian_grid_and_axes(
                 ),
             });
         }
-        if show_y_labels
-            && let Some(content) = left_labels_iter.next()
-        {
+        if show_y_labels && let Some(content) = left_labels_iter.next() {
             scene.push(DrawCommand::Text(TextCmd {
                 content,
                 position: Point::new(ctx.plot.x - 7.0, gy),
@@ -623,9 +648,7 @@ fn draw_cartesian_grid_and_axes(
                 stroke: StrokeStyle::solid(ctx.palette.grid, 1.0),
             });
         }
-        if show_x_labels
-            && let Some(lbl) = ctx.spec.labels.get(idx)
-        {
+        if show_x_labels && let Some(lbl) = ctx.spec.labels.get(idx) {
             scene.push(DrawCommand::Text(TextCmd {
                 content: lbl.clone(),
                 position: Point::new(x, ctx.plot.bottom() + 12.0),
@@ -668,8 +691,12 @@ fn draw_reference_bands(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
                 } else {
                     AxisSide::Left
                 };
-                let y1 = ctx.y_for_raw(band.from, side).clamp(ctx.plot.y, ctx.plot.bottom());
-                let y2 = ctx.y_for_raw(band.to, side).clamp(ctx.plot.y, ctx.plot.bottom());
+                let y1 = ctx
+                    .y_for_raw(band.from, side)
+                    .clamp(ctx.plot.y, ctx.plot.bottom());
+                let y2 = ctx
+                    .y_for_raw(band.to, side)
+                    .clamp(ctx.plot.y, ctx.plot.bottom());
                 Rect::new(ctx.plot.x, y1.min(y2), ctx.plot.width, (y2 - y1).abs())
             }
             RefAxis::X => {
@@ -730,7 +757,10 @@ fn draw_reference_lines(ctx: &CartesianContext<'_>, scene: &mut ChartScene) {
                 if let Some(ref lbl) = rl.label {
                     scene.push(DrawCommand::Text(TextCmd {
                         content: lbl.clone(),
-                        position: Point::new(ctx.plot.right() - 4.0, (y - 7.0).max(ctx.plot.y + 6.0)),
+                        position: Point::new(
+                            ctx.plot.right() - 4.0,
+                            (y - 7.0).max(ctx.plot.y + 6.0),
+                        ),
                         color: col,
                         size: 9.5,
                         align_x: TextAlignH::Right,
@@ -1244,7 +1274,11 @@ fn draw_cartesian_hover(
             y_fmt
         };
         let formatted = if ctx.percent_mode {
-            format!("{} ({:.1}%)", fmt.format(val), (val.abs() / pct_total) * 100.0)
+            format!(
+                "{} ({:.1}%)",
+                fmt.format(val),
+                (val.abs() / pct_total) * 100.0
+            )
         } else {
             fmt.format(val)
         };
@@ -1304,7 +1338,15 @@ fn render_horizontal_bar(
         percent_mode,
     );
     let x_scale = if percent_mode {
-        NumericScale::from_range(0.0, 100.0, 5, true, spec.y_axis.scale, Some(0.0), Some(100.0))
+        NumericScale::from_range(
+            0.0,
+            100.0,
+            5,
+            true,
+            spec.y_axis.scale,
+            Some(0.0),
+            Some(100.0),
+        )
     } else {
         NumericScale::from_range(
             raw_min,
@@ -1368,7 +1410,11 @@ fn render_horizontal_bar(
                 from: Point::new(gx, plot.y),
                 to: Point::new(gx, plot.bottom()),
                 stroke: StrokeStyle::solid(
-                    if is_zero { palette.zero_line } else { palette.grid },
+                    if is_zero {
+                        palette.zero_line
+                    } else {
+                        palette.grid
+                    },
                     if is_zero { 1.2 } else { 1.0 },
                 ),
             });
@@ -1391,16 +1437,19 @@ fn render_horizontal_bar(
     }
 
     let row_h = plot.height / n_rows as f32;
-    let hover_row = rctx.cursor.filter(|pos| pos.x.is_finite() && pos.y.is_finite()).and_then(|pos| {
-        if plot.contains(pos) {
-            let r = (((pos.y - plot.y) / plot.height) * n_rows as f32)
-                .floor()
-                .clamp(0.0, (n_rows - 1) as f32) as usize;
-            Some((r, pos))
-        } else {
-            None
-        }
-    });
+    let hover_row = rctx
+        .cursor
+        .filter(|pos| pos.x.is_finite() && pos.y.is_finite())
+        .and_then(|pos| {
+            if plot.contains(pos) {
+                let r = (((pos.y - plot.y) / plot.height) * n_rows as f32)
+                    .floor()
+                    .clamp(0.0, (n_rows - 1) as f32) as usize;
+                Some((r, pos))
+            } else {
+                None
+            }
+        });
     let highlight_row = spec.show_tooltip.then_some(hover_row).flatten();
 
     for row in 0..n_rows {
@@ -1538,7 +1587,11 @@ fn render_horizontal_bar(
                 && val.is_finite()
             {
                 let col = spec.series[si].resolved_color(is_dark);
-                rows.push((col, spec.series[si].label.clone(), spec.y_axis.format.format(val)));
+                rows.push((
+                    col,
+                    spec.series[si].label.clone(),
+                    spec.y_axis.format.format(val),
+                ));
                 if scene.hovered_click.is_none() {
                     scene.hovered_click = Some(ChartClickEvent {
                         series_index: si,

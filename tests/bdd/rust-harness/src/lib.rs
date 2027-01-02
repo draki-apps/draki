@@ -205,7 +205,12 @@ fn expand_outline(template: &Scenario, blocks: &[ExampleBlock]) -> Vec<Scenario>
             template.name
         );
         let known_headers: HashSet<&str> = block.headers.iter().map(String::as_str).collect();
-        assert_all_placeholders_known(&template.name, &template.name, template.line, &known_headers);
+        assert_all_placeholders_known(
+            &template.name,
+            &template.name,
+            template.line,
+            &known_headers,
+        );
         for step in &template.steps {
             assert_all_placeholders_known(&template.name, &step.text, step.line, &known_headers);
             for trow in &step.table {
@@ -500,9 +505,8 @@ pub fn parse_feature(source: &str) -> Feature {
 /// Loads and parses a `.feature` file from disk.
 pub fn parse_feature_file(path: impl AsRef<Path>) -> Feature {
     let path = path.as_ref();
-    let source = std::fs::read_to_string(path).unwrap_or_else(|err| {
-        panic!("failed to read Gherkin feature `{}`: {err}", path.display())
-    });
+    let source = std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("failed to read Gherkin feature `{}`: {err}", path.display()));
     parse_feature(&source)
 }
 
@@ -607,7 +611,10 @@ Feature: Harness Self Test
         assert_eq!(feature.scenarios.len(), 3);
         assert!(feature.scenarios[0].has_tag("rust"));
         assert!(feature.scenarios[0].has_tag("@headless"));
-        assert_eq!(feature.scenarios[0].steps[0].table_maps()[0]["key"], "alpha");
+        assert_eq!(
+            feature.scenarios[0].steps[0].table_maps()[0]["key"],
+            "alpha"
+        );
         assert_eq!(
             feature.scenarios[0].steps[1].docstring.as_deref(),
             Some("{\"ok\": true}")
@@ -621,7 +628,10 @@ Feature: Harness Self Test
             total_steps += 1;
         });
         assert_eq!(count, 2);
-        assert_eq!(total_steps, 6, "2 scenarios * (1 background + 2 outline steps)");
+        assert_eq!(
+            total_steps, 6,
+            "2 scenarios * (1 background + 2 outline steps)"
+        );
     }
 
     #[test]

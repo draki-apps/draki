@@ -239,16 +239,11 @@ fn main() {
         .expect("valid offset");
     let _ = measure_10k.range();
     let mut toggle_10k = false;
-    run_bench(
-        "virtualizer_measure_element_0_at_10k",
-        200,
-        21,
-        &mut || {
-            toggle_10k = !toggle_10k;
-            let size = if toggle_10k { 48.0 } else { 56.0 };
-            measure_10k.measure_element(0, black_box(size))
-        },
-    );
+    run_bench("virtualizer_measure_element_0_at_10k", 200, 21, &mut || {
+        toggle_10k = !toggle_10k;
+        let size = if toggle_10k { 48.0 } else { 56.0 };
+        measure_10k.measure_element(0, black_box(size))
+    });
 
     let mut measure_100k = Virtualizer::new(
         VirtualizerOptions::new(100_000, SizeEstimator::fixed(44.0))
@@ -261,16 +256,11 @@ fn main() {
         .expect("valid offset");
     let _ = measure_100k.range();
     let mut toggle_100k = false;
-    run_bench(
-        "virtualizer_measure_element_0_at_100k",
-        30,
-        21,
-        &mut || {
-            toggle_100k = !toggle_100k;
-            let size = if toggle_100k { 48.0 } else { 56.0 };
-            measure_100k.measure_element(0, black_box(size))
-        },
-    );
+    run_bench("virtualizer_measure_element_0_at_100k", 30, 21, &mut || {
+        toggle_100k = !toggle_100k;
+        let size = if toggle_100k { 48.0 } else { 56.0 };
+        measure_100k.measure_element(0, black_box(size))
+    });
 
     let mut measured_sizes = BTreeMap::new();
     for idx in 0..50 {

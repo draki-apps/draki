@@ -129,9 +129,19 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
 
     let pad_l = left_w + legend_insets.left;
     let pad_r = 16.0 + legend_insets.right;
-    let pad_t = 14.0 + legend_insets.top + if spec.y_axis.title.is_some() { 12.0 } else { 0.0 };
+    let pad_t = 14.0
+        + legend_insets.top
+        + if spec.y_axis.title.is_some() {
+            12.0
+        } else {
+            0.0
+        };
     let pad_b = (if show_x { 24.0 } else { 12.0 })
-        + if spec.x_axis.title.is_some() { 16.0 } else { 0.0 }
+        + if spec.x_axis.title.is_some() {
+            16.0
+        } else {
+            0.0
+        }
         + legend_insets.bottom;
 
     let plot = Rect::new(
@@ -186,14 +196,16 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 from: Point::new(plot.x, gy),
                 to: Point::new(plot.right(), gy),
                 stroke: StrokeStyle::solid(
-                    if is_zero { palette.zero_line } else { palette.grid },
+                    if is_zero {
+                        palette.zero_line
+                    } else {
+                        palette.grid
+                    },
                     if is_zero { 1.2 } else { 1.0 },
                 ),
             });
         }
-        if show_y
-            && let Some(content) = y_labels_iter.next()
-        {
+        if show_y && let Some(content) = y_labels_iter.next() {
             scene.push(DrawCommand::Text(TextCmd {
                 content,
                 position: Point::new(plot.x - 7.0, gy),
@@ -217,7 +229,11 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
                 from: Point::new(gx, plot.y),
                 to: Point::new(gx, plot.bottom()),
                 stroke: StrokeStyle::solid(
-                    if is_zero { palette.zero_line } else { palette.grid },
+                    if is_zero {
+                        palette.zero_line
+                    } else {
+                        palette.grid
+                    },
                     if is_zero { 1.2 } else { 1.0 },
                 ),
             });
@@ -423,7 +439,13 @@ pub(crate) fn render_scatter(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             if let Some(sv) = hit.sv {
                 rows.push((col, "Size".to_string(), spec.y_axis.format.format(sv)));
             }
-            draw_tooltip(scene, finite_cursor.unwrap_or(hit.pt), &title, &rows, palette);
+            draw_tooltip(
+                scene,
+                finite_cursor.unwrap_or(hit.pt),
+                &title,
+                &rows,
+                palette,
+            );
         }
     }
 }

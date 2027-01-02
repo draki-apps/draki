@@ -86,8 +86,15 @@ fn numeric_scale_handles_negative_ranges_custom_bounds_edge_cases_and_log() {
     assert!(constant.min < 5.0 && constant.max > 5.0);
     let inverted = NumericScale::from_range(80.0, -20.0, 4, true, AxisScale::Linear, None, None);
     assert!(inverted.min <= -20.0 && inverted.max >= 80.0);
-    let non_finite =
-        NumericScale::from_range(f32::NAN, f32::INFINITY, 4, true, AxisScale::Linear, None, None);
+    let non_finite = NumericScale::from_range(
+        f32::NAN,
+        f32::INFINITY,
+        4,
+        true,
+        AxisScale::Linear,
+        None,
+        None,
+    );
     assert!(non_finite.min.is_finite() && non_finite.max > non_finite.min);
 
     // Log scale maps decades linearly and falls back safely when raw_min <= 0.
@@ -468,7 +475,10 @@ fn interactive_legend_toggle_zoom_pan_and_point_click_work() {
     assert_eq!(clicked.point_index, 5);
     assert_eq!(clicked.label, "D5");
     assert_eq!(clicked.value, spec.series[clicked.series_index].values[5]);
-    assert_eq!(clicked.series_label, spec.series[clicked.series_index].label);
+    assert_eq!(
+        clicked.series_label,
+        spec.series[clicked.series_index].label
+    );
 }
 
 #[test]
@@ -511,7 +521,10 @@ fn smooth_data_update_transition_nan_idempotency_and_devtools_integration() {
     assert!(mid[0][0] > -25.0 && mid[0][0] < 100.0);
     assert!(mid[0][3] > -10.0 && mid[0][3] < 400.0);
     assert!(!state.tick(true, 0.3));
-    assert_eq!(state.interpolated_values(&spec)[0], vec![100.0, 200.0, 300.0, 400.0]);
+    assert_eq!(
+        state.interpolated_values(&spec)[0],
+        vec![100.0, 200.0, 300.0, 400.0]
+    );
 
     // Replay resets entrance back to 0.
     draki_runtime::anim_debug::trigger_anim_replay();
@@ -566,7 +579,8 @@ fn scales_reject_non_finite_and_extreme_domains() {
     assert_eq!(inverted_forced.normalize(f32::NAN), 0.0);
     assert_eq!(inverted_forced.normalize(f32::INFINITY), 0.0);
 
-    let wide = NumericScale::from_range(f32::MIN, f32::MAX, 5, false, AxisScale::Linear, None, None);
+    let wide =
+        NumericScale::from_range(f32::MIN, f32::MAX, 5, false, AxisScale::Linear, None, None);
     assert!(wide.min.is_finite() && wide.max.is_finite() && wide.max > wide.min);
     assert!(wide.ticks.iter().all(|t| t.is_finite()));
     assert!(wide.normalize(-10.0).is_finite());
@@ -592,14 +606,33 @@ fn chart_state_sanitizes_time_pointer_and_scroll() {
     assert!(!state.sync_spec(&spec));
     state.zoom_start = f32::NAN;
     state.zoom_end = f32::NAN;
-    assert!(!state.on_scroll(Point::new(f32::NAN, 10.0), 1.0, Size::new(400.0, 200.0), &spec));
+    assert!(!state.on_scroll(
+        Point::new(f32::NAN, 10.0),
+        1.0,
+        Size::new(400.0, 200.0),
+        &spec
+    ));
     assert!(state.zoom_start.is_finite() && state.zoom_end.is_finite());
-    assert!(!state.on_scroll(Point::new(20.0, 20.0), f32::NAN, Size::new(400.0, 200.0), &spec));
-    assert!(!state.on_scroll(Point::new(20.0, 20.0), f32::INFINITY, Size::new(400.0, 200.0), &spec));
+    assert!(!state.on_scroll(
+        Point::new(20.0, 20.0),
+        f32::NAN,
+        Size::new(400.0, 200.0),
+        &spec
+    ));
+    assert!(!state.on_scroll(
+        Point::new(20.0, 20.0),
+        f32::INFINITY,
+        Size::new(400.0, 200.0),
+        &spec
+    ));
 
     state.zoom_start = 0.2;
     state.zoom_end = 0.8;
-    assert!(!state.on_pointer_move(Some(Point::new(f32::NAN, 4.0)), Size::new(400.0, 200.0), &spec));
+    assert!(!state.on_pointer_move(
+        Some(Point::new(f32::NAN, 4.0)),
+        Size::new(400.0, 200.0),
+        &spec
+    ));
     assert!((state.zoom_start - 0.2).abs() < 1e-6);
     assert!(state.cursor.is_none());
 
@@ -649,14 +682,20 @@ fn clicks_work_when_tooltip_is_hidden_and_polar_legends_toggle() {
     assert!(!svg.contains("NaN") && !svg.contains("inf"));
     assert_eq!(scene.legend_hits.len(), 3);
     let slices = |sc: &ChartScene| {
-        sc.commands.iter().filter(|c| matches!(c, DrawCommand::FillPath { .. })).count()
+        sc.commands
+            .iter()
+            .filter(|c| matches!(c, DrawCommand::FillPath { .. }))
+            .count()
     };
     assert_eq!(slices(&scene), 3);
     let hit = scene.legend_hits[1].rect;
     state.on_pointer_down(Point::new(hit.x + 4.0, hit.y + 4.0), &scene, &donut, 1);
     assert!(state.is_series_hidden(1));
     state.sync_spec(&donut);
-    assert!(state.is_series_hidden(1), "single-series donut toggle must survive sync");
+    assert!(
+        state.is_series_hidden(1),
+        "single-series donut toggle must survive sync"
+    );
     let hidden = render_chart_scene(&donut, &state, size, false);
     assert_eq!(slices(&hidden), 2);
     assert_eq!(hidden.legend_hits.len(), 3);
@@ -683,9 +722,21 @@ fn clicks_work_when_tooltip_is_hidden_and_polar_legends_toggle() {
     let mut radial = ChartSpec {
         kind: ChartKind::Radial,
         series: vec![
-            ChartSeries { label: "CPU".into(), values: vec![70.0], ..ChartSeries::default() },
-            ChartSeries { label: "RAM".into(), values: vec![f32::NAN], ..ChartSeries::default() },
-            ChartSeries { label: "Disk".into(), values: vec![40.0], ..ChartSeries::default() },
+            ChartSeries {
+                label: "CPU".into(),
+                values: vec![70.0],
+                ..ChartSeries::default()
+            },
+            ChartSeries {
+                label: "RAM".into(),
+                values: vec![f32::NAN],
+                ..ChartSeries::default()
+            },
+            ChartSeries {
+                label: "Disk".into(),
+                values: vec![40.0],
+                ..ChartSeries::default()
+            },
         ],
         show_legend: true,
         show_tooltip: false,
@@ -699,14 +750,22 @@ fn clicks_work_when_tooltip_is_hidden_and_polar_legends_toggle() {
     let svg = scene_to_svg(&radial_scene);
     assert!(!svg.contains("NaN") && !svg.contains("inf"));
     let legend = radial_scene.legend_hits[0].rect;
-    radial_state.on_pointer_down(Point::new(legend.x + 3.0, legend.y + 3.0), &radial_scene, &radial, 1);
+    radial_state.on_pointer_down(
+        Point::new(legend.x + 3.0, legend.y + 3.0),
+        &radial_scene,
+        &radial,
+        1,
+    );
     assert!(radial_state.is_series_hidden(0));
     let hidden = render_chart_scene(&radial, &radial_state, size, false);
     assert_eq!(hidden.legend_hits.len(), 3);
     assert_eq!(hidden.legend_hits[0].series_index, 0);
     assert_eq!(hidden.legend_hits[2].series_index, 2);
     radial_state.on_pointer_down(
-        Point::new(hidden.legend_hits[0].rect.x + 3.0, hidden.legend_hits[0].rect.y + 3.0),
+        Point::new(
+            hidden.legend_hits[0].rect.x + 3.0,
+            hidden.legend_hits[0].rect.y + 3.0,
+        ),
         &hidden,
         &radial,
         1,
@@ -779,8 +838,15 @@ fn assert_click_without_tooltip(spec: ChartSpec, size: Size) {
     let mut state = ChartState::default();
     state.cursor = Some(pt);
     let scene = render_chart_scene(&off, &state, size, false);
-    let got = scene.hovered_click.expect("click hit-testing must not depend on show_tooltip");
+    let got = scene
+        .hovered_click
+        .expect("click hit-testing must not depend on show_tooltip");
     assert_eq!(got.series_index, click.series_index);
     assert_eq!(got.point_index, click.point_index);
-    assert!(!scene.commands.iter().any(|c| matches!(c, DrawCommand::FillRect { .. })));
+    assert!(
+        !scene
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCommand::FillRect { .. }))
+    );
 }

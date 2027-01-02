@@ -430,11 +430,7 @@ mod tests {
         // row 0: [1, 1, 0] -> 1 coalesced quad spanning cols 0..2
         // row 1: [1, 0, 1] -> 2 separate quads at col 0 and col 2
         // row 2: [0, 0, 0] -> 0 quads
-        let modules = vec![
-            true, true, false,
-            true, false, true,
-            false, false, false,
-        ];
+        let modules = vec![true, true, false, true, false, true, false, false, false];
         // total_modules = 3 + 4*2 = 11. In 220x110 bounds, square=110 centered at x=55, y=0 (10px/module).
         let bounds = Bounds {
             origin: point(px(10.0), px(20.0)),

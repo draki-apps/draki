@@ -86,13 +86,25 @@ fn virtualizer_steady_scroll_and_measure_zero_alloc() {
 
     let (total_allocs, total_bytes, total) = measure_allocs(|| v.get_total_size());
     assert!(total > 0.0);
-    assert_eq!(total_allocs, 0, "get_total_size() allocated {total_allocs} times");
-    assert_eq!(total_bytes, 0, "get_total_size() allocated {total_bytes} bytes");
+    assert_eq!(
+        total_allocs, 0,
+        "get_total_size() allocated {total_allocs} times"
+    );
+    assert_eq!(
+        total_bytes, 0,
+        "get_total_size() allocated {total_bytes} bytes"
+    );
 
     let (meas_allocs, meas_bytes, adj) = measure_allocs(|| v.measure_element(0, 64.0));
     assert!(adj.expect("valid measure_element").is_some());
-    assert_eq!(meas_allocs, 0, "measure_element(0, 64.0) allocated {meas_allocs} times");
-    assert_eq!(meas_bytes, 0, "measure_element(0, 64.0) allocated {meas_bytes} bytes");
+    assert_eq!(
+        meas_allocs, 0,
+        "measure_element(0, 64.0) allocated {meas_allocs} times"
+    );
+    assert_eq!(
+        meas_bytes, 0,
+        "measure_element(0, 64.0) allocated {meas_bytes} bytes"
+    );
 }
 
 #[test]
@@ -115,13 +127,25 @@ fn virtualizer_dense_measure_fenwick_zero_alloc() {
 
     let (range_allocs, range_bytes, range) = measure_allocs(|| v.range());
     assert!(range.is_some());
-    assert_eq!(range_allocs, 0, "Fenwick range() allocated {range_allocs} times");
-    assert_eq!(range_bytes, 0, "Fenwick range() allocated {range_bytes} bytes");
+    assert_eq!(
+        range_allocs, 0,
+        "Fenwick range() allocated {range_allocs} times"
+    );
+    assert_eq!(
+        range_bytes, 0,
+        "Fenwick range() allocated {range_bytes} bytes"
+    );
 
     let (total_allocs, total_bytes, total) = measure_allocs(|| v.get_total_size());
     assert!(total > 0.0);
-    assert_eq!(total_allocs, 0, "Fenwick get_total_size() allocated {total_allocs} times");
-    assert_eq!(total_bytes, 0, "Fenwick get_total_size() allocated {total_bytes} bytes");
+    assert_eq!(
+        total_allocs, 0,
+        "Fenwick get_total_size() allocated {total_allocs} times"
+    );
+    assert_eq!(
+        total_bytes, 0,
+        "Fenwick get_total_size() allocated {total_bytes} bytes"
+    );
 
     let (meas_allocs, meas_bytes, adj) = measure_allocs(|| v.measure_element(0, 72.0));
     assert!(adj.expect("valid Fenwick measure_element").is_some());
@@ -231,18 +255,27 @@ fn should_update_virtual_window_skips_virtual_item_key_allocations() {
     });
     assert!(crossed);
     assert!(cross_allocs <= 15, "crossing scroll allocs={cross_allocs}");
-    assert!(cross_bytes <= 8 * 1024, "crossing scroll bytes={cross_bytes}");
+    assert!(
+        cross_bytes <= 8 * 1024,
+        "crossing scroll bytes={cross_bytes}"
+    );
 }
 
 #[test]
 fn allocation_counter_detects_heap_use() {
     let (allocs, bytes, buf) = measure_allocs(|| Vec::<u8>::with_capacity(black_box(64)));
     assert_eq!(buf.capacity(), 64);
-    assert!(allocs >= 1 && bytes >= 64, "CountingAlloc must observe alloc() and bytes");
+    assert!(
+        allocs >= 1 && bytes >= 64,
+        "CountingAlloc must observe alloc() and bytes"
+    );
 
     let (zero_allocs, zero_bytes, zbuf) = measure_allocs(|| vec![0u8; black_box(64)]);
     assert_eq!(zbuf.len(), 64);
-    assert!(zero_allocs >= 1 && zero_bytes >= 64, "CountingAlloc must observe alloc_zeroed()");
+    assert!(
+        zero_allocs >= 1 && zero_bytes >= 64,
+        "CountingAlloc must observe alloc_zeroed()"
+    );
 
     let mut grow = Vec::<u8>::with_capacity(8);
     let (reallocs, rbytes, cap) = measure_allocs(|| {
@@ -250,7 +283,10 @@ fn allocation_counter_detects_heap_use() {
         grow.capacity()
     });
     assert!(cap >= 256);
-    assert!(reallocs >= 1 && rbytes > 0, "CountingAlloc must observe realloc()");
+    assert!(
+        reallocs >= 1 && rbytes > 0,
+        "CountingAlloc must observe realloc()"
+    );
 }
 
 /// Brute-force O(N) single-lane prefix-sum oracle used for differential testing.
@@ -330,9 +366,7 @@ impl BruteForceOracle {
         };
         let raw = match resolved {
             ScrollAlignment::Start => item_start - self.padding_start,
-            ScrollAlignment::Center => {
-                item_start + item_size * 0.5 - self.viewport_size * 0.5
-            }
+            ScrollAlignment::Center => item_start + item_size * 0.5 - self.viewport_size * 0.5,
             ScrollAlignment::End => item_end - self.viewport_size + self.padding_end,
             ScrollAlignment::Auto => current,
         };
@@ -424,7 +458,11 @@ fn assert_matches_oracle(v: &mut Virtualizer, oracle: &BruteForceOracle, ctx: &s
     assert_eq!(v.range(), oracle.range(), "{ctx}: range mismatch");
     let got_items = v.get_virtual_items();
     let exp_items = oracle.virtual_items();
-    assert_eq!(got_items.len(), exp_items.len(), "{ctx}: item count mismatch");
+    assert_eq!(
+        got_items.len(),
+        exp_items.len(),
+        "{ctx}: item count mismatch"
+    );
     for (g, e) in got_items.iter().zip(exp_items.iter()) {
         assert_eq!(g.index, e.index, "{ctx}: index mismatch");
         assert_eq!(g.size, e.size, "{ctx}: size mismatch at {}", g.index);
@@ -444,7 +482,9 @@ fn assert_matches_oracle(v: &mut Virtualizer, oracle: &BruteForceOracle, ctx: &s
 fn sparse_and_fenwick_match_exact_reference_layout() {
     // 1. Test non-zero padding, scroll_margin, gap, zero-size items, sparse -> Fenwick -> shrink -> grow.
     let configs = [
-        (1_200, 32.0_f32, 6.0_f32, 14.0_f32, 22.0_f32, 40.0_f32, 300.0_f32, 2usize),
+        (
+            1_200, 32.0_f32, 6.0_f32, 14.0_f32, 22.0_f32, 40.0_f32, 300.0_f32, 2usize,
+        ),
         (800, 0.0, 0.0, 8.0, 12.0, 16.0, 200.0, 1),
         (900, 24.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0),
     ];
@@ -526,7 +566,11 @@ fn sparse_and_fenwick_match_exact_reference_layout() {
                 "cfg{cfg_idx}:scroll_to_{align:?}: offset mismatch: got={}, expected={expected_offset}",
                 res.offset
             );
-            assert_matches_oracle(&mut v, &oracle, &format!("cfg{cfg_idx}:scroll_to_{align:?}"));
+            assert_matches_oracle(
+                &mut v,
+                &oracle,
+                &format!("cfg{cfg_idx}:scroll_to_{align:?}"),
+            );
         }
 
         // Shrink count (demoting Fenwick -> Sparse if <= 512) and verify exact layout.
@@ -544,7 +588,8 @@ fn sparse_and_fenwick_match_exact_reference_layout() {
         assert_matches_oracle(&mut v, &oracle, &format!("cfg{cfg_idx}:grown"));
         for i in 0..10 {
             let idx = shrunk + i * 5;
-            v.measure_element(idx, 77.0).expect("valid measure after grow");
+            v.measure_element(idx, 77.0)
+                .expect("valid measure after grow");
             oracle.measure_element(idx, 77.0);
         }
         assert_matches_oracle(&mut v, &oracle, &format!("cfg{cfg_idx}:grown_measured"));

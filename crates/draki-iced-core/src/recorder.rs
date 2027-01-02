@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use draki_devtools::{
-    DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PendingScreenshotRequest,
-    PointerButton,
+    DevToolsHub, DevToolsInputEvent, LivePointerTrailState, PendingScreenshotRequest, PointerButton,
 };
 use iced::widget::canvas;
 
@@ -691,11 +690,7 @@ pub fn fulfill_screenshot_requests_task<M: Send + 'static>(
         if let Ok(ref png) = encoded {
             hub.set_window_screenshot_png(&window_label, png.clone());
         }
-        if let Some(pending) = reqs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(pending) = reqs.lock().unwrap_or_else(|e| e.into_inner()).take() {
             for req in pending {
                 req.respond(encoded.clone());
             }
@@ -1093,15 +1088,22 @@ pub(crate) fn expand_synthetic_iced_events(
                 sync_mods(Modifiers::empty(), modifiers, &mut out, *cursor);
                 let unnamed = Physical::Unidentified(NativeCode::Unidentified);
                 for ch in text.chars().filter(|c| !c.is_control()) {
-                    let (iced_key, phys, txt): (Key, Physical, iced::advanced::graphics::core::SmolStr) =
-                        if ch == ' ' {
-                            (Key::Named(Named::Space), Physical::Code(Code::Space), " ".into())
-                        } else {
-                            let mut buf = [0u8; 4];
-                            let s: iced::advanced::graphics::core::SmolStr =
-                                ch.encode_utf8(&mut buf).into();
-                            (Key::Character(s.clone()), unnamed, s)
-                        };
+                    let (iced_key, phys, txt): (
+                        Key,
+                        Physical,
+                        iced::advanced::graphics::core::SmolStr,
+                    ) = if ch == ' ' {
+                        (
+                            Key::Named(Named::Space),
+                            Physical::Code(Code::Space),
+                            " ".into(),
+                        )
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let s: iced::advanced::graphics::core::SmolStr =
+                            ch.encode_utf8(&mut buf).into();
+                        (Key::Character(s.clone()), unnamed, s)
+                    };
                     out.push((
                         iced::Event::Keyboard(KeyEv::KeyPressed {
                             key: iced_key.clone(),
@@ -1372,11 +1374,7 @@ fn win32_window_scale(hwnd: *mut std::ffi::c_void) -> f32 {
         fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi > 0 {
-        dpi as f32 / 96.0
-    } else {
-        1.0
-    }
+    if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
 }
 
 #[cfg(target_os = "windows")]
@@ -1384,7 +1382,7 @@ fn win32_dispatch_input(hwnd: *mut std::ffi::c_void, scale: f32, event: &DevTool
     #[link(name = "user32")]
     unsafe extern "system" {
         fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize)
-            -> i32;
+        -> i32;
     }
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
@@ -1664,7 +1662,8 @@ mod x11_input {
                 same_screen: 1,
             };
             unsafe {
-                let _ = (self.send_event)(self.display, self.window, 1, POINTER_MOTION_MASK, &mut ev);
+                let _ =
+                    (self.send_event)(self.display, self.window, 1, POINTER_MOTION_MASK, &mut ev);
             }
         }
 
@@ -1672,7 +1671,11 @@ mod x11_input {
             let mut ev = XEventPad { pad: [0; 24] };
             let (ix, iy) = (x.round() as c_int, y.round() as c_int);
             ev.button = XButtonEvent {
-                event_type: if is_down { BUTTON_PRESS } else { BUTTON_RELEASE },
+                event_type: if is_down {
+                    BUTTON_PRESS
+                } else {
+                    BUTTON_RELEASE
+                },
                 serial: 0,
                 send_event: 1,
                 display: self.display,
@@ -1797,12 +1800,9 @@ mod x11_input {
                     };
                     self.send_button(*x, *y, btn, is_down);
                 }
-                DevToolsInputEvent::Scroll {
-                    x,
-                    y,
-                    delta_y,
-                    ..
-                } if x.is_finite() && y.is_finite() && delta_y.is_finite() => {
+                DevToolsInputEvent::Scroll { x, y, delta_y, .. }
+                    if x.is_finite() && y.is_finite() && delta_y.is_finite() =>
+                {
                     let btn = if *delta_y < 0.0 { 5 } else { 4 };
                     let ticks = delta_y.abs().round().clamp(1.0, 10.0) as usize;
                     for _ in 0..ticks {

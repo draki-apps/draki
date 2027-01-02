@@ -1815,10 +1815,7 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
         title_attrs.get("aria-label").map(String::as_str),
         Some("Dashboard")
     );
-    assert_eq!(
-        title_attrs.get("aria-level").map(String::as_str),
-        Some("2")
-    );
+    assert_eq!(title_attrs.get("aria-level").map(String::as_str), Some("2"));
 
     let toggle_attrs = plugin
         .backend()
@@ -1914,7 +1911,10 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
     let root_attrs = bounded
         .author_aria_attributes("root")
         .expect("boot must snapshot root node ARIA attributes");
-    assert_eq!(root_attrs.get("role").map(String::as_str), Some("application"));
+    assert_eq!(
+        root_attrs.get("role").map(String::as_str),
+        Some("application")
+    );
     assert_eq!(bounded.aria_snapshots().len(), 1);
 
     for msg in ["first", "second", "third"] {
@@ -1925,10 +1925,7 @@ fn web_aria_backend_snapshots_attributes_announcements_and_supports_web_engine()
         )));
     }
     let announcements = bounded.announcements();
-    let messages: Vec<&str> = announcements
-        .iter()
-        .map(|r| r.message.as_str())
-        .collect();
+    let messages: Vec<&str> = announcements.iter().map(|r| r.message.as_str()).collect();
     assert_eq!(
         messages,
         vec!["second", "third"],
@@ -2216,8 +2213,7 @@ fn rollback_guard_handles_nested_reentrant_success_failure_and_backend_panic() {
     use std::sync::atomic::AtomicUsize;
 
     fn labeled_tree(label: &str) -> A11yTree {
-        let mut tree =
-            A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label(label));
+        let mut tree = A11yTree::new(A11yNode::new(id("win"), A11yRole::Window).with_label(label));
         tree.insert_child(
             &id("win"),
             A11yNode::new(id("btn"), A11yRole::Button).with_label(label),
@@ -2524,8 +2520,14 @@ fn sync_with_tree_pruning_outer_trap_with_none_restore_preserves_none_on_inner_t
     // Push outer with nothing focused (`restore_focus = None`), then push inner (`restore_focus = Some(outer-btn)`).
     let mut focus = FocusManager::new();
     assert_eq!(focus.focused(), None);
-    assert_eq!(focus.push_trap(&mut tree, id("outer")).unwrap(), Some(id("outer-btn")));
-    assert_eq!(focus.push_trap(&mut tree, id("inner")).unwrap(), Some(id("inner-btn")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("outer")).unwrap(),
+        Some(id("outer-btn"))
+    );
+    assert_eq!(
+        focus.push_trap(&mut tree, id("inner")).unwrap(),
+        Some(id("inner-btn"))
+    );
     assert_eq!(focus.trap_stack()[0].restore_focus, None);
     assert_eq!(focus.trap_stack()[1].restore_focus, Some(id("outer-btn")));
 
@@ -2578,13 +2580,22 @@ fn repromoting_existing_trap_in_nested_stacks_preserves_outside_focus_restoratio
     // 1. 2-level stack: [modal-a(outside), modal-b(a-2)] -> re-promote modal-a.
     let mut focus = FocusManager::new();
     focus.focus_node(&mut tree, &id("outside")).unwrap();
-    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-a")).unwrap(),
+        Some(id("a-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("a-2")));
-    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-b")).unwrap(),
+        Some(id("b-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
 
     // Re-promote modal-a to top while focused on b-2.
-    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-a")).unwrap(),
+        Some(id("a-1"))
+    );
     assert_eq!(focus.trap_depth(), 2);
     assert_eq!(focus.active_trap(), Some(&id("modal-a")));
     // Popping modal-a restores b-2 (valid inside modal-b); popping modal-b restores outside!
@@ -2594,29 +2605,56 @@ fn repromoting_existing_trap_in_nested_stacks_preserves_outside_focus_restoratio
     assert_eq!(focus.active_trap(), None);
 
     // 2. 3-level stack: [modal-a(outside), modal-b(a-1), modal-c(b-2)] -> re-promote bottom modal-a.
-    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
-    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-a")).unwrap(),
+        Some(id("a-1"))
+    );
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-b")).unwrap(),
+        Some(id("b-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
-    assert_eq!(focus.push_trap(&mut tree, id("modal-c")).unwrap(), Some(id("c-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-c")).unwrap(),
+        Some(id("c-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("c-2")));
 
-    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-a")).unwrap(),
+        Some(id("a-1"))
+    );
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("c-2")));
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("b-2")));
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("outside")));
 
     // 3. 3-level stack: [modal-a(outside), modal-b(a-2), modal-c(b-1)] -> re-promote middle modal-b,
     //    and re-promoting already-top modal-b must preserve its restore target.
-    assert_eq!(focus.push_trap(&mut tree, id("modal-a")).unwrap(), Some(id("a-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-a")).unwrap(),
+        Some(id("a-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("a-2")));
-    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
-    assert_eq!(focus.push_trap(&mut tree, id("modal-c")).unwrap(), Some(id("c-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-b")).unwrap(),
+        Some(id("b-1"))
+    );
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-c")).unwrap(),
+        Some(id("c-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("c-2")));
 
-    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-b")).unwrap(),
+        Some(id("b-1"))
+    );
     assert_eq!(focus.focus_next(&mut tree), Some(id("b-2")));
     // Re-pushing already-top modal-b must NOT overwrite its restore_focus with b-2.
-    assert_eq!(focus.push_trap(&mut tree, id("modal-b")).unwrap(), Some(id("b-1")));
+    assert_eq!(
+        focus.push_trap(&mut tree, id("modal-b")).unwrap(),
+        Some(id("b-1"))
+    );
 
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("c-2")));
     assert_eq!(focus.pop_trap(&mut tree).unwrap(), Some(id("a-2")));
@@ -2667,12 +2705,30 @@ fn web_aria_backend_removes_stale_attributes_alternates_repeated_announcements_a
     plugin.set_tree(tree_v1).unwrap();
 
     let v1_submit = backend.author_aria_attributes("submit").unwrap();
-    assert_eq!(v1_submit.get("aria-disabled").map(String::as_str), Some("true"));
-    assert_eq!(v1_submit.get("aria-hidden").map(String::as_str), Some("true"));
-    assert_eq!(v1_submit.get("aria-invalid").map(String::as_str), Some("true"));
-    assert_eq!(v1_submit.get("aria-expanded").map(String::as_str), Some("true"));
-    assert_eq!(v1_submit.get("aria-pressed").map(String::as_str), Some("true"));
-    assert_eq!(v1_submit.get("aria-label").map(String::as_str), Some("Submit"));
+    assert_eq!(
+        v1_submit.get("aria-disabled").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        v1_submit.get("aria-hidden").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        v1_submit.get("aria-invalid").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        v1_submit.get("aria-expanded").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        v1_submit.get("aria-pressed").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        v1_submit.get("aria-label").map(String::as_str),
+        Some("Submit")
+    );
 
     // Now clear all transient attributes on `submit` & `agree` and remove `ephemeral`.
     let mut tree_v2 = A11yTree::new(A11yNode::new(id("root"), A11yRole::Window).with_label("App"));
@@ -2737,30 +2793,46 @@ fn web_aria_backend_removes_stale_attributes_alternates_repeated_announcements_a
 
     // 2. Repeated identical announcements alternate with `\u{200B}` so every announcement
     //    triggers a distinct DOM mutation; polite and assertive channels stay independent.
-    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    plugin
+        .announce("Saved", A11yLivePoliteness::Polite)
+        .unwrap();
     assert_eq!(
-        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        backend
+            .last_live_region_text(A11yLivePoliteness::Polite)
+            .as_deref(),
         Some("Saved")
     );
-    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    plugin
+        .announce("Saved", A11yLivePoliteness::Polite)
+        .unwrap();
     assert_eq!(
-        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        backend
+            .last_live_region_text(A11yLivePoliteness::Polite)
+            .as_deref(),
         Some("Saved\u{200B}")
     );
-    plugin.announce("Saved", A11yLivePoliteness::Polite).unwrap();
+    plugin
+        .announce("Saved", A11yLivePoliteness::Polite)
+        .unwrap();
     assert_eq!(
-        backend.last_live_region_text(A11yLivePoliteness::Polite).as_deref(),
+        backend
+            .last_live_region_text(A11yLivePoliteness::Polite)
+            .as_deref(),
         Some("Saved")
     );
 
-    plugin.announce("Saved", A11yLivePoliteness::Assertive).unwrap();
+    plugin
+        .announce("Saved", A11yLivePoliteness::Assertive)
+        .unwrap();
     assert_eq!(
         backend
             .last_live_region_text(A11yLivePoliteness::Assertive)
             .as_deref(),
         Some("Saved")
     );
-    plugin.announce("Saved", A11yLivePoliteness::Assertive).unwrap();
+    plugin
+        .announce("Saved", A11yLivePoliteness::Assertive)
+        .unwrap();
     assert_eq!(
         backend
             .last_live_region_text(A11yLivePoliteness::Assertive)

@@ -15,7 +15,9 @@ use iced::advanced::{Clipboard, Shell, Widget};
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::time::Instant;
-use iced::{Element, Event, Length, Point as IcedPoint, Rectangle, Size as IcedSize, Transformation, Vector};
+use iced::{
+    Element, Event, Length, Point as IcedPoint, Rectangle, Size as IcedSize, Transformation, Vector,
+};
 
 use crate::collision::BuiltinCollision;
 use crate::geometry::{Point, Rect};
@@ -272,9 +274,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for MinSize<'_, Messa
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -508,7 +513,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Rc::new(RefCell::new(IcedDndState::new(self.config.clone()))))
+        tree::State::new(Rc::new(RefCell::new(IcedDndState::new(
+            self.config.clone(),
+        ))))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -543,9 +550,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -562,7 +572,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
         let state = Rc::clone(tree.state.downcast_ref::<SharedContext>());
         {
             let mut st = state.borrow_mut();
-            st.engine.set_context_bounds(rect_from_iced(layout.bounds()));
+            st.engine
+                .set_context_bounds(rect_from_iced(layout.bounds()));
             st.engine.set_viewport_bounds(rect_from_iced(*viewport));
             st.last_end = None;
         }
@@ -641,7 +652,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DndContext<'_, Me
         {
             let mut st = state.borrow_mut();
             st.engine.begin_measure_frame();
-            st.engine.set_context_bounds(rect_from_iced(layout.bounds()));
+            st.engine
+                .set_context_bounds(rect_from_iced(layout.bounds()));
             st.engine.set_viewport_bounds(rect_from_iced(*viewport));
         }
         let child_layout = layout.children().next().unwrap_or(layout);
@@ -778,9 +790,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Draggable<'_, Mes
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -975,10 +990,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DragHandle<'_, Me
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &Limits) -> Node {
-        let child_node =
-            self.child
-                .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, limits);
+        let child_node = self
+            .child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
         wrap_child_node(child_node)
     }
 
@@ -990,9 +1005,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for DragHandle<'_, Me
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -1161,10 +1179,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Droppable<'_, Mes
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &Limits) -> Node {
-        let child_node =
-            self.child
-                .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, limits);
+        let child_node = self
+            .child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
         wrap_child_node(child_node)
     }
 
@@ -1176,9 +1194,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Droppable<'_, Mes
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -1314,11 +1335,13 @@ impl<'a, Message> SortableContext<'a, Message> {
 
     fn register_sortable(&self) {
         if let Some(ctx) = current_context() {
-            ctx.borrow_mut().engine.register_sortable(SortableContainer::new(
-                self.id.clone(),
-                self.items.clone(),
-                self.strategy,
-            ));
+            ctx.borrow_mut()
+                .engine
+                .register_sortable(SortableContainer::new(
+                    self.id.clone(),
+                    self.items.clone(),
+                    self.strategy,
+                ));
         }
     }
 }
@@ -1359,9 +1382,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SortableContext<'
         operation: &mut dyn Operation,
     ) {
         let child_layout = layout.children().next().unwrap_or(layout);
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], child_layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -1588,7 +1614,10 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
 {
     fn layout(&mut self, renderer: &iced::Renderer, bounds: IcedSize) -> Node {
         let limits = Limits::new(IcedSize::ZERO, bounds);
-        let node = self.content.as_widget_mut().layout(self.tree, renderer, &limits);
+        let node = self
+            .content
+            .as_widget_mut()
+            .layout(self.tree, renderer, &limits);
         node.move_to(self.position)
     }
 
@@ -1655,20 +1684,19 @@ mod tests {
             .into();
         updated.as_widget().diff(&mut tree);
         let st = shared.borrow();
-        assert_eq!(st.engine.config().collision, BuiltinCollision::PointerWithin);
+        assert_eq!(
+            st.engine.config().collision,
+            BuiltinCollision::PointerWithin
+        );
         assert_eq!(st.engine.active_id(), Some("c1"));
     }
 
     #[test]
     fn iced_scoped_stacks_register_nodes_and_unwind_cleanly_on_panic() {
-        let ctx: SharedContext =
-            Rc::new(RefCell::new(IcedDndState::new(DndConfig::new("arena"))));
-        let sortable = SortableContext::<String>::new(
-            "todo",
-            vec!["t1".into()],
-            iced::widget::text("x"),
-        )
-        .strategy(BuiltinSortingStrategy::HorizontalList);
+        let ctx: SharedContext = Rc::new(RefCell::new(IcedDndState::new(DndConfig::new("arena"))));
+        let sortable =
+            SortableContext::<String>::new("todo", vec!["t1".into()], iced::widget::text("x"))
+                .strategy(BuiltinSortingStrategy::HorizontalList);
         let draggable = Draggable::<String>::new("t1", iced::widget::text("x"))
             .handle_only(true)
             .dragging_opacity(2.5);
@@ -1682,8 +1710,8 @@ mod tests {
 
         let active_handle = DragHandle::<String>::new(iced::widget::text("::"));
         let disabled_handle = DragHandle::<String>::new(iced::widget::text("::")).disabled(true);
-        let droppable = Droppable::<String>::new("zone", iced::widget::text("z"))
-            .accepts(vec!["card".into()]);
+        let droppable =
+            Droppable::<String>::new("zone", iced::widget::text("z")).accepts(vec!["card".into()]);
 
         with_context(Rc::clone(&ctx), || {
             sortable.register_sortable();
@@ -1785,17 +1813,24 @@ mod tests {
             }),
             Rect::new(1.0, 2.0, 3.0, 4.0)
         );
-        assert_eq!(point_from_iced(IcedPoint::new(5.5, 6.5)), Point::new(5.5, 6.5));
+        assert_eq!(
+            point_from_iced(IcedPoint::new(5.5, 6.5)),
+            Point::new(5.5, 6.5)
+        );
     }
 
     #[test]
     fn iced_button_released_with_unavailable_cursor_cancels_instead_of_dropping_at_origin() {
         let mut st = IcedDndState::new(DndConfig::new("board"));
         // Place a droppable squarely at the window origin (0, 0) that would catch any teleported drop.
-        st.engine
-            .register_droppable(DroppableNode::new("origin-zone", Rect::new(0.0, 0.0, 60.0, 60.0)));
-        st.engine
-            .register_draggable(DraggableNode::new("card-1", Rect::new(120.0, 120.0, 50.0, 50.0)));
+        st.engine.register_droppable(DroppableNode::new(
+            "origin-zone",
+            Rect::new(0.0, 0.0, 60.0, 60.0),
+        ));
+        st.engine.register_draggable(DraggableNode::new(
+            "card-1",
+            Rect::new(120.0, 120.0, 50.0, 50.0),
+        ));
 
         let now = st.epoch;
         let press = Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
@@ -1808,7 +1843,9 @@ mod tests {
         assert_eq!(st.engine.active_id(), Some("card-1"));
 
         // Release outside the window (Cursor::Unavailable): must cancel with PointerLost, NOT drop at (0, 0).
-        let release = Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left));
+        let release = Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ));
         let outcome = st.handle_event(&release, iced::mouse::Cursor::Unavailable, now);
         assert!(outcome.capture);
         assert!(st.engine.active().is_none());
@@ -1854,10 +1891,14 @@ mod tests {
         let shared = Rc::clone(tree.state.downcast_ref::<SharedContext>());
         {
             let mut st = shared.borrow_mut();
-            st.engine
-                .register_draggable(DraggableNode::new("card-1", Rect::new(0.0, 0.0, 50.0, 50.0)));
-            st.engine
-                .register_droppable(DroppableNode::new("zone-b", Rect::new(100.0, 0.0, 80.0, 80.0)));
+            st.engine.register_draggable(DraggableNode::new(
+                "card-1",
+                Rect::new(0.0, 0.0, 50.0, 50.0),
+            ));
+            st.engine.register_droppable(DroppableNode::new(
+                "zone-b",
+                Rect::new(100.0, 0.0, 80.0, 80.0),
+            ));
             let now = st.epoch;
             let press = Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
             let _ = st.handle_event(
@@ -1889,11 +1930,19 @@ mod tests {
             over_index: None,
             delta: crate::geometry::Delta::new(110.0, 10.0),
         };
-        let deferred = widget.dispatch_events(vec![DndEvent::End(end_ev.clone())], &shared, &mut shell);
-        assert!(msgs.is_empty(), "on_drag_end must be deferred until after child on_drop");
+        let deferred =
+            widget.dispatch_events(vec![DndEvent::End(end_ev.clone())], &shared, &mut shell);
+        assert!(
+            msgs.is_empty(),
+            "on_drag_end must be deferred until after child on_drop"
+        );
         assert_eq!(deferred.len(), 1);
         assert_eq!(
-            shared.borrow().last_end.as_ref().and_then(|e| e.over_id.as_deref()),
+            shared
+                .borrow()
+                .last_end
+                .as_ref()
+                .and_then(|e| e.over_id.as_deref()),
             Some("zone-b")
         );
 
@@ -1905,6 +1954,9 @@ mod tests {
                 msgs.push(cb(ev));
             }
         }
-        assert_eq!(msgs, vec!["drop:card-1".to_string(), "end:card-1".to_string()]);
+        assert_eq!(
+            msgs,
+            vec!["drop:card-1".to_string(), "end:card-1".to_string()]
+        );
     }
 }

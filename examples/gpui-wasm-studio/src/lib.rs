@@ -105,7 +105,9 @@ mod tests {
         }
 
         // Verify preferences persist across route navigation to `/` and back to `/settings`.
-        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/",
+        ))));
         match &app.page {
             PageState::Home(s) => {
                 assert!(!s.data.live_preview());
@@ -138,7 +140,9 @@ mod tests {
             other => panic!("expected Settings route after reset, got {other:?}"),
         }
 
-        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        let _ = app.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/",
+        ))));
         assert_eq!(app.router.pathname(), "/");
         match &app.page {
             PageState::Home(s) => {
@@ -185,7 +189,10 @@ mod tests {
         );
 
         assert_eq!(store::word_stats(""), "0 words · 1 min read");
-        assert_eq!(store::word_stats(&"w ".repeat(400)), "400 words · 2 min read");
+        assert_eq!(
+            store::word_stats(&"w ".repeat(400)),
+            "400 words · 2 min read"
+        );
 
         let mut editor = page_home::State::default();
         let before_file = editor.active_file.clone();

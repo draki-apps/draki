@@ -106,11 +106,8 @@ fn compile_time_include_locales_macro_embeds_external_json_yaml_toml_and_v2_file
         "5 件"
     );
 
-    let shared_engine = include_i18n_engine!(
-        default = "en",
-        shared = "fixtures/shared_v2.yml",
-    )
-    .expect("compile-time include_i18n_engine! must load rust-i18n _version 2 catalog");
+    let shared_engine = include_i18n_engine!(default = "en", shared = "fixtures/shared_v2.yml",)
+        .expect("compile-time include_i18n_engine! must load rust-i18n _version 2 catalog");
 
     assert_eq!(shared_engine.t("tray.show"), "Show Window");
     shared_engine.set_locale("zh-CN").unwrap();

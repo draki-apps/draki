@@ -17,7 +17,10 @@ pub const LINEAR_CURVE: [f32; 65] = {
 pub fn sample_curve(curve: &[f32; 65], t: f32) -> f32 {
     if !t.is_finite() {
         let end = t.is_infinite() && t.is_sign_positive();
-        return finite_or(if end { curve[64] } else { curve[0] }, if end { 1.0 } else { 0.0 });
+        return finite_or(
+            if end { curve[64] } else { curve[0] },
+            if end { 1.0 } else { 0.0 },
+        );
     }
     let clamped = t.clamp(0.0, 1.0);
     let scaled = clamped * 64.0;
@@ -30,7 +33,11 @@ pub fn sample_curve(curve: &[f32; 65], t: f32) -> f32 {
 /// Linearly samples a 65-point baked keyframe pose track at normalized progress `t` in `[0, 1]`.
 pub fn sample_track(track: &[MotionPose; 65], t: f32) -> MotionPose {
     if !t.is_finite() {
-        return if t.is_infinite() && t.is_sign_positive() { track[64] } else { track[0] };
+        return if t.is_infinite() && t.is_sign_positive() {
+            track[64]
+        } else {
+            track[0]
+        };
     }
     let clamped = t.clamp(0.0, 1.0);
     let scaled = clamped * 64.0;
@@ -78,7 +85,11 @@ fn cubic_deriv_at(p1: f32, p2: f32, u: f32) -> f32 {
 /// Evaluates standard CSS/Motion `cubic-bezier(x1, y1, x2, y2)` at progress `x` in `[0, 1]`.
 pub fn evaluate_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     if !x.is_finite() {
-        return if x.is_infinite() && x.is_sign_positive() { 1.0 } else { 0.0 };
+        return if x.is_infinite() && x.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
     }
     if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
         return x.clamp(0.0, 1.0);
@@ -153,7 +164,10 @@ mod tests {
         assert!(sample_track(&track, f32::INFINITY).approx_eq(b));
         assert_eq!(evaluate_cubic_bezier(f32::NAN, 1.0, 0.36, 1.0, 0.4), 0.4);
         assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, f32::NAN), 0.0);
-        assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, f32::INFINITY), 1.0);
+        assert_eq!(
+            evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, f32::INFINITY),
+            1.0
+        );
 
         // Cubic-bezier boundaries, linear fast-path, and exact parametric identity B_y(u) at B_x(u).
         assert_eq!(evaluate_cubic_bezier(0.22, 1.0, 0.36, 1.0, -0.2), 0.0);

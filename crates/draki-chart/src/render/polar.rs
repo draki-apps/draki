@@ -305,7 +305,11 @@ pub(crate) fn render_radar(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
         .flat_map(|&si| values[si].iter().copied())
         .filter(|v| v.is_finite())
         .fold(0.0_f32, f32::max);
-    let max_val = spec.y_axis.max.unwrap_or_else(|| nice_max(raw_max)).max(1e-4);
+    let max_val = spec
+        .y_axis
+        .max
+        .unwrap_or_else(|| nice_max(raw_max))
+        .max(1e-4);
 
     let avail_w = (scene.size.width - legend_insets.left - legend_insets.right).max(40.0);
     let avail_h = (scene.size.height - legend_insets.top - legend_insets.bottom).max(40.0);
@@ -520,7 +524,11 @@ pub(crate) fn render_radial(rctx: &RenderContext<'_>, scene: &mut ChartScene) {
             .iter()
             .enumerate()
             .map(|(si, s)| {
-                let raw = values.get(si).and_then(|v| v.first()).copied().unwrap_or(0.0);
+                let raw = values
+                    .get(si)
+                    .and_then(|v| v.first())
+                    .copied()
+                    .unwrap_or(0.0);
                 let val = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
                 (si, 0, s.label.clone(), val, s.resolved_color(is_dark))
             })
@@ -789,7 +797,11 @@ fn normalize_start_rad(deg: f32) -> f32 {
         return -FRAC_PI_2;
     }
     let wrapped = rad.rem_euclid(std::f64::consts::TAU);
-    if wrapped.is_finite() { wrapped as f32 } else { -FRAC_PI_2 }
+    if wrapped.is_finite() {
+        wrapped as f32
+    } else {
+        -FRAC_PI_2
+    }
 }
 
 fn finite_sweep(start_deg: f32, end_deg: f32) -> f32 {
@@ -813,5 +825,9 @@ fn wrap_angle_from(ang: f32, start: f32) -> Option<f32> {
     }
     let wrapped = delta.rem_euclid(std::f64::consts::TAU);
     let result = f64::from(start) + wrapped;
-    if result.is_finite() { Some(result as f32) } else { None }
+    if result.is_finite() {
+        Some(result as f32)
+    } else {
+        None
+    }
 }

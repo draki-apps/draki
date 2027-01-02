@@ -85,11 +85,17 @@ impl Drop for DevtoolsGuard {
 fn allocation_counter_detects_heap_use() {
     let (buf, allocs, bytes) = measure_allocs(|| Vec::<u8>::with_capacity(black_box(64)));
     assert_eq!(buf.capacity(), 64);
-    assert!(allocs >= 1 && bytes >= 64, "CountingAlloc must observe alloc()");
+    assert!(
+        allocs >= 1 && bytes >= 64,
+        "CountingAlloc must observe alloc()"
+    );
 
     let (zbuf, zallocs, zbytes) = measure_allocs(|| vec![0u8; black_box(64)]);
     assert_eq!(zbuf.len(), 64);
-    assert!(zallocs >= 1 && zbytes >= 64, "CountingAlloc must observe alloc_zeroed()");
+    assert!(
+        zallocs >= 1 && zbytes >= 64,
+        "CountingAlloc must observe alloc_zeroed()"
+    );
 
     let mut grow = Vec::<u8>::with_capacity(8);
     let (cap, reallocs, rbytes) = measure_allocs(|| {
@@ -97,7 +103,10 @@ fn allocation_counter_detects_heap_use() {
         grow.capacity()
     });
     assert!(cap >= 256);
-    assert!(reallocs >= 1 && rbytes > 0, "CountingAlloc must observe realloc()");
+    assert!(
+        reallocs >= 1 && rbytes > 0,
+        "CountingAlloc must observe realloc()"
+    );
 }
 
 fn make_multi_series_line_spec(series_count: usize, points: usize) -> ChartSpec {

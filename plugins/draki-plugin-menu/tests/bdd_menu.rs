@@ -255,14 +255,30 @@ fn execute_step(world: &mut MenuWorld, step: &Step) {
                 Err(MenuError::EmptyAccelerator)
             ));
             let invalid = [
-                ("Ctrl+Control+S", TargetPlatform::Linux, "duplicate modifier"),
-                ("CmdOrCtrl+Cmd+S", TargetPlatform::Macos, "duplicate modifier"),
-                ("CmdOrCtrl+Ctrl+S", TargetPlatform::Linux, "duplicate modifier"),
+                (
+                    "Ctrl+Control+S",
+                    TargetPlatform::Linux,
+                    "duplicate modifier",
+                ),
+                (
+                    "CmdOrCtrl+Cmd+S",
+                    TargetPlatform::Macos,
+                    "duplicate modifier",
+                ),
+                (
+                    "CmdOrCtrl+Ctrl+S",
+                    TargetPlatform::Linux,
+                    "duplicate modifier",
+                ),
                 ("Ctrl+S+Shift", TargetPlatform::Macos, "before the main key"),
                 ("Ctrl++S", TargetPlatform::Windows, "empty token"),
                 ("+S", TargetPlatform::Linux, "empty token"),
                 ("Ctrl+S+", TargetPlatform::Macos, "empty token"),
-                ("Ctrl+UnknownKey", TargetPlatform::Linux, "unrecognized modifier or key"),
+                (
+                    "Ctrl+UnknownKey",
+                    TargetPlatform::Linux,
+                    "unrecognized modifier or key",
+                ),
             ];
             for (raw, platform, reason_needle) in invalid {
                 let err = Accelerator::parse_for_platform(raw, platform)
@@ -636,5 +652,8 @@ fn bdd_menu_plugin_rust_scenarios() {
     );
     let feature = parse_feature_file(path);
     let executed = run_feature_with_tag::<MenuWorld>(&feature, "rust", execute_step);
-    assert_eq!(executed, 4, "expected all 4 @rust scenarios in 09_menu_plugin.feature");
+    assert_eq!(
+        executed, 4,
+        "expected all 4 @rust scenarios in 09_menu_plugin.feature"
+    );
 }

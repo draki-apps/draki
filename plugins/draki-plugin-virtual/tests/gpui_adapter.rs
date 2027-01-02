@@ -333,22 +333,34 @@ fn gpui_adapters_honor_variable_height_measured_sizes_for_lists_grids_and_tables
         .with_measured_size(2, 200.0);
 
     let mut top_rendered = Vec::new();
-    let _top_el = virtual_list("var-list", &list_handle, &items, var_cfg.clone(), |item, idx| {
-        assert_eq!(*item, idx);
-        top_rendered.push(idx);
-        let h = var_cfg.measured_sizes.get(&idx).copied().unwrap_or(40.0);
-        div().h(px(h)).into_any_element()
-    });
+    let _top_el = virtual_list(
+        "var-list",
+        &list_handle,
+        &items,
+        var_cfg.clone(),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            top_rendered.push(idx);
+            let h = var_cfg.measured_sizes.get(&idx).copied().unwrap_or(40.0);
+            div().h(px(h)).into_any_element()
+        },
+    );
     assert_eq!(top_rendered, vec![0, 1, 2]);
 
     // Live scroll offset 200px covers [200, 500) -> items [2, 3, 4, 5].
     set_scroll_handle_offset(&list_handle, 200.0, false);
     let mut mid_rendered = Vec::new();
-    let _mid_el = virtual_list("var-list", &list_handle, &items, var_cfg.clone(), |item, idx| {
-        assert_eq!(*item, idx);
-        mid_rendered.push(idx);
-        div().into_any_element()
-    });
+    let _mid_el = virtual_list(
+        "var-list",
+        &list_handle,
+        &items,
+        var_cfg.clone(),
+        |item, idx| {
+            assert_eq!(*item, idx);
+            mid_rendered.push(idx);
+            div().into_any_element()
+        },
+    );
     assert_eq!(mid_rendered, vec![2, 3, 4, 5]);
 
     // Horizontal variable-width virtual_list honors measured_sizes and horizontal ScrollHandle offset.

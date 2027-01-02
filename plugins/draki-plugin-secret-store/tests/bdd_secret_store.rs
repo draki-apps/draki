@@ -76,7 +76,8 @@ impl SecretStoreWorld {
                 }
                 return;
             }
-            "SecretStore rejects invalid keys on set, get, exists, rotate, and delete with InvalidKey:" => {
+            "SecretStore rejects invalid keys on set, get, exists, rotate, and delete with InvalidKey:" =>
+            {
                 let store = SecretStore::with_backend(
                     "dev.draki.valid",
                     Arc::new(InMemorySecretBackend::new()),
@@ -107,7 +108,8 @@ impl SecretStoreWorld {
                 }
                 return;
             }
-            "Debug formatting equals \"SecretValue(\\\"[REDACTED]\\\")\" and Display equals \"[REDACTED]\"" => {
+            "Debug formatting equals \"SecretValue(\\\"[REDACTED]\\\")\" and Display equals \"[REDACTED]\"" =>
+            {
                 let secret = self.secret.as_ref().expect("secret");
                 assert_eq!(format!("{secret:?}"), "SecretValue(\"[REDACTED]\")");
                 assert_eq!(format!("{secret}"), "[REDACTED]");
@@ -138,7 +140,8 @@ impl SecretStoreWorld {
                 );
                 return;
             }
-            "constant-time equality matches equal values and rejects differing bytes and lengths" => {
+            "constant-time equality matches equal values and rejects differing bytes and lengths" =>
+            {
                 let base = self.secret.as_ref().expect("secret").clone();
                 let same = SecretValue::new(self.raw_secret.clone());
                 let diff_first = SecretValue::new(format!("X{}", &self.raw_secret[1..]));
@@ -159,11 +162,9 @@ impl SecretStoreWorld {
                 return;
             }
             "configuring a blank keychain access group fails with InvalidService" => {
-                let plugin = SecretStorePlugin::with_backend(
-                    "dev.draki.app",
-                    InMemorySecretBackend::new(),
-                )
-                .unwrap();
+                let plugin =
+                    SecretStorePlugin::with_backend("dev.draki.app", InMemorySecretBackend::new())
+                        .unwrap();
                 let err = plugin
                     .with_keychain_access_group("   ")
                     .err()
@@ -171,7 +172,8 @@ impl SecretStoreWorld {
                 assert!(matches!(err, SecretStoreError::InvalidService { .. }));
                 return;
             }
-            "SecretStorePlugin registers cleanly across ALL_ENGINES including Iced and Gpui on Wasm" => {
+            "SecretStorePlugin registers cleanly across ALL_ENGINES including Iced and Gpui on Wasm" =>
+            {
                 let probe = SecretStorePlugin::web("dev.draki.all").unwrap();
                 assert_eq!(probe.supported_targets(), ALL_TARGETS);
                 assert_eq!(probe.supported_engines(), ALL_ENGINES);
@@ -306,13 +308,11 @@ impl SecretStoreWorld {
             && let Some(expected) = rest.strip_suffix('"')
         {
             let group = self.keychain_group.as_ref().expect("keychain group");
-            let plugin = SecretStorePlugin::with_backend(
-                "dev.draki.meta",
-                InMemorySecretBackend::new(),
-            )
-            .unwrap()
-            .with_keychain_access_group(group.clone())
-            .unwrap();
+            let plugin =
+                SecretStorePlugin::with_backend("dev.draki.meta", InMemorySecretBackend::new())
+                    .unwrap()
+                    .with_keychain_access_group(group.clone())
+                    .unwrap();
             let mut host = AppLifecycle::with_target_and_capacity(
                 "SecretMeta",
                 "dev.draki.secret.meta",

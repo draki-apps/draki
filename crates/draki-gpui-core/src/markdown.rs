@@ -165,7 +165,12 @@ pub fn render_markdown_blocks(blocks: &[MarkdownBlock], is_dark: bool, base_font
         rgba_f32(24, 24, 27, 0.12)
     };
 
-    let mut root = div().flex().flex_col().gap(px(10.0)).w_full().text_color(fg);
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .text_color(fg);
     for block in blocks {
         let el = match block {
             MarkdownBlock::Heading { level, text } => {

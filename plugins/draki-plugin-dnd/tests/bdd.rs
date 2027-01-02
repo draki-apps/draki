@@ -81,7 +81,11 @@ fn parse_rect(raw: &str) -> Rect {
         .split(',')
         .map(|s| s.trim().parse::<f32>().expect("valid rect float"))
         .collect();
-    assert_eq!(nums.len(), 4, "rect must have 4 comma-separated floats: {raw}");
+    assert_eq!(
+        nums.len(),
+        4,
+        "rect must have 4 comma-separated floats: {raw}"
+    );
     Rect::new(nums[0], nums[1], nums[2], nums[3])
 }
 
@@ -90,7 +94,11 @@ fn parse_point(raw: &str) -> Point {
         .split(',')
         .map(|s| s.trim().parse::<f32>().expect("valid point float"))
         .collect();
-    assert_eq!(nums.len(), 2, "point must have 2 comma-separated floats: {raw}");
+    assert_eq!(
+        nums.len(),
+        2,
+        "point must have 2 comma-separated floats: {raw}"
+    );
     Point::new(nums[0], nums[1])
 }
 
@@ -165,7 +173,10 @@ fn register_sortable_table(
     strategy: BuiltinSortingStrategy,
     table: &[Vec<String>],
 ) {
-    assert!(table.len() >= 2, "sortable table requires header + at least one item row");
+    assert!(
+        table.len() >= 2,
+        "sortable table requires header + at least one item row"
+    );
     let mut ids = Vec::new();
     for (idx, row) in table.iter().skip(1).enumerate() {
         let id = row[0].clone();
@@ -184,7 +195,9 @@ fn register_sortable_table(
             .register_droppable(DroppableNode::new(id.clone(), rect).with_data(data));
         ids.push(id);
     }
-    world.containers.insert(container_id.to_string(), ids.clone());
+    world
+        .containers
+        .insert(container_id.to_string(), ids.clone());
     world
         .engine_mut()
         .register_sortable(SortableContainer::new(container_id, ids, strategy));
@@ -203,9 +216,15 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
 
     if text.starts_with("a DnD context ") && text.contains("with pointer sensor distance ") {
         let id = quoted[0];
-        let dist: f32 = text.rsplit("distance ").next().unwrap().parse().expect("distance");
-        let cfg = DndConfig::new(id)
-            .with_sensors(vec![SensorConfig::Pointer(PointerSensorConfig::with_distance(dist))]);
+        let dist: f32 = text
+            .rsplit("distance ")
+            .next()
+            .unwrap()
+            .parse()
+            .expect("distance");
+        let cfg = DndConfig::new(id).with_sensors(vec![SensorConfig::Pointer(
+            PointerSensorConfig::with_distance(dist),
+        )]);
         world.engine = Some(DndEngine::new(cfg));
     } else if text.starts_with("a DnD context ") && text.contains("with pointer sensor delay ") {
         let id = quoted[0];
@@ -220,8 +239,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
     } else if text.starts_with("a DnD context ") && text.contains("with keyboard sensor step ") {
         let id = quoted[0];
         let step_px: f32 = text.rsplit("step ").next().unwrap().parse().expect("step");
-        let cfg = DndConfig::new(id)
-            .with_sensors(vec![SensorConfig::Keyboard(KeyboardSensorConfig::with_step(step_px))]);
+        let cfg = DndConfig::new(id).with_sensors(vec![SensorConfig::Keyboard(
+            KeyboardSensorConfig::with_step(step_px),
+        )]);
         world.engine = Some(DndEngine::new(cfg));
     } else if text.starts_with("a DnD context ") && text.contains("using collision ") {
         let cfg = DndConfig::new(quoted[0]).with_collision(parse_collision(quoted[1]));
@@ -237,7 +257,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         && text.contains("and auto-scroll threshold ")
     {
         let after_bounds = text.split("with context bounds ").nth(1).unwrap();
-        let (rect_str, scroll_str) = after_bounds.split_once(" and auto-scroll threshold ").unwrap();
+        let (rect_str, scroll_str) = after_bounds
+            .split_once(" and auto-scroll threshold ")
+            .unwrap();
         let (thresh_str, speed_str) = scroll_str.split_once(" speed ").unwrap();
         let cfg = DndConfig::new(quoted[0]).with_auto_scroll(AutoScrollConfig {
             enabled: true,
@@ -258,8 +280,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             .split(" and modifier ")
             .next()
             .unwrap();
-        let mut engine =
-            DndEngine::new(DndConfig::new(quoted[0]).with_modifiers(vec![parse_modifier(quoted[1])]));
+        let mut engine = DndEngine::new(
+            DndConfig::new(quoted[0]).with_modifiers(vec![parse_modifier(quoted[1])]),
+        );
         engine.set_viewport_bounds(parse_rect(rect_str));
         world.engine = Some(engine);
     } else if text.starts_with("a DnD context ")
@@ -288,8 +311,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             .split(" and modifier ")
             .next()
             .unwrap();
-        let mut engine =
-            DndEngine::new(DndConfig::new(quoted[0]).with_modifiers(vec![parse_modifier(quoted[1])]));
+        let mut engine = DndEngine::new(
+            DndConfig::new(quoted[0]).with_modifiers(vec![parse_modifier(quoted[1])]),
+        );
         engine.set_context_bounds(parse_rect(rect_str));
         world.engine = Some(engine);
     } else if text.starts_with("a DnD context ") && text.contains("with modifier ") {
@@ -344,20 +368,35 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             .next()
             .unwrap();
         let groups: Vec<String> = quoted[1].split(',').map(|s| s.trim().to_string()).collect();
-        world
-            .engine_mut()
-            .register_droppable(DroppableNode::new(quoted[0], parse_rect(rect_str)).accepts(groups));
+        world.engine_mut().register_droppable(
+            DroppableNode::new(quoted[0], parse_rect(rect_str)).accepts(groups),
+        );
     } else if text.starts_with("a droppable ") {
         let rect_str = text.rsplit("at rect ").next().unwrap();
         world
             .engine_mut()
             .register_droppable(DroppableNode::new(quoted[0], parse_rect(rect_str)));
     } else if text.starts_with("a vertical sortable container ") {
-        register_sortable_table(world, quoted[0], BuiltinSortingStrategy::VerticalList, &step.table);
+        register_sortable_table(
+            world,
+            quoted[0],
+            BuiltinSortingStrategy::VerticalList,
+            &step.table,
+        );
     } else if text.starts_with("a horizontal sortable container ") {
-        register_sortable_table(world, quoted[0], BuiltinSortingStrategy::HorizontalList, &step.table);
+        register_sortable_table(
+            world,
+            quoted[0],
+            BuiltinSortingStrategy::HorizontalList,
+            &step.table,
+        );
     } else if text.starts_with("a grid sortable container ") {
-        register_sortable_table(world, quoted[0], BuiltinSortingStrategy::GridSorting, &step.table);
+        register_sortable_table(
+            world,
+            quoted[0],
+            BuiltinSortingStrategy::GridSorting,
+            &step.table,
+        );
     } else if text == "a booted AppLifecycle with DndPlugin registered" {
         let plugin = DndPlugin::new();
         let registry = plugin.registry();
@@ -421,11 +460,18 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         let pt_str = text.rsplit(" at ").next().unwrap();
         let reg = world.registry.as_ref().expect("registry");
         let eng = reg.get(quoted[0]).expect("context exists");
-        let _ = eng.lock().expect("engine lock").on_pointer_down(parse_point(pt_str), 0);
+        let _ = eng
+            .lock()
+            .expect("engine lock")
+            .on_pointer_down(parse_point(pt_str), 0);
         world.drain_lifecycle_commands();
     } else if text.starts_with("the host sends plugin event ") {
         let ev = SystemEvent::Plugin(PluginEvent::new(quoted[0], quoted[1], quoted[2]));
-        world.lifecycle.as_mut().expect("lifecycle").dispatch_event(&ev);
+        world
+            .lifecycle
+            .as_mut()
+            .expect("lifecycle")
+            .dispatch_event(&ev);
         world.drain_lifecycle_commands();
     } else if text == "the AppLifecycle shuts down" {
         world.lifecycle.as_mut().expect("lifecycle").shutdown();
@@ -454,22 +500,36 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             .unwrap()
             .parse()
             .expect("count");
-        assert_eq!(world.events.len(), count, "unexpected events: {:?}", world.events);
-    } else if text.starts_with("the last DragEnd event should have active ") && text.contains(" and no over target") {
+        assert_eq!(
+            world.events.len(),
+            count,
+            "unexpected events: {:?}",
+            world.events
+        );
+    } else if text.starts_with("the last DragEnd event should have active ")
+        && text.contains(" and no over target")
+    {
         let end = world.last_end();
         assert_eq!(end.active_id, quoted[0]);
         assert_eq!(end.over_id, None);
-    } else if text.starts_with("the last DragEnd event should have active ") && text.contains(" and over ") {
+    } else if text.starts_with("the last DragEnd event should have active ")
+        && text.contains(" and over ")
+    {
         let end = world.last_end();
         assert_eq!(end.active_id, quoted[0]);
         assert_eq!(end.over_id.as_deref(), Some(quoted[1]));
     } else if text.starts_with("the last DragEnd delta should be ") {
-        let pt = parse_point(text.strip_prefix("the last DragEnd delta should be ").unwrap());
+        let pt = parse_point(
+            text.strip_prefix("the last DragEnd delta should be ")
+                .unwrap(),
+        );
         let end = world.last_end();
         assert_approx(end.delta.x, pt.x, "DragEnd delta.x");
         assert_approx(end.delta.y, pt.y, "DragEnd delta.y");
     } else if text.starts_with("the last DragEnd indices should be active ") {
-        let after = text.strip_prefix("the last DragEnd indices should be active ").unwrap();
+        let after = text
+            .strip_prefix("the last DragEnd indices should be active ")
+            .unwrap();
         let (a_str, o_str) = after.split_once(" and over ").unwrap();
         let end = world.last_end();
         assert_eq!(end.active_index, Some(a_str.trim().parse().unwrap()));
@@ -501,7 +561,12 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         );
     } else if text == "the second context should have no active drag" {
         assert!(
-            world.second_engine.as_ref().expect("second context").active().is_none()
+            world
+                .second_engine
+                .as_ref()
+                .expect("second context")
+                .active()
+                .is_none()
         );
     } else if text.starts_with("the active draggable should be ") {
         assert_eq!(world.engine_ref().active_id(), Some(quoted[0]));
@@ -524,7 +589,10 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         assert_approx(actual.y, expected.y, "item_transform.y");
     } else if text.starts_with("overlay_position should be ") {
         let expected = parse_point(text.strip_prefix("overlay_position should be ").unwrap());
-        let actual = world.engine_ref().overlay_position().expect("overlay_position");
+        let actual = world
+            .engine_ref()
+            .overlay_position()
+            .expect("overlay_position");
         assert_approx(actual.x, expected.x, "overlay_position.x");
         assert_approx(actual.y, expected.y, "overlay_position.y");
     } else if text.starts_with("sortable item ") && text.contains(" should have displacement ") {
@@ -565,7 +633,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
         let vel = world.engine_ref().auto_scroll_velocity();
         assert_approx(vel.x, expected.x, "auto_scroll.x");
         assert_approx(vel.y, expected.y, "auto_scroll.y");
-    } else if text.starts_with("the AppLifecycle command channel should receive a typed drag_start for ") {
+    } else if text
+        .starts_with("the AppLifecycle command channel should receive a typed drag_start for ")
+    {
         let ev = world
             .received_commands
             .iter()
@@ -580,7 +650,9 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             DndEvent::Start(s) => assert_eq!(s.active_id, quoted[0]),
             other => panic!("expected DndEvent::Start payload, got {other:?}"),
         }
-    } else if text.starts_with("the AppLifecycle command channel should receive a typed drag_cancel for ") {
+    } else if text
+        .starts_with("the AppLifecycle command channel should receive a typed drag_cancel for ")
+    {
         let ev = world
             .received_commands
             .iter()
@@ -627,11 +699,14 @@ fn execute_step(world: &mut BddWorld, step: &Step) {
             err,
             DndError::ContextNotFound { context_id } if context_id == quoted[0]
         ));
-    } else if text.starts_with("the registry context ") && text.ends_with(" should have no active drag") {
+    } else if text.starts_with("the registry context ")
+        && text.ends_with(" should have no active drag")
+    {
         let reg = world.registry.as_ref().expect("registry");
         let eng = reg.get(quoted[0]).expect("context");
         assert!(eng.lock().expect("engine lock").active().is_none());
-    } else if text.starts_with("the DndPlugin registry should have ") && text.ends_with(" contexts") {
+    } else if text.starts_with("the DndPlugin registry should have ") && text.ends_with(" contexts")
+    {
         let count: usize = text
             .strip_prefix("the DndPlugin registry should have ")
             .unwrap()
@@ -665,7 +740,9 @@ fn bdd_collision_and_modifiers() {
 
 #[test]
 fn bdd_sortable_and_plugin_integration() {
-    let feature = parse_feature(include_str!("features/sortable_and_plugin_integration.feature"));
+    let feature = parse_feature(include_str!(
+        "features/sortable_and_plugin_integration.feature"
+    ));
     let executed = run_feature::<BddWorld>(&feature, execute_step);
     assert_eq!(executed, feature.scenarios.len());
     assert!(executed > 0);

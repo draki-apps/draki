@@ -304,7 +304,10 @@ pub(crate) fn draw_tooltip(
         .iter()
         .map(|(_, k, v)| estimate_text_width(k, 10.5) + estimate_text_width(v, 10.5) + 36.0)
         .fold(0.0_f32, f32::max);
-    let card_w = title_w.max(max_row_w).clamp(112.0, (scene.size.width - 12.0).max(112.0)) + 20.0;
+    let card_w = title_w
+        .max(max_row_w)
+        .clamp(112.0, (scene.size.width - 12.0).max(112.0))
+        + 20.0;
     let card_h = 26.0 + rows.len() as f32 * 17.5 + 4.0;
 
     let tx = if anchor.x + 14.0 + card_w <= scene.size.width - 4.0 {
@@ -457,10 +460,7 @@ pub(crate) fn push_bar_rect(
     cap: BarCapSide,
     color: ChartColor,
 ) {
-    let r = radius
-        .min(rect.width * 0.5)
-        .min(rect.height * 0.5)
-        .max(0.0);
+    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
     if r <= 0.1 {
         scene.push(DrawCommand::FillRect {
             rect,
@@ -477,10 +477,7 @@ pub(crate) fn push_bar_rect(
 
 /// Builds a rounded rectangle path with rounding on the outer cap edge of a bar.
 pub(crate) fn rounded_bar_path(rect: Rect, radius: f32, cap: BarCapSide) -> Vec<PathCmd> {
-    let r = radius
-        .min(rect.width * 0.5)
-        .min(rect.height * 0.5)
-        .max(0.0);
+    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
     if r <= 0.1 {
         return vec![
             PathCmd::MoveTo(Point::new(rect.x, rect.y)),
@@ -490,10 +487,26 @@ pub(crate) fn rounded_bar_path(rect: Rect, radius: f32, cap: BarCapSide) -> Vec<
             PathCmd::Close,
         ];
     }
-    let tl = if matches!(cap, BarCapSide::Top | BarCapSide::Left) { r } else { 0.0 };
-    let tr = if matches!(cap, BarCapSide::Top | BarCapSide::Right) { r } else { 0.0 };
-    let br = if matches!(cap, BarCapSide::Bottom | BarCapSide::Right) { r } else { 0.0 };
-    let bl = if matches!(cap, BarCapSide::Bottom | BarCapSide::Left) { r } else { 0.0 };
+    let tl = if matches!(cap, BarCapSide::Top | BarCapSide::Left) {
+        r
+    } else {
+        0.0
+    };
+    let tr = if matches!(cap, BarCapSide::Top | BarCapSide::Right) {
+        r
+    } else {
+        0.0
+    };
+    let br = if matches!(cap, BarCapSide::Bottom | BarCapSide::Right) {
+        r
+    } else {
+        0.0
+    };
+    let bl = if matches!(cap, BarCapSide::Bottom | BarCapSide::Left) {
+        r
+    } else {
+        0.0
+    };
 
     let x0 = rect.x;
     let y0 = rect.y;

@@ -129,10 +129,7 @@ fn handle_http_client(
             let windows = registry.list();
             let labels = registry.labels();
             let focused = registry.focused_label();
-            let recorded = events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let recorded = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
             (
                 "200 OK",
                 serde_json::json!({
@@ -173,7 +170,10 @@ fn handle_http_client(
                 serde_json::json!({ "error": err.to_string() }).to_string(),
             ),
         },
-        _ => ("404 Not Found", serde_json::json!({ "error": "not found" }).to_string()),
+        _ => (
+            "404 Not Found",
+            serde_json::json!({ "error": "not found" }).to_string(),
+        ),
     };
 
     let response = format!(
@@ -216,7 +216,9 @@ mod tests {
         assert!(matches!(main_state.page, PageState::Home(_)));
 
         // Exercise TSX `windows.open(...)` -> GpuiEffect::PluginEffect JSON payload + result callback.
-        match main_state.apply(AppMessage::PageHome(page_home::Message::PluginMultiWindowOpen)) {
+        match main_state.apply(AppMessage::PageHome(
+            page_home::Message::PluginMultiWindowOpen,
+        )) {
             GpuiEffect::PluginEffect { event, on_result } => {
                 assert_eq!(event.plugin, PLUGIN_NAME);
                 assert_eq!(event.kind, "open");
@@ -260,7 +262,9 @@ mod tests {
 
         let (mut notes_state, _fx) = AppState::new_with_url("/notes");
         assert!(matches!(notes_state.page, PageState::Notes(_)));
-        match notes_state.apply(AppMessage::PageNotes(page_notes::Message::PluginMultiWindowClose)) {
+        match notes_state.apply(AppMessage::PageNotes(
+            page_notes::Message::PluginMultiWindowClose,
+        )) {
             GpuiEffect::PluginEffect { event, on_result } => {
                 assert_eq!(
                     event,

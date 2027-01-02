@@ -51,7 +51,9 @@ pub enum WindowError {
         reason: String,
     },
 
-    #[error("file-backed window state store is unsupported on wasm32; use WebWindowStateStore instead")]
+    #[error(
+        "file-backed window state store is unsupported on wasm32; use WebWindowStateStore instead"
+    )]
     FileStoreUnsupportedOnWasm,
 
     #[error("web window operation `{operation}` failed: {reason}")]

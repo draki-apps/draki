@@ -158,8 +158,9 @@ impl MotionController {
             (inactive, inactive, MotionPhase::Exited)
         };
         let use_keyframes = config.keyframes.is_some() && active_when;
-        let animating =
-            !start_pose.approx_eq(target_pose) || (active_when && config.repeat != 0) || use_keyframes;
+        let animating = !start_pose.approx_eq(target_pose)
+            || (active_when && config.repeat != 0)
+            || use_keyframes;
         let resolved_phase = if !active_when {
             MotionPhase::Exited
         } else if animating {
@@ -456,11 +457,19 @@ impl MotionController {
         } else {
             0.001
         };
-        let delay = if self.delay.is_finite() { self.delay.max(0.0) } else { 0.0 };
+        let delay = if self.delay.is_finite() {
+            self.delay.max(0.0)
+        } else {
+            0.0
+        };
         if self.accumulated_secs <= delay {
             return;
         }
-        let cycle = if config.reverse { duration * 2.0 } else { duration };
+        let cycle = if config.reverse {
+            duration * 2.0
+        } else {
+            duration
+        };
         let active = f64::from(self.accumulated_secs - delay);
         let wrapped = active.rem_euclid(f64::from(cycle)) as f32;
         self.accumulated_secs = delay + if wrapped.is_finite() { wrapped } else { 0.0 };
@@ -479,7 +488,10 @@ impl MotionController {
             0.001
         };
         if !active_secs.is_finite() {
-            return if active_secs.is_infinite() && active_secs.is_sign_positive() && self.effective_repeat(config) >= 0 {
+            return if active_secs.is_infinite()
+                && active_secs.is_sign_positive()
+                && self.effective_repeat(config) >= 0
+            {
                 let final_t = if config.reverse && (self.effective_repeat(config) % 2 == 1) {
                     0.0
                 } else {
@@ -602,7 +614,9 @@ impl MotionController {
         }
 
         let still_running = match config.driver {
-            TransitionDriver::Spring(spring) if !self.use_keyframes || self.interactive_override => {
+            TransitionDriver::Spring(spring)
+                if !self.use_keyframes || self.interactive_override =>
+            {
                 // Only advance the portion of scaled_dt that occurred after delay expired.
                 let active_dt = (self.accumulated_secs - self.delay).min(scaled_dt);
                 let (next_pose, next_vel, settled) =
@@ -656,7 +670,11 @@ impl MotionController {
 }
 
 fn directional_t(reverse: bool, cycle: u64, frac: f32) -> f32 {
-    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+    let frac = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if reverse && cycle % 2 == 1 {
         1.0 - frac
     } else {
@@ -677,7 +695,11 @@ fn scaled_frame_dt(raw_dt_secs: f32) -> f32 {
         return 0.0;
     }
     let scaled = raw * scale.max(0.0);
-    if scaled.is_finite() { scaled } else { MAX_FRAME_DT }
+    if scaled.is_finite() {
+        scaled
+    } else {
+        MAX_FRAME_DT
+    }
 }
 
 #[cfg(test)]
@@ -893,19 +915,28 @@ mod tests {
 
         draki_runtime::anim_debug::set_anim_time_scale(0.5);
         assert!(ctrl.tick(cfg, 0.5));
-        assert!(ctrl.current_pose().approx_eq(MotionPose::transform(25.0, 5.0, 1.25)));
+        assert!(
+            ctrl.current_pose()
+                .approx_eq(MotionPose::transform(25.0, 5.0, 1.25))
+        );
 
         draki_runtime::anim_debug::set_anim_paused(true);
         assert!(!ctrl.is_animating());
         assert!(!ctrl.tick(cfg, 1.0));
-        assert!(ctrl.current_pose().approx_eq(MotionPose::transform(25.0, 5.0, 1.25)));
+        assert!(
+            ctrl.current_pose()
+                .approx_eq(MotionPose::transform(25.0, 5.0, 1.25))
+        );
 
         draki_runtime::anim_debug::set_anim_paused(false);
         draki_runtime::anim_debug::set_anim_time_scale(1.0);
         draki_runtime::anim_debug::set_anim_scrub_secs(Some(0.75));
         assert!(!ctrl.is_animating());
         assert!(!ctrl.tick(cfg, 0.1));
-        assert!(ctrl.current_pose().approx_eq(MotionPose::transform(75.0, 15.0, 1.75)));
+        assert!(
+            ctrl.current_pose()
+                .approx_eq(MotionPose::transform(75.0, 15.0, 1.75))
+        );
 
         draki_runtime::anim_debug::set_anim_scrub_secs(None);
         assert!(ctrl.is_animating());
@@ -1045,10 +1076,7 @@ mod tests {
             "non-reversing spring must keep replaying from the original pose, restarts={restarts}"
         );
 
-        let finite = MotionConfig {
-            repeat: 2,
-            ..cfg
-        };
+        let finite = MotionConfig { repeat: 2, ..cfg };
         let mut ctrl = MotionController::new(finite, true);
         let mut restarts = 0;
         let mut saw_high = false;

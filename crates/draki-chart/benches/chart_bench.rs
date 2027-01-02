@@ -331,11 +331,7 @@ fn main() {
     let donut_viewport = Size::new(640.0, 360.0);
     let donut_spec = make_donut_spec(8);
     let mut donut_state = settled_state(&donut_spec);
-    donut_state.on_pointer_move(
-        Some(Point::new(320.0, 140.0)),
-        donut_viewport,
-        &donut_spec,
-    );
+    donut_state.on_pointer_move(Some(Point::new(320.0, 140.0)), donut_viewport, &donut_spec);
     run_bench("render_donut_8_hover", 500, 21, &mut || {
         render_chart_scene(
             black_box(&donut_spec),

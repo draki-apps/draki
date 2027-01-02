@@ -167,7 +167,11 @@ impl TrayWorld {
                 }]);
                 assert!(matches!(cfg.validate(), Err(TrayError::EmptyMenuItemId)));
                 let (_, rx) = flume::bounded(1);
-                let backend = MockTrayBackend::new(rx, Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+                let backend = MockTrayBackend::new(
+                    rx,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(Mutex::new(Vec::new())),
+                );
                 let err = TrayPlugin::with_backend(cfg, Box::new(backend))
                     .err()
                     .expect("with_backend must validate config");
@@ -285,7 +289,11 @@ impl TrayWorld {
                     Ok(())
                 });
                 lifecycle.boot().unwrap();
-                let ctx = booted_ctx.lock().expect("ctx mutex poisoned").take().unwrap();
+                let ctx = booted_ctx
+                    .lock()
+                    .expect("ctx mutex poisoned")
+                    .take()
+                    .unwrap();
                 direct_plugin.on_boot(&ctx).expect("direct tray boot");
                 drop(direct_plugin);
                 return;
@@ -442,8 +450,9 @@ impl TrayWorld {
                 Arc::clone(&self.teardown_log),
             );
             backend.fail_create = Some(msg.to_string());
-            self.plugin =
-                Some(TrayPlugin::with_backend(TrayConfig::new("fail-tray"), Box::new(backend)).unwrap());
+            self.plugin = Some(
+                TrayPlugin::with_backend(TrayConfig::new("fail-tray"), Box::new(backend)).unwrap(),
+            );
             return;
         }
 
@@ -451,8 +460,13 @@ impl TrayWorld {
             let quoted: Vec<&str> = text.split('"').collect();
             let engine = parse_engine(quoted[1]);
             let target = parse_target(quoted[3]);
-            let mut host =
-                AppLifecycle::with_target_and_capacity("TrayBdd", "dev.draki.tray.bdd", engine, target, 16);
+            let mut host = AppLifecycle::with_target_and_capacity(
+                "TrayBdd",
+                "dev.draki.tray.bdd",
+                engine,
+                target,
+                16,
+            );
             let rx = host.command_receiver();
             host.register_plugin(self.plugin.take().expect("tray plugin"))
                 .expect("register TrayPlugin");
@@ -492,8 +506,6 @@ impl TrayWorld {
             ));
             return;
         }
-
-
 
         panic!("Unhandled BDD step on line {}: {}", step.line, step.text);
     }

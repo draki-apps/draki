@@ -12,7 +12,9 @@ pub enum MultiWindowError {
     #[error("window label `main` is reserved for the primary application window")]
     ReservedPrimaryLabel,
 
-    #[error("invalid window route `{route}` (must start with `/` and contain no control characters)")]
+    #[error(
+        "invalid window route `{route}` (must start with `/` and contain no control characters)"
+    )]
     InvalidRoute { route: String },
 
     #[error("invalid window dimensions: width={width}, height={height} (must be finite and > 0)")]

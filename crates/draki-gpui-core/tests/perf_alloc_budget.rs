@@ -194,8 +194,9 @@ fn lottie_cached_frame_skips_re_tessellation() {
     assert_eq!(count_first, 2);
     assert!(!hit_first);
 
-    let ((count_second, hit_second), allocs) =
-        measure_allocs(|| cache.get_or_build_stats(black_box(&SPEC), black_box(0), black_box(bounds)));
+    let ((count_second, hit_second), allocs) = measure_allocs(|| {
+        cache.get_or_build_stats(black_box(&SPEC), black_box(0), black_box(bounds))
+    });
     assert_eq!(count_second, 2);
     assert!(hit_second);
     assert_eq!(
@@ -222,10 +223,8 @@ fn widgets_frame_sweep_and_scroll_helpers_zero_alloc_steady_state() {
 
     let ((changed, pruned), allocs) = measure_allocs(|| {
         host.begin_frame();
-        let _ = host.ensure_scroll_handle(
-            black_box("page_home_results"),
-            black_box(Some("results")),
-        );
+        let _ =
+            host.ensure_scroll_handle(black_box("page_home_results"), black_box(Some("results")));
         let changed = host.sync_scroll_to_index(black_box("results"), black_box(0));
         let pruned = host.end_frame();
         (changed, pruned)
@@ -344,9 +343,8 @@ fn gpui_keystroke_to_shortcut_event_zero_alloc() {
     ];
 
     for (ks, expected) in &cases {
-        let (event, allocs) = measure_allocs(|| {
-            keystroke_to_shortcut_event(black_box(ks), black_box(false))
-        });
+        let (event, allocs) =
+            measure_allocs(|| keystroke_to_shortcut_event(black_box(ks), black_box(false)));
         assert_eq!(event.map(|e| e.shortcut), *expected);
         assert_eq!(
             allocs, 0,

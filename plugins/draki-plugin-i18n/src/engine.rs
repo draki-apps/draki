@@ -322,15 +322,13 @@ impl CatalogFileLoader for MockIoCatalogLoader {
         _allowed_roots: &[PathBuf],
     ) -> Result<String, I18nError> {
         let key = path.to_string_lossy();
-        self.hub
-            .i18n_read_file(&key)
-            .ok_or_else(|| I18nError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "mock i18n catalog file not found",
-                ),
-            })
+        self.hub.i18n_read_file(&key).ok_or_else(|| I18nError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "mock i18n catalog file not found",
+            ),
+        })
     }
 
     fn list_locale_files(
@@ -892,7 +890,11 @@ impl I18nEngine {
                 match parsed_doc {
                     ParsedCatalog::MultiV2(by_locale) => {
                         for (loc, entries) in by_locale {
-                            merge_staged_entries(&loc, entries, staged.entry(loc.clone()).or_default())?;
+                            merge_staged_entries(
+                                &loc,
+                                entries,
+                                staged.entry(loc.clone()).or_default(),
+                            )?;
                         }
                     }
                     ParsedCatalog::Single(flat) => {
@@ -937,8 +939,7 @@ impl I18nEngine {
                         ),
                     });
                 }
-                seen_namespace_stems
-                    .insert((locale.clone(), stem_id), item.relative_path.clone());
+                seen_namespace_stems.insert((locale.clone(), stem_id), item.relative_path.clone());
 
                 let mut ns_parts = components[1..components.len() - 1].to_vec();
                 if stem != "index" {
@@ -1089,9 +1090,7 @@ impl I18nEngine {
     /// (when `allow_partial_locales` is `false`) complete key parity across every locale.
     pub fn validate_catalogs(&self, allow_partial_locales: bool) -> Result<(), I18nError> {
         let diag = self.diagnose_catalogs()?;
-        if !allow_partial_locales
-            && let Some((locale, missing)) = diag.missing_keys.iter().next()
-        {
+        if !allow_partial_locales && let Some((locale, missing)) = diag.missing_keys.iter().next() {
             return Err(I18nError::CatalogValidation {
                 reason: format!(
                     "locale `{locale}` is missing required translation key(s): {}",
@@ -1501,10 +1500,7 @@ fn collect_fs_locale_files(
         } else if sym_meta.is_file()
             && let Some(format) = CatalogFormat::from_path(&path)
         {
-            let rel = path
-                .strip_prefix(root_dir)
-                .unwrap_or(&path)
-                .to_path_buf();
+            let rel = path.strip_prefix(root_dir).unwrap_or(&path).to_path_buf();
             out.push(DiscoveredLocaleFile {
                 path,
                 relative_path: rel,

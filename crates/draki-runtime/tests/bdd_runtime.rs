@@ -94,10 +94,11 @@ impl DrakiPlugin for StubPlugin {
         _ctx: &BootContext,
         window: &WindowHandleRef<'_>,
     ) -> Result<(), PluginError> {
-        self.log
-            .lock()
-            .expect("log mutex")
-            .push(format!("window:{}:{}", self.name, window.window_id()));
+        self.log.lock().expect("log mutex").push(format!(
+            "window:{}:{}",
+            self.name,
+            window.window_id()
+        ));
         Ok(())
     }
 
@@ -122,10 +123,7 @@ struct RecordingListener(Arc<Mutex<Vec<SystemEvent>>>);
 
 impl SystemEventListener for RecordingListener {
     fn on_system_event(&self, event: &SystemEvent) {
-        self.0
-            .lock()
-            .expect("listener mutex")
-            .push(event.clone());
+        self.0.lock().expect("listener mutex").push(event.clone());
     }
 }
 
@@ -495,7 +493,10 @@ impl RuntimeWorld {
                 });
                 let sd_log = Arc::clone(&self.log);
                 lc.on_shutdown(move |_ctx| {
-                    sd_log.lock().expect("log").push("shutdown:user".to_string());
+                    sd_log
+                        .lock()
+                        .expect("log")
+                        .push("shutdown:user".to_string());
                 });
                 self.merged_meta = Some(lc.merged_bundle_metadata());
                 self.lifecycle = Some(lc);
@@ -541,23 +542,22 @@ impl RuntimeWorld {
             "the SystemEventListener observes Booted, WindowReady, RouteChanged, ThemeChanged, and ShuttingDown exactly once" =>
             {
                 let evs = self.events.lock().expect("events").clone();
-                assert_eq!(
-                    evs.iter().filter(|e| **e == SystemEvent::Booted).count(),
-                    1
-                );
+                assert_eq!(evs.iter().filter(|e| **e == SystemEvent::Booted).count(), 1);
                 assert_eq!(
                     evs.iter()
-                        .filter(|e| **e == SystemEvent::WindowReady {
-                            window_id: "main".to_string()
-                        })
+                        .filter(|e| **e
+                            == SystemEvent::WindowReady {
+                                window_id: "main".to_string()
+                            })
                         .count(),
                     1
                 );
                 assert_eq!(
                     evs.iter()
-                        .filter(|e| **e == SystemEvent::RouteChanged {
-                            pathname: "/settings".to_string()
-                        })
+                        .filter(|e| **e
+                            == SystemEvent::RouteChanged {
+                                pathname: "/settings".to_string()
+                            })
                         .count(),
                     1
                 );
@@ -691,13 +691,7 @@ impl RuntimeWorld {
                 assert_eq!(dark.as_str(), "dark");
             }
             "all supported Draki engines and target triples" => {
-                assert_eq!(
-                    EngineKind::all(),
-                    &[
-                        EngineKind::Iced,
-                        EngineKind::Gpui,
-                    ]
-                );
+                assert_eq!(EngineKind::all(), &[EngineKind::Iced, EngineKind::Gpui,]);
                 self.engine_inspection = None;
             }
             "target triples, bundle formats, engine capabilities, and rustc_cfg_flags are inspected" =>
@@ -712,8 +706,8 @@ impl RuntimeWorld {
                 .join(&sep.to_string());
                 let switched_rustflags = EngineKind::Gpui
                     .merge_cargo_encoded_rustflags(Some(&encoded_in), Some("-D ignored"));
-                let twice_rustflags = EngineKind::Gpui
-                    .merge_cargo_encoded_rustflags(Some(&switched_rustflags), None);
+                let twice_rustflags =
+                    EngineKind::Gpui.merge_cargo_encoded_rustflags(Some(&switched_rustflags), None);
 
                 self.engine_inspection = Some(EngineInspectionOutputs {
                     parsed_triples: vec![
@@ -776,16 +770,19 @@ impl RuntimeWorld {
                     ]
                 );
             }
-            "Iced and Gpui support desktop plus Wasm" =>
-            {
+            "Iced and Gpui support desktop plus Wasm" => {
                 let out = self
                     .engine_inspection
                     .as_ref()
                     .expect("engine inspection executed");
                 assert_eq!(out.iced_targets, [true, true, true, true]);
                 assert_eq!(out.gpui_targets, [true, true, true, true]);
-                assert!(out.iced_caps.supports_raw_window_handle && out.iced_caps.supports_wasm_bundle);
-                assert!(out.gpui_caps.supports_raw_window_handle && out.gpui_caps.supports_wasm_bundle);
+                assert!(
+                    out.iced_caps.supports_raw_window_handle && out.iced_caps.supports_wasm_bundle
+                );
+                assert!(
+                    out.gpui_caps.supports_raw_window_handle && out.gpui_caps.supports_wasm_bundle
+                );
             }
             "merge_cargo_encoded_rustflags respects CARGO_ENCODED_RUSTFLAGS precedence, preserves user flags and lookalikes, and stays idempotent across engine switches" =>
             {

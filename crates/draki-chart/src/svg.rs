@@ -230,11 +230,7 @@ pub fn scene_to_svg(scene: &ChartScene) -> String {
                     TextAlignV::Center => "central",
                     TextAlignV::Bottom => "text-after-edge",
                 };
-                let weight = if t.bold {
-                    r#" font-weight="600""#
-                } else {
-                    ""
-                };
+                let weight = if t.bold { r#" font-weight="600""# } else { "" };
                 out.push_str(r#"<text x=""#);
                 push_fixed2(&mut out, t.position.x);
                 out.push_str(r#"" y=""#);
@@ -372,5 +368,9 @@ fn svg_num(v: f32) -> f32 {
 
 #[inline]
 fn finite_unit(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
 }

@@ -477,7 +477,9 @@ fn execute_step(world: &mut ClipboardWorld, step: &Step) {
     }
 
     if let Some(val) = text
-        .strip_prefix("the clipboard reports transient Occupied for 2 polls and then recovers with \"")
+        .strip_prefix(
+            "the clipboard reports transient Occupied for 2 polls and then recovers with \"",
+        )
         .and_then(|s| s.strip_suffix('"'))
     {
         let obs = world.observing.as_ref().expect("observing");

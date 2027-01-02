@@ -245,9 +245,11 @@ impl<S: WindowStateStore + 'static> DrakiPlugin for WindowPlugin<S> {
                             | WindowError::VibrancyUnsupported { .. }
                     ) =>
             {
-                let _ = ctx
-                    .handle()
-                    .emit_plugin_event("window", "vibrancy_unavailable", err.to_string());
+                let _ = ctx.handle().emit_plugin_event(
+                    "window",
+                    "vibrancy_unavailable",
+                    err.to_string(),
+                );
                 Ok(())
             }
             Err(err) => Err(PluginError::OperationFailed {
@@ -330,7 +332,10 @@ mod tests {
             .with_vibrancy(VibrancyEffect::HudWindow);
 
         store.save(&initial).expect("save valid window state");
-        assert_eq!(store.load().expect("load saved state"), Some(initial.clone()));
+        assert_eq!(
+            store.load().expect("load saved state"),
+            Some(initial.clone())
+        );
 
         // Failed save must NOT corrupt or overwrite the previously persisted valid file.
         let invalid = WindowState::default().with_size(f32::NAN, 600.0);
@@ -340,7 +345,9 @@ mod tests {
                 if width.is_nan() && height == 600.0
         ));
         assert_eq!(
-            store.load().expect("valid state preserved after failed save"),
+            store
+                .load()
+                .expect("valid state preserved after failed save"),
             Some(initial)
         );
 
@@ -721,14 +728,20 @@ mod tests {
 
         // Cloned store shares the same backing localStorage map.
         let cloned = store.clone();
-        assert_eq!(cloned.load().expect("reload from web store"), Some(initial.clone()));
+        assert_eq!(
+            cloned.load().expect("reload from web store"),
+            Some(initial.clone())
+        );
 
         // Invalid state is rejected without overwriting previously saved state.
         assert!(matches!(
             store.save(&WindowState::default().with_size(-10.0, 500.0)),
             Err(WindowError::InvalidDimensions { .. })
         ));
-        assert_eq!(store.load().expect("previous valid state preserved"), Some(initial));
+        assert_eq!(
+            store.load().expect("previous valid state preserved"),
+            Some(initial)
+        );
 
         // WindowPlugin with shared WebWindowStateStore restores and persists updated state on shutdown.
         let plugin = WindowPlugin::new(store.clone());
@@ -741,7 +754,8 @@ mod tests {
                 TargetPlatform::Wasm,
                 16,
             );
-            host.register_plugin(plugin).expect("register web window plugin");
+            host.register_plugin(plugin)
+                .expect("register web window plugin");
             host.boot().expect("boot restores saved state");
             assert_eq!(tracker.snapshot().width, 1366.0);
             tracker
@@ -960,15 +974,30 @@ mod tests {
         host2.register_plugin(for_app_plugin).unwrap();
         host2.boot().unwrap();
         assert_eq!(
-            (for_app_tracker.snapshot().width, for_app_tracker.snapshot().height),
+            (
+                for_app_tracker.snapshot().width,
+                for_app_tracker.snapshot().height
+            ),
             (1680.0, 1050.0)
         );
         host2.shutdown();
 
         let journal = hub.journal();
-        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "load_state"));
-        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "set_vibrancy"));
-        assert!(journal.iter().any(|e| e.plugin == "window" && e.op == "save_state"));
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "window" && e.op == "load_state")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "window" && e.op == "set_vibrancy")
+        );
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.plugin == "window" && e.op == "save_state")
+        );
         for pair in journal.windows(2) {
             assert!(pair[0].seq < pair[1].seq);
         }

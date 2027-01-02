@@ -3,9 +3,9 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "devtools-xcap")]
 use std::sync::{Condvar, OnceLock};
-use std::sync::{Arc, Mutex, RwLock};
 #[cfg(any(
     all(feature = "devtools-xcap", not(target_arch = "wasm32")),
     all(
@@ -21,10 +21,10 @@ use draki_devtools::{
     ClickRipple, DevToolsHub, DevToolsInputEvent, KEY_BADGE_LIFETIME_MS, LivePointerTrailState,
     PointerButton, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
 };
-#[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
-use draki_plugin_screenshot::WebCanvasCaptureBackend;
 #[cfg(feature = "devtools-xcap")]
 use draki_plugin_screenshot::CaptureBackend;
+#[cfg(all(feature = "devtools-xcap", target_arch = "wasm32"))]
+use draki_plugin_screenshot::WebCanvasCaptureBackend;
 #[cfg(feature = "devtools-xcap")]
 pub use draki_plugin_screenshot::WindowCaptureInfo;
 #[cfg(all(feature = "devtools-xcap", not(target_arch = "wasm32")))]
@@ -1640,10 +1640,7 @@ impl GpuiFrameCapturer {
             rgba: img.into_raw(),
         };
 
-        let mut encoder_guard = self
-            .gpu_encoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut encoder_guard = self.gpu_encoder.lock().unwrap_or_else(|e| e.into_inner());
         let encoder =
             encoder_guard.get_or_insert_with(|| GpuFrameEncoder::new(Arc::clone(&self.hub)));
         encoder.try_send(frame)
@@ -1870,10 +1867,7 @@ impl GpuiFrameCapturer {
         ))]
         {
             let encoder = {
-                let mut guard = self
-                    .gpu_encoder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.gpu_encoder.lock().unwrap_or_else(|e| e.into_inner());
                 guard.take()
             };
             drop(encoder);
@@ -2128,10 +2122,7 @@ mod tests {
 
         fn list_windows(&self) -> Result<Vec<WindowCaptureInfo>, ScreenshotError> {
             if let Some(tx) = &self.on_list_windows {
-                let _ = tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .try_send(());
+                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).try_send(());
             }
             Ok(self.windows.clone())
         }
@@ -2157,10 +2148,7 @@ mod tests {
             self.permission_checks.fetch_add(1, Ordering::SeqCst);
             let granted = self.permission_granted.load(Ordering::SeqCst);
             if let Some(tx) = &self.on_permission_check {
-                let _ = tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .try_send(());
+                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).try_send(());
             }
             granted
         }

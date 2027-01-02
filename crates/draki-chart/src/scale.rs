@@ -28,9 +28,14 @@ impl NumericScale {
         let count = usize::from(tick_count.clamp(2, 12));
         match scale {
             AxisScale::Log => Self::build_log(raw_min, raw_max, forced_min, forced_max),
-            AxisScale::Linear => {
-                Self::build_linear(raw_min, raw_max, count, include_zero, forced_min, forced_max)
-            }
+            AxisScale::Linear => Self::build_linear(
+                raw_min,
+                raw_max,
+                count,
+                include_zero,
+                forced_min,
+                forced_max,
+            ),
         }
     }
 
@@ -42,8 +47,16 @@ impl NumericScale {
         forced_min: Option<f32>,
         forced_max: Option<f32>,
     ) -> Self {
-        let mut lo = if raw_min.is_finite() { f64::from(raw_min) } else { 0.0 };
-        let mut hi = if raw_max.is_finite() { f64::from(raw_max) } else { 10.0 };
+        let mut lo = if raw_min.is_finite() {
+            f64::from(raw_min)
+        } else {
+            0.0
+        };
+        let mut hi = if raw_max.is_finite() {
+            f64::from(raw_max)
+        } else {
+            10.0
+        };
         if lo > hi {
             std::mem::swap(&mut lo, &mut hi);
         }
@@ -75,8 +88,16 @@ impl NumericScale {
                 let pad = (hi.abs() * 0.2).max(1.0);
                 let base_lo = lo;
                 let base_hi = hi;
-                lo = if include_zero && base_lo >= 0.0 { 0.0 } else { base_lo - pad };
-                hi = if include_zero && base_hi <= 0.0 { 0.0 } else { base_hi + pad };
+                lo = if include_zero && base_lo >= 0.0 {
+                    0.0
+                } else {
+                    base_lo - pad
+                };
+                hi = if include_zero && base_hi <= 0.0 {
+                    0.0
+                } else {
+                    base_hi + pad
+                };
                 if lo > hi {
                     std::mem::swap(&mut lo, &mut hi);
                 }
@@ -85,7 +106,11 @@ impl NumericScale {
         }
 
         let intervals = (tick_count - 1).max(1) as f64;
-        let raw_step = if span.is_finite() { (span / intervals).abs() } else { 1.0 };
+        let raw_step = if span.is_finite() {
+            (span / intervals).abs()
+        } else {
+            1.0
+        };
         let step = nice_step_f64(raw_step).max(1e-6);
 
         let nice_min = if forced_min.is_some() {
@@ -160,15 +185,23 @@ impl NumericScale {
         const EXP_MIN: i32 = -38;
         const EXP_MAX: i32 = 38;
         let mut lo = clamp_log_domain(
-            forced_min
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(if raw_min.is_finite() && raw_min > 0.0 { raw_min } else { 1.0 }),
+            forced_min.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(
+                if raw_min.is_finite() && raw_min > 0.0 {
+                    raw_min
+                } else {
+                    1.0
+                },
+            ),
             1.0,
         );
         let mut hi = clamp_log_domain(
-            forced_max
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(if raw_max.is_finite() && raw_max > 0.0 { raw_max } else { 100.0 }),
+            forced_max.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(
+                if raw_max.is_finite() && raw_max > 0.0 {
+                    raw_max
+                } else {
+                    100.0
+                },
+            ),
             100.0,
         );
         if hi <= lo {

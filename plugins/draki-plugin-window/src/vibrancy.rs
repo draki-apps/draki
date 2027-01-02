@@ -133,9 +133,12 @@ fn apply_desktop_vibrancy(
     };
     let outcome = match effect {
         VibrancyEffect::None => return Ok(()),
-        VibrancyEffect::HudWindow => {
-            window_vibrancy::apply_vibrancy(&borrowed, NSVisualEffectMaterial::HudWindow, None, None)
-        }
+        VibrancyEffect::HudWindow => window_vibrancy::apply_vibrancy(
+            &borrowed,
+            NSVisualEffectMaterial::HudWindow,
+            None,
+            None,
+        ),
         VibrancyEffect::Sidebar => {
             window_vibrancy::apply_vibrancy(&borrowed, NSVisualEffectMaterial::Sidebar, None, None)
         }

@@ -128,20 +128,24 @@ impl ChartColor {
 
 #[inline]
 fn finite_unit(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
 }
 
 /// Built-in 8-color accessible light-mode palette.
 pub fn default_light_palette() -> [ChartColor; 8] {
     [
-        ChartColor::from_rgb8(99, 102, 241),  // indigo
-        ChartColor::from_rgb8(16, 185, 129),  // emerald
-        ChartColor::from_rgb8(245, 158, 11),  // amber
-        ChartColor::from_rgb8(244, 63, 94),   // rose
-        ChartColor::from_rgb8(14, 165, 233),  // sky
-        ChartColor::from_rgb8(139, 92, 246),  // violet
-        ChartColor::from_rgb8(20, 184, 166),  // teal
-        ChartColor::from_rgb8(249, 115, 22),  // orange
+        ChartColor::from_rgb8(99, 102, 241), // indigo
+        ChartColor::from_rgb8(16, 185, 129), // emerald
+        ChartColor::from_rgb8(245, 158, 11), // amber
+        ChartColor::from_rgb8(244, 63, 94),  // rose
+        ChartColor::from_rgb8(14, 165, 233), // sky
+        ChartColor::from_rgb8(139, 92, 246), // violet
+        ChartColor::from_rgb8(20, 184, 166), // teal
+        ChartColor::from_rgb8(249, 115, 22), // orange
     ]
 }
 

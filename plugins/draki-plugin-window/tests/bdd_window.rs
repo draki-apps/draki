@@ -126,7 +126,12 @@ fn parse_pos(raw: &str) -> (f32, f32) {
     )
 }
 
-fn parse_quoted_two<'a>(text: &'a str, prefix: &str, mid: &str, suffix: &str) -> Option<(&'a str, &'a str)> {
+fn parse_quoted_two<'a>(
+    text: &'a str,
+    prefix: &str,
+    mid: &str,
+    suffix: &str,
+) -> Option<(&'a str, &'a str)> {
     let rest = text.strip_prefix(prefix)?;
     let (first, rest) = rest.split_once(mid)?;
     let second = rest.strip_suffix(suffix)?;
@@ -156,12 +161,14 @@ fn format_window_command(cmd: &AppCommand) -> (String, String) {
         AppCommand::Window(WindowCommand::SetTitle(title)) => {
             ("SetTitle".to_string(), title.clone())
         }
-        AppCommand::Window(WindowCommand::SetSize { width, height }) => {
-            ("SetSize".to_string(), format!("{}x{}", *width as i32, *height as i32))
-        }
-        AppCommand::Window(WindowCommand::SetPosition { x, y }) => {
-            ("SetPosition".to_string(), format!("{},{}", *x as i32, *y as i32))
-        }
+        AppCommand::Window(WindowCommand::SetSize { width, height }) => (
+            "SetSize".to_string(),
+            format!("{}x{}", *width as i32, *height as i32),
+        ),
+        AppCommand::Window(WindowCommand::SetPosition { x, y }) => (
+            "SetPosition".to_string(),
+            format!("{},{}", *x as i32, *y as i32),
+        ),
         AppCommand::Window(WindowCommand::SetDecorations(val)) => {
             ("SetDecorations".to_string(), val.to_string())
         }
@@ -221,15 +228,17 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
                 row["y"].parse::<f32>().expect("y"),
             );
         }
-        world.in_memory_store = Some(
-            InMemoryWindowStateStore::new(Some(state)).expect("valid seeded in-memory store"),
-        );
+        world.in_memory_store =
+            Some(InMemoryWindowStateStore::new(Some(state)).expect("valid seeded in-memory store"));
         return;
     }
 
-    if let Some((engine, target)) =
-        parse_quoted_two(text, "a window plugin boots on engine \"", "\" and target \"", "\"")
-    {
+    if let Some((engine, target)) = parse_quoted_two(
+        text,
+        "a window plugin boots on engine \"",
+        "\" and target \"",
+        "\"",
+    ) {
         let store = world
             .in_memory_store
             .take()
@@ -254,7 +263,8 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
 
     if text == "the runtime receives window commands in exact order:" {
         let rx = world.rx.as_ref().expect("command receiver must exist");
-        let actual: Vec<(String, String)> = rx.try_iter().map(|c| format_window_command(&c)).collect();
+        let actual: Vec<(String, String)> =
+            rx.try_iter().map(|c| format_window_command(&c)).collect();
         let expected: Vec<(String, String)> = step
             .table_maps()
             .into_iter()
@@ -670,7 +680,8 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
         .and_then(|s| s.strip_suffix("\" is ready"))
     {
         let host = world.host.as_mut().expect("host must exist");
-        world.last_ready_result = Some(host.notify_window_ready(&WindowHandleRef::headless(win_id)));
+        world.last_ready_result =
+            Some(host.notify_window_ready(&WindowHandleRef::headless(win_id)));
         return;
     }
 
@@ -819,11 +830,14 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
     }
 
     if text == "boot fails with plugin error \"InitFailed\"" {
-        let err = world
-            .last_plugin_err
-            .as_ref()
-            .expect("expected boot error");
-        assert!(matches!(err, PluginError::InitFailed { plugin: "window", .. }));
+        let err = world.last_plugin_err.as_ref().expect("expected boot error");
+        assert!(matches!(
+            err,
+            PluginError::InitFailed {
+                plugin: "window",
+                ..
+            }
+        ));
         return;
     }
 
@@ -898,7 +912,10 @@ fn execute_step(world: &mut WindowWorld, step: &Step) {
 
 #[test]
 fn bdd_plugin_window_feature() {
-    let path = resolve_workspace_file(env!("CARGO_MANIFEST_DIR"), "tests/bdd/specs/plugin_window.feature");
+    let path = resolve_workspace_file(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/bdd/specs/plugin_window.feature",
+    );
     let feature = parse_feature_file(&path);
     let executed = run_feature::<WindowWorld>(&feature, execute_step);
     assert_eq!(executed, 12);

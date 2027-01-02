@@ -1,5 +1,5 @@
-use std::future::Future;
 use draki_contract::{draki_actions, draki_model};
+use std::future::Future;
 
 #[draki_model]
 #[derive(Debug)]

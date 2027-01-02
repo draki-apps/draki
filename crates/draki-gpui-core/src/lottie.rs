@@ -347,9 +347,8 @@ impl Element for DrakiLottie {
 
         let state_rc = if let Some(gid) = global_id {
             window.with_element_state(gid, |prev: Option<Rc<RefCell<GpuiLottieState>>>, _win| {
-                let rc = prev.unwrap_or_else(|| {
-                    Rc::new(RefCell::new(GpuiLottieState::new(playback.spec)))
-                });
+                let rc = prev
+                    .unwrap_or_else(|| Rc::new(RefCell::new(GpuiLottieState::new(playback.spec))));
                 (Rc::clone(&rc), rc)
             })
         } else {

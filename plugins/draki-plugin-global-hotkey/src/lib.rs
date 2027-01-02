@@ -1337,8 +1337,6 @@ mod tests {
                     target: TargetPlatform::Wasm,
                 })
             ));
-
-
         }
     }
 
@@ -1416,7 +1414,8 @@ mod tests {
     }
 
     #[test]
-    fn conflict_policy_default_fail_boot_rolls_back_and_warn_and_continue_keeps_working_shortcuts() {
+    fn conflict_policy_default_fail_boot_rolls_back_and_warn_and_continue_keeps_working_shortcuts()
+    {
         assert_eq!(ConflictPolicy::default(), ConflictPolicy::FailBoot);
 
         // 1. Explicit FailBoot: rolls back previously registered shortcuts, emits no registration-failed
@@ -1587,11 +1586,13 @@ mod tests {
         }
 
         // Verify previously registered shortcuts were NOT rolled back and remaining ones registered.
-        assert!(unregistered_log.lock().expect("unregistered_log").is_empty());
-        let reg_snapshot = registered_log
-            .lock()
-            .expect("registered_log")
-            .clone();
+        assert!(
+            unregistered_log
+                .lock()
+                .expect("unregistered_log")
+                .is_empty()
+        );
+        let reg_snapshot = registered_log.lock().expect("registered_log").clone();
         assert_eq!(reg_snapshot.len(), 2);
         let (first_native_id, first_reg_sc) = reg_snapshot[0];
         let (third_native_id, third_reg_sc) = reg_snapshot[1];
@@ -1667,7 +1668,10 @@ mod tests {
                 .expect("mock global hotkey must register on ALL_TARGETS");
             host.boot().expect("boot mock global hotkey");
 
-            assert_eq!(hub.global_hotkey_snapshot().registered, vec![sc.to_string()]);
+            assert_eq!(
+                hub.global_hotkey_snapshot().registered,
+                vec![sc.to_string()]
+            );
 
             // Plain id simulate_trigger emits exact `triggered` event.
             host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(

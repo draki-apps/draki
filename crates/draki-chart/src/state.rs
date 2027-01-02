@@ -136,7 +136,8 @@ impl ChartState {
             self.elapsed = (self.elapsed + step).min(CHART_ENTRANCE_DURATION_SECS);
         }
         if self.data_anim_elapsed < CHART_DATA_TRANSITION_SECS {
-            self.data_anim_elapsed = (self.data_anim_elapsed + step).min(CHART_DATA_TRANSITION_SECS);
+            self.data_anim_elapsed =
+                (self.data_anim_elapsed + step).min(CHART_DATA_TRANSITION_SECS);
         }
 
         self.is_animating(animate)
@@ -266,7 +267,10 @@ impl ChartState {
 
     #[inline]
     pub fn is_series_hidden(&self, series_index: usize) -> bool {
-        self.hidden_series.get(series_index).copied().unwrap_or(false)
+        self.hidden_series
+            .get(series_index)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn toggle_series(&mut self, series_index: usize) {
@@ -308,10 +312,15 @@ impl ChartState {
                 return true;
             }
             let span = (self.pan_start_range.1 - self.pan_start_range.0).clamp(MIN_ZOOM_SPAN, 1.0);
-            let width = if size.width.is_finite() { size.width.max(40.0) } else { 40.0 };
+            let width = if size.width.is_finite() {
+                size.width.max(40.0)
+            } else {
+                40.0
+            };
             let dx_frac = (pt.x - self.pan_anchor_x) / width * span;
             if dx_frac.is_finite() && span.is_finite() {
-                let next_start = (self.pan_start_range.0 - dx_frac).clamp(0.0, (1.0 - span).max(0.0));
+                let next_start =
+                    (self.pan_start_range.0 - dx_frac).clamp(0.0, (1.0 - span).max(0.0));
                 if next_start.is_finite() {
                     self.zoom_start = next_start;
                     self.zoom_end = (next_start + span).min(1.0);
@@ -368,10 +377,7 @@ impl ChartState {
             };
         }
 
-        if spec.zoomable
-            && self.is_zoomed()
-            && scene.plot_rect.is_some_and(|r| r.contains(pos))
-        {
+        if spec.zoomable && self.is_zoomed() && scene.plot_rect.is_some_and(|r| r.contains(pos)) {
             self.is_panning = true;
             self.pan_anchor_x = pos.x;
             self.pan_start_range = (self.zoom_start, self.zoom_end);
@@ -403,7 +409,8 @@ impl ChartState {
         if !spec.zoomable || !delta_y.is_finite() || delta_y.abs() < 1e-4 {
             return false;
         }
-        if !pos.x.is_finite() || !pos.y.is_finite() || !size.width.is_finite() || size.width <= 0.0 {
+        if !pos.x.is_finite() || !pos.y.is_finite() || !size.width.is_finite() || size.width <= 0.0
+        {
             return false;
         }
         let anchor = (pos.x / size.width.max(1.0)).clamp(0.0, 1.0);
@@ -417,7 +424,8 @@ impl ChartState {
             return false;
         }
         let domain_anchor = self.zoom_start + cur_span * anchor;
-        let next_start = (domain_anchor - next_span * anchor).clamp(0.0, (1.0 - next_span).max(0.0));
+        let next_start =
+            (domain_anchor - next_span * anchor).clamp(0.0, (1.0 - next_span).max(0.0));
         if !next_start.is_finite() {
             return false;
         }
@@ -487,13 +495,16 @@ fn copy_nested_slices_into(dst: &mut Vec<Vec<f32>>, src: &[Vec<f32>]) {
 
 fn series_matches_spec(target: &[Vec<f32>], spec: &ChartSpec) -> bool {
     target.len() == spec.series.len()
-        && target.iter().zip(spec.series.iter()).all(|(saved, series)| {
-            saved.len() == series.values.len()
-                && saved
-                    .iter()
-                    .zip(series.values.iter())
-                    .all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y)
-        })
+        && target
+            .iter()
+            .zip(spec.series.iter())
+            .all(|(saved, series)| {
+                saved.len() == series.values.len()
+                    && saved
+                        .iter()
+                        .zip(series.values.iter())
+                        .all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y)
+            })
 }
 
 /// Single-series donuts toggle individual slices, so hidden flags outlive `series.len()`.

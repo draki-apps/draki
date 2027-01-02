@@ -168,35 +168,21 @@ pub fn render_img_compact_devtools(
 /// Spawns `future` on GPUI's foreground executor, automatically wrapping it in `Box::pin`
 /// when `size_of::<F>() > BOX_FUTURE_THRESHOLD` (Tokio-style Debug stack protection).
 #[inline]
-pub fn spawn_foreground_boxed_if_large<F, R>(
-    executor: &ForegroundExecutor,
-    future: F,
-) -> Task<R>
+pub fn spawn_foreground_boxed_if_large<F, R>(executor: &ForegroundExecutor, future: F) -> Task<R>
 where
     F: Future<Output = R> + 'static,
     R: 'static,
 {
-    with_boxed_future_if_large(
-        future,
-        |f| executor.spawn(f),
-        |boxed| executor.spawn(boxed),
-    )
+    with_boxed_future_if_large(future, |f| executor.spawn(f), |boxed| executor.spawn(boxed))
 }
 
 /// Spawns `future` on GPUI's background executor, automatically wrapping it in `Box::pin`
 /// when `size_of::<F>() > BOX_FUTURE_THRESHOLD` (Tokio-style Debug stack protection).
 #[inline]
-pub fn spawn_background_boxed_if_large<F, R>(
-    executor: &BackgroundExecutor,
-    future: F,
-) -> Task<R>
+pub fn spawn_background_boxed_if_large<F, R>(executor: &BackgroundExecutor, future: F) -> Task<R>
 where
     F: Future<Output = R> + Send + 'static,
     R: Send + 'static,
 {
-    with_boxed_future_if_large(
-        future,
-        |f| executor.spawn(f),
-        |boxed| executor.spawn(boxed),
-    )
+    with_boxed_future_if_large(future, |f| executor.spawn(f), |boxed| executor.spawn(boxed))
 }

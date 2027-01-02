@@ -4,20 +4,18 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use draki_runtime::AppHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::WindowCommand;
-use draki_runtime::AppHandle;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{EVENT_SECOND_INSTANCE, PLUGIN_NAME};
-use crate::{
-    SecondInstanceListener, SecondInstancePayload, SingleInstanceError, validate_app_id,
-};
+use crate::{SecondInstanceListener, SecondInstancePayload, SingleInstanceError, validate_app_id};
 
 /// Default browser tab lease duration in milliseconds.
 pub const DEFAULT_WEB_LEASE_TTL_MS: u64 = 15_000;
@@ -281,10 +279,7 @@ mod wasm_channel {
                 let _ = pagehide_coord.release_lease(&pagehide_id);
             });
             window
-                .add_event_listener_with_callback(
-                    "pagehide",
-                    on_pagehide.as_ref().unchecked_ref(),
-                )
+                .add_event_listener_with_callback("pagehide", on_pagehide.as_ref().unchecked_ref())
                 .map_err(|err| SingleInstanceError::IpcFailed {
                     message: format!("failed to attach pagehide lease release listener: {err:?}"),
                 })?;
@@ -421,11 +416,11 @@ impl WebSingleInstanceCoordinator {
         #[cfg(target_arch = "wasm32")]
         {
             let storage = wasm_channel::browser_local_storage()?;
-            let raw = storage
-                .get_item(&self.storage_key)
-                .map_err(|err| SingleInstanceError::IpcFailed {
+            let raw = storage.get_item(&self.storage_key).map_err(|err| {
+                SingleInstanceError::IpcFailed {
                     message: format!("localStorage.getItem failed: {err:?}"),
-                })?;
+                }
+            })?;
             Ok(raw.and_then(|json| serde_json::from_str::<WebInstanceLease>(&json).ok()))
         }
 
@@ -561,7 +556,8 @@ impl WebSingleInstanceCoordinator {
             };
 
             if let Some(maybe_primary) = target_to_notify {
-                let forwarded = if let Some((primary_handle, primary_listener, focus)) = maybe_primary
+                let forwarded = if let Some((primary_handle, primary_listener, focus)) =
+                    maybe_primary
                 {
                     let emitted = primary_handle
                         .emit_plugin_event(PLUGIN_NAME, EVENT_SECOND_INSTANCE, serialized_payload)
@@ -601,11 +597,10 @@ impl WebSingleInstanceCoordinator {
                 return Ok(false);
             }
             let storage = wasm_channel::browser_local_storage()?;
-            let lease_json = serde_json::to_string(&renewed).map_err(|err| {
-                SingleInstanceError::IpcFailed {
+            let lease_json =
+                serde_json::to_string(&renewed).map_err(|err| SingleInstanceError::IpcFailed {
                     message: format!("failed to serialize renewed web lease: {err}"),
-                }
-            })?;
+                })?;
             storage
                 .set_item(&self.storage_key, &lease_json)
                 .map_err(|err| SingleInstanceError::IpcFailed {
@@ -650,11 +645,11 @@ impl WebSingleInstanceCoordinator {
                 return Ok(false);
             }
             let storage = wasm_channel::browser_local_storage()?;
-            storage
-                .remove_item(&self.storage_key)
-                .map_err(|err| SingleInstanceError::IpcFailed {
+            storage.remove_item(&self.storage_key).map_err(|err| {
+                SingleInstanceError::IpcFailed {
                     message: format!("localStorage.removeItem failed: {err:?}"),
-                })?;
+                }
+            })?;
             Ok(true)
         }
 
@@ -726,7 +721,9 @@ impl Drop for WebSingleInstanceGuard {
         if let Some(handle_id) = self.channel_handle_id.take() {
             wasm_channel::close_primary_channel(handle_id);
         }
-        let _ = self.coordinator.release_lease_inner(&self.instance_id, true);
+        let _ = self
+            .coordinator
+            .release_lease_inner(&self.instance_id, true);
     }
 }
 

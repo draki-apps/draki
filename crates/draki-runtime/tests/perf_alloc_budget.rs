@@ -66,7 +66,10 @@ fn allocs_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
 fn allocation_counter_detects_heap_use() {
     let (buf, allocs) = allocs_during(|| Vec::<u8>::with_capacity(black_box(32)));
     assert_eq!(buf.capacity(), 32);
-    assert!(allocs >= 1, "CountingAlloc failed to observe heap allocation");
+    assert!(
+        allocs >= 1,
+        "CountingAlloc failed to observe heap allocation"
+    );
 }
 
 #[test]
@@ -97,7 +100,10 @@ fn location_starts_with_canonical_zero_alloc() {
     });
 
     assert_eq!(matches, 52);
-    assert_eq!(allocs, 0, "canonical Location::starts_with allocated {allocs}x");
+    assert_eq!(
+        allocs, 0,
+        "canonical Location::starts_with allocated {allocs}x"
+    );
 }
 
 #[test]
@@ -126,7 +132,10 @@ fn normalize_pathname_canonical_single_alloc() {
         ("/public/%2\te%2e/admin", "/admin"),
     ];
     for (dirty, expected) in dirty_cases {
-        assert!(!is_canonical_pathname(dirty), "expected non-canonical: {dirty:?}");
+        assert!(
+            !is_canonical_pathname(dirty),
+            "expected non-canonical: {dirty:?}"
+        );
         let (normalized, allocs) = allocs_during(|| normalize_pathname(black_box(dirty)));
         assert_eq!(normalized, expected);
         assert_eq!(
@@ -141,12 +150,18 @@ fn location_to_url_single_exact_alloc() {
     let loc = Location::parse("/settings/general?b=2&a=1&flag#top");
     let (url, allocs) = allocs_during(|| black_box(&loc).to_url());
     assert_eq!(url, "/settings/general?a=1&b=2&flag#top");
-    assert_eq!(allocs, 1, "Location::to_url allocated {allocs}x (expected 1)");
+    assert_eq!(
+        allocs, 1,
+        "Location::to_url allocated {allocs}x (expected 1)"
+    );
 
     let plain = Location::parse("/settings/general");
     let (plain_url, plain_allocs) = allocs_during(|| black_box(&plain).to_url());
     assert_eq!(plain_url, "/settings/general");
-    assert_eq!(plain_allocs, 1, "plain Location::to_url allocated {plain_allocs}x");
+    assert_eq!(
+        plain_allocs, 1,
+        "plain Location::to_url allocated {plain_allocs}x"
+    );
 }
 
 #[test]
@@ -155,7 +170,10 @@ fn location_normalized_canonical_zero_alloc() {
     for path in canonical_paths {
         let (cow, allocs) = allocs_during(|| normalize_pathname_cow(black_box(path)));
         assert!(matches!(cow, Cow::Borrowed(s) if s == path));
-        assert_eq!(allocs, 0, "normalize_pathname_cow({path:?}) allocated {allocs}x");
+        assert_eq!(
+            allocs, 0,
+            "normalize_pathname_cow({path:?}) allocated {allocs}x"
+        );
     }
 
     let (trimmed_cow, trimmed_allocs) =
@@ -169,8 +187,7 @@ fn location_normalized_canonical_zero_alloc() {
     let target = Location::parse("/settings/profile");
     let duplicate = Location::parse("/settings/profile");
 
-    let (replaced, replace_allocs) =
-        allocs_during(|| router.replace(black_box(target)));
+    let (replaced, replace_allocs) = allocs_during(|| router.replace(black_box(target)));
     assert!(replaced);
     assert_eq!(router.pathname(), "/settings/profile");
     assert_eq!(
@@ -178,8 +195,7 @@ fn location_normalized_canonical_zero_alloc() {
         "Router::replace with canonical Location allocated {replace_allocs}x"
     );
 
-    let (pushed_dup, push_dup_allocs) =
-        allocs_during(|| router.push(black_box(duplicate)));
+    let (pushed_dup, push_dup_allocs) = allocs_during(|| router.push(black_box(duplicate)));
     assert!(!pushed_dup);
     assert_eq!(
         push_dup_allocs, 0,
@@ -209,7 +225,10 @@ fn keycode_parse_token_zero_alloc() {
     for &(token, expected) in cases {
         let (parsed, allocs) = allocs_during(|| KeyCode::parse_token(black_box(token)));
         assert_eq!(parsed, expected, "KeyCode::parse_token({token:?})");
-        assert_eq!(allocs, 0, "KeyCode::parse_token({token:?}) allocated {allocs}x");
+        assert_eq!(
+            allocs, 0,
+            "KeyCode::parse_token({token:?}) allocated {allocs}x"
+        );
     }
 }
 
@@ -253,10 +272,13 @@ fn shortcut_parse_valid_zero_alloc() {
     ];
 
     for &(raw, platform, expected) in cases {
-        let (parsed, allocs) = allocs_during(|| {
-            Shortcut::parse_for_platform(black_box(raw), black_box(platform))
-        });
-        assert_eq!(parsed, Ok(expected), "Shortcut::parse_for_platform({raw:?}, {platform:?})");
+        let (parsed, allocs) =
+            allocs_during(|| Shortcut::parse_for_platform(black_box(raw), black_box(platform)));
+        assert_eq!(
+            parsed,
+            Ok(expected),
+            "Shortcut::parse_for_platform({raw:?}, {platform:?})"
+        );
         assert_eq!(
             allocs, 0,
             "Shortcut::parse_for_platform({raw:?}, {platform:?}) allocated {allocs}x"
@@ -301,8 +323,7 @@ fn shortcut_display_into_buffer_zero_alloc() {
     let mut preallocated = String::with_capacity(64);
     for &(shortcut, expected) in cases {
         preallocated.clear();
-        let (res, allocs) =
-            allocs_during(|| write!(&mut preallocated, "{}", black_box(shortcut)));
+        let (res, allocs) = allocs_during(|| write!(&mut preallocated, "{}", black_box(shortcut)));
         assert!(res.is_ok());
         assert_eq!(preallocated, expected);
         assert_eq!(
@@ -331,7 +352,11 @@ fn extract_plugin_correlation_id_budget() {
     for &(payload, expected) in hit_cases {
         let (extracted, allocs) =
             allocs_during(|| extract_plugin_correlation_id(black_box(payload)));
-        assert_eq!(extracted.as_deref(), Some(expected), "hit payload: {payload}");
+        assert_eq!(
+            extracted.as_deref(),
+            Some(expected),
+            "hit payload: {payload}"
+        );
         assert_eq!(
             allocs, 1,
             "extract_plugin_correlation_id hit allocated {allocs}x (expected 1) for {payload}"

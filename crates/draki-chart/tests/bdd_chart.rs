@@ -304,14 +304,16 @@ impl ChartWorld {
                     self.rendered_all_kinds.push((spec.kind, scene, svg));
                 }
 
-                let tiny = render_chart_scene(&base_line_spec(), &state, Size::new(2.0, 2.0), false);
+                let tiny =
+                    render_chart_scene(&base_line_spec(), &state, Size::new(2.0, 2.0), false);
                 self.tiny_empty_commands = tiny.commands.is_empty();
 
                 let empty_spec = ChartSpec {
                     empty_text: Some("Nothing recorded".into()),
                     ..ChartSpec::default()
                 };
-                self.empty_svg = scene_to_svg(&render_chart_scene(&empty_spec, &state, size, false));
+                self.empty_svg =
+                    scene_to_svg(&render_chart_scene(&empty_spec, &state, size, false));
             }
             "all 9 kinds emit finite geometry and valid SVG 1.1 with escaped annotations, dashed strokes, percent ticks, donut slices, and scatter bubble radii" =>
             {
@@ -420,15 +422,7 @@ impl ChartWorld {
                         None,
                         None,
                     ),
-                    log: NumericScale::from_range(
-                        2.0,
-                        850.0,
-                        5,
-                        false,
-                        AxisScale::Log,
-                        None,
-                        None,
-                    ),
+                    log: NumericScale::from_range(2.0, 850.0, 5, false, AxisScale::Log, None, None),
                     log_neg: NumericScale::from_range(
                         -5.0,
                         50.0,
@@ -487,8 +481,7 @@ impl ChartWorld {
                 });
                 self.format_outputs = None;
             }
-            "positive, negative, billion-scale, negative-zero, and NaN/Inf values are formatted" =>
-            {
+            "positive, negative, billion-scale, negative-zero, and NaN/Inf values are formatted" => {
                 let inp = self.format_inputs.as_ref().expect("format inputs");
                 self.format_outputs = Some(FormatOutputs {
                     currency_k: inp.currency.format(1_500.0),
@@ -599,9 +592,9 @@ impl ChartWorld {
                     .interactive_state
                     .on_pointer_move(Some(target_pt), size, spec);
                 let hover_scene = render_chart_scene(spec, &self.interactive_state, size, false);
-                let click = self
-                    .interactive_state
-                    .on_pointer_down(target_pt, &hover_scene, spec, 1);
+                let click =
+                    self.interactive_state
+                        .on_pointer_down(target_pt, &hover_scene, spec, 1);
 
                 self.interaction_outputs = Some(InteractionOutputs {
                     legend_hit_count,

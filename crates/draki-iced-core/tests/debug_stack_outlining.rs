@@ -287,21 +287,27 @@ fn view_for_with_closure_outline<'a>(
             __draki_outline(|| -> iced::Element<'a, StressMessage> {
                 iced::widget::Row::new()
                     .push(iced::widget::text(item.as_str()).size(13))
-                    .push(inline_styled_card_iced!(state, "Row 0", 0, theme_mode, probe))
+                    .push(inline_styled_card_iced!(
+                        state, "Row 0", 0, theme_mode, probe
+                    ))
                     .into()
             })
         } else if idx == 1 {
             __draki_outline(|| -> iced::Element<'a, StressMessage> {
                 iced::widget::Row::new()
                     .push(iced::widget::text(item.as_str()).size(13))
-                    .push(inline_styled_card_iced!(state, "Row 1", 1, theme_mode, probe))
+                    .push(inline_styled_card_iced!(
+                        state, "Row 1", 1, theme_mode, probe
+                    ))
                     .into()
             })
         } else {
             __draki_outline(|| -> iced::Element<'a, StressMessage> {
                 iced::widget::Row::new()
                     .push(iced::widget::text(item.as_str()).size(13))
-                    .push(inline_styled_card_iced!(state, "Row N", idx, theme_mode, probe))
+                    .push(inline_styled_card_iced!(
+                        state, "Row N", idx, theme_mode, probe
+                    ))
                     .into()
             })
         }
@@ -364,7 +370,13 @@ fn iced_outlined_40_branch_and_mdx_views_fit_on_512kb_debug_stack() {
                 items: Vec::new(),
             };
             let expected_mdx_labels: Vec<String> = (0..15)
-                .flat_map(|i| [format!("mdx_{i}_a"), format!("mdx_{i}_b"), format!("mdx_{i}_c")])
+                .flat_map(|i| {
+                    [
+                        format!("mdx_{i}_a"),
+                        format!("mdx_{i}_b"),
+                        format!("mdx_{i}_c"),
+                    ]
+                })
                 .collect();
             for theme in [light, dark] {
                 let mut mdx_probe = StackProbe::new_from_current_sp();
@@ -374,8 +386,11 @@ fn iced_outlined_40_branch_and_mdx_views_fit_on_512kb_debug_stack() {
                     &mut mdx_probe,
                 ));
                 assert_eq!(mdx_probe.cards_built, 45);
-                let actual_mdx_labels: Vec<String> =
-                    mdx_probe.built_labels.iter().map(|s| (*s).to_string()).collect();
+                let actual_mdx_labels: Vec<String> = mdx_probe
+                    .built_labels
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
                 assert_eq!(actual_mdx_labels, expected_mdx_labels);
                 #[cfg(all(debug_assertions, not(miri)))]
                 assert!(
@@ -447,8 +462,9 @@ fn iced_outlined_debug_stack_frame_is_strictly_smaller_than_inline_baseline() {
                 items: Vec::new(),
             };
             let mut probe = StackProbe::new_from_current_sp();
-            let _el =
-                std::hint::black_box(view_40_branch_show_inline_baseline(&state, dark, &mut probe));
+            let _el = std::hint::black_box(view_40_branch_show_inline_baseline(
+                &state, dark, &mut probe,
+            ));
             assert_eq!(probe.cards_built, 2);
             probe.peak_bytes
         })
@@ -503,18 +519,15 @@ fn iced_tokio_style_future_boxing_executes_small_and_large_tasks_within_debug_st
 
     #[inline(never)]
     fn build_and_run_all(probe: &mut StackProbe) -> Vec<usize> {
-        let small_perform = draki_iced_core::perform_boxed_if_large(
-            async { 7usize },
-            StressMessage::SelectTab,
-        );
+        let small_perform =
+            draki_iced_core::perform_boxed_if_large(async { 7usize }, StressMessage::SelectTab);
         let large_buf = [3u8; draki_iced_core::BOX_FUTURE_THRESHOLD + 1024];
         let large_perform = draki_iced_core::perform_boxed_if_large(
             async move { large_buf.iter().map(|&b| usize::from(b)).sum::<usize>() },
             StressMessage::SelectTab,
         );
-        let small_future = draki_iced_core::future_boxed_if_large(async {
-            StressMessage::SelectTab(11)
-        });
+        let small_future =
+            draki_iced_core::future_boxed_if_large(async { StressMessage::SelectTab(11) });
         let large_buf2 = [5u8; draki_iced_core::BOX_FUTURE_THRESHOLD + 1024];
         let large_future = draki_iced_core::future_boxed_if_large(async move {
             StressMessage::SelectTab(large_buf2.len())

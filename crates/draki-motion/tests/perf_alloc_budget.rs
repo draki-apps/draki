@@ -67,7 +67,10 @@ fn allocation_counter_detects_heap_use() {
 
     let (zbuf, zallocs) = allocs_during(|| vec![0u8; black_box(64)]);
     assert_eq!(zbuf.len(), 64);
-    assert!(zallocs >= 1, "CountingAlloc failed to observe alloc_zeroed()");
+    assert!(
+        zallocs >= 1,
+        "CountingAlloc failed to observe alloc_zeroed()"
+    );
 
     let mut grow = Vec::<u8>::with_capacity(8);
     let (cap, reallocs) = allocs_during(|| {
@@ -263,7 +266,10 @@ fn layout_observe_steady_frame_zero_alloc() {
     assert!(!any_started);
     assert!(!tracker.is_animating());
     assert!(tracker.delta().is_identity());
-    assert_eq!(allocs, 0, "steady-frame LayoutTracker::observe allocated {allocs}x");
+    assert_eq!(
+        allocs, 0,
+        "steady-frame LayoutTracker::observe allocated {allocs}x"
+    );
     assert_eq!(
         SharedLayoutRegistry::last("steady-budget-card"),
         None,
@@ -340,9 +346,15 @@ fn shared_layout_eviction_correctness_at_capacity() {
     assert_eq!(SharedLayoutRegistry::record("cap-extra-2", extra_2), None);
 
     assert_eq!(SharedLayoutRegistry::len(), MAX_SHARED_LAYOUT_ENTRIES);
-    assert_eq!(SharedLayoutRegistry::last("cap-card-0000"), Some(refreshed_0));
+    assert_eq!(
+        SharedLayoutRegistry::last("cap-card-0000"),
+        Some(refreshed_0)
+    );
     assert_eq!(SharedLayoutRegistry::last("cap-card-0001"), None);
-    assert_eq!(SharedLayoutRegistry::last("cap-card-0002"), Some(refreshed_2));
+    assert_eq!(
+        SharedLayoutRegistry::last("cap-card-0002"),
+        Some(refreshed_2)
+    );
     assert_eq!(SharedLayoutRegistry::last("cap-card-0003"), None);
     assert_eq!(SharedLayoutRegistry::last("cap-card-0004"), None);
     assert_eq!(

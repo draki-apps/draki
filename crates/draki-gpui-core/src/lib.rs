@@ -45,12 +45,12 @@ pub use markdown::{
     MarkdownBlock, parse_markdown_blocks, render_markdown, render_markdown_blocks,
     render_markdown_with_size,
 };
-#[cfg(feature = "devtools")]
-pub use media::{render_img_compact_devtools, render_svg_icon_devtools};
 pub use media::{
     render_img_compact, render_svg_icon, spawn_background_boxed_if_large,
     spawn_foreground_boxed_if_large,
 };
+#[cfg(feature = "devtools")]
+pub use media::{render_img_compact_devtools, render_svg_icon_devtools};
 pub use qrcode::{DrakiQrCode, encode_qr_matrix};
 pub use svg::{DrakiStaticSvg, static_svg};
 pub use theme::{

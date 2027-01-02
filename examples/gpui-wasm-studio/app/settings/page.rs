@@ -26,10 +26,7 @@ impl State {
     pub fn set_live_preview(&mut self, next: bool) {
         self.live_preview = next;
         crate::store::update_prefs(|p| p.live_preview = next);
-        self.status = format!(
-            "Live preview {}",
-            if next { "enabled" } else { "paused" }
-        );
+        self.status = format!("Live preview {}", if next { "enabled" } else { "paused" });
     }
 
     pub fn set_spell_check(&mut self, next: bool) {

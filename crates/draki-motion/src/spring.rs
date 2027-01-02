@@ -78,7 +78,12 @@ impl SpringParams {
 
     /// Evaluates the closed-form pose at absolute `elapsed` seconds starting from `from` with
     /// initial velocity `0` (used for deterministic DevTools scrub previews).
-    pub fn evaluate_pose_at(self, from: MotionPose, to: MotionPose, elapsed: f32) -> (MotionPose, bool) {
+    pub fn evaluate_pose_at(
+        self,
+        from: MotionPose,
+        to: MotionPose,
+        elapsed: f32,
+    ) -> (MotionPose, bool) {
         // Non-finite scrub times must not enter the stepper. `+Inf` is the settled end
         // pose; NaN / -Inf match a zero-elapsed sample.
         if !elapsed.is_finite() {
@@ -91,7 +96,8 @@ impl SpringParams {
         if elapsed <= 0.0 {
             return (from, from.approx_eq(to));
         }
-        let (pose, _, settled) = self.advance_pose_unclamped(from, to, MotionVelocity::ZERO, elapsed);
+        let (pose, _, settled) =
+            self.advance_pose_unclamped(from, to, MotionVelocity::ZERO, elapsed);
         (pose, settled)
     }
 
@@ -220,7 +226,10 @@ impl Default for DecayParams {
 impl DecayParams {
     /// Advances a scalar value under pure exponential friction (`v(t) = v0 * e^(-t / tau)`).
     pub fn step_scalar(self, pos: f32, vel: f32, dt: f32) -> (f32, f32, bool) {
-        if !pos.is_finite() || !vel.is_finite() || !self.time_constant.is_finite() || !self.rest_speed.is_finite()
+        if !pos.is_finite()
+            || !vel.is_finite()
+            || !self.time_constant.is_finite()
+            || !self.rest_speed.is_finite()
         {
             let safe_pos = if pos.is_finite() { pos } else { 0.0 };
             return (safe_pos, 0.0, true);
@@ -299,13 +308,7 @@ impl PoseStepper {
     }
 
     #[inline]
-    fn step(
-        &mut self,
-        pos: f32,
-        target: f32,
-        vel: f32,
-        tol: ChannelTolerance,
-    ) -> (f32, f32, bool) {
+    fn step(&mut self, pos: f32, target: f32, vel: f32, tol: ChannelTolerance) -> (f32, f32, bool) {
         if !pos.is_finite()
             || !target.is_finite()
             || !vel.is_finite()
@@ -506,7 +509,10 @@ mod tests {
                 break;
             }
         }
-        assert!(max_pos > 105.0, "expected underdamped overshoot, got max={max_pos}");
+        assert!(
+            max_pos > 105.0,
+            "expected underdamped overshoot, got max={max_pos}"
+        );
         assert!(settled);
         assert_eq!(pos, 100.0);
     }
@@ -557,7 +563,11 @@ mod tests {
         }
         let mid_w = pose.width.unwrap();
         assert!(mid_w > 60.0 && mid_w < 200.0);
-        assert!(vel.width > 100.0, "expected positive opening velocity, got {}", vel.width);
+        assert!(
+            vel.width > 100.0,
+            "expected positive opening velocity, got {}",
+            vel.width
+        );
 
         // Retarget immediately back to closed: on the very first 1ms step, inertia carries
         // slightly forward before smoothly turning around (proving velocity preservation!).
@@ -566,7 +576,10 @@ mod tests {
             first_back.width.unwrap() > mid_w,
             "momentum must carry through turn-around instead of snapping velocity to 0"
         );
-        assert!(vel_after.width < vel.width, "spring force must decelerate immediately");
+        assert!(
+            vel_after.width < vel.width,
+            "spring force must decelerate immediately"
+        );
 
         // Continues cleanly to closed target.
         let mut p = first_back;
@@ -591,8 +604,14 @@ mod tests {
         let tol = ChannelTolerance::new(0.05, 0.2);
 
         // Non-positive dt makes zero progress and remains unsettled.
-        assert_eq!(over.step_scalar(0.0, 200.0, 0.0, 0.0, tol), (0.0, 0.0, false));
-        assert_eq!(over.step_scalar(0.0, 200.0, 0.0, -0.5, tol), (0.0, 0.0, false));
+        assert_eq!(
+            over.step_scalar(0.0, 200.0, 0.0, 0.0, tol),
+            (0.0, 0.0, false)
+        );
+        assert_eq!(
+            over.step_scalar(0.0, 200.0, 0.0, -0.5, tol),
+            (0.0, 0.0, false)
+        );
 
         // Huge dt clamps to MAX_STEP_DT and advances monotonically toward target without overshoot.
         let (p_clamped, v_clamped, _) = over.step_scalar(0.0, 200.0, 0.0, 10.0, tol);
@@ -701,18 +720,30 @@ mod tests {
         assert!(!done && pose.approx_eq(from));
         let started = std::time::Instant::now();
         let (pose, done) = spring.evaluate_pose_at(from, to, 1.0e9);
-        assert!(started.elapsed().as_millis() < 500, "scrub of 1e9 must stay bounded");
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "scrub of 1e9 must stay bounded"
+        );
         assert!(done && pose.approx_eq(to) && pose.x.is_finite());
 
         let bounce = spring_from_bounce(f32::NAN, f32::INFINITY);
-        assert!(bounce.stiffness.is_finite() && bounce.damping.is_finite() && bounce.mass.is_finite());
+        assert!(
+            bounce.stiffness.is_finite() && bounce.damping.is_finite() && bounce.mass.is_finite()
+        );
 
         let decay = DecayParams::default();
         let (p, v, settled) = decay.step_scalar(f32::NAN, 20.0, 0.1);
         assert!(settled && p == 0.0 && v == 0.0);
         let (p, v, settled) = decay.step_scalar(4.0, 20.0, f32::NAN);
         assert!(!settled && p == 4.0 && v == 20.0);
-        assert_eq!(DecayParams { time_constant: f32::NAN, rest_speed: 1.0 }.projected_target(3.0, 9.0), 3.0);
+        assert_eq!(
+            DecayParams {
+                time_constant: f32::NAN,
+                rest_speed: 1.0
+            }
+            .projected_target(3.0, 9.0),
+            3.0
+        );
         assert!(decay.projected_target(f32::INFINITY, 1.0).is_finite());
     }
 
@@ -723,11 +754,17 @@ mod tests {
         let tol = ChannelTolerance::new(1e-4, 1e-4);
         let (p, v, settled) = spring.step_scalar(0.0, 1.0, 0.0, MAX_STEP_DT, tol);
         assert!(!settled, "extreme damping must not look already settled");
-        assert!(p.is_finite() && v.is_finite() && p > 0.0 && p < 1.0, "got pos={p} vel={v}");
+        assert!(
+            p.is_finite() && v.is_finite() && p > 0.0 && p < 1.0,
+            "got pos={p} vel={v}"
+        );
 
         // k*m = 1e40 overflows f32 but is exact in the f64 solver (critically damped).
         let heavy = SpringParams::new(1.0e20, 2.0e20, 1.0e20);
         let (p, v, settled) = heavy.step_scalar(0.0, 10.0, 0.0, 0.05, tol);
-        assert!(!settled && p.is_finite() && v.is_finite() && p > 0.0 && p < 10.0, "got {p}");
+        assert!(
+            !settled && p.is_finite() && v.is_finite() && p > 0.0 && p < 10.0,
+            "got {p}"
+        );
     }
 }

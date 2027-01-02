@@ -88,7 +88,11 @@ impl State {
 impl State {
     pub fn set_range(&mut self, range: String) {
         self.apply_range(&range);
-        self.selected_point = format!("Loaded {} window ({} samples)", self.range, self.labels.len());
+        self.selected_point = format!(
+            "Loaded {} window ({} samples)",
+            self.range,
+            self.labels.len()
+        );
     }
 
     pub fn select_point(&mut self, label: String) {
@@ -102,6 +106,7 @@ impl State {
         if let Some(last) = self.iced_fps.last_mut() {
             *last = if *last >= 110.0 { 95.0 } else { 114.0 };
         }
-        self.selected_point = "Injected live GPU load delta — smooth interpolation active".to_string();
+        self.selected_point =
+            "Injected live GPU load delta — smooth interpolation active".to_string();
     }
 }

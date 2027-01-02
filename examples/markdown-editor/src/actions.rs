@@ -140,7 +140,8 @@ fn default_store() -> WorkspaceStore {
     let mut journal_contents = HashMap::new();
     journal_contents.insert(
         "2026-11-29.md".to_string(),
-        "# Daily Log — 2026-11-29\n\nShipped `@draki/ui` and designed DrakiMark in Stitch.\n".to_string(),
+        "# Daily Log — 2026-11-29\n\nShipped `@draki/ui` and designed DrakiMark in Stitch.\n"
+            .to_string(),
     );
 
     WorkspaceStore {
@@ -239,7 +240,11 @@ pub fn extract_outline(md: &str) -> Vec<String> {
 }
 
 pub fn list_projects() -> Vec<String> {
-    read_store().projects.iter().map(|p| p.name.clone()).collect()
+    read_store()
+        .projects
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
 }
 
 pub fn active_project_name() -> String {
@@ -296,34 +301,26 @@ pub fn is_project_pinned(name: &str) -> bool {
 
 pub fn project_description(name: &str) -> String {
     let guard = read_store();
-    guard
-        .projects
-        .iter()
-        .find(|p| p.name == name)
-        .map_or_else(
-            || "Custom Markdown workspace".to_string(),
-            |p| p.description.clone(),
-        )
+    guard.projects.iter().find(|p| p.name == name).map_or_else(
+        || "Custom Markdown workspace".to_string(),
+        |p| p.description.clone(),
+    )
 }
 
 pub fn project_meta(name: &str) -> String {
     let guard = read_store();
-    guard
-        .projects
-        .iter()
-        .find(|p| p.name == name)
-        .map_or_else(
-            || "0 files".to_string(),
-            |p| {
-                let words: usize = p
-                    .contents
-                    .values()
-                    .map(|c| c.split_whitespace().count())
-                    .sum();
-                let pin_label = if p.pinned { " · Pinned" } else { "" };
-                format!("{} files · {} words{pin_label}", p.files.len(), words)
-            },
-        )
+    guard.projects.iter().find(|p| p.name == name).map_or_else(
+        || "0 files".to_string(),
+        |p| {
+            let words: usize = p
+                .contents
+                .values()
+                .map(|c| c.split_whitespace().count())
+                .sum();
+            let pin_label = if p.pinned { " · Pinned" } else { "" };
+            format!("{} files · {} words{pin_label}", p.files.len(), words)
+        },
+    )
 }
 
 pub fn project_path(name: &str) -> String {

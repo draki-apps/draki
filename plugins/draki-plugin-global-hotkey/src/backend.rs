@@ -1,19 +1,19 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::ThreadId;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use draki_runtime::mock_io::MockIoHub;
+use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::{DESKTOP_TARGETS, NATIVE_GUI_ENGINES};
-use draki_runtime::{ALL_TARGETS, EngineKind, GUI_ENGINES, TargetPlatform};
 
 use crate::shortcut::{KeyCode, Shortcut, ShortcutModifiers};
 use crate::{HotkeyError, HotkeyPressState};
@@ -276,7 +276,11 @@ impl HotkeyBackend for WebHotkeyBackend {
             .state
             .lock()
             .expect("web hotkey registry mutex poisoned");
-        if guard.registered.values().any(|existing| existing == shortcut) {
+        if guard
+            .registered
+            .values()
+            .any(|existing| existing == shortcut)
+        {
             return Err(HotkeyError::RegistrationFailed {
                 shortcut: shortcut.to_string(),
                 message: "shortcut is already registered".to_string(),
@@ -520,8 +524,7 @@ mod wasm_keydown {
         })?;
         let closure = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
             move |event: web_sys::KeyboardEvent| {
-                let Some(code) =
-                    WebHotkeyBackend::parse_dom_key_code(&event.code(), &event.key())
+                let Some(code) = WebHotkeyBackend::parse_dom_key_code(&event.code(), &event.key())
                 else {
                     return;
                 };
@@ -547,13 +550,8 @@ mod wasm_keydown {
                     }
                     return;
                 }
-                if dispatch_with_web_state(
-                    &state,
-                    &event_tx,
-                    candidate,
-                    HotkeyPressState::Pressed,
-                )
-                .is_some()
+                if dispatch_with_web_state(&state, &event_tx, candidate, HotkeyPressState::Pressed)
+                    .is_some()
                 {
                     event.prevent_default();
                 }

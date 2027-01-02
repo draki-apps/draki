@@ -130,10 +130,7 @@ fn handle_http_client(
             let windows = registry.list();
             let labels = registry.labels();
             let focused = registry.focused_label();
-            let recorded = events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let recorded = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
             (
                 "200 OK",
                 serde_json::json!({
@@ -174,7 +171,10 @@ fn handle_http_client(
                 serde_json::json!({ "error": err.to_string() }).to_string(),
             ),
         },
-        _ => ("404 Not Found", serde_json::json!({ "error": "not found" }).to_string()),
+        _ => (
+            "404 Not Found",
+            serde_json::json!({ "error": "not found" }).to_string(),
+        ),
     };
 
     let response = format!(

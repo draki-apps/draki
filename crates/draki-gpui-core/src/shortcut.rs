@@ -402,7 +402,8 @@ mod tests {
     }
 
     #[test]
-    fn suppresses_windows_altgr_printable_text_while_allowing_non_altgr_chords_and_key_release_lookup() {
+    fn suppresses_windows_altgr_printable_text_while_allowing_non_altgr_chords_and_key_release_lookup()
+     {
         let ctrl_alt = gpui::Modifiers {
             control: true,
             alt: true,

@@ -65,8 +65,14 @@ mod tests {
         let s = home_state(&app);
         assert_eq!(s.data.gpui_fps.last(), Some(&108.0));
         assert_eq!(s.data.iced_fps.last(), Some(&95.0));
-        assert_eq!(&s.data.gpui_fps[..s.data.gpui_fps.len() - 1], gpui_prefix.as_slice());
-        assert_eq!(&s.data.iced_fps[..s.data.iced_fps.len() - 1], iced_prefix.as_slice());
+        assert_eq!(
+            &s.data.gpui_fps[..s.data.gpui_fps.len() - 1],
+            gpui_prefix.as_slice()
+        );
+        assert_eq!(
+            &s.data.iced_fps[..s.data.iced_fps.len() - 1],
+            iced_prefix.as_slice()
+        );
         assert_eq!(
             s.data.selected_point,
             "Injected live GPU load delta — smooth interpolation active"
@@ -82,7 +88,10 @@ mod tests {
         let _ = app.apply(AppMessage::PageHome(page_home_combined::Message::Data(
             page_home_msg::Message::SelectPoint("M3".to_string()),
         )));
-        assert_eq!(home_state(&app).data.selected_point, "Focused bucket: M3 (90d)");
+        assert_eq!(
+            home_state(&app).data.selected_point,
+            "Focused bucket: M3 (90d)"
+        );
 
         let _ = app.apply(AppMessage::PageHome(page_home_combined::Message::Ui(
             page_home_ui::UiMessage::ToggleInspectorOpen,

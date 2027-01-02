@@ -91,7 +91,12 @@ pub fn rect_intersection(ctx: &CollisionContext<'_>) -> Vec<CollisionCandidate> 
 pub fn closest_center(ctx: &CollisionContext<'_>) -> Vec<CollisionCandidate> {
     let active_center = ctx.active_rect.center();
     let mut scored: Vec<(f32, DragId)> = eligible_droppables(ctx)
-        .map(|drop| (active_center.distance_to(drop.rect.center()), drop.id.clone()))
+        .map(|drop| {
+            (
+                active_center.distance_to(drop.rect.center()),
+                drop.id.clone(),
+            )
+        })
         .collect();
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
     scored

@@ -283,8 +283,22 @@ fn multi_lane_grid_computes_exact_per_lane_indices_spacers_and_ragged_counts() {
             .with_viewport_size(400.0),
     );
     assert_eq!(sparse.total_size, 105.0);
-    assert_eq!(sparse.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(), vec![0]);
-    assert_eq!(sparse.lanes[1].items.iter().map(|i| i.index).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        sparse.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        sparse.lanes[1]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
     assert_eq!(sparse.lanes[0].leading_spacer, 10.0);
     assert_eq!(sparse.lanes[0].trailing_spacer, 15.0);
     assert!(sparse.lanes[2].items.is_empty());
@@ -300,9 +314,30 @@ fn multi_lane_grid_computes_exact_per_lane_indices_spacers_and_ragged_counts() {
             .with_viewport_size(400.0),
     );
     assert_eq!(ragged.total_size, 110.0);
-    assert_eq!(ragged.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(), vec![0, 3]);
-    assert_eq!(ragged.lanes[1].items.iter().map(|i| i.index).collect::<Vec<_>>(), vec![1, 4]);
-    assert_eq!(ragged.lanes[2].items.iter().map(|i| i.index).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        ragged.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
+        vec![0, 3]
+    );
+    assert_eq!(
+        ragged.lanes[1]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    assert_eq!(
+        ragged.lanes[2]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
     assert_eq!(ragged.lanes[0].trailing_spacer, 0.0);
     assert_eq!(ragged.lanes[2].trailing_spacer, 60.0);
 }
@@ -318,13 +353,24 @@ fn sticky_indices_pin_only_scrolled_past_headers_and_keep_items_consistent_with_
     let slice = compute_virtual_window(&cfg);
 
     let expected_flow: Vec<usize> = (99..=110).collect();
-    let expected_all: Vec<usize> = [0, 50].into_iter().chain(expected_flow.iter().copied()).collect();
+    let expected_all: Vec<usize> = [0, 50]
+        .into_iter()
+        .chain(expected_flow.iter().copied())
+        .collect();
     assert_eq!(
-        slice.sticky_items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        slice
+            .sticky_items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         vec![0, 50]
     );
     assert_eq!(
-        slice.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        slice.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         expected_flow
     );
     assert_eq!(
@@ -338,11 +384,19 @@ fn sticky_indices_pin_only_scrolled_past_headers_and_keep_items_consistent_with_
     // only index 0 is pinned (index 50 stays in flow without duplication).
     let at_mid = compute_virtual_window(&cfg.clone().with_scroll_offset(2_000.0));
     assert_eq!(
-        at_mid.sticky_items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        at_mid
+            .sticky_items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         vec![0]
     );
     assert_eq!(
-        at_mid.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        at_mid.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         (49..=60).collect::<Vec<_>>()
     );
     assert_eq!(
@@ -355,7 +409,11 @@ fn sticky_indices_pin_only_scrolled_past_headers_and_keep_items_consistent_with_
     assert!(at_top.sticky_items.is_empty());
     assert_eq!(at_top.leading_spacer, 0.0);
     assert_eq!(
-        at_top.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        at_top.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         (0..=10).collect::<Vec<_>>()
     );
     assert_eq!(
@@ -465,13 +523,21 @@ fn measured_sizes_shift_total_size_spacers_and_visible_ranges_across_single_and_
         vec![3, 4, 5]
     );
     assert_eq!(
-        masonry.lanes[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        masonry.lanes[0]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         vec![4]
     );
     assert_eq!(masonry.lanes[0].leading_spacer, 150.0);
     assert_eq!(masonry.lanes[0].trailing_spacer, 20.0);
     assert_eq!(
-        masonry.lanes[1].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+        masonry.lanes[1]
+            .items
+            .iter()
+            .map(|i| i.index)
+            .collect::<Vec<_>>(),
         vec![3, 5]
     );
     assert_eq!(masonry.lanes[1].leading_spacer, 110.0);
@@ -556,9 +622,13 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
     // Empty config returns None for bounds.
     let empty_cfg = VirtualWindowConfig::new(0, 40.0);
     assert_eq!(visible_index_bounds(&empty_cfg), None);
-    assert!(!should_update_virtual_window(&empty_cfg, 0.0, 600.0, 50.0, 600.0));
+    assert!(!should_update_virtual_window(
+        &empty_cfg, 0.0, 600.0, 50.0, 600.0
+    ));
     // Initial viewport measurement still signals an update even when empty.
-    assert!(should_update_virtual_window(&empty_cfg, 0.0, 0.0, 0.0, 600.0));
+    assert!(should_update_virtual_window(
+        &empty_cfg, 0.0, 0.0, 0.0, 600.0
+    ));
 
     // Standard list: 1,000 items * 40px, viewport 120px, overscan 0.
     let cfg = VirtualWindowConfig::new(1_000, 40.0)
@@ -571,11 +641,17 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
     );
 
     // Intra-row pixel jitter within [40.1, 79.9) keeps exact window (1, 4) -> false.
-    assert!(!should_update_virtual_window(&cfg, 41.0, 120.0, 55.5, 120.0));
-    assert!(!should_update_virtual_window(&cfg, 41.0, 120.0, 79.5, 120.0));
+    assert!(!should_update_virtual_window(
+        &cfg, 41.0, 120.0, 55.5, 120.0
+    ));
+    assert!(!should_update_virtual_window(
+        &cfg, 41.0, 120.0, 79.5, 120.0
+    ));
     // Sub-pixel viewport jitter (< 1px) keeping same window -> false,
     // while < 1px resize crossing an item boundary ([1, 2, 3] -> [1, 2, 3, 4]) -> true.
-    assert!(!should_update_virtual_window(&cfg, 45.0, 120.0, 46.0, 120.4));
+    assert!(!should_update_virtual_window(
+        &cfg, 45.0, 120.0, 46.0, 120.4
+    ));
     assert!(should_update_virtual_window(&cfg, 40.0, 120.0, 40.0, 120.4));
 
     // Crossing an item boundary -> true.
@@ -585,20 +661,24 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
     // Viewport transitions: initial measurement (<= 0 -> > 0), collapse (120 -> 0), and >= 1px resize -> true.
     assert!(should_update_virtual_window(&cfg, 0.0, 0.0, 0.0, 600.0));
     assert!(should_update_virtual_window(&cfg, 0.0, -10.0, 0.0, 0.5));
-    assert!(should_update_virtual_window(&cfg, 0.0, f32::NAN, 0.0, 300.0));
+    assert!(should_update_virtual_window(
+        &cfg,
+        0.0,
+        f32::NAN,
+        0.0,
+        300.0
+    ));
     assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 121.0));
     assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 119.0));
     assert!(should_update_virtual_window(&cfg, 50.0, 120.0, 50.0, 0.0));
     assert!(!should_update_virtual_window(&cfg, 0.0, 0.0, 0.0, -5.0));
 
     // Clamped negative / overflow scroll jitter -> false.
-    assert!(!should_update_virtual_window(&cfg, -20.0, 120.0, -2.0, 120.0));
     assert!(!should_update_virtual_window(
-        &cfg,
-        999_000.0,
-        120.0,
-        999_500.0,
-        120.0
+        &cfg, -20.0, 120.0, -2.0, 120.0
+    ));
+    assert!(!should_update_virtual_window(
+        &cfg, 999_000.0, 120.0, 999_500.0, 120.0
     ));
 
     // Variable-height tall item: 200px tall row allows large intra-item scroll without rebuild.
@@ -611,9 +691,13 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
         visible_index_bounds(&var_cfg.clone().with_scroll_offset(10.0)),
         Some((0, 0))
     );
-    assert!(!should_update_virtual_window(&var_cfg, 10.0, 100.0, 90.0, 100.0));
+    assert!(!should_update_virtual_window(
+        &var_cfg, 10.0, 100.0, 90.0, 100.0
+    ));
     // Viewport [105, 205) crosses into item 1 [200, 240) -> true.
-    assert!(should_update_virtual_window(&var_cfg, 90.0, 100.0, 105.0, 100.0));
+    assert!(should_update_virtual_window(
+        &var_cfg, 90.0, 100.0, 105.0, 100.0
+    ));
 
     // Sticky headers: flow bounds exclude pinned header 0, sticky transition triggers update,
     // and leading flow exit while sticky 0 stays pinned STILL triggers update.
@@ -626,13 +710,37 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
         Some((4, 6))
     );
     // At offset 10 -> 20, both have flow 0..=3 and sticky [] -> false.
-    assert!(!should_update_virtual_window(&sticky_cfg, 10.0, 120.0, 20.0, 120.0));
+    assert!(!should_update_virtual_window(
+        &sticky_cfg,
+        10.0,
+        120.0,
+        20.0,
+        120.0
+    ));
     // At offset 20 -> 40, item 0 becomes pinned sticky -> true.
-    assert!(should_update_virtual_window(&sticky_cfg, 20.0, 120.0, 40.0, 120.0));
+    assert!(should_update_virtual_window(
+        &sticky_cfg,
+        20.0,
+        120.0,
+        40.0,
+        120.0
+    ));
     // While sticky [0] stays pinned: 125 -> 130 keeps flow 3..=6 -> false.
-    assert!(!should_update_virtual_window(&sticky_cfg, 125.0, 120.0, 130.0, 120.0));
+    assert!(!should_update_virtual_window(
+        &sticky_cfg,
+        125.0,
+        120.0,
+        130.0,
+        120.0
+    ));
     // While sticky [0] stays pinned: 159 (flow 3..=6) -> 160 (flow 4..=6) drops item 3 -> true!
-    assert!(should_update_virtual_window(&sticky_cfg, 159.0, 120.0, 160.0, 120.0));
+    assert!(should_update_virtual_window(
+        &sticky_cfg,
+        159.0,
+        120.0,
+        160.0,
+        120.0
+    ));
 
     // Multi-lane masonry:
     // - 99 -> 100 drops interior item 2 in lane 1 while visible_index_bounds stays Some((0, 4)).
@@ -652,9 +760,27 @@ fn visible_index_bounds_and_should_update_virtual_window_throttling() {
         visible_index_bounds(&masonry_cfg.clone().with_scroll_offset(100.0)),
         Some((0, 4))
     );
-    assert!(should_update_virtual_window(&masonry_cfg, 99.0, 60.0, 100.0, 60.0));
-    assert!(!should_update_virtual_window(&masonry_cfg, 150.0, 60.0, 155.0, 60.0));
-    assert!(should_update_virtual_window(&masonry_cfg, 155.0, 60.0, 160.0, 60.0));
+    assert!(should_update_virtual_window(
+        &masonry_cfg,
+        99.0,
+        60.0,
+        100.0,
+        60.0
+    ));
+    assert!(!should_update_virtual_window(
+        &masonry_cfg,
+        150.0,
+        60.0,
+        155.0,
+        60.0
+    ));
+    assert!(should_update_virtual_window(
+        &masonry_cfg,
+        155.0,
+        60.0,
+        160.0,
+        60.0
+    ));
 }
 
 #[test]

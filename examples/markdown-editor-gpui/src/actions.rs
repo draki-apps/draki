@@ -120,7 +120,8 @@ fn default_store() -> WorkspaceStore {
     );
     rust_contents.insert(
         "ownership.md".to_string(),
-        "# Rust Ownership Notes\n\nBorrowing rules guarantee memory safety with zero GC pauses.\n".to_string(),
+        "# Rust Ownership Notes\n\nBorrowing rules guarantee memory safety with zero GC pauses.\n"
+            .to_string(),
     );
 
     let mut spec_contents = HashMap::new();
@@ -156,8 +157,7 @@ fn default_store() -> WorkspaceStore {
             ProjectRecord {
                 name: "rust-notes".to_string(),
                 path: "~/workspaces/rust-notes".to_string(),
-                description: "Engineering notes on Rust, GPUI 0.3, and gpui-component."
-                    .to_string(),
+                description: "Engineering notes on Rust, GPUI 0.3, and gpui-component.".to_string(),
                 pinned: true,
                 files: vec!["gpui-notes.md".to_string(), "ownership.md".to_string()],
                 contents: rust_contents,
@@ -230,7 +230,11 @@ pub fn extract_outline(md: &str) -> Vec<String> {
 }
 
 pub fn list_projects() -> Vec<String> {
-    read_store().projects.iter().map(|p| p.name.clone()).collect()
+    read_store()
+        .projects
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
 }
 
 pub fn active_project_name() -> String {
@@ -283,34 +287,26 @@ pub fn is_project_pinned(name: &str) -> bool {
 
 pub fn project_description(name: &str) -> String {
     let guard = read_store();
-    guard
-        .projects
-        .iter()
-        .find(|p| p.name == name)
-        .map_or_else(
-            || "Custom Markdown workspace".to_string(),
-            |p| p.description.clone(),
-        )
+    guard.projects.iter().find(|p| p.name == name).map_or_else(
+        || "Custom Markdown workspace".to_string(),
+        |p| p.description.clone(),
+    )
 }
 
 pub fn project_meta(name: &str) -> String {
     let guard = read_store();
-    guard
-        .projects
-        .iter()
-        .find(|p| p.name == name)
-        .map_or_else(
-            || "0 files".to_string(),
-            |p| {
-                let words: usize = p
-                    .contents
-                    .values()
-                    .map(|c| c.split_whitespace().count())
-                    .sum();
-                let pin_label = if p.pinned { " · Pinned" } else { "" };
-                format!("{} files · {} words{pin_label}", p.files.len(), words)
-            },
-        )
+    guard.projects.iter().find(|p| p.name == name).map_or_else(
+        || "0 files".to_string(),
+        |p| {
+            let words: usize = p
+                .contents
+                .values()
+                .map(|c| c.split_whitespace().count())
+                .sum();
+            let pin_label = if p.pinned { " · Pinned" } else { "" };
+            format!("{} files · {} words{pin_label}", p.files.len(), words)
+        },
+    )
 }
 
 pub fn project_path(name: &str) -> String {

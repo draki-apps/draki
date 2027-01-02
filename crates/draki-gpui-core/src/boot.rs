@@ -156,8 +156,7 @@ pub fn unregister_window_theme_listener(window_id: WindowId) {
 
 /// Returns whether `window_id` has registered a live theme sync listener.
 pub fn has_window_theme_listener(window_id: WindowId) -> bool {
-    GPUI_WINDOW_THEME_LISTENERS
-        .with(|cell| cell.borrow().iter().any(|(id, _)| *id == window_id))
+    GPUI_WINDOW_THEME_LISTENERS.with(|cell| cell.borrow().iter().any(|(id, _)| *id == window_id))
 }
 
 /// Broadcasts a resolved theme change to all registered windows except `origin`.

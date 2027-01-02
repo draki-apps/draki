@@ -270,9 +270,7 @@ mod tests {
         assert_eq!(app.router.pathname(), "/fonts");
         let _ = app.view();
 
-        let _ = app.update(AppMessage::PageFonts(
-            page_fonts::Message::CycleSampleText,
-        ));
+        let _ = app.update(AppMessage::PageFonts(page_fonts::Message::CycleSampleText));
         let _ = app.update(AppMessage::PageFonts(
             page_fonts::Message::ToggleItalicPreview,
         ));

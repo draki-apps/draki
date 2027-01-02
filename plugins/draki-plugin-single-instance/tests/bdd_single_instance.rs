@@ -106,7 +106,8 @@ impl SingleInstanceWorld {
                 ));
                 return;
             }
-            "the primary AppHandle receives event \"second-instance\" followed by WindowCommand::Focus" => {
+            "the primary AppHandle receives event \"second-instance\" followed by WindowCommand::Focus" =>
+            {
                 let cmd_rx = self.primary_cmd_rx.as_ref().expect("primary cmd_rx");
                 match cmd_rx
                     .recv_timeout(Duration::from_secs(3))
@@ -132,7 +133,8 @@ impl SingleInstanceWorld {
                 );
                 return;
             }
-            "the primary AppHandle receives event \"second-instance\" without WindowCommand::Focus" => {
+            "the primary AppHandle receives event \"second-instance\" without WindowCommand::Focus" =>
+            {
                 let cmd_rx = self.primary_cmd_rx.as_ref().expect("primary cmd_rx");
                 match cmd_rx
                     .recv_timeout(Duration::from_secs(3))
@@ -195,10 +197,14 @@ impl SingleInstanceWorld {
                     std::fs::write(&addr_path, b"65535 deadbeefdeadbeefdeadbeefdeadbeef\n")
                         .expect("write stale addr");
                 }
-                assert!(endpoint.exists(), "stale artifact must exist before recovery");
+                assert!(
+                    endpoint.exists(),
+                    "stale artifact must exist before recovery"
+                );
                 return;
             }
-            "web tab \"tab-b\" fails with AlreadyRunning forwarded=true and tab-a receives the payload" => {
+            "web tab \"tab-b\" fails with AlreadyRunning forwarded=true and tab-a receives the payload" =>
+            {
                 assert!(matches!(
                     self.last_web_err,
                     Some(SingleInstanceError::AlreadyRunning { forwarded: true })
@@ -272,12 +278,9 @@ impl SingleInstanceWorld {
                 .unwrap()
                 .with_socket_dir(dir.path())
                 .with_focus_on_second_instance(focus);
-            let guard = SingleInstanceGuard::acquire(
-                &cfg,
-                host.handle(),
-                Arc::new(ChannelListener { tx }),
-            )
-            .expect("primary must acquire lock");
+            let guard =
+                SingleInstanceGuard::acquire(&cfg, host.handle(), Arc::new(ChannelListener { tx }))
+                    .expect("primary must acquire lock");
             self.endpoint_path = Some(guard.endpoint_path().to_path_buf());
             assert!(guard.endpoint_path().exists());
             self.primary_host = Some(host);
@@ -335,8 +338,9 @@ impl SingleInstanceWorld {
             return;
         }
 
-        if text.starts_with("acquire_or_forward reports SecondaryForwarded and primary receives args \"")
-        {
+        if text.starts_with(
+            "acquire_or_forward reports SecondaryForwarded and primary receives args \"",
+        ) {
             let quoted: Vec<&str> = text.split('"').collect();
             let expected = SecondInstancePayload::new(split_args(quoted[1]), quoted[3]);
             let rx = self.primary_listener_rx.as_ref().expect("listener rx");
@@ -499,7 +503,8 @@ fn bdd_plugin_single_instance_scenarios() {
         "tests/bdd/specs/plugin_single_instance.feature",
     );
     let feature = parse_feature_file(&path);
-    let executed = run_feature::<SingleInstanceWorld>(&feature, |world, step| world.exec_step(step));
+    let executed =
+        run_feature::<SingleInstanceWorld>(&feature, |world, step| world.exec_step(step));
     assert_eq!(
         executed, 5,
         "expected all 5 single-instance BDD scenarios to execute"

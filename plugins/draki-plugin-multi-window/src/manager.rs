@@ -84,8 +84,7 @@ impl MultiWindowManager {
                 Ok(info)
             }
             OpenReservation::FocusExisting { info, navigate_to } => {
-                self.handle
-                    .window_for(&info.label, WindowCommand::Focus)?;
+                self.handle.window_for(&info.label, WindowCommand::Focus)?;
                 if let Some(next_route) = navigate_to {
                     self.handle.navigate_window(&info.label, &next_route)?;
                     let updated = self.registry.update_route(&info.label, &next_route)?;
@@ -232,10 +231,7 @@ impl MultiWindowManager {
         self.emit_window_message(msg)
     }
 
-    fn emit_window_message(
-        &self,
-        msg: WindowMessage,
-    ) -> Result<WindowMessage, MultiWindowError> {
+    fn emit_window_message(&self, msg: WindowMessage) -> Result<WindowMessage, MultiWindowError> {
         let serialized = serde_json::to_string(&msg)
             .map_err(|err| MultiWindowError::InvalidPayload(err.to_string()))?;
         self.handle

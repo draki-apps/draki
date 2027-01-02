@@ -263,7 +263,10 @@ pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
     for ch in text.chars() {
         units += if is_wide_char(ch) {
             1.02
-        } else if matches!(ch, 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | ' ') {
+        } else if matches!(
+            ch,
+            'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | ' '
+        ) {
             0.34
         } else if matches!(ch, 'm' | 'w' | 'M' | 'W') {
             0.78

@@ -396,8 +396,9 @@ impl DrakiPlugin for SingleInstancePlugin {
         config = config.with_focus_on_second_instance(self.focus_on_second_instance);
 
         let backend = self.backend.clone().or_else(|| {
-            draki_runtime::mock_io::global_hub()
-                .map(|hub| Arc::new(MockIoSingleInstanceBackend::new(hub)) as Arc<dyn SingleInstanceBackend>)
+            draki_runtime::mock_io::global_hub().map(|hub| {
+                Arc::new(MockIoSingleInstanceBackend::new(hub)) as Arc<dyn SingleInstanceBackend>
+            })
         });
         if let Some(backend) = backend {
             let acquired = backend.acquire(config.app_id());
@@ -1625,7 +1626,11 @@ mod tests {
             )
             .unwrap();
         primary.boot().expect("primary acquires lock in MockIoHub");
-        assert!(hub.single_instance_snapshot().active_ids.contains("dev.draki.mock-si"));
+        assert!(
+            hub.single_instance_snapshot()
+                .active_ids
+                .contains("dev.draki.mock-si")
+        );
 
         let mut duplicate = test_lifecycle("dev.draki.mock-si");
         duplicate
@@ -1634,7 +1639,13 @@ mod tests {
         let err = duplicate
             .boot()
             .expect_err("duplicate must fail against MockIoHub active_ids");
-        assert!(matches!(err, PluginError::InitFailed { plugin: PLUGIN_NAME, .. }));
+        assert!(matches!(
+            err,
+            PluginError::InitFailed {
+                plugin: PLUGIN_NAME,
+                ..
+            }
+        ));
 
         // simulate_second_instance emits PluginEvent + WindowCommand::Focus + listener callback.
         primary.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
@@ -1660,7 +1671,11 @@ mod tests {
         );
 
         primary.shutdown();
-        assert!(!hub.single_instance_snapshot().active_ids.contains("dev.draki.mock-si"));
+        assert!(
+            !hub.single_instance_snapshot()
+                .active_ids
+                .contains("dev.draki.mock-si")
+        );
 
         let journal = hub.journal();
         assert_eq!(
@@ -1686,6 +1701,9 @@ mod tests {
             SIMULATE_SECOND_INSTANCE_KIND,
             r#"{"args":["draki://ignored"]}"#,
         )));
-        assert_eq!(cmd_rx.try_recv(), Err(draki_runtime::CommandTryRecvError::Empty));
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Err(draki_runtime::CommandTryRecvError::Empty)
+        );
     }
 }

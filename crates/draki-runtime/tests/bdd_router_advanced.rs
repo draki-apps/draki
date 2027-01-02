@@ -158,7 +158,10 @@ impl RouterAdvancedWorld {
                 assert_eq!(self.router().guard_count(), 3);
             }
             "navigate_checked(\"/admin\") is called" => {
-                self.last_nav_result = Some(self.router_mut().navigate_checked(Location::parse("/admin")));
+                self.last_nav_result = Some(
+                    self.router_mut()
+                        .navigate_checked(Location::parse("/admin")),
+                );
             }
             "NavigationResult::Redirected is returned with destination \"/login\" and hops 1" => {
                 assert_eq!(
@@ -173,8 +176,10 @@ impl RouterAdvancedWorld {
             }
             "navigate_checked(\"/forbidden\") is called" => {
                 self.pathname_before_block = Some(self.router().pathname().to_string());
-                self.last_nav_result =
-                    Some(self.router_mut().navigate_checked(Location::parse("/forbidden")));
+                self.last_nav_result = Some(
+                    self.router_mut()
+                        .navigate_checked(Location::parse("/forbidden")),
+                );
             }
             "NavigationResult::Blocked is returned and the current pathname remains unchanged" => {
                 assert!(matches!(
@@ -189,15 +194,21 @@ impl RouterAdvancedWorld {
             "navigating away from \"/editor\" while dirty" => {
                 // First enter /editor while clean, then mark dirty and try to leave.
                 self.dirty.store(false, Ordering::Release);
-                let entered = self.router_mut().navigate_checked(Location::parse("/editor"));
-                assert_eq!(entered, NavigationResult::Navigated(Location::parse("/editor")));
+                let entered = self
+                    .router_mut()
+                    .navigate_checked(Location::parse("/editor"));
+                assert_eq!(
+                    entered,
+                    NavigationResult::Navigated(Location::parse("/editor"))
+                );
                 self.dirty.store(true, Ordering::Release);
 
                 let probe = DirtyEditorGuard {
                     dirty: Arc::clone(&self.dirty),
                 };
-                self.last_deactivate_decision =
-                    Some(probe.can_deactivate(&Location::parse("/editor"), &Location::parse("/home")));
+                self.last_deactivate_decision = Some(
+                    probe.can_deactivate(&Location::parse("/editor"), &Location::parse("/home")),
+                );
                 self.last_nav_result =
                     Some(self.router_mut().navigate_checked(Location::parse("/home")));
             }
@@ -216,8 +227,10 @@ impl RouterAdvancedWorld {
                 self.dirty.store(false, Ordering::Release);
             }
             "navigate_checked(\"/loop-a\") is called" => {
-                self.last_nav_result =
-                    Some(self.router_mut().navigate_checked(Location::parse("/loop-a")));
+                self.last_nav_result = Some(
+                    self.router_mut()
+                        .navigate_checked(Location::parse("/loop-a")),
+                );
             }
             "NavigationResult::RedirectLoop is returned after max_hops redirects without infinite recursion" =>
             {
@@ -234,7 +247,9 @@ impl RouterAdvancedWorld {
                 self.router_mut()
                     .set_error(Some("transient fetch error".to_string()));
                 assert_eq!(self.router().error(), Some("transient fetch error"));
-                let res = self.router_mut().navigate_checked(Location::parse("/dashboard"));
+                let res = self
+                    .router_mut()
+                    .navigate_checked(Location::parse("/dashboard"));
                 assert!(res.did_navigate());
                 self.last_nav_result = Some(res);
             }
@@ -257,5 +272,8 @@ fn bdd_app_router_advanced_rust() {
     let count = run_feature_with_tag::<RouterAdvancedWorld>(&feature, "rust", |world, step| {
         world.execute(step);
     });
-    assert_eq!(count, 2, "expected 2 @rust scenarios in 13_app_router_advanced.feature");
+    assert_eq!(
+        count, 2,
+        "expected 2 @rust scenarios in 13_app_router_advanced.feature"
+    );
 }

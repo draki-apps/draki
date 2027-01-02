@@ -21,9 +21,7 @@ mod tests {
 
     impl WorkspaceGuard {
         fn lock() -> Self {
-            let guard = STORE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             crate::actions::reset_store();
             Self(guard)
         }
@@ -117,7 +115,10 @@ mod tests {
         assert!(editor.content.contains("Architecture Overview"));
 
         editor.open_file("README.md".to_string());
-        assert_eq!(editor.content, "# Custom Heading\n\nHello GPUI Liquid Glass!");
+        assert_eq!(
+            editor.content,
+            "# Custom Heading\n\nHello GPUI Liquid Glass!"
+        );
 
         editor.append_heading();
         assert!(editor.dirty);
@@ -243,7 +244,9 @@ mod tests {
         ));
 
         // 3. Return to `/` -> saved buffer & show_stats=false are preserved.
-        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/",
+        ))));
         match &state.page {
             PageState::Home(s) => {
                 assert_eq!(s.data.content, "# Saved Across Routes\n\nPersisted!");
@@ -256,10 +259,14 @@ mod tests {
         let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
             "/projects",
         ))));
-        let _ = state.apply(AppMessage::PageProjects(page_projects_combined::Message::Data(
-            page_projects_msg::Message::ActivateProject("rust-notes".to_string()),
-        )));
-        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse("/"))));
+        let _ = state.apply(AppMessage::PageProjects(
+            page_projects_combined::Message::Data(page_projects_msg::Message::ActivateProject(
+                "rust-notes".to_string(),
+            )),
+        ));
+        let _ = state.apply(AppMessage::Router(RouterMessage::Push(Location::parse(
+            "/",
+        ))));
         match &state.page {
             PageState::Home(s) => {
                 assert_eq!(s.data.project, "rust-notes");

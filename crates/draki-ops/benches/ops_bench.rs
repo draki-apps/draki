@@ -239,11 +239,15 @@ fn main() {
     });
 
     run_bench("filter_ref_1k", 2_000, 21, &mut || {
-        filter_ref(black_box(items.as_slice()), |item| item.id.is_multiple_of(2))
+        filter_ref(black_box(items.as_slice()), |item| {
+            item.id.is_multiple_of(2)
+        })
     });
 
     run_bench("filter_clone_1k", 500, 21, &mut || {
-        filter(black_box(items.as_slice()), |item| item.id.is_multiple_of(2))
+        filter(black_box(items.as_slice()), |item| {
+            item.id.is_multiple_of(2)
+        })
     });
 
     print_report();

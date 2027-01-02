@@ -105,10 +105,7 @@ fn parse_pos(raw: &str) -> (f32, f32) {
     let (x, y) = raw
         .split_once(',')
         .unwrap_or_else(|| panic!("invalid pos `{raw}`"));
-    (
-        x.parse::<f32>().expect("x"),
-        y.parse::<f32>().expect("y"),
-    )
+    (x.parse::<f32>().expect("x"), y.parse::<f32>().expect("y"))
 }
 
 fn parse_quoted_two<'a>(
@@ -144,7 +141,12 @@ fn error_variant(err: &MultiWindowError) -> &'static str {
     }
 }
 
-fn boot_host(world: &mut MultiWindowWorld, config: MultiWindowConfig, engine: EngineKind, target: TargetPlatform) {
+fn boot_host(
+    world: &mut MultiWindowWorld,
+    config: MultiWindowConfig,
+    engine: EngineKind,
+    target: TargetPlatform,
+) {
     let plugin = MultiWindowPlugin::with_config(config)
         .expect("valid multi-window config")
         .with_listener(Arc::new(EventLog(Arc::clone(&world.events))));
@@ -168,9 +170,7 @@ fn boot_host(world: &mut MultiWindowWorld, config: MultiWindowConfig, engine: En
 fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
     let text = step.text.as_str();
 
-    if let Some(rest) =
-        text.strip_prefix("a MultiWindowPlugin configured with max_windows ")
-    {
+    if let Some(rest) = text.strip_prefix("a MultiWindowPlugin configured with max_windows ") {
         let (max_str, tail) = rest
             .split_once(" and initial secondary window \"")
             .expect("max_windows clause");
@@ -203,9 +203,7 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
         return;
     }
 
-    if let Some((w1, w2)) =
-        parse_quoted_two(text, "windows \"", "\" and \"", "\" report ready")
-    {
+    if let Some((w1, w2)) = parse_quoted_two(text, "windows \"", "\" and \"", "\" report ready") {
         let host = world.host.as_mut().expect("host must exist");
         host.notify_window_ready(&WindowHandleRef::headless(w1))
             .expect("first window ready");
@@ -267,9 +265,7 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
         let actual: Vec<(String, String, String)> = recorded
             .into_iter()
             .map(|ev| match ev {
-                MultiWindowEvent::Opened { label, route } => {
-                    ("opened".to_string(), label, route)
-                }
+                MultiWindowEvent::Opened { label, route } => ("opened".to_string(), label, route),
                 MultiWindowEvent::Ready { label } => ("ready".to_string(), label, String::new()),
                 MultiWindowEvent::Closed { label } => ("closed".to_string(), label, String::new()),
                 MultiWindowEvent::Focused { label } => {
@@ -393,7 +389,11 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
             }
             _ => false,
         });
-        assert!(found, "expected targeted message {expected:?} in {:?}", world.drained);
+        assert!(
+            found,
+            "expected targeted message {expected:?} in {:?}",
+            world.drained
+        );
         return;
     }
 
@@ -418,7 +418,11 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
             }
             _ => false,
         });
-        assert!(found, "expected broadcast {expected:?} in {:?}", world.drained);
+        assert!(
+            found,
+            "expected broadcast {expected:?} in {:?}",
+            world.drained
+        );
         return;
     }
 
@@ -449,15 +453,18 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
         "\"",
     ) {
         world.collect_pending();
-        let has_focus = world.drained.contains(&AppCommand::Window(
-            WindowCommand::for_window(label, WindowCommand::Focus),
-        ));
-        let has_nav = world.drained.contains(&AppCommand::Window(
-            WindowCommand::NavigateWindow {
+        let has_focus = world
+            .drained
+            .contains(&AppCommand::Window(WindowCommand::for_window(
+                label,
+                WindowCommand::Focus,
+            )));
+        let has_nav = world
+            .drained
+            .contains(&AppCommand::Window(WindowCommand::NavigateWindow {
                 label: label.to_string(),
                 location: Location::parse(route),
-            },
-        ));
+            }));
         assert!(
             has_focus && has_nav,
             "expected Focus + NavigateWindow `{route}` for `{label}`, got {:?}",
@@ -467,11 +474,15 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
     }
 
     if let Some(rest) = text.strip_prefix("registry metadata for \"") {
-        let (label, tail) = rest.split_once("\" reflects route \"").expect("label route");
+        let (label, tail) = rest
+            .split_once("\" reflects route \"")
+            .expect("label route");
         let (route, tail) = tail.split_once("\", title \"").expect("title");
         let (title, tail) = tail.split_once("\", size ").expect("size");
         let (size_str, tail) = tail.split_once(", position ").expect("position");
-        let (pos_str, tail) = tail.split_once(", and always_on_top \"").expect("always_on_top");
+        let (pos_str, tail) = tail
+            .split_once(", and always_on_top \"")
+            .expect("always_on_top");
         let aot_str = tail.strip_suffix('"').expect("closing quote");
         let (w, h) = parse_size(size_str);
         let (x, y) = parse_pos(pos_str);
@@ -508,15 +519,22 @@ fn execute_step(world: &mut MultiWindowWorld, step: &Step) {
         .and_then(|s| s.strip_suffix("\" without NavigateWindow"))
     {
         world.collect_pending();
-        let has_focus = world.drained.contains(&AppCommand::Window(
-            WindowCommand::for_window(label, WindowCommand::Focus),
-        ));
+        let has_focus = world
+            .drained
+            .contains(&AppCommand::Window(WindowCommand::for_window(
+                label,
+                WindowCommand::Focus,
+            )));
         let has_nav = world
             .drained
             .iter()
             .any(|c| matches!(c, AppCommand::Window(WindowCommand::NavigateWindow { .. })));
         assert!(has_focus, "expected Focus for `{label}`");
-        assert!(!has_nav, "expected no NavigateWindow, got {:?}", world.drained);
+        assert!(
+            !has_nav,
+            "expected no NavigateWindow, got {:?}",
+            world.drained
+        );
         return;
     }
 

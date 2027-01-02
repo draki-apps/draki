@@ -258,24 +258,30 @@ mod tests {
         assert_eq!(mixed.width, Some(0.0));
         assert_eq!(mixed.height, Some(80.0));
         assert!(mixed.is_collapsed_or_hidden());
-        assert!(MotionPose {
-            opacity: 0.001,
-            ..MotionPose::IDENTITY
-        }
-        .is_collapsed_or_hidden());
-        assert!(!MotionPose {
-            opacity: 0.5,
-            width: Some(1.0),
-            ..MotionPose::IDENTITY
-        }
-        .is_collapsed_or_hidden());
+        assert!(
+            MotionPose {
+                opacity: 0.001,
+                ..MotionPose::IDENTITY
+            }
+            .is_collapsed_or_hidden()
+        );
+        assert!(
+            !MotionPose {
+                opacity: 0.5,
+                width: Some(1.0),
+                ..MotionPose::IDENTITY
+            }
+            .is_collapsed_or_hidden()
+        );
         assert!(a.layout_size_changed(b));
         assert!(!MotionPose::IDENTITY.layout_size_changed(MotionPose::transform(5.0, 2.0, 1.2)));
         assert!(MotionVelocity::ZERO.is_settled(0.1));
-        assert!(!MotionVelocity {
-            width: 0.5,
-            ..MotionVelocity::ZERO
-        }
-        .is_settled(0.1));
+        assert!(
+            !MotionVelocity {
+                width: 0.5,
+                ..MotionVelocity::ZERO
+            }
+            .is_settled(0.1)
+        );
     }
 }
