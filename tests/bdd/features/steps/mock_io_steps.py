@@ -7,6 +7,7 @@ from typing import Any
 
 from behave import given, then
 
+
 def resolve_journal_plugin(plugin: str, _op: str = "") -> str:
     """Normalize plugin names to canonical kebab-case matching `draki_runtime::mock_io::canonical_plugin_name`."""
     return plugin.strip().replace("_", "-")

@@ -4,6 +4,20 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 OUT_ROOT="${DRAKI_WASM_OUT_DIR:-$ROOT_DIR/website/public/wasm-examples}"
 PROFILE="${DRAKI_WASM_PROFILE:-wasm-release}"
+STAGE_ROOT=""
+
+cleanup_stage_root() {
+  if [ -n "${STAGE_ROOT:-}" ]; then
+    rm -rf "$STAGE_ROOT"
+    STAGE_ROOT=""
+  fi
+}
+
+setup_stage_root() {
+  local tmp_base="${TMPDIR:-/tmp}"
+  STAGE_ROOT="$(mktemp -d "${tmp_base%/}/draki-wasm-examples.XXXXXX")"
+  trap cleanup_stage_root EXIT
+}
 
 resolve_target_dir() {
   local root_dir="$1"
@@ -172,7 +186,7 @@ EXAMPLES=(
 
 main() {
   cd "$ROOT_DIR"
-  local target_dir draki_bin stage_root
+  local target_dir draki_bin
   target_dir="$(resolve_target_dir "$ROOT_DIR")"
 
   if ! command -v wasm-bindgen >/dev/null 2>&1; then
@@ -184,14 +198,13 @@ main() {
   cargo build -p draki-cli --bin draki
   draki_bin="$target_dir/debug/draki"
 
-  stage_root="$(mktemp -d "${TMPDIR:-/tmp}/draki-wasm-examples.XXXXXX")"
-  trap 'rm -rf "$stage_root"' EXIT
+  setup_stage_root
 
   mkdir -p "$OUT_ROOT"
 
   for entry in "${EXAMPLES[@]}"; do
     IFS=":" read -r slug pkg mod title <<<"$entry"
-    local stage_dir="$stage_root/$slug"
+    local stage_dir="$STAGE_ROOT/$slug"
     local dest="$OUT_ROOT/$slug"
     rm -rf "$dest"
     mkdir -p "$dest"
