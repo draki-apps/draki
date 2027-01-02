@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.3.1](https://github.com/draki-apps/draki/compare/v0.3.0...v0.3.1) (2027-01-02)
+
+
+### Features
+
+* **bundler,core,updater:** add rsyncable app.tar.gz, static-first ordering, hashed SVG pool, externalized assets, and streaming baseline cache ([77ca224](https://github.com/draki-apps/draki/commit/77ca224a96095e2faad81910f3e2869074bd208c))
+* **bundler:** harden cross-platform packaging and optimize asset bundling ([d77c3b7](https://github.com/draki-apps/draki/commit/d77c3b711ec4485c594e74e698304e72d646cf96))
+* **cli,bundler,updater:** unify cross-platform asset SSOT, explicit bundler options, streaming differential chunks, and engine version pin sync ([ba4ced4](https://github.com/draki-apps/draki/commit/ba4ced4e356993794ba0afc2d3a16c84ebace944))
+* **cli,core:** add persistent warm TS runner daemon for draki dev and icon-barrel import diagnostics ([ca1e106](https://github.com/draki-apps/draki/commit/ca1e106e6f0b6bb460067faf7869e7ec59dc366a))
+* **cli:** add draki doctor diagnostics, starter init templates, strict config schema validation, and panic-free cli hardening ([1093c28](https://github.com/draki-apps/draki/commit/1093c28bc8736468b3afcc9d31fdeaae8a45d998))
+* **codegen,mdx:** optimize generated rust size via style dedup, compact devtools, outliner coalescing, shiki merging, and svg minification ([a7aad5e](https://github.com/draki-apps/draki/commit/a7aad5e57a3d986a090b698229bf7a904ccaff0c))
+* **contract:** harden proc-macro validation, multi-token span diagnostics, and hygiene ([3706da5](https://github.com/draki-apps/draki/commit/3706da5939c3d26bf4576b94d36f54bc1fd2de96))
+* **devtools,gpui,iced:** add zero-alloc active devtools, idle iced 0hz, off-thread png encoder, secure input redaction, and immediate listener drop ([344f105](https://github.com/draki-apps/draki/commit/344f10516db346d09bc1f22578720f68ef3c4d14))
+* **draki,scripts:** add umbrella facade tests, doctest, and script hardening ([044b67d](https://github.com/draki-apps/draki/commit/044b67d649c0cd6a94ad49d7c2dea5cf73afce26))
+* **gpui-core,iced-core:** add dirty-gated notify, shortcut pre-filters, PartialEq setter guards, and secure input devtools redaction ([275693a](https://github.com/draki-apps/draki/commit/275693a937967fe3bae4c9a2e64c9c9a031416b0))
+* **gpui-core,iced-core:** cross-engine form, focus, layout, and motion parity wave 2 ([db5d9d0](https://github.com/draki-apps/draki/commit/db5d9d05e0d10b73c7de0a26531763219f737f59))
+* **i18n,draki:** harden catalog diagnostics, lock safety, zero-brace hot-path t(), and umbrella exports ([21ae3fd](https://github.com/draki-apps/draki/commit/21ae3fd76a3b514c6232f52ccc0a8bd728ed4e05))
+* **i18n:** add first-class external locale files, rust-bound useI18n, include_locales macro, and locale negotiation ([661e3ca](https://github.com/draki-apps/draki/commit/661e3cae0be5d74119e30b9eb007d643a882fdf9))
+* **menu,a11y,dnd,motion:** harden edge cases and expand test coverage ([fa95c69](https://github.com/draki-apps/draki/commit/fa95c691e1f5b588fd3df1d3d04f168f4fb6b50f))
+* **plugins:** harden draki-plugin-a11y and draki-plugin-menu ([3b14fc5](https://github.com/draki-apps/draki/commit/3b14fc5df4e750050bfa43452c1183a6826645dc))
+* **runtime,devtools:** add synchronous listener teardown, expect-free session metadata, and poison-safe worker recovery ([517e365](https://github.com/draki-apps/draki/commit/517e365557e1367e2dbe16e2a2c216957097c6c9))
+* **ui,gpui-kit:** polish interactive controls, keyboard navigation, and dark mode a11y ([2a7bbce](https://github.com/draki-apps/draki/commit/2a7bbce942712b42fcd758e45deeaa8d9ad2f096))
+* **virtual:** add GPUI uniform_list fast-path, zero-alloc uniform windowing, LRU handle stores, and poison-safe locks ([5569f03](https://github.com/draki-apps/draki/commit/5569f030c1f0a84d5f2482641ecde56479534c5b))
+
+
+### Bug Fixes
+
+* **bundler,iced-core,bdd:** normalize bundle executable modes, guard unmounted motion layout, and stabilize bdd harness ([3c145a2](https://github.com/draki-apps/draki/commit/3c145a2b0f43e8fc7aced2baf463b6f50792a914))
+* **ci,bdd,plugins:** fix stress workflow dispatch expressions, Windows menu/secret-store tests, and Iced multi-window focus races ([934d5ea](https://github.com/draki-apps/draki/commit/934d5ea4b9888b52ebe115d009efd91cbc1fb36e))
+* **ci,bdd:** scope wasm staging dir for EXIT trap and fix ruff import spacing ([9bacb6e](https://github.com/draki-apps/draki/commit/9bacb6ec9b27e1b26082d30fe9bf3f1aab99e23e))
+* **ci:** unblock ts tests with fontconfig, cache fetch, and router handler matchers ([a04b834](https://github.com/draki-apps/draki/commit/a04b834d5b6fb02fd4ffd7d47a344cd466bfbe99))
+* **cli,bundler,updater:** harden warm runner daemon, rsyncable archive writers, and streaming baseline updates ([58280d3](https://github.com/draki-apps/draki/commit/58280d33b05ea294facd07d0576c9ec1c8d4459e))
+* **cli:** reap warm runner process group and job object grandchildren on shutdown ([7b4ff31](https://github.com/draki-apps/draki/commit/7b4ff310406248919a879f7d3fc176ab5ce5598e))
+* **contract,runtime,plugins:** add URL percent-codec, relative http deep-links, MockIo kebab-case normalization, poison-safe locks, and raw ident support ([ccd7768](https://github.com/draki-apps/draki/commit/ccd776821271b7d52c1b1c49fb2734a73762ef11))
+* **core,gpui-core:** unify style sizing and line-height parity, guard autoSet setters, and cache GPUI markdown and chart frames ([5379dce](https://github.com/draki-apps/draki/commit/5379dce7ded075acc0741b752c4715760fcc4697))
+* **devtools,iced-core:** drain cancelled ipc handles in listener test and newline-separate style ifs ([ea53669](https://github.com/draki-apps/draki/commit/ea5366976d0252babdd0e72549e0ce78da021ede))
+* **devtools:** add bounded ExportCoordinator, non-blocking server shutdown, atomic command dispatch, and symlink-safe leases ([4f13b31](https://github.com/draki-apps/draki/commit/4f13b31cdb0bf4a6a478398a080f36723b82669a))
+* **examples:** align non-showcase examples with v0.3.0, poison-safe locks, and clean wasm/ts checks ([98942c8](https://github.com/draki-apps/draki/commit/98942c810a1714f0172f8dbae8d7cc6166972c5b))
+* **iced-core:** pass shared ref to Operation::finish in generated shortcut capture ([fca05e5](https://github.com/draki-apps/draki/commit/fca05e5b284369942369611ebad31435d3149d1a))
+* **plugins,gpui-kit,dnd:** harden window bounds, live hotkey rebinding, dnd cancel parity, and gpui-kit props ([fd52555](https://github.com/draki-apps/draki/commit/fd525552a62bed2c0f476a0139bd014fb7da26c9))
+* **plugins:** harden OS plugin security, reliability, and cross-platform parity ([31bdc3a](https://github.com/draki-apps/draki/commit/31bdc3ab38c0d3d3d39ccac118c71d5b6253d197))
+* **tailwind,mdx,chart,motion,ops:** harden CSS var LRU, zero-alloc ops, chart NaN/hit-tests, MDX parsing, and motion props ([3bcd2fd](https://github.com/draki-apps/draki/commit/3bcd2fd7c569cd7b8b03f7449125b03c3bd36b23))
+* **ui,gpui-kit,menu,a11y:** align dark-mode styling, roving keyboard navigation, focus traps, and cross-engine widget parity ([3bd3c34](https://github.com/draki-apps/draki/commit/3bd3c34c14372b72014ad67d8afc3cebcbc5ee23))
+* **virtual,chart,core:** align cross-engine virtual scroll caching, chart click bubbling, per-window IME state, and parity BDD ([31fc364](https://github.com/draki-apps/draki/commit/31fc3641980f7238079032b4f141266e5280baab))
+
+
+### Performance Improvements
+
+* **core:** memoize CSS/shortcut lowering, fold symbolic constants, and harden static diagnostics ([2bb0acf](https://github.com/draki-apps/draki/commit/2bb0acf5b7373a650ae0176ac6247625874d3de8))
+* **draki-chart:** bound x-axis label sampling, harden numeric edges, and preallocate buffers ([eb396b9](https://github.com/draki-apps/draki/commit/eb396b9e444d023415b81b23f06ee0613f50c942))
+* **motion:** fix 120hz/240hz clamped settle, cache spring kernel, add arena lru and reduced motion ([c4ba23a](https://github.com/draki-apps/draki/commit/c4ba23a907dc9208cfd551d2be3ae3a1e93139e3))
+* **runtime,cli:** add zero-alloc atomic hot-path fast paths and incremental dev runner optimizations ([4939f5b](https://github.com/draki-apps/draki/commit/4939f5b13835ef984a70a6ec21ee6ebd954ecd06))
+* **tailwind,mdx,chart:** optimize parsing, compilation, and chart rendering ([1ada6f2](https://github.com/draki-apps/draki/commit/1ada6f28a3bacb7378ad4e502479d8ac211e3885))
+* **wasm:** shrink gpui wasm demo bundles via wasm-release lto, section stripping, and feature pruning ([9748a32](https://github.com/draki-apps/draki/commit/9748a32b66edbfc5fcfa3b58cd31630f3ffd259d))
+
 ## [0.3.0](https://github.com/draki-apps/draki/compare/v0.2.3...v0.3.0) (2027-01-01)
 
 
