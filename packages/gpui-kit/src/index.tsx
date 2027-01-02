@@ -1,4 +1,4 @@
-export { cn } from "./utils.ts";
+export { cn, type ClassValue } from "./utils.ts";
 export {
   GlassCapsule,
   GlassSidebar,
@@ -10,16 +10,22 @@ export {
   type GlassToolbarProps,
 } from "./glass.tsx";
 export {
+  KitAlert,
   KitBadge,
   KitButton,
   KitDivider,
   KitInput,
+  KitKbd,
   KitSwitch,
+  KitTooltip,
+  kitAlertVariants,
   kitBadgeVariants,
   kitButtonVariants,
+  type KitAlertProps,
   type KitBadgeProps,
   type KitButtonProps,
   type KitInputProps,
+  type KitKbdProps,
   type KitSwitchProps,
 } from "./controls.tsx";
 export {
@@ -31,6 +37,8 @@ export {
   KitTabTrigger,
   KitTabs,
   KitTabsList,
+  type KitBreadcrumbItemProps,
+  type KitBreadcrumbProps,
   type KitSidebarItemProps,
   type KitTabContentProps,
   type KitTabTriggerProps,
@@ -38,6 +46,7 @@ export {
   type KitTabsProps,
 } from "./navigation.tsx";
 export {
+  KitAlertDialog,
   KitCard,
   KitCardContent,
   KitCardDescription,
@@ -48,11 +57,17 @@ export {
   KitDialog,
   KitMarkdownEditor,
   KitMarkdownView,
+  KitModal,
   KitResizableSplit,
+  KitSheet,
+  type KitAlertDialogProps,
   type KitCardProps,
   type KitChartCardProps,
   type KitDialogProps,
   type KitMarkdownEditorProps,
   type KitMarkdownViewProps,
+  type KitModalProps,
   type KitResizableSplitProps,
+  type KitSheetProps,
+  type KitSheetSide,
 } from "./surfaces.tsx";

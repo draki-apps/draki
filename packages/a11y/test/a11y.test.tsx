@@ -37,6 +37,8 @@ import {
   compositeOver,
   contrastRatio,
   relativeLuminance,
+  useFocusTrapShortcuts,
+  useRovingKeyboardNav,
 } from "../src/index.ts";
 
 function makeTestStylePlugin(): StylePlugin {
@@ -372,7 +374,7 @@ describe("@draki/a11y plugin package", () => {
         err instanceof StaticEvalError &&
         err.tag === "SkipLink" &&
         err.prop === "targetId" &&
-        err.message.includes("targetId"),
+        err.message.includes("SkipLink"),
     );
     assert.throws(
       () => SkipLink({ targetId: "main", label: "   " }),
@@ -382,6 +384,351 @@ describe("@draki/a11y plugin package", () => {
         err.prop === "label" &&
         err.message.includes("non-empty label"),
     );
+  });
+
+  test("SkipLink targeting, Landmark id/tabIndex lowering, FocusTrap shortcuts, and roving keyboard nav (P1-16)", async () => {
+    // 1. Landmark with id lowers to data-a11y-id + data-a11y-tabindex="-1" without emitting invalid Container props.
+    //    SkipLink normalizes "#main-content", supports focusWidget={false} and onActivate, and rejects "#" / whitespace.
+    const { ir, shortcuts, decls } = runWithEvalContext({}, (ctx) => {
+      const [trapOpen, setTrapOpen] = useUiState(true, "trapOpen");
+      const [selectedIdx, setSelectedIdx] = useUiState(0, "selectedIdx");
+      const [skipped, setSkipped] = useUiState(false, "skipped");
+
+      useRovingKeyboardNav({
+        orientation: "both",
+        onNext: setSelectedIdx.inc(),
+        onPrevious: setSelectedIdx.dec(),
+        onFirst: setSelectedIdx(0),
+        onLast: setSelectedIdx(9),
+        onSelect: setSkipped(true),
+        onDismiss: setTrapOpen(false),
+        when: trapOpen,
+      });
+
+      const root = validateAndLowerNode(
+        <Container
+          style={{ backgroundColor: "#ffffff" }}
+          darkStyle={{ backgroundColor: "#09090b" }}
+        >
+          <Column>
+            <SkipLink
+              id="skip-to-main"
+              targetId="  #main-content  "
+              focusWidget={false}
+              onActivate={setSkipped(true)}
+              data-testid="skip-link"
+              aria-keyshortcuts="Alt+1"
+            />
+            <Landmark
+              as="main"
+              id="main-content"
+              label="Primary Content"
+              darkStyle={{ backgroundColor: "#09090b" }}
+              data-testid="main-landmark"
+              aria-roledescription="workspace main"
+            >
+              <Text style={{ color: "#111111" }} darkStyle={{ color: "#fafafa" }}>
+                Hello
+              </Text>
+            </Landmark>
+            <LiveRegion
+              id="save-status"
+              politeness="polite"
+              role="status"
+              atomic={false}
+              description="Autosave notifications"
+            >
+              <Text style={{ color: "#111111" }} darkStyle={{ color: "#fafafa" }}>
+                Ready
+              </Text>
+            </LiveRegion>
+            <VisuallyHidden id="sr-hint" data-testid="vh-hint">
+              <Text>Press Escape to close</Text>
+            </VisuallyHidden>
+            <FocusTrap
+              active={trapOpen}
+              modal
+              role="alertdialog"
+              label="Delete Project"
+              description="Irreversible action"
+              onEscape={setTrapOpen(false)}
+              trapTab
+            >
+              <Button
+                style={{ color: "#111111" }}
+                darkStyle={{ color: "#fafafa" }}
+                onClick={a11y.focusTarget("#main-content")}
+              >
+                Cancel
+              </Button>
+            </FocusTrap>
+          </Column>
+        </Container>,
+      );
+
+      return {
+        ir: root,
+        shortcuts: ctx.localStates.shortcuts,
+        decls: ctx.localStates.decls,
+      };
+    });
+
+    const col = ir.children[0]?.kind === "node" ? ir.children[0].node : undefined;
+    assert.ok(col);
+
+    // SkipLink normalized "#main-content" -> "main-content", focusWidget={false} + onActivate
+    const skipBtn = col.children[0]?.kind === "node" ? col.children[0].node : undefined;
+    assert.ok(skipBtn);
+    assert.deepEqual(skipBtn.attrs?.["data-a11y-skip-target"], {
+      kind: "string",
+      value: "main-content",
+    });
+    assert.deepEqual(skipBtn.attrs?.["data-a11y-id"], {
+      kind: "string",
+      value: "skip-to-main",
+    });
+    assert.deepEqual(skipBtn.attrs?.["data-testid"], {
+      kind: "string",
+      value: "skip-link",
+    });
+    assert.deepEqual(skipBtn.props.on_press, {
+      kind: "local_action",
+      ops: [
+        {
+          op: "plugin_effect",
+          plugin: "a11y",
+          command: "focus",
+          args: [{ kind: "string", value: "main-content" }],
+        },
+        {
+          op: "set_bool",
+          field: "skipped",
+          value: true,
+        },
+      ],
+    });
+
+    // Landmark lowered id -> data-a11y-id="main-content" and tabIndex -> data-a11y-tabindex="-1" without Container.props.id
+    const landmarkNode = col.children[1]?.kind === "node" ? col.children[1].node : undefined;
+    assert.ok(landmarkNode);
+    assert.equal(landmarkNode.tag, "Container");
+    assert.equal(landmarkNode.props.id, undefined);
+    assert.deepEqual(landmarkNode.attrs?.["data-a11y-id"], {
+      kind: "string",
+      value: "main-content",
+    });
+    assert.deepEqual(landmarkNode.attrs?.["data-a11y-tabindex"], {
+      kind: "string",
+      value: "-1",
+    });
+    assert.deepEqual(landmarkNode.attrs?.["data-testid"], {
+      kind: "string",
+      value: "main-landmark",
+    });
+    assert.deepEqual(landmarkNode.dark?.props?.bg, {
+      kind: "color",
+      r: 9,
+      g: 9,
+      b: 11,
+    });
+
+    // LiveRegion atomic={false}, id, description
+    const liveNode = col.children[2]?.kind === "node" ? col.children[2].node : undefined;
+    assert.ok(liveNode);
+    assert.deepEqual(liveNode.attrs?.["data-a11y-id"], {
+      kind: "string",
+      value: "save-status",
+    });
+    assert.deepEqual(liveNode.attrs?.["data-a11y-atomic"], {
+      kind: "string",
+      value: "false",
+    });
+    assert.deepEqual(liveNode.attrs?.["data-a11y-description"], {
+      kind: "string",
+      value: "Autosave notifications",
+    });
+
+    // VisuallyHidden id + data-testid
+    const vhNode = col.children[3]?.kind === "node" ? col.children[3].node : undefined;
+    assert.ok(vhNode);
+    assert.deepEqual(vhNode.attrs?.["data-a11y-id"], {
+      kind: "string",
+      value: "sr-hint",
+    });
+
+    // FocusTrap role="alertdialog" + a11y.focusTarget("#main-content") button
+    const trapShow = col.children[4]?.kind === "node" ? col.children[4].node : undefined;
+    const trapContainer =
+      trapShow?.children[0]?.kind === "node" ? trapShow.children[0].node : undefined;
+    assert.ok(trapContainer);
+    assert.deepEqual(trapContainer.attrs?.["data-a11y-role"], {
+      kind: "string",
+      value: "alertdialog",
+    });
+    assert.deepEqual(trapContainer.attrs?.["data-a11y-description"], {
+      kind: "string",
+      value: "Irreversible action",
+    });
+    const cancelBtn =
+      trapContainer.children[0]?.kind === "node" ? trapContainer.children[0].node : undefined;
+    assert.deepEqual(cancelBtn?.props.on_press, {
+      kind: "local_action",
+      ops: [
+        { op: "widget_focus", target_id: "main-content" },
+        {
+          op: "plugin_effect",
+          plugin: "a11y",
+          command: "focus",
+          args: [{ kind: "string", value: "main-content" }],
+        },
+      ],
+    });
+
+    // Verify registered shortcuts (roving nav + FocusTrap Escape/Tab/Shift+Tab)
+    const keySignatures = shortcuts.map(
+      (s) => `${s.keys.shift ? "Shift+" : ""}${s.keys.key}`,
+    );
+    assert.ok(keySignatures.includes("ArrowDown"));
+    assert.ok(keySignatures.includes("ArrowRight"));
+    assert.ok(keySignatures.includes("ArrowUp"));
+    assert.ok(keySignatures.includes("ArrowLeft"));
+    assert.ok(keySignatures.includes("Home"));
+    assert.ok(keySignatures.includes("End"));
+    assert.ok(keySignatures.includes("Enter"));
+    assert.ok(keySignatures.includes("Space"));
+    assert.ok(keySignatures.includes("Escape"));
+    assert.ok(keySignatures.includes("Tab"));
+    assert.ok(keySignatures.includes("Shift+Tab"));
+
+    // Tree passes WCAG 2.1 audit cleanly with zero findings
+    const cleanAudit = auditIrTree(ir);
+    assert.equal(cleanAudit.clean, true, JSON.stringify(cleanAudit.findings));
+
+    // Duplicate Landmark data-a11y-id is caught by auditIrTree
+    const dupLandmarkIr = validateAndLowerNode(
+      <Column>
+        <Landmark as="banner" id="dup-landmark" label="Header" />
+        <Landmark as="contentinfo" id="dup-landmark" label="Footer" />
+      </Column>,
+    );
+    const dupReport = auditIrTree(dupLandmarkIr);
+    assert.equal(dupReport.ok, false);
+    assert.ok(dupReport.findings.some((f) => f.rule === "duplicate-id"));
+
+    // Standalone FocusTrap evaluation outside runWithEvalContext falls back cleanly without crashing
+    const standaloneTrap = validateAndLowerNode(
+      <FocusTrap modal label="Standalone Trap">
+        <Button>OK</Button>
+      </FocusTrap>,
+    );
+    assert.equal(standaloneTrap.tag, "Container");
+    assert.deepEqual(standaloneTrap.attrs?.["data-a11y-focus-trap"], {
+      kind: "string",
+      value: "focus_trap",
+    });
+
+    // active={false} skips FocusTrap and useFocusTrapShortcuts shortcut registration
+    const inactiveShortcuts = runWithEvalContext({}, (ctx) => {
+      const [, setOpen] = useUiState(false, "open");
+      useFocusTrapShortcuts({ when: false, onEscape: setOpen(false), trapTab: true });
+      validateAndLowerNode(
+        <FocusTrap active={false} onEscape={setOpen(false)} trapTab label="Closed">
+          <Button>Hidden</Button>
+        </FocusTrap>,
+      );
+      return ctx.localStates.shortcuts;
+    });
+    assert.equal(inactiveShortcuts.length, 0);
+
+    // Validation errors for malformed IDs, invalid roles, unsupported props, and invalid roving options
+    assert.throws(
+      () => SkipLink({ targetId: "#" }),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "SkipLink" && err.prop === "targetId",
+    );
+    assert.throws(
+      () => SkipLink({ targetId: "main content" }),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "SkipLink" && err.prop === "targetId",
+    );
+    assert.throws(
+      () => Landmark({ as: "main", id: "#bad-hash" }),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "Landmark" && err.prop === "id",
+    );
+    assert.throws(
+      () =>
+        Landmark({
+          as: "main",
+          ...({ unknownProp: "x" } as unknown as Record<string, never>),
+        }),
+      (err: unknown) =>
+        err instanceof StaticEvalError && err.tag === "Landmark" && err.prop === "unknownProp",
+    );
+    assert.throws(
+      () => LiveRegion({ role: "dialog" as "status" }),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "LiveRegion" && err.prop === "role",
+    );
+    assert.throws(
+      () => FocusTrap({ role: "main" as "dialog" }),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "FocusTrap" && err.prop === "role",
+    );
+    assert.throws(
+      () => runWithEvalContext({}, () => useRovingKeyboardNav({})),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes("at least one key handler"),
+    );
+    assert.throws(
+      () =>
+        runWithEvalContext({}, () =>
+          useRovingKeyboardNav({
+            orientation: "diagonal" as "vertical",
+            onNext: a11y.cycleFocusNext(),
+          }),
+        ),
+      (err: unknown) => err instanceof StaticEvalError && err.message.includes("orientation"),
+    );
+
+    // Verify dual-engine Iced and GPUI Rust codegen for FocusTrap + roving shortcuts
+    const [{ iced }, { gpui }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+    ]);
+    const tree = {
+      appDir: "/virtual/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1 as const,
+            kind: "page" as const,
+            source: "app/page.tsx",
+            local_states: decls,
+            shortcuts,
+            root: ir,
+          },
+        },
+      ],
+    };
+    const icedFiles = await iced({ outDir: "out", format: false }).emitAppRouter(tree, {
+      projectDir: "/virtual",
+    });
+    const gpuiFiles = await gpui({ outDir: "out", format: false }).emitAppRouter(tree, {
+      projectDir: "/virtual",
+    });
+    const icedRust = String(icedFiles[0]!.content);
+    const gpuiRust = String(gpuiFiles[0]!.content);
+    assert.ok(icedRust.includes("KeyCode::Escape"));
+    assert.ok(icedRust.includes("KeyCode::Tab"));
+    assert.ok(icedRust.includes("KeyCode::ArrowDown"));
+    assert.ok(gpuiRust.includes("KeyCode::Escape"));
+    assert.ok(gpuiRust.includes("KeyCode::Tab"));
+    assert.ok(gpuiRust.includes("KeyCode::ArrowDown"));
   });
 
   test("declarative a11y effect helpers emit exact pluginEffect ops and reject invalid args", () => {
@@ -499,11 +846,6 @@ describe("@draki/a11y plugin package", () => {
       { r: 0, g: 0, b: 0, a: 0 },
     );
 
-    // 1. Dark-mode overrides:
-    // - Text[0] forgets dark:text-zinc-50 on dark:bg-zinc-950 -> fails dark contrast.
-    // - Text[1] sets dark:text-zinc-50 on dark:bg-zinc-950 -> passes both.
-    // - Card Container[2] sets bg-white (forgets dark:bg-zinc-950) with dark:text-zinc-50 -> fails dark contrast!
-    // - Glass card Container[3] uses rgba(255,255,255,0.1) over dark:bg-zinc-950 -> composites to dark tint and passes!
     setActiveStylePlugin(makeTestStylePlugin());
     const darkIr = validateAndLowerNode(
       <Container class="bg-white dark:bg-zinc-950">
@@ -542,14 +884,11 @@ describe("@draki/a11y plugin package", () => {
     assert.ok((darkReport.findings[0]?.contrastRatio ?? 99) < 1.2);
     assert.ok((darkReport.findings[1]?.contrastRatio ?? 99) < 1.2);
 
-    // Disabling dark-mode audit passes when light-mode contrast is valid.
     const lightOnlyReport = auditIrTree(darkIr, { checkDarkMode: false });
     assert.equal(lightOnlyReport.clean, true);
 
     setActiveStylePlugin(null);
 
-    // 2. WCAG 2.1 large-text threshold: >= 24px OR (>= 18.66px AND weight >= 700 bold).
-    // #8a8a8a on #ffffff is ~3.48:1: passes AA large (>=3.0), fails AA normal (<4.5).
     const sizeIr = validateAndLowerNode(
       <Container style={{ backgroundColor: "#ffffff" }}>
         <Column>
@@ -617,7 +956,6 @@ describe("@draki/a11y plugin package", () => {
             </Container>
           </Button>
 
-          {/* Accessible controls that must NOT produce false positives */}
           <Input value={state.query} placeholder="Search docs" />
           <Checkbox checked={state.checked} label="Accept terms" />
           <Radio label="Dark" value="dark" selected={state.choice} />
@@ -698,7 +1036,6 @@ describe("@draki/a11y plugin package", () => {
       ["Container/Column[0]/Container[18]", "Container/Column[0]/Container[19]"],
     );
 
-    // Direct lowered/IR node carrying an out-of-range level marker in debug.dataAttrs.
     const invalidLevelIr: IrNode = {
       tag: "Column",
       props: {},
@@ -720,9 +1057,6 @@ describe("@draki/a11y plugin package", () => {
     assert.equal(invalidReport.findings[0]?.rule, "invalid-heading-level");
     assert.equal(invalidReport.findings[0]?.path, "Column/Text[0]");
 
-    // Regression checks: Checkbox size={24} is NOT large text, treeitem level does NOT trigger heading skip,
-    // VisuallyHidden text is exempt from visual contrast checks, duplicate widget id IS flagged,
-    // and raw TSX component attributes carry exact values.
     const rawLive = LiveRegion({ politeness: "assertive", children: <Text>Lost</Text> });
     assert.equal(rawLive.rawProps["data-a11y-live"], "assertive");
     assert.equal(rawLive.rawProps["data-a11y-role"], "alert");

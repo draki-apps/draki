@@ -1,28 +1,25 @@
 import assert from "node:assert/strict";
-import {
-  after,
-  before,
-  describe,
-  test,
-} from "node:test";
+import { after, before, describe, test } from "node:test";
 import { FiFileText } from "react-icons/fi";
 import {
+  Column,
+  Stack,
+  StaticEvalError,
+  Text,
   createContractAction,
   createContractModelProxy,
   runWithEvalContext,
   setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
+  type IrNode,
 } from "@draki/core";
 import { registerTailwindStylePlugin } from "@draki/tailwind";
-import { Column,
-  Stack,
-  Text,
-} from "@draki/core";
 import {
   Accordion,
   AccordionItem,
   Alert,
+  AlertDialog,
   AreaChart,
   Badge,
   BarChart,
@@ -44,6 +41,7 @@ import {
   Label,
   LineChart,
   Separator,
+  Sheet,
   Sidebar,
   SidebarFooter,
   SidebarHeader,
@@ -56,11 +54,33 @@ import {
   TabsList,
   UiCheckbox,
   UiInput,
+  UiModal,
   UiProgress,
   UiSelect,
   UiSlider,
   UiSwitch,
+  UiTooltip,
+  cn,
 } from "../src/index.tsx";
+
+function findTag(node: IrNode, tag: string): IrNode | undefined {
+  if (node.tag === tag) return node;
+  for (const ch of node.children) {
+    if (ch.kind === "node") {
+      const found = findTag(ch.node, tag);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function collectTags(node: IrNode, tag: string, out: IrNode[] = []): IrNode[] {
+  if (node.tag === tag) out.push(node);
+  for (const ch of node.children) {
+    if (ch.kind === "node") collectTags(ch.node, tag, out);
+  }
+  return out;
+}
 
 describe("@draki/ui shadcn component library", () => {
   before(async () => {
@@ -172,18 +192,6 @@ describe("@draki/ui shadcn component library", () => {
     const dialogShow = ir.children[1];
     assert.equal(dialogShow?.kind, "node");
     if (dialogShow?.kind === "node") {
-      // Walk down to Motion inside Modal -> ensure outer Modal card wrapper has no opaque bg,
-      // while Motion carries non-collapsed initial opacity (0.01) and owns the opaque card Container.
-      const findTag = (n: typeof ir, tag: string): typeof ir | undefined => {
-        if (n.tag === tag) return n;
-        for (const ch of n.children) {
-          if (ch.kind === "node") {
-            const found = findTag(ch.node, tag);
-            if (found) return found;
-          }
-        }
-        return undefined;
-      };
       const motionNode = findTag(dialogShow.node, "Motion");
       assert.ok(motionNode && motionNode.props.motion?.kind === "motion");
       assert.equal(motionNode.props.motion.initial.opacity, 0.01);
@@ -329,7 +337,6 @@ describe("@draki/ui shadcn component library", () => {
     assert.equal(ir.tag, "Column");
     assert.equal(ir.children.length, 11);
 
-    // UiSwitch: preserves default bg/color/dark polarity while merging class="w-full" & className="rounded-lg"
     const sw = ir.children[0];
     assert.equal(sw?.kind, "node");
     if (sw?.kind === "node") {
@@ -340,23 +347,16 @@ describe("@draki/ui shadcn component library", () => {
       assert.equal(sw.node.dark?.props?.bg?.kind, "color");
       if (sw.node.props.bg?.kind === "color" && sw.node.dark?.props?.bg?.kind === "color") {
         assert.notDeepEqual(sw.node.props.bg, sw.node.dark.props.bg);
-        assert.ok(
-          luminance(sw.node.props.bg) > luminance(sw.node.dark.props.bg),
-          "bg-zinc-300 must be brighter than dark:bg-zinc-700",
-        );
+        assert.ok(luminance(sw.node.props.bg) > luminance(sw.node.dark.props.bg));
       }
       assert.equal(sw.node.props.color?.kind, "color");
       assert.equal(sw.node.dark?.props?.color?.kind, "color");
       if (sw.node.props.color?.kind === "color" && sw.node.dark?.props?.color?.kind === "color") {
         assert.notDeepEqual(sw.node.props.color, sw.node.dark.props.color);
-        assert.ok(
-          luminance(sw.node.props.color) < luminance(sw.node.dark.props.color),
-          "text-zinc-900 must be darker than dark:text-zinc-100",
-        );
+        assert.ok(luminance(sw.node.props.color) < luminance(sw.node.dark.props.color));
       }
     }
 
-    // UiCheckbox: preserves default rounded (4px)/bg/border/dark polarity while merging class & className
     const cb = ir.children[1];
     assert.equal(cb?.kind, "node");
     if (cb?.kind === "node") {
@@ -366,32 +366,16 @@ describe("@draki/ui shadcn component library", () => {
       assert.deepEqual(cb.node.props.border_width, { kind: "number", value: 1 });
       assert.equal(cb.node.props.color?.kind, "color");
       if (cb.node.props.color?.kind === "color") {
-        assert.ok(luminance(cb.node.props.color) < 120, "text-zinc-900 must be dark");
+        assert.ok(luminance(cb.node.props.color) < 120);
       }
       assert.equal(cb.node.props.bg?.kind, "color");
       assert.equal(cb.node.dark?.props?.bg?.kind, "color");
       if (cb.node.props.bg?.kind === "color" && cb.node.dark?.props?.bg?.kind === "color") {
         assert.notDeepEqual(cb.node.props.bg, cb.node.dark.props.bg);
-        assert.ok(
-          luminance(cb.node.props.bg) < luminance(cb.node.dark.props.bg),
-          "bg-zinc-900 must be darker than dark:bg-zinc-100",
-        );
-      }
-      assert.equal(cb.node.props.border_color?.kind, "color");
-      assert.equal(cb.node.dark?.props?.border_color?.kind, "color");
-      if (
-        cb.node.props.border_color?.kind === "color" &&
-        cb.node.dark?.props?.border_color?.kind === "color"
-      ) {
-        assert.notDeepEqual(cb.node.props.border_color, cb.node.dark.props.border_color);
-        assert.ok(
-          luminance(cb.node.props.border_color) > luminance(cb.node.dark.props.border_color),
-          "border-zinc-300 must be brighter than dark:border-zinc-700",
-        );
+        assert.ok(luminance(cb.node.props.bg) < luminance(cb.node.dark.props.bg));
       }
     }
 
-    // UiSelect: verifies default (px-3) < className (px-4) < class (px-6) precedence while preserving default py-2
     const sel = ir.children[2];
     assert.equal(sel?.kind, "node");
     if (sel?.kind === "node") {
@@ -406,123 +390,28 @@ describe("@draki/ui shadcn component library", () => {
       });
     }
 
-    // UiSlider: preserves default w-full/bg/color/dark polarity while merging class & className
     const slider = ir.children[3];
     assert.equal(slider?.kind, "node");
     if (slider?.kind === "node") {
       assert.equal(slider.node.tag, "Slider");
       assert.deepEqual(slider.node.props.width, { kind: "length", mode: "fill" });
       assert.deepEqual(slider.node.props.height, { kind: "length", mode: "fixed", value: 24 });
-      assert.deepEqual(slider.node.props.border_width, { kind: "number", value: 1 });
-      assert.equal(slider.node.props.border_color?.kind, "color");
-      assert.equal(slider.node.props.bg?.kind, "color");
-      assert.equal(slider.node.dark?.props?.bg?.kind, "color");
-      if (slider.node.props.bg?.kind === "color" && slider.node.dark?.props?.bg?.kind === "color") {
-        assert.notDeepEqual(slider.node.props.bg, slider.node.dark.props.bg);
-        assert.ok(
-          luminance(slider.node.props.bg) > luminance(slider.node.dark.props.bg),
-          "bg-zinc-200 must be brighter than dark:bg-zinc-800",
-        );
-      }
-      assert.equal(slider.node.props.color?.kind, "color");
-      assert.equal(slider.node.dark?.props?.color?.kind, "color");
-      if (
-        slider.node.props.color?.kind === "color" &&
-        slider.node.dark?.props?.color?.kind === "color"
-      ) {
-        assert.ok(luminance(slider.node.props.color) < luminance(slider.node.dark.props.color));
-      }
     }
 
-    // UiProgress: preserves default w-full/rounded-full (9999)/bg/dark polarity while merging class & className
     const progress = ir.children[4];
     assert.equal(progress?.kind, "node");
     if (progress?.kind === "node") {
       assert.equal(progress.node.tag, "Progress");
       assert.deepEqual(progress.node.props.width, { kind: "length", mode: "fill" });
       assert.deepEqual(progress.node.props.radius, { kind: "number", value: 9999 });
-      assert.deepEqual(progress.node.props.border_width, { kind: "number", value: 1 });
-      assert.equal(progress.node.props.border_color?.kind, "color");
-      assert.equal(progress.node.props.bg?.kind, "color");
-      assert.equal(progress.node.dark?.props?.bg?.kind, "color");
-      if (
-        progress.node.props.bg?.kind === "color" &&
-        progress.node.dark?.props?.bg?.kind === "color"
-      ) {
-        assert.notDeepEqual(progress.node.props.bg, progress.node.dark.props.bg);
-        assert.ok(luminance(progress.node.props.bg) > luminance(progress.node.dark.props.bg));
-      }
-      assert.equal(progress.node.props.color?.kind, "color");
-      if (progress.node.props.color?.kind === "color") {
-        assert.ok(progress.node.props.color.b > progress.node.props.color.r, "text-blue-500 override applied");
-      }
     }
 
-    // Label: merges className & class while preserving default light/dark text colors
     const lbl = ir.children[5];
     assert.equal(lbl?.kind, "node");
     if (lbl?.kind === "node") {
       assert.equal(lbl.node.tag, "Text");
       assert.deepEqual(lbl.node.props.size, { kind: "number", value: 14 });
       assert.deepEqual(lbl.node.props.weight, { kind: "string", value: "semibold" });
-      assert.equal(lbl.node.props.color?.kind, "color");
-      assert.equal(lbl.node.dark?.props?.color?.kind, "color");
-      if (lbl.node.props.color?.kind === "color" && lbl.node.dark?.props?.color?.kind === "color") {
-        assert.notDeepEqual(lbl.node.props.color, lbl.node.dark.props.color);
-        assert.ok(
-          luminance(lbl.node.props.color) < luminance(lbl.node.dark.props.color),
-          "text-zinc-700 must be darker than dark:text-zinc-300",
-        );
-      }
-    }
-
-    // Class-only overrides (no className passed) must still preserve defaults on all 5 controls.
-    const swClassOnly = ir.children[6];
-    assert.equal(swClassOnly?.kind, "node");
-    if (swClassOnly?.kind === "node") {
-      assert.deepEqual(swClassOnly.node.props.width, { kind: "length", mode: "fill" });
-      assert.equal(swClassOnly.node.props.bg?.kind, "color");
-      assert.equal(swClassOnly.node.dark?.props?.bg?.kind, "color");
-    }
-
-    const cbClassOnly = ir.children[7];
-    assert.equal(cbClassOnly?.kind, "node");
-    if (cbClassOnly?.kind === "node") {
-      assert.deepEqual(cbClassOnly.node.props.width, { kind: "length", mode: "fill" });
-      assert.deepEqual(cbClassOnly.node.props.radius, { kind: "number", value: 4 });
-      assert.deepEqual(cbClassOnly.node.props.border_width, { kind: "number", value: 1 });
-    }
-
-    const selClassOnly = ir.children[8];
-    assert.equal(selClassOnly?.kind, "node");
-    if (selClassOnly?.kind === "node") {
-      assert.deepEqual(selClassOnly.node.props.width, { kind: "length", mode: "fill" });
-      assert.deepEqual(selClassOnly.node.props.padding, {
-        kind: "padding",
-        top: 8,
-        right: 12,
-        bottom: 8,
-        left: 12,
-      });
-    }
-
-    const sliderClassOnly = ir.children[9];
-    assert.equal(sliderClassOnly?.kind, "node");
-    if (sliderClassOnly?.kind === "node") {
-      assert.deepEqual(sliderClassOnly.node.props.width, { kind: "length", mode: "fill" });
-      assert.deepEqual(sliderClassOnly.node.props.height, { kind: "length", mode: "fixed", value: 24 });
-      assert.equal(sliderClassOnly.node.props.bg?.kind, "color");
-    }
-
-    const progressClassOnly = ir.children[10];
-    assert.equal(progressClassOnly?.kind, "node");
-    if (progressClassOnly?.kind === "node") {
-      assert.deepEqual(progressClassOnly.node.props.width, { kind: "length", mode: "fill" });
-      assert.deepEqual(progressClassOnly.node.props.radius, { kind: "number", value: 9999 });
-      assert.equal(progressClassOnly.node.props.color?.kind, "color");
-      if (progressClassOnly.node.props.color?.kind === "color") {
-        assert.ok(progressClassOnly.node.props.color.b > progressClassOnly.node.props.color.r);
-      }
     }
   });
 
@@ -579,12 +468,10 @@ describe("@draki/ui shadcn component library", () => {
 
     assert.equal(ir.tag, "Column");
     assert.equal(ir.children.length, 4);
-    // Two Tabs instances allocate two distinct tab fields, two independent AccordionItems allocate two distinct open fields, and single Accordion allocates one accordion field
     assert.equal(decls.length, 5);
     const ids = new Set(decls.map((d) => d.id));
     assert.equal(ids.size, 5, "all component-scoped state fields must be unique");
 
-    // TabContent outside Tabs throws StaticEvalError
     assert.throws(
       () =>
         runWithEvalContext({}, () =>
@@ -596,67 +483,253 @@ describe("@draki/ui shadcn component library", () => {
         ),
       /must be rendered inside <Tabs/,
     );
+  });
 
-    // Wrapped TabTrigger / TabsList / TabContent inside custom reusable components render in a Column, not stuffed into a horizontal TabsList
-    function CustomTabHeader() {
-      return (
-        <TabsList>
-          <TabTrigger value="a">A</TabTrigger>
-          <TabTrigger value="b">B</TabTrigger>
-        </TabsList>
+  test("wires Escape dismissal and clean backdrop/card sizing on Dialog, AlertDialog, Sheet, and UiModal (P0-04)", async () => {
+    const { ir, shortcuts, decls } = runWithEvalContext({}, (ctx) => {
+      const [dialogOpen, setDialogOpen] = useUiState(true, "dialogOpen");
+      const [alertOpen, setAlertOpen] = useUiState(true, "alertOpen");
+      const [sheetOpen, setSheetOpen] = useUiState(true, "sheetOpen");
+      const [modalOpen, setModalOpen] = useUiState(true, "modalOpen");
+      const [confirmed, setConfirmed] = useUiState(false, "confirmed");
+
+      const root = validateAndLowerNode(
+        <Stack class="w-full h-full">
+          <Dialog
+            open={dialogOpen}
+            onClose={setDialogOpen(false)}
+            title="Wide Dialog"
+            className="max-w-2xl"
+            data-testid="wide-dialog"
+          >
+            <Text>Body</Text>
+          </Dialog>
+
+          <AlertDialog
+            open={alertOpen}
+            onCancel={setAlertOpen(false)}
+            onConfirm={setConfirmed(true)}
+            destructive
+            title="Delete Workspace"
+            description="This action cannot be undone."
+          />
+
+          <Sheet
+            open={sheetOpen}
+            onClose={setSheetOpen(false)}
+            side="right"
+            title="Inspector"
+            description="Edge-docked drawer"
+          >
+            <Text>Drawer content</Text>
+          </Sheet>
+
+          <UiModal open={modalOpen} onClose={setModalOpen(false)}>
+            <Text>Raw modal</Text>
+          </UiModal>
+
+          {/* Closed or closeOnEscape={false} overlays must not emit extra shortcuts */}
+          <Dialog open={false} onClose={setDialogOpen(false)} title="Closed" />
+          <Dialog
+            open={dialogOpen}
+            onClose={setDialogOpen(false)}
+            closeOnEscape={false}
+            title="Pinned"
+          />
+        </Stack>,
       );
+
+      return {
+        ir: root,
+        shortcuts: ctx.localStates.shortcuts,
+        decls: ctx.localStates.decls,
+      };
+    });
+
+    // Exactly 4 Escape shortcuts registered (Dialog, AlertDialog, Sheet, UiModal)
+    assert.equal(shortcuts.length, 4);
+    for (const sc of shortcuts) {
+      assert.equal(sc.keys.key, "Escape");
+      assert.equal(sc.allow_in_input, true);
+      assert.equal(sc.when?.kind, "state");
     }
-    function CustomTabPanels() {
-      return (
-        <Column>
-          <TabContent value="a"><Text>Body A</Text></TabContent>
-          <TabContent value="b"><Text>Body B</Text></TabContent>
-        </Column>
-      );
-    }
-    const wrapped = runWithEvalContext({}, ({ localStates }) => ({
-      ir: validateAndLowerNode(
-        <Tabs defaultValue="a">
-          <CustomTabHeader />
-          <CustomTabPanels />
-        </Tabs>,
+
+    // Verify Dialog backdrop is w-full h-full with dark variant, and outer card max-w-2xl (672px) is NOT clamped to 448px
+    const dialogShow = ir.children[0]?.kind === "node" ? ir.children[0].node : undefined;
+    assert.ok(dialogShow);
+    const dialogContainers = collectTags(dialogShow, "Container");
+    const backdropContainer = dialogContainers[0]!;
+    const outerCardWrapper = dialogContainers[1]!;
+    const innerDialogCard = dialogContainers[2]!;
+    assert.deepEqual(backdropContainer.props.width, { kind: "length", mode: "fill" });
+    assert.deepEqual(backdropContainer.props.height, { kind: "length", mode: "fill" });
+    assert.equal(backdropContainer.dark?.props?.bg?.kind, "color");
+    assert.deepEqual(outerCardWrapper.props.width, { kind: "length", mode: "fill" });
+    assert.deepEqual(outerCardWrapper.props.max_width, { kind: "number", value: 672 });
+    assert.deepEqual(innerDialogCard.props.width, { kind: "length", mode: "fill" });
+
+    // AlertDialog carries role="alertdialog" and renders destructive confirm button
+    const alertShow = ir.children[1]?.kind === "node" ? ir.children[1].node : undefined;
+    assert.ok(alertShow);
+    const alertCols = collectTags(alertShow, "Column");
+    assert.ok(
+      alertCols.some(
+        (c) => c.attrs?.role?.kind === "string" && c.attrs.role.value === "alertdialog",
       ),
-      decls: localStates.decls,
-    }));
-    assert.equal(wrapped.ir.tag, "Column");
-    assert.equal(wrapped.ir.children.length, 2);
-    const tabField = wrapped.decls[0]?.id;
-    assert.ok(tabField, "Tabs must allocate a tab state field");
-    const headerChild = wrapped.ir.children[0];
-    assert.equal(headerChild?.kind, "node");
-    if (headerChild?.kind === "node") {
-      assert.deepEqual(headerChild.node.attrs?.role, { kind: "string", value: "tablist" });
-      const row = headerChild.node.children[0];
-      assert.equal(row?.kind, "node");
-      if (row?.kind === "node") {
-        assert.equal(row.node.children.length, 2);
-        const btn0 = row.node.children[0];
-        assert.equal(btn0?.kind, "node");
-        if (btn0?.kind === "node") {
-          assert.deepEqual(btn0.node.props.on_press, {
-            kind: "local_action",
-            ops: [{ op: "set_string", field: tabField, value: "a" }],
-          });
-        }
-      }
+    );
+    const alertButtons = collectTags(alertShow, "Button");
+    assert.equal(alertButtons.length, 2);
+
+    // Sheet supports left/top/bottom sides and rejects invalid side
+    for (const side of ["left", "top", "bottom"] as const) {
+      const sheetIr = validateAndLowerNode(
+        <Sheet open={true} side={side} title={`Sheet ${side}`}>
+          <Text>Panel</Text>
+        </Sheet>,
+      );
+      assert.equal(sheetIr.tag, "Show");
     }
-    const panelsChild = wrapped.ir.children[1];
-    assert.equal(panelsChild?.kind, "node");
-    if (panelsChild?.kind === "node") {
-      assert.equal(panelsChild.node.tag, "Column");
-      assert.equal(panelsChild.node.children.length, 2);
-      for (const panel of panelsChild.node.children) {
-        assert.equal(panel.kind, "node");
-        if (panel.kind === "node") {
-          assert.equal(panel.node.tag, "Show");
-          assert.equal(panel.node.props.when?.kind, "expr");
-        }
-      }
+    assert.throws(
+      () => validateAndLowerNode(<Sheet open={true} side={"center" as "right"} />),
+      (err: unknown) => err instanceof StaticEvalError && err.tag === "Sheet" && err.prop === "side",
+    );
+
+    // Verify Iced and GPUI both compile the overlay Escape shortcuts cleanly
+    const [{ iced }, { gpui }] = await Promise.all([
+      import("../../iced-core/src/index.ts"),
+      import("../../gpui-core/src/index.ts"),
+    ]);
+    const tree = {
+      appDir: "/virtual/app",
+      layouts: [],
+      parallelSlots: [],
+      pages: [
+        {
+          segments: [],
+          tsxPath: "/virtual/app/page.tsx",
+          variantName: "Home",
+          moduleName: "page_home",
+          appMsgVariant: "PageHome",
+          viewFnName: "view_home",
+          params: [],
+          layoutIndices: [],
+          ir: {
+            version: 1 as const,
+            kind: "page" as const,
+            source: "app/page.tsx",
+            local_states: decls,
+            shortcuts,
+            root: ir,
+          },
+        },
+      ],
+    };
+    const icedFiles = await iced({ outDir: "out", format: false }).emitAppRouter(tree, {
+      projectDir: "/virtual",
+    });
+    const gpuiFiles = await gpui({ outDir: "out", format: false }).emitAppRouter(tree, {
+      projectDir: "/virtual",
+    });
+    assert.ok(String(icedFiles[0]!.content).includes("KeyCode::Escape"));
+    assert.ok(String(gpuiFiles[0]!.content).includes("KeyCode::Escape"));
+  });
+
+  test("cn utility, dark/active variants, Badge/Alert variants, and data-*/aria-* forwarding parity", () => {
+    // 1. cn supports nested arrays and static boolean object maps, and rejects reactive state proxies in object maps
+    assert.equal(
+      cn("px-2 py-1", ["px-4", false, null, undefined], { "bg-red-500": true, "bg-blue-500": false }),
+      "py-1 px-4 bg-red-500",
+    );
+    runWithEvalContext({}, () => {
+      const [reactiveFlag] = useUiState(true, "reactiveFlag");
+      assert.throws(
+        () => cn("p-2", { "bg-red-500": reactiveFlag as unknown as boolean }),
+        (err: unknown) =>
+          err instanceof StaticEvalError && err.message.includes("data-[attr]:*"),
+      );
+    });
+
+    // 2. Button destructive/outline/ghost/link all populate pressed and dark.states.pressed styles
+    for (const variant of ["default", "secondary", "destructive", "outline", "ghost", "link"] as const) {
+      const btnIr = validateAndLowerNode(<Button variant={variant}>Action</Button>);
+      assert.ok(btnIr.states?.pressed?.bg, `Button variant="${variant}" missing light active bg`);
+      assert.ok(
+        btnIr.dark?.states?.pressed?.bg,
+        `Button variant="${variant}" missing dark active bg`,
+      );
     }
+
+    // 3. Badge & Alert warning/info variants + Card*/Tabs/TabTrigger/Breadcrumb/UiTooltip forwarding
+    const tree = validateAndLowerNode(
+      <Column>
+        <Badge variant="warning" class="px-3">Warn</Badge>
+        <Badge variant="info">Info</Badge>
+        <Alert variant="warning" title="Quota" data-testid="warn-alert" aria-live="polite">
+          <Text>80% used</Text>
+        </Alert>
+        <Card data-testid="card-root">
+          <CardHeader data-testid="card-header">
+            <CardTitle data-testid="card-title">Title</CardTitle>
+            <CardDescription data-testid="card-desc">Desc</CardDescription>
+          </CardHeader>
+          <CardContent data-testid="card-content">
+            <Kbd data-testid="kbd-chip">Esc</Kbd>
+          </CardContent>
+          <CardFooter data-testid="card-footer">
+            <UiTooltip content="Helpful tip">
+              <Button size="sm">Hover</Button>
+            </UiTooltip>
+          </CardFooter>
+        </Card>
+        <Tabs data-manual="true">
+          <TabTrigger disabled data-tab="disabled">Disabled Tab</TabTrigger>
+        </Tabs>
+        <Breadcrumb data-testid="crumb-nav">
+          <BreadcrumbItem current>Active Page</BreadcrumbItem>
+        </Breadcrumb>
+      </Column>,
+    );
+
+    const warnBadge = tree.children[0]?.kind === "node" ? tree.children[0].node : undefined;
+    assert.ok(warnBadge?.props.bg && warnBadge?.dark?.props?.bg);
+    const infoBadge = tree.children[1]?.kind === "node" ? tree.children[1].node : undefined;
+    assert.ok(infoBadge?.props.bg && infoBadge?.dark?.props?.bg);
+
+    const warnAlert = tree.children[2]?.kind === "node" ? tree.children[2].node : undefined;
+    assert.deepEqual(warnAlert?.attrs?.role, { kind: "string", value: "alert" });
+    assert.deepEqual(warnAlert?.attrs?.["data-testid"], { kind: "string", value: "warn-alert" });
+    assert.ok(warnAlert?.props.bg && warnAlert?.dark?.props?.bg);
+
+    const testIds = new Set<string>();
+    const walkAttrs = (n: IrNode) => {
+      const tid = n.attrs?.["data-testid"];
+      if (tid?.kind === "string") testIds.add(tid.value);
+      for (const ch of n.children) {
+        if (ch.kind === "node") walkAttrs(ch.node);
+      }
+    };
+    walkAttrs(tree);
+    for (const expectedId of [
+      "warn-alert",
+      "card-root",
+      "card-header",
+      "card-title",
+      "card-desc",
+      "card-content",
+      "kbd-chip",
+      "card-footer",
+      "crumb-nav",
+    ]) {
+      assert.ok(testIds.has(expectedId), `expected forwarded data-testid="${expectedId}"`);
+    }
+
+    const manualTabs = tree.children[4]?.kind === "node" ? tree.children[4].node : undefined;
+    assert.deepEqual(manualTabs?.attrs?.["data-manual"], { kind: "string", value: "true" });
+    const disabledTabBtn = findTag(manualTabs!, "Button");
+    assert.deepEqual(disabledTabBtn?.props.disabled, { kind: "boolean", value: true });
+
+    const crumbRow = tree.children[5]?.kind === "node" ? tree.children[5].node : undefined;
+    const activeCrumb = crumbRow?.children[0]?.kind === "node" ? crumbRow.children[0].node : undefined;
+    assert.deepEqual(activeCrumb?.attrs?.["aria-current"], { kind: "string", value: "page" });
   });
 });

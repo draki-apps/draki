@@ -1,5 +1,9 @@
 import {
   StaticEvalError,
+  batch,
+  focus,
+  focusNext as coreFocusNext,
+  focusPrevious as coreFocusPrevious,
   pluginEffect,
   type BoolInput,
   type LocalActionBinding,
@@ -9,6 +13,7 @@ import {
 export type AnnouncementPoliteness = "polite" | "assertive";
 
 const PLUGIN_NAME = "a11y";
+const INVALID_STATIC_ID_PATTERN = /\s|#|[\u0000-\u001f\u007f]/;
 
 function validateNonEmptyStaticString(value: StrInput, fnName: string, paramName: string): StrInput {
   if (typeof value === "string") {
@@ -19,6 +24,30 @@ function validateNonEmptyStaticString(value: StrInput, fnName: string, paramName
     return trimmed;
   }
   return value;
+}
+
+export function normalizeTargetA11yId(
+  rawId: string,
+  callerLabel: string,
+  tag?: string,
+  prop?: string,
+  allowHashPrefix = true,
+): string {
+  if (typeof rawId !== "string") {
+    throw new StaticEvalError(
+      `${callerLabel} requires a non-empty static target ID string.`,
+      tag || prop ? { ...(tag ? { tag } : {}), ...(prop ? { prop } : {}) } : undefined,
+    );
+  }
+  const trimmed = rawId.trim();
+  const stripped = allowHashPrefix && trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (stripped.length === 0 || INVALID_STATIC_ID_PATTERN.test(stripped)) {
+    throw new StaticEvalError(
+      `${callerLabel} requires a non-empty static ID without whitespace or control characters.`,
+      tag || prop ? { ...(tag ? { tag } : {}), ...(prop ? { prop } : {}) } : undefined,
+    );
+  }
+  return stripped;
 }
 
 /**
@@ -52,12 +81,35 @@ export const a11y = {
     return pluginEffect(PLUGIN_NAME, "focus", [validatedId]);
   },
 
+  /**
+   * Moves both native widget focus and `draki-plugin-a11y` tree focus to `targetId`
+   * (accepts `"main-content"` or `"#main-content"`).
+   */
+  focusTarget(targetId: string): LocalActionBinding {
+    const cleanId = normalizeTargetA11yId(targetId, "a11y.focusTarget(targetId)");
+    return batch(focus(cleanId), pluginEffect(PLUGIN_NAME, "focus", [cleanId]));
+  },
+
   focusNext(): LocalActionBinding {
     return pluginEffect(PLUGIN_NAME, "focus_next", []);
   },
 
   focusPrevious(): LocalActionBinding {
     return pluginEffect(PLUGIN_NAME, "focus_prev", []);
+  },
+
+  /**
+   * Advances both native widget focus order and the `draki-plugin-a11y` active focus trap / tree cursor.
+   */
+  cycleFocusNext(): LocalActionBinding {
+    return batch(coreFocusNext(), pluginEffect(PLUGIN_NAME, "focus_next", []));
+  },
+
+  /**
+   * Reverses both native widget focus order and the `draki-plugin-a11y` active focus trap / tree cursor.
+   */
+  cycleFocusPrevious(): LocalActionBinding {
+    return batch(coreFocusPrevious(), pluginEffect(PLUGIN_NAME, "focus_prev", []));
   },
 
   setReducedMotion(enabled: BoolInput): LocalActionBinding {

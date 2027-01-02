@@ -10,12 +10,15 @@ import {
   batch,
   getActiveStylePlugin,
   type BatchableAction,
+  type BoolInput,
   type ButtonProps,
   type ContainerProps,
   type DrakiChild,
   type DrakiElement,
   type EventHandler,
   type MouseAreaProps,
+  type NumInput,
+  type StrInput,
 } from "@draki/core";
 import {
   validateMenuBarConfig,
@@ -69,8 +72,11 @@ export interface MenuBarProps {
   class?: string;
   className?: string;
   style?: ContainerProps["style"];
+  darkStyle?: ContainerProps["darkStyle"];
   itemClass?: string;
   itemStyle?: ButtonProps["style"];
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 interface ItemRenderContext {
@@ -111,9 +117,6 @@ const DEFAULT_BAR_DARK_STYLE: NonNullable<ContainerProps["darkStyle"]> = {
   borderColor: "#27272a",
 };
 
-const DEFAULT_BAR_DARK_CLASS =
-  "dark:bg-zinc-900 dark:text-zinc-100 dark:border-zinc-800";
-
 const DEFAULT_ITEM_STYLE: NonNullable<ButtonProps["style"]> = {
   padding: "4px 8px",
   borderRadius: 4,
@@ -125,6 +128,149 @@ const DEFAULT_SEPARATOR_STYLE: NonNullable<ContainerProps["style"]> = {
   height: 16,
   backgroundColor: "#d4d4d8",
 };
+
+interface ResolvedMenuBarStyles {
+  readonly resolvedBarClass: string | undefined;
+  readonly resolvedBarStyle: ContainerProps["style"];
+  readonly resolvedBarDarkStyle: ContainerProps["darkStyle"];
+}
+
+function tokenizeClassStrings(
+  ...inputs: ReadonlyArray<string | undefined>
+): string[] {
+  const tokens: string[] = [];
+  for (const input of inputs) {
+    if (typeof input !== "string") continue;
+    for (const raw of input.trim().split(/\s+/)) {
+      if (raw.length > 0) {
+        tokens.push(raw);
+      }
+    }
+  }
+  return tokens;
+}
+
+function resolveMenuBarStyles(
+  classAttr: string | undefined,
+  className: string | undefined,
+  style: ContainerProps["style"],
+  darkStyle: ContainerProps["darkStyle"],
+): ResolvedMenuBarStyles {
+  const callerTokens = tokenizeClassStrings(classAttr, className);
+  const resolvedBarClass =
+    callerTokens.length > 0 ? callerTokens.join(" ") : undefined;
+
+  let hasLightWidth = false;
+  let hasLightPadding = false;
+  let hasLightBg = false;
+  let hasLightColor = false;
+  let hasLightBorderWidth = false;
+  let hasLightBorderColor = false;
+
+  let hasDarkBg = false;
+  let hasDarkColor = false;
+  let hasDarkBorderColor = false;
+
+  const stylePlugin = getActiveStylePlugin();
+  if (callerTokens.length > 0 && stylePlugin !== null) {
+    const compiled = stylePlugin.resolveTokens(callerTokens);
+    for (const rule of compiled.rules) {
+      if (rule.selector.state || rule.selector.dataAttr !== undefined) {
+        continue;
+      }
+      if (rule.selector.dark) {
+        for (const decl of rule.declarations) {
+          const prop = decl.property;
+          if (
+            prop === "background-color" ||
+            prop === "background" ||
+            prop === "background-image"
+          ) {
+            hasDarkBg = true;
+          } else if (prop === "color") {
+            hasDarkColor = true;
+          } else if (
+            prop === "border-color" ||
+            prop === "border-bottom-color" ||
+            prop === "border"
+          ) {
+            hasDarkBorderColor = true;
+          }
+        }
+      } else {
+        for (const decl of rule.declarations) {
+          const prop = decl.property;
+          if (prop === "width") {
+            hasLightWidth = true;
+          } else if (prop === "padding" || prop.startsWith("padding-")) {
+            hasLightPadding = true;
+          } else if (
+            prop === "background-color" ||
+            prop === "background" ||
+            prop === "background-image"
+          ) {
+            hasLightBg = true;
+          } else if (prop === "color") {
+            hasLightColor = true;
+          } else if (
+            prop === "border-width" ||
+            prop === "border-bottom-width" ||
+            prop === "border-style"
+          ) {
+            hasLightBorderWidth = true;
+          } else if (
+            prop === "border-color" ||
+            prop === "border-bottom-color"
+          ) {
+            hasLightBorderColor = true;
+          } else if (prop === "border") {
+            hasLightBorderWidth = true;
+            hasLightBorderColor = true;
+          }
+        }
+      }
+    }
+  }
+
+  let resolvedBarStyle: ContainerProps["style"];
+  if (style !== undefined) {
+    resolvedBarStyle = style;
+  } else if (callerTokens.length === 0) {
+    resolvedBarStyle = DEFAULT_BAR_STYLE;
+  } else {
+    const fallbackLight: NonNullable<ContainerProps["style"]> = {};
+    if (!hasLightWidth) fallbackLight.width = DEFAULT_BAR_STYLE.width;
+    if (!hasLightPadding) fallbackLight.padding = DEFAULT_BAR_STYLE.padding;
+    if (!hasLightBg) fallbackLight.backgroundColor = DEFAULT_BAR_STYLE.backgroundColor;
+    if (!hasLightColor) fallbackLight.color = DEFAULT_BAR_STYLE.color;
+    if (!hasLightBorderWidth) {
+      fallbackLight.borderBottomWidth = DEFAULT_BAR_STYLE.borderBottomWidth;
+    }
+    if (!hasLightBorderColor) {
+      fallbackLight.borderColor = DEFAULT_BAR_STYLE.borderColor;
+    }
+    resolvedBarStyle =
+      Object.keys(fallbackLight).length > 0 ? fallbackLight : undefined;
+  }
+
+  const fallbackDark: NonNullable<ContainerProps["darkStyle"]> = {};
+  if (!hasDarkBg) fallbackDark.backgroundColor = DEFAULT_BAR_DARK_STYLE.backgroundColor;
+  if (!hasDarkColor) fallbackDark.color = DEFAULT_BAR_DARK_STYLE.color;
+  if (!hasDarkBorderColor) fallbackDark.borderColor = DEFAULT_BAR_DARK_STYLE.borderColor;
+
+  const mergedDark: NonNullable<ContainerProps["darkStyle"]> = {
+    ...fallbackDark,
+    ...(darkStyle ?? {}),
+  };
+  const resolvedBarDarkStyle =
+    Object.keys(mergedDark).length > 0 ? mergedDark : undefined;
+
+  return {
+    resolvedBarClass,
+    resolvedBarStyle,
+    resolvedBarDarkStyle,
+  };
+}
 
 function defaultActionForItem(
   item: Exclude<MenuItemSpec, { kind: "separator" }>,
@@ -229,18 +375,23 @@ export function MenuBar({
   class: classAttr,
   className,
   style,
+  darkStyle,
   itemClass,
   itemStyle,
+  ...rest
 }: MenuBarProps): DrakiElement {
   validateMenuBarConfig(config);
 
-  const darkClass = getActiveStylePlugin() ? DEFAULT_BAR_DARK_CLASS : undefined;
-  const mergedClasses = [classAttr, className, darkClass]
-    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-    .join(" ");
-  const resolvedBarClass = mergedClasses.length > 0 ? mergedClasses : undefined;
-  const resolvedBarStyle =
-    style ?? (classAttr || className ? undefined : DEFAULT_BAR_STYLE);
+  const extraAttrs: Record<string, BoolInput | StrInput | NumInput> = {};
+  for (const [key, val] of Object.entries(rest)) {
+    if (val === undefined) continue;
+    if ((key.startsWith("data-") && key !== "data-menu-bar") || key.startsWith("aria-")) {
+      extraAttrs[key] = val;
+    }
+  }
+
+  const { resolvedBarClass, resolvedBarStyle, resolvedBarDarkStyle } =
+    resolveMenuBarStyles(classAttr, className, style, darkStyle);
   const itemCtx: ItemRenderContext = {
     onItemClick,
     itemClass,
@@ -250,8 +401,9 @@ export function MenuBar({
 
   return (
     <Container
+      {...extraAttrs}
       data-menu-bar="true"
-      darkStyle={DEFAULT_BAR_DARK_STYLE}
+      {...(resolvedBarDarkStyle ? { darkStyle: resolvedBarDarkStyle } : {})}
       {...(resolvedBarClass ? { class: resolvedBarClass } : {})}
       {...(resolvedBarStyle ? { style: resolvedBarStyle } : {})}
     >

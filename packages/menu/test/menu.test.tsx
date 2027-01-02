@@ -6,8 +6,10 @@ import {
   StaticEvalError,
   Text,
   createContractAction,
+  getActiveStylePlugin,
   renderIrToXml,
   runWithEvalContext,
+  setActiveStylePlugin,
   useUiState,
   validateAndLowerNode,
   type IrChild,
@@ -872,5 +874,121 @@ describe("@draki/menu declarative effects and cross-engine TSX components", () =
       variant: "OnMenuAction",
       args: [{ kind: "literal_string", value: "quit" }],
     });
+  });
+
+  test("MenuBar merges caller dark:* classes and darkStyle over default dark bar styles (P2-10)", async () => {
+    const { registerTailwindStylePlugin } = await import("../../tailwind/src/index.ts");
+    const prevPlugin = getActiveStylePlugin();
+    try {
+      await registerTailwindStylePlugin();
+      const barConfig = defineMenuBar([menuItem({ id: "file.open", label: "Open" })]);
+
+      // 1. Default MenuBar applies DEFAULT_BAR_STYLE (#f4f4f5) and DEFAULT_BAR_DARK_STYLE (#18181b).
+      const defaultBar = validateAndLowerNode(<MenuBar config={barConfig} />);
+      assert.deepEqual(defaultBar.props.bg, { kind: "color", r: 244, g: 244, b: 245 });
+      assert.deepEqual(defaultBar.dark?.props?.bg, { kind: "color", r: 24, g: 24, b: 27 });
+      assert.deepEqual(defaultBar.dark?.props?.color, { kind: "color", r: 250, g: 250, b: 250 });
+      assert.deepEqual(defaultBar.dark?.props?.border_color, { kind: "color", r: 39, g: 39, b: 42 });
+
+      // 2. Caller class="dark:bg-slate-950" wins over default dark bg (#18181b) while keeping light & unoverridden dark defaults.
+      const darkClassOnlyBar = validateAndLowerNode(
+        <MenuBar config={barConfig} class="dark:bg-slate-950" />,
+      );
+      assert.notDeepEqual(darkClassOnlyBar.dark?.props?.bg, { kind: "color", r: 24, g: 24, b: 27 });
+      assert.equal(darkClassOnlyBar.dark?.props?.bg?.kind, "color");
+      if (darkClassOnlyBar.dark?.props?.bg?.kind === "color") {
+        // slate-950 has blue channel > red channel, unlike neutral zinc-900 (#18181b)
+        assert.ok(darkClassOnlyBar.dark.props.bg.b > darkClassOnlyBar.dark.props.bg.r);
+      }
+      assert.deepEqual(darkClassOnlyBar.dark?.props?.color, {
+        kind: "color",
+        r: 250,
+        g: 250,
+        b: 250,
+      });
+      assert.deepEqual(darkClassOnlyBar.dark?.props?.border_color, {
+        kind: "color",
+        r: 39,
+        g: 39,
+        b: 42,
+      });
+      assert.deepEqual(darkClassOnlyBar.props.width, { kind: "length", mode: "fill" });
+      assert.deepEqual(darkClassOnlyBar.props.bg, { kind: "color", r: 244, g: 244, b: 245 });
+
+      // 3. Alphabetically earlier Tailwind tokens (amber < zinc) also win cleanly without being clobbered.
+      const amberBar = validateAndLowerNode(
+        <MenuBar
+          config={barConfig}
+          className="bg-amber-50 dark:bg-amber-900 dark:text-amber-100 dark:border-amber-700"
+          data-testid="custom-menubar"
+          aria-label="Application Menu"
+        />,
+      );
+      assert.notDeepEqual(amberBar.props.bg, { kind: "color", r: 244, g: 244, b: 245 });
+      assert.notDeepEqual(amberBar.dark?.props?.bg, { kind: "color", r: 24, g: 24, b: 27 });
+      assert.notDeepEqual(amberBar.dark?.props?.color, { kind: "color", r: 250, g: 250, b: 250 });
+      assert.notDeepEqual(amberBar.dark?.props?.border_color, {
+        kind: "color",
+        r: 39,
+        g: 39,
+        b: 42,
+      });
+      if (amberBar.dark?.props?.bg?.kind === "color") {
+        assert.ok(
+          amberBar.dark.props.bg.r > amberBar.dark.props.bg.b,
+          "amber-900 is warm red-dominant",
+        );
+      }
+      assert.deepEqual(amberBar.attrs?.["data-testid"], {
+        kind: "string",
+        value: "custom-menubar",
+      });
+      assert.deepEqual(amberBar.attrs?.["aria-label"], {
+        kind: "string",
+        value: "Application Menu",
+      });
+
+      // 4. Caller darkStyle merges over unoverridden DEFAULT_BAR_DARK_STYLE properties.
+      const darkStyleBar = validateAndLowerNode(
+        <MenuBar config={barConfig} darkStyle={{ backgroundColor: "#0f172a" }} />,
+      );
+      assert.deepEqual(darkStyleBar.dark?.props?.bg, { kind: "color", r: 15, g: 23, b: 42 });
+      assert.deepEqual(darkStyleBar.dark?.props?.color, {
+        kind: "color",
+        r: 250,
+        g: 250,
+        b: 250,
+      });
+      assert.deepEqual(darkStyleBar.dark?.props?.border_color, {
+        kind: "color",
+        r: 39,
+        g: 39,
+        b: 42,
+      });
+
+      // 5. Combined dark:* class + explicit darkStyle merges both cleanly.
+      const hybridDarkBar = validateAndLowerNode(
+        <MenuBar
+          config={barConfig}
+          class="dark:bg-slate-900"
+          darkStyle={{ borderColor: "#334155" }}
+        />,
+      );
+      assert.notDeepEqual(hybridDarkBar.dark?.props?.bg, { kind: "color", r: 24, g: 24, b: 27 });
+      assert.deepEqual(hybridDarkBar.dark?.props?.border_color, {
+        kind: "color",
+        r: 51,
+        g: 65,
+        b: 85,
+      });
+      assert.deepEqual(hybridDarkBar.dark?.props?.color, {
+        kind: "color",
+        r: 250,
+        g: 250,
+        b: 250,
+      });
+    } finally {
+      setActiveStylePlugin(prevPlugin);
+    }
   });
 });

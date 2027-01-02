@@ -11,12 +11,20 @@ export {
   type AnnouncementPoliteness,
 } from "./effects.ts";
 export {
+  useFocusTrapShortcuts,
+  useRovingKeyboardNav,
+  type FocusTrapShortcutsOptions,
+  type KeyboardNavOrientation,
+  type RovingKeyboardNavOptions,
+} from "./keyboard.ts";
+export {
   FocusTrap,
   Landmark,
   LiveRegion,
   SkipLink,
   VisuallyHidden,
   type FocusTrapProps,
+  type FocusTrapRole,
   type LandmarkProps,
   type LandmarkRole,
   type LiveRegionProps,

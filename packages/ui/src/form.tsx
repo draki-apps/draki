@@ -1,11 +1,6 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
 import {
-  type BoolInput,
-  type DrakiChild,
-  type NumInput,
-  type StrInput } from "@draki/core";
-import {
   Checkbox,
   Input,
   Progress,
@@ -13,41 +8,57 @@ import {
   Slider,
   Switch,
   Text,
+  type BoolInput,
   type CheckboxProps,
+  type DrakiChild,
   type InputProps,
+  type NumInput,
   type ProgressProps,
   type SelectProps,
   type SliderProps,
+  type StrInput,
   type SwitchProps,
 } from "@draki/core";
 import { cn } from "./utils.ts";
+
+type ExtraHtmlAttrs = {
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
+};
+
+export interface LabelProps extends ExtraHtmlAttrs {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
 
 export function Label({
   className,
   class: klass,
   children,
-}: {
-  className?: string;
-  class?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: LabelProps) {
   return (
-    <Text class={cn("text-xs font-medium text-zinc-700 dark:text-zinc-300", className, klass)}>
+    <Text
+      {...rest}
+      class={cn("text-xs font-medium text-zinc-700 dark:text-zinc-300", className, klass)}
+    >
       {children}
     </Text>
   );
 }
 
+export type UiInputProps = Omit<InputProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiInput({
   className,
   class: klass,
   ...rest
-}: Omit<InputProps, "class" | "className"> & {
-  className?: string;
-  class?: string;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
-}) {
+}: UiInputProps) {
   return (
     <Input
       class={cn(
@@ -60,13 +71,19 @@ export function UiInput({
   );
 }
 
+export type UiSwitchProps = Omit<SwitchProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiSwitch({
   className,
   class: klass,
   size = 18,
   spacing = 8,
   ...rest
-}: Omit<SwitchProps, "class" | "className"> & { className?: string; class?: string }) {
+}: UiSwitchProps) {
   return (
     <Switch
       size={size}
@@ -77,13 +94,19 @@ export function UiSwitch({
   );
 }
 
+export type UiCheckboxProps = Omit<CheckboxProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiCheckbox({
   className,
   class: klass,
   size = 16,
   spacing = 8,
   ...rest
-}: Omit<CheckboxProps, "class" | "className"> & { className?: string; class?: string }) {
+}: UiCheckboxProps) {
   return (
     <Checkbox
       size={size}
@@ -98,11 +121,17 @@ export function UiCheckbox({
   );
 }
 
+export type UiSelectProps = Omit<SelectProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiSelect({
   className,
   class: klass,
   ...rest
-}: Omit<SelectProps, "class" | "className"> & { className?: string; class?: string }) {
+}: UiSelectProps) {
   return (
     <Select
       class={cn("px-3 py-2", className, klass)}
@@ -111,11 +140,17 @@ export function UiSelect({
   );
 }
 
+export type UiSliderProps = Omit<SliderProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiSlider({
   className,
   class: klass,
   ...rest
-}: Omit<SliderProps, "class" | "className"> & { className?: string; class?: string }) {
+}: UiSliderProps) {
   return (
     <Slider
       class={cn(
@@ -128,12 +163,18 @@ export function UiSlider({
   );
 }
 
+export type UiProgressProps = Omit<ProgressProps, "class" | "className"> &
+  ExtraHtmlAttrs & {
+    className?: string;
+    class?: string;
+  };
+
 export function UiProgress({
   className,
   class: klass,
   girth = 6,
   ...rest
-}: Omit<ProgressProps, "class" | "className"> & { className?: string; class?: string }) {
+}: UiProgressProps) {
   return (
     <Progress
       girth={girth}

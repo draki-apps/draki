@@ -3,8 +3,6 @@
 import {
   Column,
   Container,
-  flattenChildList,
-  isComponentOf,
   Link,
   Row,
   Show,
@@ -13,6 +11,8 @@ import {
   Text,
   batch,
   createContext,
+  flattenChildList,
+  isComponentOf,
   useContext,
   useId,
   useUiState,
@@ -28,6 +28,11 @@ import {
 import { GpuiButton, GpuiTab, GpuiTabBar } from "@draki/gpui-core";
 import { cn } from "./utils.ts";
 
+type ExtraHtmlAttrs = {
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
+};
+
 interface KitTabsContextValue {
   readonly active: StrExpr;
   readonly setActive?: StringSetter | ((value: string) => BatchableAction);
@@ -35,29 +40,30 @@ interface KitTabsContextValue {
 
 const KitTabsContext = createContext<KitTabsContextValue | null>(null);
 
-export interface KitTabsProps {
+export interface KitTabsProps extends ExtraHtmlAttrs {
   id?: string;
   variant?: "pill" | "segmented" | "underline" | "outline";
   defaultValue?: string;
   value?: StrExpr;
   onValueChange?: StringSetter | ((value: string) => BatchableAction);
   className?: string;
+  class?: string;
   children?: DrakiChild;
 }
 
-export interface KitTabsListProps {
+export interface KitTabsListProps extends ExtraHtmlAttrs {
   id?: string;
   variant?: "pill" | "segmented" | "underline" | "outline";
   className?: string;
+  class?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 export function KitTabsList({
   id,
   variant = "segmented",
   className,
+  class: klass,
   children,
   ...rest
 }: KitTabsListProps) {
@@ -70,6 +76,7 @@ export function KitTabsList({
       class={cn(
         "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
         className,
+        klass,
       )}
     >
       {children}
@@ -100,18 +107,22 @@ export function KitTabs({
   value,
   onValueChange,
   className,
+  class: klass,
   children,
+  ...rest
 }: KitTabsProps) {
   const resolvedId = resolveOptionalTabsId(id);
+  const mergedClass = cn(className, klass) || undefined;
   if (defaultValue === undefined && value === undefined) {
     return (
       <GpuiTabBar
+        {...rest}
         id={resolvedId}
         variant={variant}
         role="tablist"
         class={cn(
           "p-0.5 gap-0.5 rounded-full bg-[#101213]/7 border border-[#151618]/6 dark:bg-white/11 dark:border-white/10",
-          className,
+          mergedClass,
         )}
       >
         {children}
@@ -137,23 +148,25 @@ export function KitTabs({
   if (hasList) {
     return (
       <KitTabsContext.Provider value={{ active, setActive }}>
-        <Column class={cn("w-full gap-2", className)}>{children}</Column>
+        <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
+          {children}
+        </Column>
       </KitTabsContext.Provider>
     );
   }
 
   if (hasContent) {
     const triggers = flat.filter((c) => isComponentOf(c, KitTabTrigger)) as DrakiChild[];
-    const rest = flat.filter((c) => !isComponentOf(c, KitTabTrigger)) as DrakiChild[];
+    const others = flat.filter((c) => !isComponentOf(c, KitTabTrigger)) as DrakiChild[];
     return (
       <KitTabsContext.Provider value={{ active, setActive }}>
-        <Column class={cn("w-full gap-2", className)}>
+        <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
           {triggers.length > 0 ? (
             <KitTabsList id={resolvedId} variant={variant}>
               {triggers}
             </KitTabsList>
           ) : null}
-          {rest}
+          {others}
         </Column>
       </KitTabsContext.Provider>
     );
@@ -164,7 +177,12 @@ export function KitTabs({
   if (allTriggers) {
     return (
       <KitTabsContext.Provider value={{ active, setActive }}>
-        <KitTabsList id={resolvedId} variant={variant} className={className}>
+        <KitTabsList
+          {...rest}
+          id={resolvedId}
+          variant={variant}
+          className={mergedClass}
+        >
           {children}
         </KitTabsList>
       </KitTabsContext.Provider>
@@ -173,20 +191,21 @@ export function KitTabs({
 
   return (
     <KitTabsContext.Provider value={{ active, setActive }}>
-      <Column class={cn("w-full gap-2", className)}>{children}</Column>
+      <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
+        {children}
+      </Column>
     </KitTabsContext.Provider>
   );
 }
 
-export interface KitTabTriggerProps {
+export interface KitTabTriggerProps extends ExtraHtmlAttrs {
   value?: string;
   active?: BoolInput;
   disabled?: BoolInput;
   onClick?: EventHandler;
   className?: string;
+  class?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Interactive tab trigger with lifted monochrome Liquid Glass lens active state. */
@@ -196,6 +215,7 @@ export function KitTabTrigger({
   disabled,
   onClick,
   className,
+  class: klass,
   children,
   ...rest
 }: KitTabTriggerProps) {
@@ -223,9 +243,10 @@ export function KitTabTrigger({
       data-active={resolvedActive}
       class={cn(
         "px-3.5 py-1 rounded-full text-xs font-medium transition-colors duration-200",
-        "bg-transparent hover:bg-white/45 text-[#5a5c60] dark:hover:bg-white/8 dark:text-[#97989b]",
+        "bg-transparent hover:bg-white/45 active:bg-white/65 text-[#5a5c60] dark:hover:bg-white/8 dark:active:bg-white/12 dark:text-[#97989b]",
         "data-[active]:bg-white data-[active]:text-[#0d0e10] data-[active]:shadow-sm dark:data-[active]:bg-white/16 dark:data-[active]:text-[#f2f3f5]",
         className,
+        klass,
       )}
     >
       {children}
@@ -233,18 +254,19 @@ export function KitTabTrigger({
   );
 }
 
-export interface KitTabContentProps {
+export interface KitTabContentProps extends ExtraHtmlAttrs {
   value: string;
   className?: string;
+  class?: string;
   children?: DrakiChild;
-  "data-testid"?: string;
 }
 
 export function KitTabContent({
   value,
   className,
+  class: klass,
   children,
-  "data-testid": testId,
+  ...rest
 }: KitTabContentProps) {
   const tabsCtx = useContext(KitTabsContext);
   if (!tabsCtx) {
@@ -255,23 +277,23 @@ export function KitTabContent({
   }
   return (
     <Show when={tabsCtx.active.eq(value)}>
-      <Container role="tabpanel" class={cn("w-full", className)} data-testid={testId}>
+      <Container {...rest} role="tabpanel" class={cn("w-full", className, klass)}>
         {children}
       </Container>
     </Show>
   );
 }
 
-export interface KitSidebarItemProps {
+export interface KitSidebarItemProps extends ExtraHtmlAttrs {
   href?: string;
   onClick?: EventHandler;
   icon?: DrakiChild;
   trailing?: DrakiChild;
   active?: BoolInput;
+  disabled?: BoolInput;
   className?: string;
+  class?: string;
   children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Rounded-full iOS 26 sidebar navigation row with translucent accent pill on active selection. */
@@ -281,15 +303,18 @@ export function KitSidebarItem({
   icon,
   trailing,
   active = false,
+  disabled,
   className,
+  class: klass,
   children,
   ...rest
 }: KitSidebarItemProps) {
   const itemClass = cn(
     "w-full px-3 py-2 rounded-full text-[13px] font-medium transition-colors duration-200",
-    "bg-transparent hover:bg-[#101213]/5 text-[#101213] dark:hover:bg-white/8 dark:text-[#f2f3f5]",
+    "bg-transparent hover:bg-[#101213]/5 active:bg-[#101213]/10 text-[#101213] dark:hover:bg-white/8 dark:active:bg-white/14 dark:text-[#f2f3f5]",
     "data-[active]:bg-[#006cec]/12 data-[active]:text-[#005cd4] dark:data-[active]:bg-[#1e89fd]/20 dark:data-[active]:text-[#66b1ff]",
     className,
+    klass,
   );
 
   const inner = (
@@ -311,25 +336,45 @@ export function KitSidebarItem({
     );
   }
   return (
-    <GpuiButton {...rest} variant="ghost" onClick={onClick} data-active={active} class={itemClass}>
+    <GpuiButton
+      {...rest}
+      variant="ghost"
+      disabled={disabled}
+      onClick={onClick}
+      data-active={active}
+      class={itemClass}
+    >
       {inner}
     </GpuiButton>
   );
 }
 
+export interface KitBreadcrumbProps extends ExtraHtmlAttrs {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 /** Breadcrumb trail container. */
 export function KitBreadcrumb({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: KitBreadcrumbProps) {
   return (
-    <Row class={cn("gap-1.5 items-center flex-wrap", className)}>
+    <Row {...rest} class={cn("gap-1.5 items-center flex-wrap", className, klass)}>
       {children}
     </Row>
   );
+}
+
+export interface KitBreadcrumbItemProps extends ExtraHtmlAttrs {
+  href?: string;
+  current?: boolean;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
 }
 
 /** Breadcrumb item (renders a router `<Link>` when `href` is given, or styled `<Text>`). */
@@ -337,20 +382,26 @@ export function KitBreadcrumbItem({
   href,
   current = false,
   className,
+  class: klass,
   children,
-}: {
-  href?: string;
-  current?: boolean;
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: KitBreadcrumbItemProps) {
+  const ariaCurrent =
+    rest["aria-current"] !== undefined
+      ? rest["aria-current"]
+      : current
+        ? "page"
+        : undefined;
   if (href) {
     return (
       <Link
+        {...rest}
+        {...(ariaCurrent !== undefined ? { "aria-current": ariaCurrent } : {})}
         href={href}
         class={cn(
-          "px-1.5 py-0.5 rounded-full text-[13px] font-medium bg-transparent hover:bg-[#101213]/6 text-[#5a5c60] dark:hover:bg-white/10 dark:text-[#97989b]",
+          "px-1.5 py-0.5 rounded-full text-[13px] font-medium bg-transparent hover:bg-[#101213]/6 active:bg-[#101213]/10 text-[#5a5c60] dark:hover:bg-white/10 dark:active:bg-white/15 dark:text-[#97989b]",
           className,
+          klass,
         )}
       >
         {children}
@@ -359,11 +410,14 @@ export function KitBreadcrumbItem({
   }
   return (
     <Text
+      {...rest}
+      {...(ariaCurrent !== undefined ? { "aria-current": ariaCurrent } : {})}
       class={cn(
         current
           ? "text-[13px] font-semibold text-[#0d0e10] dark:text-[#f2f3f5]"
           : "text-[13px] font-medium text-[#5a5c60] dark:text-[#97989b]",
         className,
+        klass,
       )}
     >
       {children}

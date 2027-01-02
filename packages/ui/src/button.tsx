@@ -1,19 +1,15 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
+import { cva, type VariantProps } from "class-variance-authority";
 import {
-  cva,
-  type VariantProps } from "class-variance-authority";
-import {
+  Button as CoreButton,
   Link,
   type BoolInput,
+  type ButtonProps as CoreButtonProps,
+  type DrakiChild,
   type LinkProps,
   type NumInput,
   type StrInput,
-  type DrakiChild,
-  } from "@draki/core";
-import {
-  Button as CoreButton,
-  type ButtonProps as CoreButtonProps,
 } from "@draki/core";
 import { cn } from "./utils.ts";
 
@@ -27,13 +23,13 @@ export const buttonVariants = cva(
         secondary:
           "bg-zinc-100 hover:bg-zinc-200 active:bg-zinc-300 text-zinc-900 dark:bg-zinc-800 dark:hover:bg-zinc-700 dark:active:bg-zinc-600 dark:text-zinc-100",
         destructive:
-          "bg-red-600 hover:bg-red-500 active:bg-red-700 text-white dark:bg-red-700 dark:hover:bg-red-600",
+          "bg-red-600 hover:bg-red-500 active:bg-red-700 text-white dark:bg-red-700 dark:hover:bg-red-600 dark:active:bg-red-800",
         outline:
-          "bg-white hover:bg-zinc-100 text-zinc-900 border border-zinc-200 dark:bg-zinc-950 dark:hover:bg-zinc-900 dark:text-zinc-100 dark:border-zinc-800",
+          "bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-900 border border-zinc-200 dark:bg-zinc-950 dark:hover:bg-zinc-900 dark:active:bg-zinc-800 dark:text-zinc-100 dark:border-zinc-800",
         ghost:
-          "bg-transparent hover:bg-zinc-100 text-zinc-700 dark:hover:bg-zinc-800 dark:text-zinc-300",
+          "bg-transparent hover:bg-zinc-100 active:bg-zinc-200 text-zinc-700 dark:hover:bg-zinc-800 dark:active:bg-zinc-700 dark:text-zinc-300",
         link:
-          "bg-transparent hover:bg-zinc-100/60 text-zinc-900 dark:hover:bg-zinc-800/60 dark:text-zinc-100",
+          "bg-transparent hover:bg-zinc-100/60 active:bg-zinc-200/60 text-zinc-900 dark:hover:bg-zinc-800/60 dark:active:bg-zinc-700/60 dark:text-zinc-100",
       },
       size: {
         default: "px-4 py-2 text-sm",

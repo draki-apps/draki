@@ -1,6 +1,13 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
-import { Row, Spacer, type DrakiChild, type StrInput } from "@draki/core";
+import {
+  Row,
+  Spacer,
+  type BoolInput,
+  type DrakiChild,
+  type NumInput,
+  type StrInput,
+} from "@draki/core";
 import {
   AreaChart,
   BarChart,
@@ -79,7 +86,10 @@ export interface ChartCardProps {
   badge?: DrakiChild;
   footer?: DrakiChild;
   className?: string;
+  class?: string;
   children?: DrakiChild;
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
 }
 
 /** Shadcn-style Card wrapper specifically structured for native data visualizations. */
@@ -89,10 +99,12 @@ export function ChartCard({
   badge,
   footer,
   className,
+  class: klass,
   children,
+  ...rest
 }: ChartCardProps) {
   return (
-    <Card className={cn("w-full", className)}>
+    <Card {...rest} className={cn("w-full", className, klass)}>
       <CardHeader>
         <Row class="w-full items-center gap-2">
           <CardTitle>{title}</CardTitle>

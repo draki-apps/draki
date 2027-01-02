@@ -1,16 +1,11 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource @draki/core */
-import {
-  FiChevronDown,
-  FiChevronRight,
-} from "react-icons/fi";
+import { FiChevronDown, FiChevronRight } from "react-icons/fi";
 import {
   Button as CoreButton,
   Column,
   Container,
   Divider,
-  flattenChildList,
-  isComponentOf,
   Link,
   Row,
   Show,
@@ -19,6 +14,8 @@ import {
   Text,
   batch,
   createContext,
+  flattenChildList,
+  isComponentOf,
   useContext,
   useUiState,
   type BatchableAction,
@@ -32,38 +29,62 @@ import {
 } from "@draki/core";
 import { cn } from "./utils.ts";
 
+type ExtraHtmlAttrs = {
+  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
+  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
+};
+
+export interface BreadcrumbProps extends ExtraHtmlAttrs {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function Breadcrumb({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: BreadcrumbProps) {
   return (
-    <Row class={cn("gap-1 items-center flex-wrap", className)}>
+    <Row {...rest} class={cn("gap-1 items-center flex-wrap", className, klass)}>
       {children}
     </Row>
   );
+}
+
+export interface BreadcrumbItemProps extends ExtraHtmlAttrs {
+  href?: string;
+  current?: boolean;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
 }
 
 export function BreadcrumbItem({
   href,
   current = false,
   className,
+  class: klass,
   children,
-}: {
-  href?: string;
-  current?: boolean;
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: BreadcrumbItemProps) {
+  const ariaCurrent =
+    rest["aria-current"] !== undefined
+      ? rest["aria-current"]
+      : current
+        ? "page"
+        : undefined;
   if (href) {
     return (
       <Link
+        {...rest}
+        {...(ariaCurrent !== undefined ? { "aria-current": ariaCurrent } : {})}
         href={href}
         class={cn(
           "px-1.5 py-0.5 rounded text-xs font-medium bg-transparent hover:bg-zinc-100 text-zinc-500 dark:hover:bg-zinc-800 dark:text-zinc-400 transition-colors duration-200",
           className,
+          klass,
         )}
       >
         {children}
@@ -72,11 +93,14 @@ export function BreadcrumbItem({
   }
   return (
     <Text
+      {...rest}
+      {...(ariaCurrent !== undefined ? { "aria-current": ariaCurrent } : {})}
       class={cn(
         current
           ? "text-xs font-semibold text-zinc-900 dark:text-zinc-100"
           : "text-xs font-medium text-zinc-500 dark:text-zinc-400",
         className,
+        klass,
       )}
     >
       {children}
@@ -95,19 +119,26 @@ interface TabsContextValue {
 
 const TabsContext = createContext<TabsContextValue | null>(null);
 
+export interface TabsListProps extends ExtraHtmlAttrs {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function TabsList({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: TabsListProps) {
   return (
     <Container
+      {...rest}
       role="tablist"
       class={cn(
         "p-1 rounded-lg bg-zinc-100 border border-zinc-200 dark:bg-zinc-900 dark:border-zinc-800",
         className,
+        klass,
       )}
     >
       <Row class="gap-1 items-center">{children}</Row>
@@ -115,26 +146,33 @@ export function TabsList({
   );
 }
 
+export interface TabsProps extends ExtraHtmlAttrs {
+  defaultValue?: string;
+  value?: StrExpr;
+  onValueChange?: StringSetter | ((value: string) => BatchableAction);
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function Tabs({
   defaultValue,
   value,
   onValueChange,
   className,
+  class: klass,
   children,
-}: {
-  defaultValue?: string;
-  value?: StrExpr;
-  onValueChange?: StringSetter | ((value: string) => BatchableAction);
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: TabsProps) {
+  const mergedClass = cn(className, klass) || undefined;
   if (defaultValue === undefined && value === undefined) {
     return (
       <Container
+        {...rest}
         role="tablist"
         class={cn(
           "p-1 rounded-lg bg-zinc-100 border border-zinc-200 dark:bg-zinc-900 dark:border-zinc-800",
-          className,
+          mergedClass,
         )}
       >
         <Row class="gap-1 items-center">{children}</Row>
@@ -160,19 +198,21 @@ export function Tabs({
   if (hasTabsList) {
     return (
       <TabsContext.Provider value={{ active, setActive }}>
-        <Column class={cn("w-full gap-2", className)}>{children}</Column>
+        <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
+          {children}
+        </Column>
       </TabsContext.Provider>
     );
   }
 
   if (hasTabContent) {
     const triggers = flat.filter((c) => isComponentOf(c, TabTrigger)) as DrakiChild[];
-    const rest = flat.filter((c) => !isComponentOf(c, TabTrigger)) as DrakiChild[];
+    const others = flat.filter((c) => !isComponentOf(c, TabTrigger)) as DrakiChild[];
     return (
       <TabsContext.Provider value={{ active, setActive }}>
-        <Column class={cn("w-full gap-2", className)}>
+        <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
           {triggers.length > 0 ? <TabsList>{triggers}</TabsList> : null}
-          {rest}
+          {others}
         </Column>
       </TabsContext.Provider>
     );
@@ -183,34 +223,42 @@ export function Tabs({
   if (allTriggers) {
     return (
       <TabsContext.Provider value={{ active, setActive }}>
-        <TabsList className={className}>{children}</TabsList>
+        <TabsList {...rest} className={mergedClass}>
+          {children}
+        </TabsList>
       </TabsContext.Provider>
     );
   }
 
   return (
     <TabsContext.Provider value={{ active, setActive }}>
-      <Column class={cn("w-full gap-2", className)}>{children}</Column>
+      <Column {...rest} class={cn("w-full gap-2", mergedClass)}>
+        {children}
+      </Column>
     </TabsContext.Provider>
   );
+}
+
+export interface TabTriggerProps extends ExtraHtmlAttrs {
+  value?: string;
+  active?: BoolInput;
+  disabled?: BoolInput;
+  onClick?: EventHandler;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
 }
 
 export function TabTrigger({
   value,
   active,
+  disabled,
   onClick,
   className,
+  class: klass,
   children,
   ...rest
-}: {
-  value?: string;
-  active?: BoolInput;
-  onClick?: EventHandler;
-  className?: string;
-  children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
-}) {
+}: TabTriggerProps) {
   const tabsCtx = useContext(TabsContext);
   const resolvedActive: BoolInput =
     active !== undefined
@@ -230,13 +278,15 @@ export function TabTrigger({
       {...rest}
       role="tab"
       aria-selected={resolvedActive}
+      disabled={disabled}
       onClick={resolvedOnClick}
       data-active={resolvedActive}
       class={cn(
         "px-3 py-1 rounded-md text-xs font-medium transition-colors duration-200",
-        "bg-transparent hover:bg-zinc-200/60 text-zinc-600 dark:hover:bg-zinc-800/60 dark:text-zinc-400",
+        "bg-transparent hover:bg-zinc-200/60 active:bg-zinc-200/90 text-zinc-600 dark:hover:bg-zinc-800/60 dark:active:bg-zinc-800/90 dark:text-zinc-400",
         "data-[active]:bg-white data-[active]:text-zinc-950 data-[active]:shadow-sm dark:data-[active]:bg-zinc-800 dark:data-[active]:text-zinc-50",
         className,
+        klass,
       )}
     >
       {children}
@@ -244,17 +294,20 @@ export function TabTrigger({
   );
 }
 
+export interface TabContentProps extends ExtraHtmlAttrs {
+  value: string;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function TabContent({
   value,
   className,
+  class: klass,
   children,
-  "data-testid": testId,
-}: {
-  value: string;
-  className?: string;
-  children?: DrakiChild;
-  "data-testid"?: string;
-}) {
+  ...rest
+}: TabContentProps) {
   const tabsCtx = useContext(TabsContext);
   if (!tabsCtx) {
     throw new StaticEvalError(
@@ -264,7 +317,7 @@ export function TabContent({
   }
   return (
     <Show when={tabsCtx.active.eq(value)}>
-      <Container role="tabpanel" class={cn("w-full", className)} data-testid={testId}>
+      <Container {...rest} role="tabpanel" class={cn("w-full", className, klass)}>
         {children}
       </Container>
     </Show>
@@ -278,21 +331,26 @@ interface AccordionContextValue {
 
 const AccordionContext = createContext<AccordionContextValue | null>(null);
 
+export interface AccordionProps extends ExtraHtmlAttrs {
+  type?: "single" | "multiple";
+  defaultValue?: string;
+  value?: StrExpr;
+  onValueChange?: StringSetter | ((value: string) => BatchableAction);
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function Accordion({
   type = "multiple",
   defaultValue,
   value,
   onValueChange,
   className,
+  class: klass,
   children,
-}: {
-  type?: "single" | "multiple";
-  defaultValue?: string;
-  value?: StrExpr;
-  onValueChange?: StringSetter | ((value: string) => BatchableAction);
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: AccordionProps) {
   if (type === "single" || defaultValue !== undefined || value !== undefined) {
     let active: StrExpr;
     let setActive: AccordionContextValue["setActive"];
@@ -306,12 +364,27 @@ export function Accordion({
     }
     return (
       <AccordionContext.Provider value={{ active, setActive }}>
-        <Column class={cn("w-full gap-2", className)}>{children}</Column>
+        <Column {...rest} class={cn("w-full gap-2", className, klass)}>
+          {children}
+        </Column>
       </AccordionContext.Provider>
     );
   }
 
-  return <Column class={cn("w-full gap-2", className)}>{children}</Column>;
+  return (
+    <Column {...rest} class={cn("w-full gap-2", className, klass)}>
+      {children}
+    </Column>
+  );
+}
+
+export interface AccordionItemProps extends ExtraHtmlAttrs {
+  value?: string;
+  title: StrInput;
+  defaultOpen?: boolean;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
 }
 
 export function AccordionItem({
@@ -319,16 +392,10 @@ export function AccordionItem({
   title,
   defaultOpen = false,
   className,
+  class: klass,
   children,
-  "data-testid": testId,
-}: {
-  value?: string;
-  title: StrInput;
-  defaultOpen?: boolean;
-  className?: string;
-  children?: DrakiChild;
-  "data-testid"?: string;
-}) {
+  ...rest
+}: AccordionItemProps) {
   const accCtx = useContext(AccordionContext);
   let isOpen: BoolInput;
   let onToggle: EventHandler | undefined;
@@ -347,11 +414,12 @@ export function AccordionItem({
 
   return (
     <Container
+      {...rest}
       data-open={isOpen}
-      data-testid={testId}
       class={cn(
         "w-full rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950",
         className,
+        klass,
       )}
     >
       <Column class="w-full">
@@ -359,7 +427,7 @@ export function AccordionItem({
           onClick={onToggle}
           aria-expanded={isOpen}
           data-open={isOpen}
-          class="w-full px-3 py-2.5 rounded-lg bg-transparent hover:bg-zinc-100 text-zinc-900 dark:hover:bg-zinc-900 dark:text-zinc-100 text-xs font-semibold transition-colors duration-200"
+          class="w-full px-3 py-2.5 rounded-lg bg-transparent hover:bg-zinc-100 active:bg-zinc-200/70 text-zinc-900 dark:hover:bg-zinc-900 dark:active:bg-zinc-800/80 dark:text-zinc-100 text-xs font-semibold transition-colors duration-200"
         >
           <Row class="w-full items-center gap-2">
             <Text class="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
@@ -384,19 +452,26 @@ export function AccordionItem({
   );
 }
 
+export interface SidebarProps extends ExtraHtmlAttrs {
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function Sidebar({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: SidebarProps) {
   return (
     <Row class="h-full">
       <Container
+        {...rest}
         class={cn(
           "w-64 h-full bg-zinc-50 dark:bg-zinc-950 transition-colors duration-200",
           className,
+          klass,
         )}
       >
         <Column class="w-full h-full">{children}</Column>
@@ -408,14 +483,13 @@ export function Sidebar({
 
 export function SidebarHeader({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: SidebarProps) {
   return (
     <Column class="w-full">
-      <Container class={cn("w-full px-4 py-3", className)}>
+      <Container {...rest} class={cn("w-full px-4 py-3", className, klass)}>
         {children}
       </Container>
       <Divider />
@@ -423,19 +497,24 @@ export function SidebarHeader({
   );
 }
 
+export interface SidebarSectionProps extends ExtraHtmlAttrs {
+  title: StrInput;
+  action?: DrakiChild;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function SidebarSection({
   title,
   action,
   className,
+  class: klass,
   children,
-}: {
-  title: StrInput;
-  action?: DrakiChild;
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: SidebarSectionProps) {
   return (
-    <Column class={cn("w-full px-3 py-2 gap-1", className)}>
+    <Column {...rest} class={cn("w-full px-3 py-2 gap-1", className, klass)}>
       <Row class="w-full px-2 py-1 items-center">
         <Text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
           {title}
@@ -448,31 +527,36 @@ export function SidebarSection({
   );
 }
 
+export interface SidebarItemProps extends ExtraHtmlAttrs {
+  href?: string;
+  onClick?: EventHandler;
+  icon?: DrakiChild;
+  trailing?: DrakiChild;
+  active?: BoolInput;
+  disabled?: BoolInput;
+  className?: string;
+  class?: string;
+  children?: DrakiChild;
+}
+
 export function SidebarItem({
   href,
   onClick,
   icon,
   trailing,
   active = false,
+  disabled,
   className,
+  class: klass,
   children,
   ...rest
-}: {
-  href?: string;
-  onClick?: EventHandler;
-  icon?: DrakiChild;
-  trailing?: DrakiChild;
-  active?: BoolInput;
-  className?: string;
-  children?: DrakiChild;
-  [key: `data-${string}`]: BoolInput | StrInput | NumInput | undefined;
-  [key: `aria-${string}`]: BoolInput | StrInput | NumInput | undefined;
-}) {
+}: SidebarItemProps) {
   const itemClass = cn(
     "w-full px-2 py-1.5 rounded-md text-xs font-medium transition-colors duration-200",
-    "bg-transparent hover:bg-zinc-200/50 text-zinc-700 dark:hover:bg-zinc-900 dark:text-zinc-300",
+    "bg-transparent hover:bg-zinc-200/50 active:bg-zinc-200/80 text-zinc-700 dark:hover:bg-zinc-900 dark:active:bg-zinc-800/80 dark:text-zinc-300",
     "data-[active]:bg-zinc-200/80 data-[active]:text-zinc-950 dark:data-[active]:bg-zinc-800 dark:data-[active]:text-zinc-50",
     className,
+    klass,
   );
 
   const inner = (
@@ -494,7 +578,13 @@ export function SidebarItem({
     );
   }
   return (
-    <CoreButton {...rest} onClick={onClick} data-active={active} class={itemClass}>
+    <CoreButton
+      {...rest}
+      disabled={disabled}
+      onClick={onClick}
+      data-active={active}
+      class={itemClass}
+    >
       {inner}
     </CoreButton>
   );
@@ -502,15 +592,14 @@ export function SidebarItem({
 
 export function SidebarFooter({
   className,
+  class: klass,
   children,
-}: {
-  className?: string;
-  children?: DrakiChild;
-}) {
+  ...rest
+}: SidebarProps) {
   return (
     <Column class="w-full">
       <Divider />
-      <Container class={cn("w-full px-3 py-3", className)}>
+      <Container {...rest} class={cn("w-full px-3 py-3", className, klass)}>
         {children}
       </Container>
     </Column>

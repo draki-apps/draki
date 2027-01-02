@@ -246,18 +246,25 @@ function walkNode(
   const effectiveVisuallyHidden =
     inherited.inVisuallyHiddenSubtree || getDataAttrSet(node).has("a11y-visually-hidden");
 
+  const candidateIds = new Set<string>();
   if (node.props.id?.kind === "string") {
-    const idVal = node.props.id.value.trim();
-    if (idVal.length > 0) {
-      if (state.seenIds.has(idVal)) {
-        pushFinding(state, node, inherited.path, {
-          rule: "duplicate-id",
-          severity: "error",
-          message: `Duplicate widget id "${idVal}" detected on <${node.tag}>.`,
-        });
-      } else {
-        state.seenIds.add(idVal);
-      }
+    const trimmed = node.props.id.value.trim();
+    if (trimmed.length > 0) candidateIds.add(trimmed);
+  }
+  const a11yIdAttr = node.attrs?.["data-a11y-id"] ?? node.props["data-a11y-id"];
+  if (a11yIdAttr?.kind === "string") {
+    const trimmed = a11yIdAttr.value.trim();
+    if (trimmed.length > 0) candidateIds.add(trimmed);
+  }
+  for (const idVal of candidateIds) {
+    if (state.seenIds.has(idVal)) {
+      pushFinding(state, node, inherited.path, {
+        rule: "duplicate-id",
+        severity: "error",
+        message: `Duplicate widget id "${idVal}" detected on <${node.tag}>.`,
+      });
+    } else {
+      state.seenIds.add(idVal);
     }
   }
 

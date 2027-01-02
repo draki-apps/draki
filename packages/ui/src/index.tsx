@@ -1,4 +1,4 @@
-export { cn } from "./utils.ts";
+export { cn, type ClassValue } from "./utils.ts";
 export {
   Button,
   NavButton,
@@ -20,8 +20,11 @@ export {
   Badge,
   Kbd,
   Separator,
+  alertVariants,
+  badgeBoxVariants,
   type AlertProps,
   type BadgeProps,
+  type KbdProps,
 } from "./badge.tsx";
 export {
   Label,
@@ -31,6 +34,13 @@ export {
   UiSelect,
   UiSlider,
   UiSwitch,
+  type LabelProps,
+  type UiCheckboxProps,
+  type UiInputProps,
+  type UiProgressProps,
+  type UiSelectProps,
+  type UiSliderProps,
+  type UiSwitchProps,
 } from "./form.tsx";
 export {
   Accordion,
@@ -47,6 +57,17 @@ export {
   TabTrigger,
   Tabs,
   TabsList,
+  type AccordionItemProps,
+  type AccordionProps,
+  type BreadcrumbItemProps,
+  type BreadcrumbProps,
+  type SidebarItemProps,
+  type SidebarProps,
+  type SidebarSectionProps,
+  type TabContentProps,
+  type TabTriggerProps,
+  type TabsListProps,
+  type TabsProps,
 } from "./navigation.tsx";
 export {
   AreaChart,
@@ -73,9 +94,18 @@ export {
   type SparklineProps,
 } from "./chart.tsx";
 export {
+  AlertDialog,
   Dialog,
   EmptyState,
   ScrollPanel,
+  Sheet,
+  UiModal,
   UiTooltip,
+  type AlertDialogProps,
   type DialogProps,
+  type EmptyStateProps,
+  type ScrollPanelProps,
+  type SheetProps,
+  type SheetSide,
+  type UiModalProps,
 } from "./overlay.tsx";
