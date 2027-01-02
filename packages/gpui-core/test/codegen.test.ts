@@ -765,7 +765,10 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("pub fn handle_host_command("));
     assert.ok(code.includes("SystemEvent::RouteChanged"));
     assert.ok(code.includes("SystemEvent::ThemeChanged"));
-    assert.ok(code.includes("draki_gpui_core::sync_system_theme(None, cx)"));
+    assert.ok(code.includes("self.dispatch_inner(msg, None, cx);"));
+    assert.ok(
+      code.includes("draki_gpui_core::sync_system_theme(window.as_deref_mut(), cx)"),
+    );
     assert.ok(code.includes("draki_gpui_core::current_theme_preference()"));
     assert.ok(code.includes("draki_gpui_core::set_current_theme_preference(self.theme_pref);"));
     // Backwards-compatible entry points preserved; App::run delegates cleanly to AppBuilder::run
@@ -2462,15 +2465,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("self.router.jump_to_checked(index).did_navigate()"));
     assert.match(
       code,
-      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*self\.router\.set_loading\(loading\);\s*false\s*\}/,
+      /RouterMessage::SetLoading\(loading\)\s*=>\s*\{\s*if self\.router\.is_loading\(\) != loading \{\s*self\.router\.set_loading\(loading\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
     );
     assert.match(
       code,
-      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*self\.router\.set_error\(err\);\s*false\s*\}/,
+      /RouterMessage::SetError\(err\)\s*=>\s*\{\s*if self\.router\.error\(\) != err\.as_deref\(\) \{\s*self\.router\.set_error\(err\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
     );
     assert.match(
       code,
-      /RouterMessage::ClearError\s*=>\s*\{\s*self\.router\.clear_error\(\);\s*false\s*\}/,
+      /RouterMessage::ClearError\s*=>\s*\{\s*if self\.router\.error\(\)\.is_some\(\) \{\s*self\.router\.clear_error\(\);\s*__draki_mark_dirty\(\);\s*\}\s*false\s*\}/,
     );
     assert.match(
       code,
@@ -3045,7 +3048,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       interceptBlock,
-      /let Some\(mut key_event\) = draki_gpui_core::shortcut::keystroke_to_shortcut_event\(&ev\.keystroke, false\) else \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*app\.pending_bubble_shortcut = None;\s*\}\);\s*return;\s*\};/,
+      /let Some\(mut key_event\) = draki_gpui_core::shortcut::keystroke_to_shortcut_event\(&ev\.keystroke, false\) else \{\s*let needs_reset = \{\s*let app = entity\.read\(cx\);\s*app\.shortcut_consumed_keydown \|\| app\.pending_bubble_shortcut\.is_some\(\)\s*\};\s*if needs_reset \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*app\.pending_bubble_shortcut = None;\s*\}\);\s*\}\s*return;\s*\};\s*if !__draki_is_declared_shortcut\(key_event\.shortcut\) \{\s*let needs_reset = \{\s*let app = entity\.read\(cx\);\s*app\.shortcut_consumed_keydown \|\| app\.pending_bubble_shortcut\.is_some\(\)\s*\};\s*if needs_reset \{\s*entity\.update\(cx, \|app, _cx\| \{\s*app\.shortcut_consumed_keydown = false;\s*app\.pending_bubble_shortcut = None;\s*\}\);\s*\}\s*return;\s*\}\s*let \(matched, should_capture\) = entity\.update\(/,
     );
     assert.match(
       interceptBlock,
@@ -5929,10 +5932,24 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("impl Default for State"));
 
     // All 7 new LocalStateOp mutations + clear_list + remove_at
-    assert.ok(code.includes("self.profile.display_name = v;"));
-    assert.ok(code.includes("self.profile.level = 4;"));
-    assert.ok(code.includes("self.profile.rating = 4.9_f32;"));
-    assert.ok(code.includes('self.profile.tags = vec!["gpui".to_string(), "native".to_string()];'));
+    assert.ok(
+      code.includes(
+        "if self.profile.display_name != v { self.profile.display_name = v; __mark_dirty(); }",
+      ),
+    );
+    assert.ok(
+      code.includes("if self.profile.level != 4 { self.profile.level = 4; __mark_dirty(); }"),
+    );
+    assert.ok(
+      code.includes(
+        "if self.profile.rating != 4.9_f32 { self.profile.rating = 4.9_f32; __mark_dirty(); }",
+      ),
+    );
+    assert.ok(
+      code.includes(
+        'if self.profile.tags.as_slice() != ["gpui", "native"] { self.profile.tags = vec!["gpui".to_string(), "native".to_string()]; __mark_dirty(); }',
+      ),
+    );
     assert.ok(code.includes("self.profile.active = !self.profile.active;"));
     assert.ok(code.includes("self.profile = UiProfile {"));
     assert.ok(code.includes("self.tasks.push(UiTasksItem {"));
@@ -5945,9 +5962,15 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
       /if let Some\(__item\) = self\.tasks\.get_mut\(v\) \{[\s\S]*?__item\.title = "Edited"\.to_string\(\);[\s\S]*?__item\.progress = 0\.8_f32;/,
     );
     assert.ok(code.includes("__item.done = !__item.done;"));
-    assert.ok(code.includes("self.tasks = vec![UiTasksItem {"));
-    assert.ok(code.includes("self.tasks.clear();"));
-    assert.match(code, /if v < self\.tasks\.len\(\) \{\s*self\.tasks\.remove\(v\);\s*\}/);
+    assert.match(
+      code,
+      /\{\s*let __next = vec!\[UiTasksItem \{[^;]+\];\s*if self\.tasks != __next \{ self\.tasks = __next; __mark_dirty\(\); \}\s*\}/,
+    );
+    assert.ok(code.includes("if !self.tasks.is_empty() { self.tasks.clear(); __mark_dirty(); }"));
+    assert.match(
+      code,
+      /if v < self\.tasks\.len\(\) \{\s*self\.tasks\.remove\(v\);\s*__mark_dirty\(\);\s*\}/,
+    );
 
     // List derivations (.filter -> filter_ref on read-only <For>, .map with non-Copy clone & Copy direct, .count, .any, .all, .find, .get, .len)
     assert.ok(code.includes("draki_ops::filter_ref(&state.tasks, |"));
@@ -6482,13 +6505,24 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(code.includes("samples: Vec::new()"));
 
     // Nested field paths in set_struct_field, toggle_struct_field, update_struct_at, toggle_struct_at
-    assert.ok(code.includes('self.user.profile.full_bio = "Systems dev".to_string();'));
-    assert.ok(code.includes("self.user.profile.address.zip_code = 30303;"));
+    assert.ok(
+      code.includes(
+        'if self.user.profile.full_bio != "Systems dev" { self.user.profile.full_bio = "Systems dev".to_string(); __mark_dirty(); }',
+      ),
+    );
+    assert.ok(
+      code.includes(
+        "if self.user.profile.address.zip_code != 30303 { self.user.profile.address.zip_code = 30303; __mark_dirty(); }",
+      ),
+    );
     assert.ok(code.includes("self.user.profile.verified = !self.user.profile.verified;"));
-    assert.ok(code.includes("self.user.profile = UiUserProfile {"));
+    assert.match(
+      code,
+      /\{\s*let __next = UiUserProfile \{[^;]+\};\s*if self\.user\.profile != __next \{ self\.user\.profile = __next; __mark_dirty\(\); \}\s*\}/,
+    );
     assert.ok(code.includes("self.user.badges = vec![UiUserBadgesItem {"));
     assert.ok(code.includes("self.user = UiUser {"));
-    assert.ok(code.includes("self.user = v;"));
+    assert.ok(code.includes("if self.user != v { self.user = v; __mark_dirty(); }"));
     assert.ok(code.includes("self.tasks.push(UiTasksItem {"));
     assert.ok(code.includes("__item.meta.views = 42;"));
     assert.ok(code.includes("__item.meta.author = v;"));
@@ -6880,17 +6914,18 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assertValidRustSyntax(code);
     assert.ok(
       code.includes(
-        'gpui::img(std::path::PathBuf::from("/Applications/Notes.app/Contents/Resources/AppIcon.icns".clone()))',
+        'gpui::img(std::path::PathBuf::from("/Applications/Notes.app/Contents/Resources/AppIcon.icns"))',
       ),
     );
     assert.ok(
       code.includes(
-        "std::path::PathBuf::from(AsRef::<str>::as_ref(&state.icon_path).to_string().clone())",
+        "std::path::PathBuf::from(AsRef::<str>::as_ref(&state.icon_path))",
       ),
     );
     assert.ok(
-      code.includes("std::path::PathBuf::from(AsRef::<str>::as_ref(&item).to_string().clone())"),
+      code.includes("std::path::PathBuf::from(AsRef::<str>::as_ref(&item))"),
     );
+    assert.ok(!code.includes(".to_string().clone()"));
     assert.ok(code.includes("gpui::img(item.clone())"));
     assert.ok(code.includes(".py(gpui::px(8.0_f32)).px(gpui::px(10.0_f32))"));
     assert.ok(code.includes(".gap(gpui::px(4.0_f32))"));
@@ -7420,11 +7455,22 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
         "RecordScalars(state.data.offset, state.data.count_i32, state.data.count_u32, state.data.ts_i64, state.data.seq_u64, state.data.ratio_f32, state.data.ratio_f64)",
       ),
     );
-    // Struct loop fields: Copy scalars (`item.id`, `item.pinned`) have zero `.clone()`, while `String` (`item.title.clone()`) still clones!
-    assert.ok(viewHome.includes("ActivateHit(item.id, item.pinned, item.title.clone())"));
-    assert.ok(viewHome.includes("ActivateHit(index, state.data.active, state.data.query.clone())"));
+    // Struct loop fields: Copy scalars (`item.id`, `item.pinned`) have zero `.clone()` in lazy capture & closure, while `String` (`item.title.clone()`) clones!
+    assert.ok(
+      viewHome.includes(
+        "let __draki_cap_0 = item.id; let __draki_cap_1 = item.pinned; let __draki_cap_2 = item.title.clone();",
+      ),
+    );
+    assert.ok(viewHome.includes("ActivateHit(__draki_cap_0, __draki_cap_1, __draki_cap_2.clone())"));
+    assert.ok(
+      viewHome.includes(
+        "let __draki_cap_0 = state.data.active; let __draki_cap_1 = state.data.query.clone();",
+      ),
+    );
+    assert.ok(viewHome.includes("ActivateHit(index, __draki_cap_0, __draki_cap_1.clone())"));
     // Borrowed scalar loop item (`&usize` from `Vec<usize>::iter()`) dereferences `*item` instead of `item.clone()`
-    assert.ok(viewHome.includes("SelectId(*item)"));
+    assert.ok(viewHome.includes("let __draki_cap_0 = *item;"));
+    assert.ok(viewHome.includes("SelectId(__draki_cap_0)"));
     assert.doesNotMatch(viewHome, /\bactive\.clone\(\)/);
     assert.doesNotMatch(viewHome, /\bselected_idx\.clone\(\)/);
     assert.doesNotMatch(viewHome, /\bitem\.id\.clone\(\)/);
@@ -8381,7 +8427,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     assert.ok(!code.includes("gpui::svg().data("));
     assert.match(
       code,
-      /draki_gpui_core::render_img_compact_devtools\(\(std::path::PathBuf::from\("\/tmp\/draki-icon\.png"\.clone\(\)\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), None, None, \d+u32, devtools_active, devtools_hub\)/,
+      /draki_gpui_core::render_img_compact_devtools\(\(std::path::PathBuf::from\("\/tmp\/draki-icon\.png"\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(20\.0_f32\)\)\), None, None, \d+u32, devtools_active, devtools_hub\)/,
     );
     assert.ok(
       code.includes("__dt_sty_mut(&mut __el,"),
@@ -8960,7 +9006,7 @@ describe("@draki/gpui-core GPUI 0.3 codegen", () => {
     );
     assert.match(
       code,
-      /draki_gpui_core::render_img_compact\(\(std::path::PathBuf::from\("\/tmp\/compact-no-dt\.png"\.clone\(\)\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), None, Some\(0\.9_f32\)\)/,
+      /draki_gpui_core::render_img_compact\(\(std::path::PathBuf::from\("\/tmp\/compact-no-dt\.png"\)\)\.into\(\), None, Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), Some\(gpui::Length::from\(gpui::px\(24\.0_f32\)\)\), None, Some\(0\.9_f32\)\)/,
     );
     assert.ok(!code.includes("render_img_compact_devtools("));
     assert.ok(

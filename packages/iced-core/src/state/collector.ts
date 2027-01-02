@@ -992,41 +992,48 @@ export class AutoMessageCollector {
     if (decl.kind === "bool") {
       valueType = "bool";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [`if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); }`]
+        : [`if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; }`];
     } else if (decl.kind === "float") {
       valueType = "f32";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [`if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); }`]
+        : [`if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; }`];
     } else if (decl.kind === "int") {
       valueType = "i32";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [`if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); }`]
+        : [`if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; }`];
     } else if (decl.kind === "string") {
       valueType = "String";
       if (hasTemplate) {
         if (formatTemplate.includes("{}")) {
           const fmtExpr = `format!(${escapeRustString(formatSetterTemplate(formatTemplate, valVar))})`;
           bodyLines = isScoped
-            ? [`self.${fieldIdent}.insert(v0, ${fmtExpr});`]
-            : [`self.${fieldIdent} = ${fmtExpr};`];
+            ? [
+                `let __next = ${fmtExpr};`,
+                `if self.${fieldIdent}.get(&v0) != Some(&__next) { self.${fieldIdent}.insert(v0, __next); }`,
+              ]
+            : [
+                `let __next = ${fmtExpr};`,
+                `if self.${fieldIdent} != __next { self.${fieldIdent} = __next; }`,
+              ];
         } else {
+          const tmplLit = escapeRustString(formatTemplate);
           bodyLines = isScoped
             ? [
                 `let _ = ${valVar};`,
-                `self.${fieldIdent}.insert(v0, ${escapeRustString(formatTemplate)}.to_string());`,
+                `if self.${fieldIdent}.get(&v0).map(String::as_str) != Some(${tmplLit}) { self.${fieldIdent}.insert(v0, ${tmplLit}.to_string()); }`,
               ]
             : [
                 `let _ = ${valVar};`,
-                `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`,
+                `if self.${fieldIdent} != ${tmplLit} { self.${fieldIdent} = ${tmplLit}.to_string(); }`,
               ];
         }
       } else {
         bodyLines = isScoped
-          ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-          : [`self.${fieldIdent} = ${valVar};`];
+          ? [`if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); }`]
+          : [`if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; }`];
       }
     } else {
       throw new StaticEvalError(

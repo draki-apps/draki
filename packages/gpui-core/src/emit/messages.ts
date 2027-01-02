@@ -8,6 +8,7 @@ import {
   type PrimitiveTag,
 } from "@draki/core";
 import { STRING_RETURN_OPS } from "../ops_emit.ts";
+import { resolveLoopItemRustType, resolveStateExprRustType } from "./actions.ts";
 import { isLoopItemOwned, type EmitViewContext } from "./context.ts";
 import {
   emitIrBoolExpr,
@@ -95,18 +96,44 @@ export function normalizeTextChildren(children: readonly IrChild[]): IrChild[] {
   return out;
 }
 
+function isStringLikeRustType(rustType: string | undefined): boolean {
+  if (!rustType) return false;
+  const stripped = rustType.replace(/^(?:&\s*(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?)*/, "").trim();
+  const norm = stripped.replace(/^::/, "");
+  return (
+    norm === "String" ||
+    norm === "str" ||
+    norm === "std::string::String" ||
+    norm === "alloc::string::String" ||
+    norm === "gpui::SharedString" ||
+    norm === "SharedString"
+  );
+}
+
 /**
- * Returns a `&str` expression for a UI-state binding statically known to be a `String` field
- * (or scoped string lookup), or `undefined` when the field type is unknown / non-string.
+ * Returns a `&str` expression for a UI-state or contract-state binding statically known to be a
+ * `String` / `&str` field (or scoped string lookup), or `undefined` when the type is unknown / non-string.
  */
 function emitKnownStringStateRef(
   child: Extract<IrChild, { kind: "state" }>,
   ctx: EmitViewContext,
 ): string | undefined {
   const info = resolveUiStateField(child.path, ctx, child.source, child.index_var, child.key_expr);
-  if (info?.fieldKind !== "string") return undefined;
+  if (info) {
+    if (info.fieldKind !== "string") return undefined;
+    const code = emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr);
+    return info.isScoped ? code : `AsRef::<str>::as_ref(&${code})`;
+  }
+  const rustTy = resolveStateExprRustType(
+    child.path,
+    ctx,
+    child.source,
+    child.index_var,
+    child.key_expr,
+  );
+  if (!isStringLikeRustType(rustTy)) return undefined;
   const code = emitStatePathExpr(child.path, ctx, child.source, child.index_var, child.key_expr);
-  return info.isScoped ? code : `AsRef::<str>::as_ref(&${code})`;
+  return `&${code}`;
 }
 
 /**
@@ -141,7 +168,12 @@ export function emitOwnedTextChildren(
       return `${emitStatePathExpr(only.path, ctx, only.source, only.index_var, only.key_expr)}.to_string()`;
     }
     if (only.kind === "loop_item") {
-      return `${loopItemExpr(only.var_name, only.path)}.to_string()`;
+      const itemExpr = loopItemExpr(only.var_name, only.path);
+      const itemRustTy = resolveLoopItemRustType(only.var_name, only.path, ctx);
+      if (isStringLikeRustType(itemRustTy)) {
+        return `gpui::SharedString::new(&${itemExpr})`;
+      }
+      return `${itemExpr}.to_string()`;
     }
     if (only.kind === "loop_index") {
       return `${assertIdent(only.var_name, "loop index")}.to_string()`;

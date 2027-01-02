@@ -687,37 +687,148 @@ function emitDynamicActionArg(arg: ActionPayloadArg, ctx: EmitViewContext): stri
   }
 }
 
-function emitLocalContractAction(
+export interface LazyGpuiClosurePlan {
+  readonly preLets: readonly string[];
+  readonly lazyMsgExpr: string;
+}
+
+interface LazyCaptureEntry {
+  readonly varName: string;
+  readonly initExpr: string;
+  isCopy: boolean;
+}
+
+class LazyCapturePool {
+  readonly entries: LazyCaptureEntry[] = [];
+  private readonly byInit = new Map<string, LazyCaptureEntry>();
+  private nextIdx = 0;
+
+  capture(initExpr: string, isCopy: boolean): string {
+    let entry = this.byInit.get(initExpr);
+    if (!entry) {
+      const varName = `__draki_cap_${this.nextIdx++}`;
+      entry = { varName, initExpr, isCopy };
+      this.byInit.set(initExpr, entry);
+      this.entries.push(entry);
+    } else if (!isCopy) {
+      entry.isCopy = false;
+    }
+    return entry.isCopy ? entry.varName : `${entry.varName}.clone()`;
+  }
+
+  toPreLets(): string[] {
+    return this.entries.map((e) => `let ${e.varName} = ${e.initExpr};`);
+  }
+}
+
+let lastLazyClosurePlan: { forMsgExpr: string; plan: LazyGpuiClosurePlan } | undefined;
+
+function setLazyGpuiClosurePlan(msgExpr: string, plan: LazyGpuiClosurePlan): void {
+  lastLazyClosurePlan = { forMsgExpr: msgExpr, plan };
+}
+
+/**
+ * Consumes a pending lazy closure plan registered by the immediately preceding
+ * {@link emitAppMessageExpr} call for `<For>` rows or multi-action batches so `AppMessage` /
+ * `Vec<Message>` is constructed inside the event closure instead of eagerly per render frame.
+ */
+export function takeLazyGpuiClosurePlan(msgExpr: string): LazyGpuiClosurePlan | undefined {
+  const pending = lastLazyClosurePlan;
+  lastLazyClosurePlan = undefined;
+  if (!pending || pending.forMsgExpr !== msgExpr) return undefined;
+  return pending.plan;
+}
+
+function isInClosureConstructibleExpr(arg: IrExpr): boolean {
+  return (
+    arg.kind === "literal_bool" ||
+    arg.kind === "literal_number" ||
+    arg.kind === "literal_string" ||
+    arg.kind === "literal_string_list" ||
+    arg.kind === "loop_index"
+  );
+}
+
+function isContractArgCopy(
+  arg: IrExpr,
+  ctx: EmitViewContext,
+  expectedRustType?: string,
+): boolean {
+  if (isCopyScalarRustType(expectedRustType)) return true;
+  if (arg.kind === "literal_bool" || arg.kind === "literal_number" || arg.kind === "loop_index") {
+    return true;
+  }
+  if (arg.kind === "state") {
+    const info = resolveUiStateField(arg.path, ctx, arg.source, arg.index_var, arg.key_expr);
+    if (info && (info.fieldKind === "bool" || info.fieldKind === "int" || info.fieldKind === "float")) {
+      return true;
+    }
+    const stateRustTy = resolveStateExprRustType(
+      arg.path,
+      ctx,
+      arg.source,
+      arg.index_var,
+      arg.key_expr,
+    );
+    return isCopyScalarRustType(stateRustTy);
+  }
+  if (arg.kind === "loop_item") {
+    return isCopyScalarRustType(resolveLoopItemRustType(arg.var_name, arg.path, ctx));
+  }
+  if (arg.kind === "op_call" && (COPY_RETURN_OPS.has(arg.op) || USIZE_RETURN_OPS.has(arg.op))) {
+    return true;
+  }
+  if (arg.kind === "method_call") {
+    return isCopyScalarRustType(
+      ctx.contract?.methods.find((m) => m.name === arg.method)?.returnRustType,
+    );
+  }
+  return false;
+}
+
+function emitLocalContractActionPair(
   val: Extract<IrValue, { kind: "contract_action" }>,
   tag: PrimitiveTag,
   propName: string,
   ctx: EmitViewContext,
-): string {
+  pool: LazyCapturePool | undefined,
+): { eager: string; lazy: string } {
   const enumPath = resolveMsgEnumPath("data", tag, propName, ctx);
   const variant = assertIdent(val.variant, "contract action variant");
-  const variantWithArgs =
-    val.args && val.args.length > 0
-      ? `${variant}(${val.args
-          .map((a, idx) =>
-            emitContractActionArg(
-              a,
-              val.enumType,
-              ctx,
-              resolveContractVariantParamRustType(variant, idx, ctx.contract),
-            ),
-          )
-          .join(", ")})`
-      : variant;
-  const inner = `${enumPath}::${variantWithArgs}`;
-  return ctx.dataMsgWrap ? ctx.dataMsgWrap(inner) : inner;
+  let eagerArgs: string[] = [];
+  let lazyArgs: string[] = [];
+  if (val.args && val.args.length > 0) {
+    for (let idx = 0; idx < val.args.length; idx++) {
+      const a = val.args[idx]!;
+      const expectedTy = resolveContractVariantParamRustType(variant, idx, ctx.contract);
+      const eagerArg = emitContractActionArg(a, val.enumType, ctx, expectedTy);
+      eagerArgs.push(eagerArg);
+      if (!pool || isInClosureConstructibleExpr(a) || isStaticAppMessageExpr(eagerArg)) {
+        lazyArgs.push(eagerArg);
+      } else {
+        lazyArgs.push(pool.capture(eagerArg, isContractArgCopy(a, ctx, expectedTy)));
+      }
+    }
+  }
+  const eagerVariant =
+    eagerArgs.length > 0 ? `${variant}(${eagerArgs.join(", ")})` : variant;
+  const lazyVariant =
+    lazyArgs.length > 0 ? `${variant}(${lazyArgs.join(", ")})` : variant;
+  const eagerInner = `${enumPath}::${eagerVariant}`;
+  const lazyInner = `${enumPath}::${lazyVariant}`;
+  return {
+    eager: ctx.dataMsgWrap ? ctx.dataMsgWrap(eagerInner) : eagerInner,
+    lazy: ctx.dataMsgWrap ? ctx.dataMsgWrap(lazyInner) : lazyInner,
+  };
 }
 
-function emitLocalUiAction(
+function emitLocalUiActionPair(
   val: Extract<IrValue, { kind: "local_action" }>,
   tag: PrimitiveTag,
   propName: string,
   ctx: EmitViewContext,
-): string {
+  pool: LazyCapturePool | undefined,
+): { eager: string; lazy: string } {
   if (!ctx.autoMessages) {
     throw new StaticEvalError(
       `<${tag} ${propName}> uses useUiState() action outside an auto-state module.`,
@@ -725,15 +836,43 @@ function emitLocalUiAction(
   }
   const enumPath = resolveMsgEnumPath("ui", tag, propName, ctx);
   const info = ctx.autoMessages.registerActionWithParams(val.ops);
-  const callArgs: string[] = [
-    ...info.indexVars.map((v) => assertIdent(v, "loop index")),
-    ...info.keyExprs.map((ke) => emitKeyStringExpr(ke, ctx)),
-    ...info.dynamicArgs.map((da) => emitDynamicActionArg(da, ctx)),
-  ];
-  const variantExpr =
-    callArgs.length > 0 ? `${info.variantName}(${callArgs.join(", ")})` : info.variantName;
-  const inner = `${enumPath}::${variantExpr}`;
-  return ctx.uiMsgWrap ? ctx.uiMsgWrap(inner) : inner;
+  const eagerArgs: string[] = [];
+  const lazyArgs: string[] = [];
+  for (const v of info.indexVars) {
+    const ident = assertIdent(v, "loop index");
+    eagerArgs.push(ident);
+    lazyArgs.push(ident);
+  }
+  for (const ke of info.keyExprs) {
+    const eagerKey = emitKeyStringExpr(ke, ctx);
+    eagerArgs.push(eagerKey);
+    if (!pool || isInClosureConstructibleExpr(ke) || isStaticAppMessageExpr(eagerKey)) {
+      lazyArgs.push(eagerKey);
+    } else {
+      lazyArgs.push(pool.capture(eagerKey, false));
+    }
+  }
+  for (const da of info.dynamicArgs) {
+    const eagerDyn = emitDynamicActionArg(da, ctx);
+    eagerArgs.push(eagerDyn);
+    const isCopy =
+      da.kind === "bool" || da.kind === "int" || da.kind === "float" || da.kind === "usize";
+    if (!pool || isInClosureConstructibleExpr(da.expr) || isStaticAppMessageExpr(eagerDyn)) {
+      lazyArgs.push(eagerDyn);
+    } else {
+      lazyArgs.push(pool.capture(eagerDyn, isCopy));
+    }
+  }
+  const eagerVariant =
+    eagerArgs.length > 0 ? `${info.variantName}(${eagerArgs.join(", ")})` : info.variantName;
+  const lazyVariant =
+    lazyArgs.length > 0 ? `${info.variantName}(${lazyArgs.join(", ")})` : info.variantName;
+  const eagerInner = `${enumPath}::${eagerVariant}`;
+  const lazyInner = `${enumPath}::${lazyVariant}`;
+  return {
+    eager: ctx.uiMsgWrap ? ctx.uiMsgWrap(eagerInner) : eagerInner,
+    lazy: ctx.uiMsgWrap ? ctx.uiMsgWrap(lazyInner) : lazyInner,
+  };
 }
 
 function emitRouteMessage(val: Extract<IrValue, { kind: "route_action" }>): string {
@@ -749,13 +888,13 @@ function emitRouteMessage(val: Extract<IrValue, { kind: "route_action" }>): stri
   }
 }
 
-/** Emits an owned `AppMessage` expression for a unit event handler (click, press, submit). */
-export function emitAppMessageExpr(
+function emitAppMessageExprPair(
   val: IrValue,
   tag: PrimitiveTag,
   propName: string,
   ctx: EmitViewContext,
-): string {
+  pool: LazyCapturePool | undefined,
+): { eager: string; lazy: string } {
   if (val.kind === "router_action") {
     const routerVariant =
       val.action === "clear_error"
@@ -765,7 +904,8 @@ export function emitAppMessageExpr(
           : val.message === null
             ? "RouterMessage::SetError(None)"
             : `RouterMessage::SetError(Some(${escapeRustString(val.message)}.to_string()))`;
-    return `AppMessage::Router(${routerVariant})`;
+    const expr = `AppMessage::Router(${routerVariant})`;
+    return { eager: expr, lazy: expr };
   }
   if (val.kind === "theme_action") {
     const themeVariant =
@@ -776,46 +916,98 @@ export function emitAppMessageExpr(
           : val.action === "set_system"
             ? "ThemeMessage::SetSystem"
             : "ThemeMessage::SetDark";
-    return `AppMessage::Theme(${themeVariant})`;
+    const expr = `AppMessage::Theme(${themeVariant})`;
+    return { eager: expr, lazy: expr };
   }
   if (val.kind === "route_action") {
-    return `AppMessage::Router(${emitRouteMessage(val)})`;
+    const expr = `AppMessage::Router(${emitRouteMessage(val)})`;
+    return { eager: expr, lazy: expr };
   }
   if (val.kind === "local_action") {
-    return wrapAppMessage(emitLocalUiAction(val, tag, propName, ctx), tag, propName, ctx);
+    const pair = emitLocalUiActionPair(val, tag, propName, ctx, pool);
+    return {
+      eager: wrapAppMessage(pair.eager, tag, propName, ctx),
+      lazy: wrapAppMessage(pair.lazy, tag, propName, ctx),
+    };
   }
   if (val.kind === "contract_action") {
-    return wrapAppMessage(emitLocalContractAction(val, tag, propName, ctx), tag, propName, ctx);
+    const pair = emitLocalContractActionPair(val, tag, propName, ctx, pool);
+    return {
+      eager: wrapAppMessage(pair.eager, tag, propName, ctx),
+      lazy: wrapAppMessage(pair.lazy, tag, propName, ctx),
+    };
   }
   if (val.kind === "combined_action") {
     if (val.actions.length === 0) {
       throw new StaticEvalError(`<${tag} ${propName}> combined action cannot be empty.`);
     }
     if (val.actions.length === 1) {
-      return emitAppMessageExpr(val.actions[0]!, tag, propName, ctx);
+      return emitAppMessageExprPair(val.actions[0]!, tag, propName, ctx, pool);
     }
     const allUnitLocal = val.actions.every(
       (act) => act.kind === "contract_action" || act.kind === "local_action",
     );
     if (allUnitLocal && ctx.batchMsgCtor) {
-      const innerMsgs = val.actions.map((act) =>
+      const innerPairs = val.actions.map((act) =>
         act.kind === "contract_action"
-          ? emitLocalContractAction(act, tag, propName, ctx)
-          : emitLocalUiAction(act as Extract<IrValue, { kind: "local_action" }>, tag, propName, ctx),
+          ? emitLocalContractActionPair(act, tag, propName, ctx, pool)
+          : emitLocalUiActionPair(
+              act as Extract<IrValue, { kind: "local_action" }>,
+              tag,
+              propName,
+              ctx,
+              pool,
+            ),
       );
-      return wrapAppMessage(
-        `${ctx.batchMsgCtor}(vec![${innerMsgs.join(", ")}])`,
-        tag,
-        propName,
-        ctx,
-      );
+      return {
+        eager: wrapAppMessage(
+          `${ctx.batchMsgCtor}(vec![${innerPairs.map((p) => p.eager).join(", ")}])`,
+          tag,
+          propName,
+          ctx,
+        ),
+        lazy: wrapAppMessage(
+          `${ctx.batchMsgCtor}(vec![${innerPairs.map((p) => p.lazy).join(", ")}])`,
+          tag,
+          propName,
+          ctx,
+        ),
+      };
     }
-    const appMsgs = val.actions.map((act) => emitAppMessageExpr(act, tag, propName, ctx));
-    return `AppMessage::Batch(vec![${appMsgs.join(", ")}])`;
+    const appPairs = val.actions.map((act) =>
+      emitAppMessageExprPair(act, tag, propName, ctx, pool),
+    );
+    return {
+      eager: `AppMessage::Batch(vec![${appPairs.map((p) => p.eager).join(", ")}])`,
+      lazy: `AppMessage::Batch(vec![${appPairs.map((p) => p.lazy).join(", ")}])`,
+    };
   }
   throw new StaticEvalError(
     `<${tag} ${propName}> expected contract action, useUiState() action, router/route action (useRoute()), or theme action binding.`,
   );
+}
+
+/** Emits an owned `AppMessage` expression for a unit event handler (click, press, submit). */
+export function emitAppMessageExpr(
+  val: IrValue,
+  tag: PrimitiveTag,
+  propName: string,
+  ctx: EmitViewContext,
+): string {
+  lastLazyClosurePlan = undefined;
+  const shouldPlanLazy =
+    Boolean(ctx.idCounter) &&
+    ((ctx.loopIndexVars?.length ?? 0) > 0 ||
+      (val.kind === "combined_action" && val.actions.length > 1));
+  const pool = shouldPlanLazy ? new LazyCapturePool() : undefined;
+  const { eager, lazy } = emitAppMessageExprPair(val, tag, propName, ctx, pool);
+  if (pool && !isStaticAppMessageExpr(eager)) {
+    setLazyGpuiClosurePlan(eager, {
+      preLets: pool.toPreLets(),
+      lazyMsgExpr: lazy,
+    });
+  }
+  return eager;
 }
 
 function buildPayloadAppMessage(
@@ -827,7 +1019,15 @@ function buildPayloadAppMessage(
   hoistKeyForClosure: boolean,
 ): { preLet: string; msgExpr: string } {
   if (isUnitActionValue(val)) {
-    return { preLet: "", msgExpr: emitAppMessageExpr(val, tag, propName, ctx) };
+    const eager = emitAppMessageExpr(val, tag, propName, ctx);
+    const plan = takeLazyGpuiClosurePlan(eager);
+    if (hoistKeyForClosure && plan) {
+      return {
+        preLet: plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "",
+        msgExpr: plan.lazyMsgExpr,
+      };
+    }
+    return { preLet: "", msgExpr: eager };
   }
 
   let variant: string;
@@ -1114,6 +1314,14 @@ export interface GpuiClosureOptions {
 }
 
 function emitGpuiDispatchClosure(msgExpr: string, opts: GpuiClosureOptions | undefined): string {
+  const plan = takeLazyGpuiClosurePlan(msgExpr);
+  if (opts?.lazy === false) {
+    return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
+  }
+  if (plan) {
+    const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+    return `{ let __draki_app = cx.entity(); ${pre}move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${plan.lazyMsgExpr}, window, cx)); } }`;
+  }
   const lazy = opts?.lazy ?? isStaticAppMessageExpr(msgExpr);
   if (lazy) {
     return `{ let __draki_app = cx.entity(); move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } }`;
@@ -1123,7 +1331,7 @@ function emitGpuiDispatchClosure(msgExpr: string, opts: GpuiClosureOptions | und
 
 /**
  * Wraps an `AppMessage` expression in a GPUI `.on_click(...)` closure using `cx.entity()`.
- * Static messages (see {@link isStaticAppMessageExpr}) are constructed on click instead of per frame.
+ * Static and `<For>`-row/batch messages are constructed on click instead of per frame.
  */
 export function emitGpuiClickClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
   return emitGpuiDispatchClosure(msgExpr, opts);
@@ -1131,9 +1339,17 @@ export function emitGpuiClickClosure(msgExpr: string, opts?: GpuiClosureOptions)
 
 /**
  * Wraps an `AppMessage` expression in a GPUI mouse handler closure that calls `cx.stop_propagation()`.
- * Static messages (see {@link isStaticAppMessageExpr}) are constructed inside the closure instead of per frame.
+ * Static and `<For>`-row/batch messages are constructed inside the closure instead of per frame.
  */
 export function emitGpuiStopPropClosure(msgExpr: string, opts?: GpuiClosureOptions): string {
+  const plan = takeLazyGpuiClosurePlan(msgExpr);
+  if (opts?.lazy === false) {
+    return `{ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_, window, cx| { cx.stop_propagation(); __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } }`;
+  }
+  if (plan) {
+    const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+    return `{ let __draki_app = cx.entity(); ${pre}move |_, window, cx| { cx.stop_propagation(); __draki_app.update(cx, |this, cx| this.dispatch(${plan.lazyMsgExpr}, window, cx)); } }`;
+  }
   const lazy = opts?.lazy ?? isStaticAppMessageExpr(msgExpr);
   if (lazy) {
     return `{ let __draki_app = cx.entity(); move |_, window, cx| { cx.stop_propagation(); __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } }`;

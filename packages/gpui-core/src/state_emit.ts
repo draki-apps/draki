@@ -642,21 +642,36 @@ export class AutoMessageCollector {
       this.variants.push({
         variantName,
         payloadTypes: ["String", "Option<String>"],
-        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        bodyLines: [
+          `if let Some(text) = v1 && self.${targetField}.get(&v0) != Some(&text) {`,
+          `    self.${targetField}.insert(v0, text);`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
       this.variants.push({
         variantName,
         payloadTypes: ["usize", "Option<String>"],
-        bodyLines: ["if let Some(text) = v1 {", `    self.${targetField}.insert(v0, text);`, "}"],
+        bodyLines: [
+          `if let Some(text) = v1 && self.${targetField}.get(&v0) != Some(&text) {`,
+          `    self.${targetField}.insert(v0, text);`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     } else {
       this.variants.push({
         variantName,
         payloadType: "Option<String>",
-        bodyLines: ["if let Some(text) = v {", `    self.${targetField} = text;`, "}"],
+        bodyLines: [
+          `if let Some(text) = v && self.${targetField} != text {`,
+          `    self.${targetField} = text;`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     }
@@ -674,21 +689,36 @@ export class AutoMessageCollector {
       this.variants.push({
         variantName,
         payloadTypes: ["String", "Option<String>"],
-        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        bodyLines: [
+          `if let Some(value) = v1 && self.${targetField}.get(&v0) != Some(&value) {`,
+          `    self.${targetField}.insert(v0, value);`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     } else if ("scoped_by_index" in decl && decl.scoped_by_index) {
       this.variants.push({
         variantName,
         payloadTypes: ["usize", "Option<String>"],
-        bodyLines: ["if let Some(value) = v1 {", `    self.${targetField}.insert(v0, value);`, "}"],
+        bodyLines: [
+          `if let Some(value) = v1 && self.${targetField}.get(&v0) != Some(&value) {`,
+          `    self.${targetField}.insert(v0, value);`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     } else {
       this.variants.push({
         variantName,
         payloadType: "Option<String>",
-        bodyLines: ["if let Some(value) = v {", `    self.${targetField} = value;`, "}"],
+        bodyLines: [
+          `if let Some(value) = v && self.${targetField} != value {`,
+          `    self.${targetField} = value;`,
+          "    __mark_dirty();",
+          "}",
+        ],
         effectExprs: [],
       });
     }
@@ -743,9 +773,16 @@ export class AutoMessageCollector {
         const decl = this.declMap.get(field);
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
-          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${op.value});`] };
+          return {
+            bodyLines: [
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k) != Some(&${op.value}) { self.${field}.insert(__k, ${op.value}); __mark_dirty(); } }`,
+            ],
+          };
         }
-        return { bodyLines: [`self.${field} = ${op.value};`] };
+        const cond = op.value ? `!self.${field}` : `self.${field}`;
+        return {
+          bodyLines: [`if ${cond} { self.${field} = ${op.value}; __mark_dirty(); }`],
+        };
       }
       case "toggle": {
         const field = assertIdent(op.field, "state field");
@@ -759,10 +796,11 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __entry = self.${field}.entry(${scopeKey}).or_insert(${decl.initial});`,
               "*__entry = !*__entry;",
+              "__mark_dirty();",
             ],
           };
         }
-        return { bodyLines: [`self.${field} = !self.${field};`] };
+        return { bodyLines: [`self.${field} = !self.${field};`, "__mark_dirty();"] };
       }
       case "set_number": {
         const field = assertIdent(op.field, "state field");
@@ -770,9 +808,15 @@ export class AutoMessageCollector {
         const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
-          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${lit});`] };
+          return {
+            bodyLines: [
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k) != Some(&${lit}) { self.${field}.insert(__k, ${lit}); __mark_dirty(); } }`,
+            ],
+          };
         }
-        return { bodyLines: [`self.${field} = ${lit};`] };
+        return {
+          bodyLines: [`if self.${field} != ${lit} { self.${field} = ${lit}; __mark_dirty(); }`],
+        };
       }
       case "inc": {
         const field = assertIdent(op.field, "state field");
@@ -789,10 +833,11 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __entry = self.${field}.entry(${scopeKey}).or_insert(${initLit});`,
               `*__entry += ${lit};`,
+              "__mark_dirty();",
             ],
           };
         }
-        return { bodyLines: [`self.${field} += ${lit};`] };
+        return { bodyLines: [`self.${field} += ${lit};`, "__mark_dirty();"] };
       }
       case "dec": {
         const field = assertIdent(op.field, "state field");
@@ -809,23 +854,29 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __entry = self.${field}.entry(${scopeKey}).or_insert(${initLit});`,
               `*__entry -= ${lit};`,
+              "__mark_dirty();",
             ],
           };
         }
-        return { bodyLines: [`self.${field} -= ${lit};`] };
+        return { bodyLines: [`self.${field} -= ${lit};`, "__mark_dirty();"] };
       }
       case "set_string": {
         const field = assertIdent(op.field, "state field");
         const decl = this.declMap.get(field);
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
+        const strLit = escapeRustString(op.value);
         if (scopeKey !== undefined) {
           return {
             bodyLines: [
-              `self.${field}.insert(${scopeKey}, ${escapeRustString(op.value)}.to_string());`,
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k).map(String::as_str) != Some(${strLit}) { self.${field}.insert(__k, ${strLit}.to_string()); __mark_dirty(); } }`,
             ],
           };
         }
-        return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
+        return {
+          bodyLines: [
+            `if self.${field} != ${strLit} { self.${field} = ${strLit}.to_string(); __mark_dirty(); }`,
+          ],
+        };
       }
       case "clear_string": {
         const field = assertIdent(op.field, "state field");
@@ -833,10 +884,14 @@ export class AutoMessageCollector {
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
           return {
-            bodyLines: [`self.${field}.insert(${scopeKey}, String::new());`],
+            bodyLines: [
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k).is_none_or(|s| !s.is_empty()) { self.${field}.insert(__k, String::new()); __mark_dirty(); } }`,
+            ],
           };
         }
-        return { bodyLines: [`self.${field}.clear();`] };
+        return {
+          bodyLines: [`if !self.${field}.is_empty() { self.${field}.clear(); __mark_dirty(); }`],
+        };
       }
       case "cycle_string": {
         const field = assertIdent(op.field, "state field");
@@ -854,6 +909,7 @@ export class AutoMessageCollector {
               `let cur = self.${field}.get(&${keyRef}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)});`,
               `let next_idx = options.iter().position(|&s| s == cur).map_or(0, |i| (i + 1) % options.len());`,
               `self.${field}.insert(${keyOwned}, options[next_idx].to_string());`,
+              "__mark_dirty();",
             ],
           };
         }
@@ -865,6 +921,7 @@ export class AutoMessageCollector {
               `let cur = self.${field}.get(&${idx}).map(|s| s.as_str()).unwrap_or(${escapeRustString(decl.initial)});`,
               `let next_idx = options.iter().position(|&s| s == cur).map_or(0, |i| (i + 1) % options.len());`,
               `self.${field}.insert(${idx}, options[next_idx].to_string());`,
+              "__mark_dirty();",
             ],
           };
         }
@@ -873,6 +930,7 @@ export class AutoMessageCollector {
             `let options: &[&str] = &[${list}];`,
             `let next_idx = options.iter().position(|&s| s == self.${field}.as_str()).map_or(0, |i| (i + 1) % options.len());`,
             `self.${field} = options[next_idx].to_string();`,
+            "__mark_dirty();",
           ],
         };
       }
@@ -888,11 +946,15 @@ export class AutoMessageCollector {
           return {
             bodyLines: [
               `self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec}).push(${escapeRustString(op.value)}.to_string());`,
+              "__mark_dirty();",
             ],
           };
         }
         return {
-          bodyLines: [`self.${field}.push(${escapeRustString(op.value)}.to_string());`],
+          bodyLines: [
+            `self.${field}.push(${escapeRustString(op.value)}.to_string());`,
+            "__mark_dirty();",
+          ],
         };
       }
       case "push_from": {
@@ -918,12 +980,15 @@ export class AutoMessageCollector {
             if (op.skip_empty) {
               lines.push("if !trimmed.is_empty() {");
               lines.push(`    self.${field}.push(trimmed.to_string());`);
+              lines.push("    __mark_dirty();");
               lines.push("}");
             } else {
               lines.push(`self.${field}.push(trimmed.to_string());`);
+              lines.push("__mark_dirty();");
             }
           } else {
             lines.push(`self.${field}.push(self.${sourceField}.clone());`);
+            lines.push("__mark_dirty();");
           }
           return { bodyLines: lines };
         }
@@ -943,12 +1008,15 @@ export class AutoMessageCollector {
           if (op.skip_empty) {
             lines.push("if !trimmed.is_empty() {");
             lines.push(`    ${pushExpr("trimmed.to_string()")}`);
+            lines.push("    __mark_dirty();");
             lines.push("}");
           } else {
             lines.push(pushExpr("trimmed.to_string()"));
+            lines.push("__mark_dirty();");
           }
         } else {
           lines.push(pushExpr("__src"));
+          lines.push("__mark_dirty();");
         }
         return { bodyLines: lines };
       }
@@ -958,10 +1026,14 @@ export class AutoMessageCollector {
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
           return {
-            bodyLines: [`self.${field}.insert(${scopeKey}, Vec::new());`],
+            bodyLines: [
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k).is_none_or(|v| !v.is_empty()) { self.${field}.insert(__k, Vec::new()); __mark_dirty(); } }`,
+            ],
           };
         }
-        return { bodyLines: [`self.${field}.clear();`] };
+        return {
+          bodyLines: [`if !self.${field}.is_empty() { self.${field}.clear(); __mark_dirty(); }`],
+        };
       }
       case "remove_at": {
         const field = assertIdent(op.field, "state field");
@@ -993,6 +1065,7 @@ export class AutoMessageCollector {
                 `let __list = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec});`,
                 `if ${guardCond("__list")} {`,
                 `    __list.remove(${removeIdx});`,
+                "    __mark_dirty();",
                 "}",
               ],
             };
@@ -1002,6 +1075,7 @@ export class AutoMessageCollector {
           bodyLines: [
             `if ${guardCond(`self.${field}`)} {`,
             `    self.${field}.remove(${removeIdx});`,
+            "    __mark_dirty();",
             "}",
           ],
         };
@@ -1013,10 +1087,14 @@ export class AutoMessageCollector {
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
           return {
-            bodyLines: [`self.${field}.insert(${scopeKey}, ${valParam});`],
+            bodyLines: [
+              `{ let __k = ${scopeKey}; if self.${field}.get(&__k) != Some(&${valParam}) { self.${field}.insert(__k, ${valParam}); __mark_dirty(); } }`,
+            ],
           };
         }
-        return { bodyLines: [`self.${field} = ${valParam};`] };
+        return {
+          bodyLines: [`if self.${field} != ${valParam} { self.${field} = ${valParam}; __mark_dirty(); }`],
+        };
       }
       case "set_struct": {
         const field = assertIdent(op.field, "state field");
@@ -1033,17 +1111,41 @@ export class AutoMessageCollector {
           struct_name: decl.struct_name,
           struct_fields: decl.fields,
         };
+        let usedDynParam = false;
         const valExpr = emitStructFieldValueExpr(
           op.value,
           rootField,
-          nextDynamicParam,
+          () => {
+            usedDynParam = true;
+            return nextDynamicParam();
+          },
           `set_struct on "${field}"`,
         );
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
-          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${valExpr});`] };
+          return {
+            bodyLines: [
+              `{ let __k = ${scopeKey}; let __next = ${valExpr}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); __mark_dirty(); } }`,
+            ],
+          };
         }
-        return { bodyLines: [`self.${field} = ${valExpr};`] };
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(valExpr)) {
+          return {
+            bodyLines: [`if self.${field} != ${valExpr} { self.${field} = ${valExpr}; __mark_dirty(); }`],
+          };
+        }
+        if (!usedDynParam) {
+          return {
+            bodyLines: [
+              `if self.${field} != (${valExpr}) { self.${field} = ${valExpr}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        return {
+          bodyLines: [
+            `{ let __next = ${valExpr}; if self.${field} != __next { self.${field} = __next; __mark_dirty(); } }`,
+          ],
+        };
       }
       case "set_struct_field": {
         const field = assertIdent(op.field, "state field");
@@ -1059,22 +1161,91 @@ export class AutoMessageCollector {
           op.struct_field,
           op.field_path,
         );
+        let usedDynParam = false;
         const valExpr = emitStructFieldValueExpr(
           op.value,
           fieldMeta,
-          nextDynamicParam,
+          () => {
+            usedDynParam = true;
+            return nextDynamicParam();
+          },
           `set_struct_field("${targetPath}") on "${field}"`,
         );
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
           const initExpr = this.initialStructExpr(decl);
+          if (fieldMeta.kind === "bool" && op.value.kind === "literal_bool") {
+            const cond = op.value.value ? `!__entry.${targetPath}` : `__entry.${targetPath}`;
+            return {
+              bodyLines: [
+                `{ let __entry = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}); if ${cond} { __entry.${targetPath} = ${op.value.value}; __mark_dirty(); } }`,
+              ],
+            };
+          }
+          if (fieldMeta.kind === "string" && op.value.kind === "literal_string") {
+            return {
+              bodyLines: [
+                `{ let __entry = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}); if __entry.${targetPath} != ${escapeRustString(op.value.value)} { __entry.${targetPath} = ${valExpr}; __mark_dirty(); } }`,
+              ],
+            };
+          }
           return {
             bodyLines: [
-              `self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}).${targetPath} = ${valExpr};`,
+              `{ let __entry = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr}); let __next = ${valExpr}; if __entry.${targetPath} != __next { __entry.${targetPath} = __next; __mark_dirty(); } }`,
             ],
           };
         }
-        return { bodyLines: [`self.${field}.${targetPath} = ${valExpr};`] };
+        if (fieldMeta.kind === "bool" && op.value.kind === "literal_bool") {
+          const cond = op.value.value
+            ? `!self.${field}.${targetPath}`
+            : `self.${field}.${targetPath}`;
+          return {
+            bodyLines: [
+              `if ${cond} { self.${field}.${targetPath} = ${op.value.value}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        if (fieldMeta.kind === "string" && op.value.kind === "literal_string") {
+          return {
+            bodyLines: [
+              `if self.${field}.${targetPath} != ${escapeRustString(op.value.value)} { self.${field}.${targetPath} = ${valExpr}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        if (fieldMeta.kind === "string_list" && op.value.kind === "literal_string_list") {
+          if (op.value.values.length === 0) {
+            return {
+              bodyLines: [
+                `if !self.${field}.${targetPath}.is_empty() { self.${field}.${targetPath} = ${valExpr}; __mark_dirty(); }`,
+              ],
+            };
+          }
+          const sliceLit = `[${op.value.values.map(escapeRustString).join(", ")}]`;
+          return {
+            bodyLines: [
+              `if self.${field}.${targetPath}.as_slice() != ${sliceLit} { self.${field}.${targetPath} = ${valExpr}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(valExpr) || (!usedDynParam && (fieldMeta.kind === "bool" || fieldMeta.kind === "int" || fieldMeta.kind === "float"))) {
+          return {
+            bodyLines: [
+              `if self.${field}.${targetPath} != ${valExpr} { self.${field}.${targetPath} = ${valExpr}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        if (!usedDynParam) {
+          return {
+            bodyLines: [
+              `if self.${field}.${targetPath} != (${valExpr}) { self.${field}.${targetPath} = ${valExpr}; __mark_dirty(); }`,
+            ],
+          };
+        }
+        return {
+          bodyLines: [
+            `{ let __next = ${valExpr}; if self.${field}.${targetPath} != __next { self.${field}.${targetPath} = __next; __mark_dirty(); } }`,
+          ],
+        };
       }
       case "toggle_struct_field": {
         const field = assertIdent(op.field, "state field");
@@ -1102,11 +1273,15 @@ export class AutoMessageCollector {
             bodyLines: [
               `let __entry = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initExpr});`,
               `__entry.${targetPath} = !__entry.${targetPath};`,
+              "__mark_dirty();",
             ],
           };
         }
         return {
-          bodyLines: [`self.${field}.${targetPath} = !self.${field}.${targetPath};`],
+          bodyLines: [
+            `self.${field}.${targetPath} = !self.${field}.${targetPath};`,
+            "__mark_dirty();",
+          ],
         };
       }
       case "reset_struct": {
@@ -1120,9 +1295,17 @@ export class AutoMessageCollector {
         const initExpr = this.initialStructExpr(decl);
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
-          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${initExpr});`] };
+          return {
+            bodyLines: [
+              `{ let __k = ${scopeKey}; let __next = ${initExpr}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); __mark_dirty(); } }`,
+            ],
+          };
         }
-        return { bodyLines: [`self.${field} = ${initExpr};`] };
+        return {
+          bodyLines: [
+            `if self.${field} != (${initExpr}) { self.${field} = ${initExpr}; __mark_dirty(); }`,
+          ],
+        };
       }
       case "push_struct": {
         const field = assertIdent(op.field, "state field");
@@ -1156,10 +1339,11 @@ export class AutoMessageCollector {
           return {
             bodyLines: [
               `self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec}).push(${structExpr});`,
+              "__mark_dirty();",
             ],
           };
         }
-        return { bodyLines: [`self.${field}.push(${structExpr});`] };
+        return { bodyLines: [`self.${field}.push(${structExpr});`, "__mark_dirty();"] };
       }
       case "update_struct_at": {
         const field = assertIdent(op.field, "state field");
@@ -1208,6 +1392,7 @@ export class AutoMessageCollector {
               `let __list = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec});`,
               `if let Some(__item) = __list.get_mut(${idxExpr}) {`,
               ...assignLines,
+              "    __mark_dirty();",
               "}",
             ],
           };
@@ -1216,6 +1401,7 @@ export class AutoMessageCollector {
           bodyLines: [
             `if let Some(__item) = self.${field}.get_mut(${idxExpr}) {`,
             ...assignLines,
+            "    __mark_dirty();",
             "}",
           ],
         };
@@ -1248,6 +1434,7 @@ export class AutoMessageCollector {
               `let __list = self.${field}.entry(${scopeKey}).or_insert_with(|| ${initVec});`,
               `if let Some(__item) = __list.get_mut(${idxExpr}) {`,
               `    __item.${targetPath} = !__item.${targetPath};`,
+              "    __mark_dirty();",
               "}",
             ],
           };
@@ -1256,6 +1443,7 @@ export class AutoMessageCollector {
           bodyLines: [
             `if let Some(__item) = self.${field}.get_mut(${idxExpr}) {`,
             `    __item.${targetPath} = !__item.${targetPath};`,
+            "    __mark_dirty();",
             "}",
           ],
         };
@@ -1271,9 +1459,17 @@ export class AutoMessageCollector {
         const initVec = this.initialStructListExpr(decl);
         const scopeKey = this.resolveOpOwnedScope(decl, op.index_var, op.key_expr, scope);
         if (scopeKey !== undefined) {
-          return { bodyLines: [`self.${field}.insert(${scopeKey}, ${initVec});`] };
+          return {
+            bodyLines: [
+              `{ let __k = ${scopeKey}; let __next = ${initVec}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); __mark_dirty(); } }`,
+            ],
+          };
         }
-        return { bodyLines: [`self.${field} = ${initVec};`] };
+        return {
+          bodyLines: [
+            `{ let __next = ${initVec}; if self.${field} != __next { self.${field} = __next; __mark_dirty(); } }`,
+          ],
+        };
       }
       case "clipboard_write": {
         this.hasAsyncOps = true;
@@ -1865,45 +2061,70 @@ export class AutoMessageCollector {
     if (decl.kind === "bool") {
       valueType = "bool";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [
+            `if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); __mark_dirty(); }`,
+          ]
+        : [
+            `if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; __mark_dirty(); }`,
+          ];
     } else if (decl.kind === "float") {
       valueType = "f32";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [
+            `if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); __mark_dirty(); }`,
+          ]
+        : [
+            `if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; __mark_dirty(); }`,
+          ];
     } else if (decl.kind === "int") {
       valueType = "i32";
       bodyLines = isScoped
-        ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-        : [`self.${fieldIdent} = ${valVar};`];
+        ? [
+            `if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); __mark_dirty(); }`,
+          ]
+        : [
+            `if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; __mark_dirty(); }`,
+          ];
     } else if (decl.kind === "string") {
       valueType = "String";
       if (hasTemplate) {
         if (formatTemplate.includes("{}")) {
           const fmtExpr = `format!(${escapeRustString(formatSetterTemplate(formatTemplate, valVar))})`;
           bodyLines = isScoped
-            ? [`self.${fieldIdent}.insert(v0, ${fmtExpr});`]
-            : [`self.${fieldIdent} = ${fmtExpr};`];
+            ? [
+                `let __next = ${fmtExpr};`,
+                `if self.${fieldIdent}.get(&v0) != Some(&__next) { self.${fieldIdent}.insert(v0, __next); __mark_dirty(); }`,
+              ]
+            : [
+                `let __next = ${fmtExpr};`,
+                `if self.${fieldIdent} != __next { self.${fieldIdent} = __next; __mark_dirty(); }`,
+              ];
         } else {
+          const tmplLit = escapeRustString(formatTemplate);
           bodyLines = isScoped
             ? [
                 `let _ = ${valVar};`,
-                `self.${fieldIdent}.insert(v0, ${escapeRustString(formatTemplate)}.to_string());`,
+                `if self.${fieldIdent}.get(&v0).map(String::as_str) != Some(${tmplLit}) { self.${fieldIdent}.insert(v0, ${tmplLit}.to_string()); __mark_dirty(); }`,
               ]
             : [
                 `let _ = ${valVar};`,
-                `self.${fieldIdent} = ${escapeRustString(formatTemplate)}.to_string();`,
+                `if self.${fieldIdent} != ${tmplLit} { self.${fieldIdent} = ${tmplLit}.to_string(); __mark_dirty(); }`,
               ];
         }
       } else {
         bodyLines = isScoped
-          ? [`self.${fieldIdent}.insert(v0, ${valVar});`]
-          : [`self.${fieldIdent} = ${valVar};`];
+          ? [
+              `if self.${fieldIdent}.get(&v0) != Some(&${valVar}) { self.${fieldIdent}.insert(v0, ${valVar}); __mark_dirty(); }`,
+            ]
+          : [
+              `if self.${fieldIdent} != ${valVar} { self.${fieldIdent} = ${valVar}; __mark_dirty(); }`,
+            ];
       }
     } else if (decl.kind === "text_editor") {
       valueType = "String";
-      bodyLines = [`self.${fieldIdent}.set_text(${valVar});`];
+      bodyLines = [
+        `if self.${fieldIdent}.text() != ${valVar} { self.${fieldIdent}.set_text(${valVar}); __mark_dirty(); }`,
+      ];
     } else {
       throw new StaticEvalError(
         `State field "${fieldIdent}" (${decl.kind}) cannot be used directly as a payload setter.`,
@@ -1943,7 +2164,10 @@ export class AutoMessageCollector {
       this.variants.push({
         variantName,
         payloadType: "f32",
-        bodyLines: [`self.${fieldIdent} = v.clamp(0.1, 0.9);`],
+        bodyLines: [
+          "let __next = v.clamp(0.1, 0.9);",
+          `if self.${fieldIdent} != __next { self.${fieldIdent} = __next; __mark_dirty(); }`,
+        ],
         effectExprs: [],
       });
       this.dedupKeyToVariant.set(key, variantName);
@@ -1964,11 +2188,14 @@ export class AutoMessageCollector {
 
     const variantName = this.allocateVariantName(`Edit_${fieldIdent}`);
     const bodyLines = [
-      `self.${fieldIdent}.set_text(v);`,
+      `if self.${fieldIdent}.text() != v {`,
+      `    self.${fieldIdent}.set_text(v);`,
       ...(syncMdIdent
-        ? [`self.${syncMdIdent} = self.${fieldIdent}.text().to_string();`]
+        ? [`    self.${syncMdIdent} = self.${fieldIdent}.text().to_string();`]
         : []),
-      ...(dirtyIdent ? [`self.${dirtyIdent} = true;`] : []),
+      ...(dirtyIdent ? [`    self.${dirtyIdent} = true;`] : []),
+      "    __mark_dirty();",
+      "}",
     ];
     this.variants.push({
       variantName,
@@ -1991,7 +2218,12 @@ export class AutoMessageCollector {
     this.variants.push({
       variantName,
       payloadType: "usize",
-      bodyLines: [`if v < self.${fieldIdent}.len() {`, `    self.${fieldIdent}.remove(v);`, "}"],
+      bodyLines: [
+        `if v < self.${fieldIdent}.len() {`,
+        `    self.${fieldIdent}.remove(v);`,
+        "    __mark_dirty();",
+        "}",
+      ],
       effectExprs: [],
     });
     this.dedupKeyToVariant.set(key, variantName);
@@ -2008,6 +2240,13 @@ export interface EmittedAutoStateModule {
 
 export function emitGpuiEffectRuntime(): string[] {
   return [
+    "static __DRAKI_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
+    "",
+    "#[inline]",
+    "fn __draki_mark_dirty() {",
+    "    __DRAKI_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);",
+    "}",
+    "",
     "#[allow(dead_code)]",
     "pub enum GpuiEffect<M> {",
     "    None,",
@@ -2028,6 +2267,15 @@ export function emitGpuiEffectRuntime(): string[] {
     "",
     "#[allow(dead_code)]",
     "impl<M: 'static> GpuiEffect<M> {",
+    "    #[inline]",
+    "    pub fn is_none(&self) -> bool {",
+    "        match self {",
+    "            Self::None => true,",
+    "            Self::Batch(items) => items.iter().all(Self::is_none),",
+    "            _ => false,",
+    "        }",
+    "    }",
+    "",
     "    pub fn map<U: 'static>(self, f: fn(M) -> U) -> GpuiEffect<U> {",
     "        match self {",
     "            Self::None => GpuiEffect::None,",
@@ -2306,9 +2554,14 @@ export function emitAutoStateModule(
     }
   });
 
+  const dirtyTrackingLines = hasMsg
+    ? ["    use super::__draki_mark_dirty as __mark_dirty;", ""]
+    : [];
+
   const modLines = [
     "#[allow(dead_code)]",
     `pub mod ${modIdent} {`,
+    ...dirtyTrackingLines,
     ...structDefs,
     `    #[derive(Debug${canDeriveDefault ? ", Default" : ""})]`,
     `    pub struct ${stateIdent} {`,

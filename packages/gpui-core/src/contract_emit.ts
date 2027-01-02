@@ -11,5 +11,14 @@ export function emitContractRustModule(
   moduleName: string,
   contract: RustContractSpec,
 ): EmittedContractRustModule {
-  return emitSharedContractRustModule(moduleName, contract, GPUI_CONTRACT_EMIT);
+  const mod = emitSharedContractRustModule(moduleName, contract, GPUI_CONTRACT_EMIT);
+  if (!mod.hasMsg) return mod;
+  const patched = mod.code.replace(
+    /(\bpub fn update\(&mut self, msg: [^\n]+\{\n)(\s*match msg \{)/,
+    "$1        __draki_mark_dirty();\n$2",
+  );
+  if (patched === mod.code) {
+    throw new Error(`Failed to instrument contract update() in module "${moduleName}".`);
+  }
+  return { ...mod, code: patched };
 }

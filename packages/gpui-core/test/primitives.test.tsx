@@ -419,7 +419,7 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     );
   });
 
-  test("GPUI registerSetter distinguishes empty template from raw setter, escapes braces, and rejects unsupported kinds", () => {
+  test("GPUI registerSetter distinguishes empty template from raw setter, guards unscoped/scoped/scalar/text_editor with PartialEq, escapes braces, and rejects unsupported kinds", () => {
     const collector = new AutoMessageCollector([
       { id: "msg", kind: "string", initial: "" },
       { id: "lit_msg", kind: "string", initial: "" },
@@ -427,6 +427,11 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
       { id: "multi_msg", kind: "string", initial: "" },
       { id: "wrapped_msg", kind: "string", initial: "" },
       { id: "nested_msg", kind: "string", initial: "" },
+      { id: "keyed_msg", kind: "string", initial: "", scoped_by_key: true },
+      { id: "idx_count", kind: "int", initial: 0, scoped_by_index: true },
+      { id: "flag", kind: "bool", initial: false },
+      { id: "ratio", kind: "float", initial: 0.5 },
+      { id: "editor", kind: "text_editor", initial: "" },
       { id: "tags", kind: "string_list", initial: [] },
     ]);
 
@@ -441,6 +446,13 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     collector.registerSetter("multi_msg", "first={} second={}");
     collector.registerSetter("wrapped_msg", "{item: {}}");
     collector.registerSetter("nested_msg", "{{}}");
+    collector.registerSetter("keyed_msg", undefined, "key");
+    collector.registerSetter("keyed_msg", "", "key");
+    collector.registerSetter("keyed_msg", "prefix={}", "key");
+    collector.registerSetter("idx_count", undefined, "index");
+    collector.registerSetter("flag");
+    collector.registerSetter("ratio");
+    collector.registerSetter("editor");
 
     assert.throws(
       () => collector.registerSetter("tags"),
@@ -448,16 +460,57 @@ describe("@draki/gpui-core GPUI-specific primitives", () => {
     );
 
     const mod = emitAutoStateModule("page_fmt", "State", "Message", collector);
-    assert.ok(mod.code.includes("self.msg = v;"));
-    assert.ok(mod.code.includes('let _ = v;\n                    self.msg = "".to_string();'));
-    assert.ok(
-      mod.code.includes('let _ = v;\n                    self.lit_msg = "{v}".to_string();'),
+    assert.ok(mod.code.includes("if self.msg != v { self.msg = v; __mark_dirty(); }"));
+    assert.match(
+      mod.code,
+      /let _ = v;\s+if self\.msg != "" \{ self\.msg = ""\.to_string\(\); __mark_dirty\(\); \}/,
     );
-    assert.ok(!mod.code.includes('self.lit_msg = format!('));
-    assert.ok(mod.code.includes('self.json_msg = format!("{{\\"value\\": \\"{v}\\"}}");'));
-    assert.ok(mod.code.includes('self.multi_msg = format!("first={v} second={v}");'));
-    assert.ok(mod.code.includes('self.wrapped_msg = format!("{{item: {v}}}");'));
-    assert.ok(mod.code.includes('self.nested_msg = format!("{{{v}}}");'));
+    assert.match(
+      mod.code,
+      /let _ = v;\s+if self\.lit_msg != "\{v\}" \{ self\.lit_msg = "\{v\}"\.to_string\(\); __mark_dirty\(\); \}/,
+    );
+    assert.ok(!mod.code.includes("self.lit_msg = format!("));
+    assert.match(
+      mod.code,
+      /let __next = format!\("\{\{\\"value\\": \\"\{v\}\\"\}\}"\);\s+if self\.json_msg != __next \{ self\.json_msg = __next; __mark_dirty\(\); \}/,
+    );
+    assert.match(
+      mod.code,
+      /let __next = format!\("first=\{v\} second=\{v\}"\);\s+if self\.multi_msg != __next \{ self\.multi_msg = __next; __mark_dirty\(\); \}/,
+    );
+    assert.match(
+      mod.code,
+      /let __next = format!\("\{\{item: \{v\}\}\}"\);\s+if self\.wrapped_msg != __next \{ self\.wrapped_msg = __next; __mark_dirty\(\); \}/,
+    );
+    assert.match(
+      mod.code,
+      /let __next = format!\("\{\{\{v\}\}\}"\);\s+if self\.nested_msg != __next \{ self\.nested_msg = __next; __mark_dirty\(\); \}/,
+    );
+
+    // Scoped, scalar, and text_editor PartialEq guards
+    assert.ok(
+      mod.code.includes(
+        "if self.keyed_msg.get(&v0) != Some(&v1) { self.keyed_msg.insert(v0, v1); __mark_dirty(); }",
+      ),
+    );
+    assert.match(
+      mod.code,
+      /let _ = v1;\s+if self\.keyed_msg\.get\(&v0\)\.map\(String::as_str\) != Some\(""\) \{ self\.keyed_msg\.insert\(v0, ""\.to_string\(\)\); __mark_dirty\(\); \}/,
+    );
+    assert.match(
+      mod.code,
+      /let __next = format!\("prefix=\{v1\}"\);\s+if self\.keyed_msg\.get\(&v0\) != Some\(&__next\) \{ self\.keyed_msg\.insert\(v0, __next\); __mark_dirty\(\); \}/,
+    );
+    assert.ok(
+      mod.code.includes(
+        "if self.idx_count.get(&v0) != Some(&v1) { self.idx_count.insert(v0, v1); __mark_dirty(); }",
+      ),
+    );
+    assert.ok(mod.code.includes("if self.flag != v { self.flag = v; __mark_dirty(); }"));
+    assert.ok(mod.code.includes("if self.ratio != v { self.ratio = v; __mark_dirty(); }"));
+    assert.ok(
+      mod.code.includes("if self.editor.text() != v { self.editor.set_text(v); __mark_dirty(); }"),
+    );
   });
 
   test("GPUI dynamic <Table> binds row (not item), honors rows_state_source via real lowering, supports nested loop index_1, and rejects missing table_spec", () => {

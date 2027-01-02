@@ -283,11 +283,21 @@ describe("@draki/gpui-core perf codegen: lazy actions + zero-alloc route checks"
     assert.match(code, /let __draki_msg = AppMessage::PageHome\([^;]*draki_ops::str_to_upper\([^;]*;/);
     assert.ok(!/this\.dispatch\(AppMessage::PageHome\([^;]*draki_ops::str_to_upper/.test(code));
 
-    // Loop-item / loop-index dependent payloads stay eager (evaluated outside the closure).
-    assert.match(code, /let __draki_msg = AppMessage::PageHome\([^;]*\bitem\b[^;]*;/);
-    assert.ok(!/this\.dispatch\(AppMessage::PageHome\([^;]*\bitem\b/.test(code));
-    assert.match(code, /let __draki_msg = AppMessage::PageHome\([^;]*\(index\)\);/);
-    assert.ok(!/this\.dispatch\([^;]*\(index\)\), window, cx\)/.test(code));
+    // Loop-item / loop-index dependent payloads construct AppMessage lazily inside the click closure (PERF-P0-2).
+    assert.doesNotMatch(
+      code,
+      /let __draki_msg = AppMessage::PageHome\(page_home::Message::SetQuery\(\(item\)/,
+    );
+    assert.match(
+      code,
+      /\{ let __draki_app = cx\.entity\(\); let __draki_cap_0 = \(item\)\.to_string\(\); move \|_, window, cx\| \{ __draki_app\.update\(cx, \|this, cx\| this\.dispatch\(AppMessage::PageHome\(page_home::Message::SetQuery\(__draki_cap_0\.clone\(\)\)\), window, cx\)\); \} \}/,
+    );
+    assert.doesNotMatch(code, /let __draki_msg = AppMessage::PageHome\([^;]*\(index\)\);/);
+    assert.ok(
+      code.includes(
+        "{ let __draki_app = cx.entity(); move |_, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(AppMessage::PageHome(page_home::Message::RemoveItems(index)), window, cx)); } }",
+      ),
+    );
   });
 
   test("emits zero-alloc Route::is_known_pathname and uses it in render()/title()", () => {

@@ -10,7 +10,9 @@ import {
   emitGpuiMouseDownClosure,
   emitGpuiStopPropClosure,
   emitPayloadAppMessageBinding,
+  isStaticAppMessageExpr,
   isUnitActionValue,
+  takeLazyGpuiClosurePlan,
 } from "./actions.ts";
 import {
   allocElementIdExpr,
@@ -46,6 +48,28 @@ import {
 import { OUTLINE_SHOW_CHAIN_MIN_ARM_WEIGHT } from "./outline.ts";
 import { emitSingleOrColElement, maybeOutlineGpuiNode } from "./widgets_basic.ts";
 
+function emitUnitAppCallbackOpt(
+  handler: IrValue | undefined,
+  tag: string,
+  propName: string,
+  ctx: EmitViewContext,
+  extraParamSig: string,
+  varIdent: string,
+): string {
+  if (!handler) return "None";
+  const msgExpr = emitAppMessageExpr(handler, tag, propName, ctx);
+  const plan = takeLazyGpuiClosurePlan(msgExpr);
+  if (plan) {
+    const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+    const inner = `Some(Box::new(move |app: &mut App,${extraParamSig} window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${plan.lazyMsgExpr}, window, cx); }))`;
+    return pre ? `{ ${pre}${inner} }` : inner;
+  }
+  if (isStaticAppMessageExpr(msgExpr)) {
+    return `Some(Box::new(move |app: &mut App,${extraParamSig} window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
+  }
+  return `{ let ${varIdent} = ${msgExpr}; Some(Box::new(move |app: &mut App,${extraParamSig} window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${varIdent}.clone(), window, cx); })) }`;
+}
+
 function emitStringCallbackOpt(
   handler: IrValue | undefined,
   tag: string,
@@ -54,8 +78,7 @@ function emitStringCallbackOpt(
 ): string {
   if (!handler) return "None";
   if (isUnitActionValue(handler)) {
-    const msgExpr = emitAppMessageExpr(handler, tag, propName, ctx);
-    return `{ let __draki_cb_msg = ${msgExpr}; Some(Box::new(move |app: &mut App, _val: String, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_cb_msg.clone(), window, cx); })) }`;
+    return emitUnitAppCallbackOpt(handler, tag, propName, ctx, " _val: String,", "__draki_cb_msg");
   }
   const { preLet, msgExpr } = emitPayloadAppMessageBinding(handler, tag, propName, ctx, "val");
   const inner = `Some(Box::new(move |app: &mut App, val: String, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${msgExpr}, window, cx); }))`;
@@ -75,19 +98,24 @@ export function emitInput(node: IrNode, ctx: EmitViewContext): string {
   const onChangeCb = emitStringCallbackOpt(node.props.on_change, "Input", "onChange", ctx);
 
   const onSubmit = node.props.on_submit;
-  const onSubmitCb = onSubmit
-    ? `{ let __draki_submit_msg = ${emitAppMessageExpr(onSubmit, "Input", "onSubmit", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_submit_msg.clone(), window, cx); })) }`
-    : "None";
+  let onSubmitCb = "None";
+  if (onSubmit) {
+    const onSubmitMsg = emitAppMessageExpr(onSubmit, "Input", "onSubmit", ctx);
+    const submitPlan = takeLazyGpuiClosurePlan(onSubmitMsg);
+    if (submitPlan && (ctx.loopIndexVars?.length ?? 0) > 0) {
+      const pre = submitPlan.preLets.length > 0 ? `${submitPlan.preLets.join(" ")} ` : "";
+      const inner = `Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(${submitPlan.lazyMsgExpr}, window, cx); }))`;
+      onSubmitCb = pre ? `{ ${pre}${inner} }` : inner;
+    } else {
+      onSubmitCb = `{ let __draki_submit_msg = ${onSubmitMsg}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_submit_msg.clone(), window, cx); })) }`;
+    }
+  }
 
   const onFocus = node.props.on_focus;
-  const onFocusCb = onFocus
-    ? `{ let __draki_focus_msg = ${emitAppMessageExpr(onFocus, "Input", "onFocus", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_focus_msg.clone(), window, cx); })) }`
-    : "None";
+  const onFocusCb = emitUnitAppCallbackOpt(onFocus, "Input", "onFocus", ctx, "", "__draki_focus_msg");
 
   const onBlur = node.props.on_blur;
-  const onBlurCb = onBlur
-    ? `{ let __draki_blur_msg = ${emitAppMessageExpr(onBlur, "Input", "onBlur", ctx)}; Some(Box::new(move |app: &mut App, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_blur_msg.clone(), window, cx); })) }`
-    : "None";
+  const onBlurCb = emitUnitAppCallbackOpt(onBlur, "Input", "onBlur", ctx, "", "__draki_blur_msg");
 
   const appearance = readBool(node.props, "appearance", node.tag);
   const bordered = readBool(node.props, "bordered", node.tag);
@@ -194,7 +222,15 @@ export function emitSwitch(node: IrNode, ctx: EmitViewContext): string {
   if (onToggle) {
     if (isUnitActionValue(onToggle)) {
       const msgExpr = emitAppMessageExpr(onToggle, node.tag, "onToggle", ctx);
-      expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      const plan = takeLazyGpuiClosurePlan(msgExpr);
+      if (plan) {
+        const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+        expr += `.on_change({ let __draki_app = cx.entity(); ${pre}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${plan.lazyMsgExpr}, window, cx)); } })`;
+      } else if (isStaticAppMessageExpr(msgExpr)) {
+        expr += `.on_change({ let __draki_app = cx.entity(); move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      } else {
+        expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      }
     } else {
       const { preLet, msgExpr } = emitPayloadAppMessageBinding(
         onToggle,
@@ -233,7 +269,15 @@ export function emitCheckbox(node: IrNode, ctx: EmitViewContext): string {
   if (onToggle) {
     if (isUnitActionValue(onToggle)) {
       const msgExpr = emitAppMessageExpr(onToggle, "Checkbox", "onToggle", ctx);
-      expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      const plan = takeLazyGpuiClosurePlan(msgExpr);
+      if (plan) {
+        const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+        expr += `.on_change({ let __draki_app = cx.entity(); ${pre}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${plan.lazyMsgExpr}, window, cx)); } })`;
+      } else if (isStaticAppMessageExpr(msgExpr)) {
+        expr += `.on_change({ let __draki_app = cx.entity(); move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      } else {
+        expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      }
     } else {
       const { preLet, msgExpr } = emitPayloadAppMessageBinding(
         onToggle,
@@ -274,8 +318,7 @@ export function emitSlider(node: IrNode, ctx: EmitViewContext): string {
   let onChangeCb = "None";
   if (onChange) {
     if (isUnitActionValue(onChange)) {
-      const msgExpr = emitAppMessageExpr(onChange, "Slider", "onChange", ctx);
-      onChangeCb = `{ let __draki_slider_msg = ${msgExpr}; Some(Box::new(move |app: &mut App, _val: f32, window: &mut gpui::Window, cx: &mut gpui::Context<App>| { app.dispatch(__draki_slider_msg.clone(), window, cx); })) }`;
+      onChangeCb = emitUnitAppCallbackOpt(onChange, "Slider", "onChange", ctx, " _val: f32,", "__draki_slider_msg");
     } else {
       const isIntSetter =
         onChange.kind === "local_setter" &&
@@ -330,7 +373,15 @@ export function emitRadio(node: IrNode, ctx: EmitViewContext): string {
   if (handler) {
     if (isUnitActionValue(handler)) {
       const msgExpr = emitAppMessageExpr(handler, "Radio", "onSelect", ctx);
-      expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      const plan = takeLazyGpuiClosurePlan(msgExpr);
+      if (plan) {
+        const pre = plan.preLets.length > 0 ? `${plan.preLets.join(" ")} ` : "";
+        expr += `.on_change({ let __draki_app = cx.entity(); ${pre}move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${plan.lazyMsgExpr}, window, cx)); } })`;
+      } else if (isStaticAppMessageExpr(msgExpr)) {
+        expr += `.on_change({ let __draki_app = cx.entity(); move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(${msgExpr}, window, cx)); } })`;
+      } else {
+        expr += `.on_change({ let __draki_app = cx.entity(); let __draki_msg = ${msgExpr}; move |_checked: &bool, window, cx| { __draki_app.update(cx, |this, cx| this.dispatch(__draki_msg.clone(), window, cx)); } })`;
+      }
     } else {
       const valueExpr = emitOwnedStringExpr(node.props.value, ctx);
       const { preLet, msgExpr } = emitPayloadAppMessageBinding(
@@ -523,8 +574,8 @@ export function emitTooltip(
     return `gpui::div().id(${idExpr}).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(gpui::SharedString::new_static(${escapeRustString(content.value)})).build(window, cx))${delayChain}.child(${child}).into_any_element()`;
   }
 
-  const tipStr = emitOwnedStringExpr(content, ctx);
-  return `gpui::div().id(${idExpr}).tooltip({ let __tip = (${tipStr}).to_string(); move |window, cx| gpui_component::tooltip::Tooltip::new(__tip.clone()).build(window, cx) })${delayChain}.child(${child}).into_any_element()`;
+  const tipShared = emitSharedStringExpr(content, ctx);
+  return `gpui::div().id(${idExpr}).tooltip({ let __tip = ${tipShared}; move |window, cx| gpui_component::tooltip::Tooltip::new(__tip.clone()).build(window, cx) })${delayChain}.child(${child}).into_any_element()`;
 }
 
 const COMPACT_SVG_ALLOWED_PROPS: ReadonlySet<string> = new Set([
@@ -667,7 +718,7 @@ export function emitImage(node: IrNode, ctx: EmitViewContext): string {
   const handle = node.props.handle;
   let imgSource: string;
   if (filePath) {
-    imgSource = `std::path::PathBuf::from(${emitOwnedStringExpr(filePath, ctx)}.clone())`;
+    imgSource = `std::path::PathBuf::from(${emitAsStrExpr(filePath, ctx)})`;
   } else if (src?.kind === "image_asset") {
     imgSource = internImage(src.file_name, ctx);
   } else if (handle?.kind === "state") {
@@ -755,7 +806,10 @@ export function emitSvg(node: IrNode, ctx: EmitViewContext): string {
   // GPUI 0.3 `Svg::paint` (and `DrakiStaticSvg`) silently skip painting when `style.text.color`
   // is `None`. Default to the active theme foreground and prevent flex-row squishing; explicit
   // `text-*` utilities applied afterward override `.text_color(...)`.
-  const base = `${elementExpr}.flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(${themeArg}).foreground)`;
+  const hasExplicitColor = readColor(node.props, "color", "Svg") !== undefined;
+  const base = hasExplicitColor
+    ? `${elementExpr}.flex_shrink_0()`
+    : `${elementExpr}.flex_shrink_0().text_color(gpui_component::ActiveTheme::theme(${themeArg}).foreground)`;
   return `${applyGpuiStyles(base, node, ctx, { axisMode: "none", hoverable: true })}.into_any_element()`;
 }
 
@@ -842,10 +896,23 @@ export function emitMouseArea(
     const stmts: string[] = ["cx.stop_propagation();"];
     if (node.props.on_press) {
       const msg = emitAppMessageExpr(node.props.on_press, "MouseArea", "onClick", ctx);
-      preLets.push(`let __draki_press_msg = ${msg};`);
-      stmts.push(
-        "__draki_app.update(cx, |this, cx| this.dispatch(__draki_press_msg.clone(), window, cx));",
-      );
+      const plan = takeLazyGpuiClosurePlan(msg);
+      if (plan) {
+        for (const pl of plan.preLets) {
+          preLets.push(pl.replace(/__draki_cap_/g, "__draki_press_cap_"));
+        }
+        const dispatchExpr = plan.lazyMsgExpr.replace(/__draki_cap_/g, "__draki_press_cap_");
+        stmts.push(
+          `__draki_app.update(cx, |this, cx| this.dispatch(${dispatchExpr}, window, cx));`,
+        );
+      } else if (isStaticAppMessageExpr(msg)) {
+        stmts.push(`__draki_app.update(cx, |this, cx| this.dispatch(${msg}, window, cx));`);
+      } else {
+        preLets.push(`let __draki_press_msg = ${msg};`);
+        stmts.push(
+          "__draki_app.update(cx, |this, cx| this.dispatch(__draki_press_msg.clone(), window, cx));",
+        );
+      }
     }
     if (node.props.on_double_click) {
       const dblMsg = emitAppMessageExpr(
@@ -854,12 +921,28 @@ export function emitMouseArea(
         "onDoubleClick",
         ctx,
       );
-      preLets.push(`let __draki_dbl_msg = ${dblMsg};`);
-      stmts.push(
-        "if ev.click_count >= 2 { __draki_app.update(cx, |this, cx| this.dispatch(__draki_dbl_msg.clone(), window, cx)); }",
-      );
+      const plan = takeLazyGpuiClosurePlan(dblMsg);
+      if (plan) {
+        for (const pl of plan.preLets) {
+          preLets.push(pl.replace(/__draki_cap_/g, "__draki_dbl_cap_"));
+        }
+        const dispatchExpr = plan.lazyMsgExpr.replace(/__draki_cap_/g, "__draki_dbl_cap_");
+        stmts.push(
+          `if ev.click_count >= 2 { __draki_app.update(cx, |this, cx| this.dispatch(${dispatchExpr}, window, cx)); }`,
+        );
+      } else if (isStaticAppMessageExpr(dblMsg)) {
+        stmts.push(
+          `if ev.click_count >= 2 { __draki_app.update(cx, |this, cx| this.dispatch(${dblMsg}, window, cx)); }`,
+        );
+      } else {
+        preLets.push(`let __draki_dbl_msg = ${dblMsg};`);
+        stmts.push(
+          "if ev.click_count >= 2 { __draki_app.update(cx, |this, cx| this.dispatch(__draki_dbl_msg.clone(), window, cx)); }",
+        );
+      }
     }
-    base += `.on_mouse_down(gpui::MouseButton::Left, { let __draki_app = cx.entity(); ${preLets.join(" ")} move |ev: &gpui::MouseDownEvent, window, cx| { ${stmts.join(" ")} } })`;
+    const pre = preLets.length > 0 ? `${preLets.join(" ")} ` : "";
+    base += `.on_mouse_down(gpui::MouseButton::Left, { let __draki_app = cx.entity(); ${pre}move |ev: &gpui::MouseDownEvent, window, cx| { ${stmts.join(" ")} } })`;
   }
   if (node.props.on_release) {
     const msg = emitAppMessageExpr(node.props.on_release, "MouseArea", "onRelease", ctx);
@@ -878,20 +961,41 @@ export function emitMouseArea(
     let enterArm = "";
     let exitArm = "";
     if (node.props.on_enter) {
-      preLets.push(
-        `let __draki_enter_msg = ${emitAppMessageExpr(node.props.on_enter, "MouseArea", "onEnter", ctx)};`,
-      );
-      enterArm =
-        "__draki_app.update(cx, |this, cx| this.dispatch(__draki_enter_msg.clone(), window, cx));";
+      const enterMsg = emitAppMessageExpr(node.props.on_enter, "MouseArea", "onEnter", ctx);
+      const plan = takeLazyGpuiClosurePlan(enterMsg);
+      if (plan) {
+        for (const pl of plan.preLets) {
+          preLets.push(pl.replace(/__draki_cap_/g, "__draki_enter_cap_"));
+        }
+        const dispatchExpr = plan.lazyMsgExpr.replace(/__draki_cap_/g, "__draki_enter_cap_");
+        enterArm = `__draki_app.update(cx, |this, cx| this.dispatch(${dispatchExpr}, window, cx));`;
+      } else if (isStaticAppMessageExpr(enterMsg)) {
+        enterArm = `__draki_app.update(cx, |this, cx| this.dispatch(${enterMsg}, window, cx));`;
+      } else {
+        preLets.push(`let __draki_enter_msg = ${enterMsg};`);
+        enterArm =
+          "__draki_app.update(cx, |this, cx| this.dispatch(__draki_enter_msg.clone(), window, cx));";
+      }
     }
     if (node.props.on_exit) {
-      preLets.push(
-        `let __draki_exit_msg = ${emitAppMessageExpr(node.props.on_exit, "MouseArea", "onExit", ctx)};`,
-      );
-      exitArm =
-        "__draki_app.update(cx, |this, cx| this.dispatch(__draki_exit_msg.clone(), window, cx));";
+      const exitMsg = emitAppMessageExpr(node.props.on_exit, "MouseArea", "onExit", ctx);
+      const plan = takeLazyGpuiClosurePlan(exitMsg);
+      if (plan) {
+        for (const pl of plan.preLets) {
+          preLets.push(pl.replace(/__draki_cap_/g, "__draki_exit_cap_"));
+        }
+        const dispatchExpr = plan.lazyMsgExpr.replace(/__draki_cap_/g, "__draki_exit_cap_");
+        exitArm = `__draki_app.update(cx, |this, cx| this.dispatch(${dispatchExpr}, window, cx));`;
+      } else if (isStaticAppMessageExpr(exitMsg)) {
+        exitArm = `__draki_app.update(cx, |this, cx| this.dispatch(${exitMsg}, window, cx));`;
+      } else {
+        preLets.push(`let __draki_exit_msg = ${exitMsg};`);
+        exitArm =
+          "__draki_app.update(cx, |this, cx| this.dispatch(__draki_exit_msg.clone(), window, cx));";
+      }
     }
-    base += `.on_hover({ let __draki_app = cx.entity(); ${preLets.join(" ")} move |hovered: &bool, window, cx| { if *hovered { ${enterArm} } else { ${exitArm} } } })`;
+    const pre = preLets.length > 0 ? `${preLets.join(" ")} ` : "";
+    base += `.on_hover({ let __draki_app = cx.entity(); ${pre}move |hovered: &bool, window, cx| { if *hovered { ${enterArm} } else { ${exitArm} } } })`;
   }
 
   base += `.child(${emitSingleOrColElement(node.children, "MouseArea", ctx, emitNode)})`;

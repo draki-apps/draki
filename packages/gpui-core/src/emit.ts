@@ -30,7 +30,12 @@ import {
   shouldBoxStateUnit,
   type OutlinerParamSpec,
 } from "./emit/outline.ts";
-import { emitAsStrExpr, emitOwnedTextChildren, normalizeTextChildren } from "./emit/messages.ts";
+import {
+  emitAsStrExpr,
+  emitBoolExpr,
+  emitOwnedTextChildren,
+  normalizeTextChildren,
+} from "./emit/messages.ts";
 import { escapeRustString } from "./emit/primitives.ts";
 import { createGpuiEmitHelpers } from "./emit/plugin_helpers.ts";
 import { emitRichText } from "./emit/rich_text.ts";
@@ -220,6 +225,22 @@ function resolveGpuiTrackedNodeText(node: IrNode, ctx: EmitViewContext): Tracked
     return { kind: "dynamic", closure: `|| Some((${inner}).to_string())` };
   }
   if ((node.tag === "Input" || node.tag === "GpuiInput") && node.props.value) {
+    const secure = node.props.secure;
+    if (secure) {
+      if (secure.kind === "boolean") {
+        if (secure.value) return { kind: "none" };
+      } else {
+        const secureCond = emitBoolExpr(secure, ctx, "secure");
+        const valStrExpr =
+          node.props.value.kind === "string"
+            ? `${escapeRustString(node.props.value.value)}.to_string()`
+            : `(${emitAsStrExpr(node.props.value, ctx)}).to_string()`;
+        return {
+          kind: "dynamic",
+          closure: `|| if ${secureCond} { None } else { Some(${valStrExpr}) }`,
+        };
+      }
+    }
     if (node.props.value.kind === "string") {
       return { kind: "static", literal: escapeRustString(node.props.value.value) };
     }
@@ -229,4 +250,11 @@ function resolveGpuiTrackedNodeText(node: IrNode, ctx: EmitViewContext): Tracked
     };
   }
   return { kind: "none" };
+}
+
+export function emitGpuiTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
+  const info = resolveGpuiTrackedNodeText(node, ctx);
+  if (info.kind === "none") return "|| None";
+  if (info.kind === "static") return `|| Some(${info.literal}.to_string())`;
+  return info.closure;
 }

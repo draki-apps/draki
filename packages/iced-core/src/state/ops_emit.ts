@@ -273,9 +273,14 @@ export function emitSingleLocalOp(
       const decl = cb.getDecl(field);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${op.value});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k) != Some(&${op.value}) { self.${field}.insert(__k, ${op.value}); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${op.value};`] };
+      const cond = op.value ? `!self.${field}` : `self.${field}`;
+      return { bodyLines: [`if ${cond} { self.${field} = ${op.value}; }`] };
     }
     case "toggle": {
       const field = assertIdent(op.field, "state field");
@@ -299,9 +304,13 @@ export function emitSingleLocalOp(
       const lit = decl.kind === "float" ? formatFloat(op.value) : `${Math.round(op.value)}`;
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${lit});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k) != Some(&${lit}) { self.${field}.insert(__k, ${lit}); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${lit};`] };
+      return { bodyLines: [`if self.${field} != ${lit} { self.${field} = ${lit}; }`] };
     }
     case "inc": {
       const field = assertIdent(op.field, "state field");
@@ -335,23 +344,30 @@ export function emitSingleLocalOp(
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
+      const strLit = escapeRustString(op.value);
       if (scope) {
         return {
           bodyLines: [
-            `self.${field}.insert(${scope.owned()}, ${escapeRustString(op.value)}.to_string());`,
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k).map(String::as_str) != Some(${strLit}) { self.${field}.insert(__k, ${strLit}.to_string()); } }`,
           ],
         };
       }
-      return { bodyLines: [`self.${field} = ${escapeRustString(op.value)}.to_string();`] };
+      return {
+        bodyLines: [`if self.${field} != ${strLit} { self.${field} = ${strLit}.to_string(); }`],
+      };
     }
     case "clear_string": {
       const field = assertIdent(op.field, "state field");
       const decl = cb.getDecl(field);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, String::new());`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k).is_none_or(|s| !s.is_empty()) { self.${field}.insert(__k, String::new()); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field}.clear();`] };
+      return { bodyLines: [`if !self.${field}.is_empty() { self.${field}.clear(); }`] };
     }
     case "cycle_string": {
       const field = assertIdent(op.field, "state field");
@@ -461,9 +477,13 @@ export function emitSingleLocalOp(
       const decl = cb.getDecl(field);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, Vec::new());`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k).is_none_or(|v| !v.is_empty()) { self.${field}.insert(__k, Vec::new()); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field}.clear();`] };
+      return { bodyLines: [`if !self.${field}.is_empty() { self.${field}.clear(); }`] };
     }
     case "remove_at": {
       const field = assertIdent(op.field, "state field");
@@ -518,9 +538,13 @@ export function emitSingleLocalOp(
       const valParam = cb.nextExprParam();
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${valParam});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; if self.${field}.get(&__k) != Some(&${valParam}) { self.${field}.insert(__k, ${valParam}); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${valParam};`] };
+      return { bodyLines: [`if self.${field} != ${valParam} { self.${field} = ${valParam}; }`] };
     }
     case "set_struct": {
       const field = assertIdent(op.field, "state field");
@@ -528,14 +552,22 @@ export function emitSingleLocalOp(
       if (decl.kind !== "struct") {
         throw new StaticEvalError(`set_struct requires a struct state field, got "${decl.kind}".`);
       }
-      const valCode = isStaticStructFieldExpr(op.value, "struct", decl.fields)
+      const isStatic = isStaticStructFieldExpr(op.value, "struct", decl.fields);
+      const valCode = isStatic
         ? emitStaticStructFieldExpr(op.value, "struct", decl.struct_name, decl.fields)
         : cb.nextExprParam();
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${valCode});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; let __next = ${valCode}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${valCode};`] };
+      if (!isStatic) {
+        return { bodyLines: [`if self.${field} != ${valCode} { self.${field} = ${valCode}; }`] };
+      }
+      return { bodyLines: [`if self.${field} != (${valCode}) { self.${field} = ${valCode}; }`] };
     }
     case "set_struct_field": {
       const field = assertIdent(op.field, "state field");
@@ -548,11 +580,12 @@ export function emitSingleLocalOp(
         op.field_path ?? op.struct_field,
         `set_struct_field on "${field}"`,
       );
-      const valCode = isStaticStructFieldExpr(
+      const isStatic = isStaticStructFieldExpr(
         op.value,
         resolved.field.kind,
         resolved.field.struct_fields,
-      )
+      );
+      const valCode = isStatic
         ? emitStaticStructFieldExpr(
             op.value,
             resolved.field.kind,
@@ -563,13 +596,71 @@ export function emitSingleLocalOp(
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
         const initExpr = emitStructInitExpr(decl.struct_name, decl.fields, decl.initial);
+        if (resolved.field.kind === "bool" && op.value.kind === "literal_bool") {
+          const cond = op.value.value
+            ? `!__entry.${resolved.dottedRustPath}`
+            : `__entry.${resolved.dottedRustPath}`;
+          return {
+            bodyLines: [
+              `{ let __entry = self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}); if ${cond} { __entry.${resolved.dottedRustPath} = ${op.value.value}; } }`,
+            ],
+          };
+        }
+        if (resolved.field.kind === "string" && op.value.kind === "literal_string") {
+          return {
+            bodyLines: [
+              `{ let __entry = self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}); if __entry.${resolved.dottedRustPath} != ${escapeRustString(op.value.value)} { __entry.${resolved.dottedRustPath} = ${valCode}; } }`,
+            ],
+          };
+        }
         return {
           bodyLines: [
-            `self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}).${resolved.dottedRustPath} = ${valCode};`,
+            `{ let __entry = self.${field}.entry(${scope.owned()}).or_insert_with(|| ${initExpr}); let __next = ${valCode}; if __entry.${resolved.dottedRustPath} != __next { __entry.${resolved.dottedRustPath} = __next; } }`,
           ],
         };
       }
-      return { bodyLines: [`self.${field}.${resolved.dottedRustPath} = ${valCode};`] };
+      if (resolved.field.kind === "bool" && op.value.kind === "literal_bool") {
+        const cond = op.value.value
+          ? `!self.${field}.${resolved.dottedRustPath}`
+          : `self.${field}.${resolved.dottedRustPath}`;
+        return {
+          bodyLines: [`if ${cond} { self.${field}.${resolved.dottedRustPath} = ${op.value.value}; }`],
+        };
+      }
+      if (resolved.field.kind === "string" && op.value.kind === "literal_string") {
+        return {
+          bodyLines: [
+            `if self.${field}.${resolved.dottedRustPath} != ${escapeRustString(op.value.value)} { self.${field}.${resolved.dottedRustPath} = ${valCode}; }`,
+          ],
+        };
+      }
+      if (resolved.field.kind === "string_list" && op.value.kind === "literal_string_list") {
+        if (op.value.values.length === 0) {
+          return {
+            bodyLines: [
+              `if !self.${field}.${resolved.dottedRustPath}.is_empty() { self.${field}.${resolved.dottedRustPath} = ${valCode}; }`,
+            ],
+          };
+        }
+        const sliceLit = `[${op.value.values.map(escapeRustString).join(", ")}]`;
+        return {
+          bodyLines: [
+            `if self.${field}.${resolved.dottedRustPath}.as_slice() != ${sliceLit} { self.${field}.${resolved.dottedRustPath} = ${valCode}; }`,
+          ],
+        };
+      }
+      if (!isStatic || resolved.field.kind === "bool" || resolved.field.kind === "int" || resolved.field.kind === "float") {
+        return {
+          bodyLines: [
+            `if self.${field}.${resolved.dottedRustPath} != ${valCode} { self.${field}.${resolved.dottedRustPath} = ${valCode}; }`,
+          ],
+        };
+      }
+      return {
+        bodyLines: [
+          `if self.${field}.${resolved.dottedRustPath} != (${valCode}) { self.${field}.${resolved.dottedRustPath} = ${valCode}; }`,
+        ],
+      };
     }
     case "toggle_struct_field": {
       const field = assertIdent(op.field, "state field");
@@ -611,9 +702,13 @@ export function emitSingleLocalOp(
       const initExpr = emitStructInitExpr(decl.struct_name, decl.fields, decl.initial);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${initExpr});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; let __next = ${initExpr}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${initExpr};`] };
+      return { bodyLines: [`if self.${field} != (${initExpr}) { self.${field} = ${initExpr}; }`] };
     }
     case "push_struct": {
       const field = assertIdent(op.field, "state field");
@@ -769,9 +864,17 @@ export function emitSingleLocalOp(
       const initList = emitStructListInitExpr(decl.struct_name, decl.fields, decl.initial);
       const scope = resolveOpScopeKey(decl, op.index_var, op.key_expr, cb);
       if (scope) {
-        return { bodyLines: [`self.${field}.insert(${scope.owned()}, ${initList});`] };
+        return {
+          bodyLines: [
+            `{ let __k = ${scope.owned()}; let __next = ${initList}; if self.${field}.get(&__k) != Some(&__next) { self.${field}.insert(__k, __next); } }`,
+          ],
+        };
       }
-      return { bodyLines: [`self.${field} = ${initList};`] };
+      return {
+        bodyLines: [
+          `{ let __next = ${initList}; if self.${field} != __next { self.${field} = __next; } }`,
+        ],
+      };
     }
     case "clipboard_write": {
       cb.markAsync();

@@ -7506,8 +7506,11 @@ describe("@draki/iced-core codegen", () => {
     assert.match(code, /if let Some\(target\) = self\.tasks\.get_mut\(0\)\s*\{\s*target\.title = "StaticTitle"\.to_string\(\);\s*target\.done = true;\s*\}/);
     assert.match(code, /if let Some\(target\) = self\.tasks\.get_mut\(v\)\s*\{\s*target\.done = !target\.done;\s*\}/);
     assert.match(code, /if v < self\.tasks\.len\(\)\s*\{\s*self\.tasks\.remove\(v\);\s*\}/);
-    assert.match(code, /self\.tasks\.clear\(\);/);
-    assert.match(code, /self\.tasks = vec!\[UiTasksItem\s*\{/);
+    assert.match(code, /if !self\.tasks\.is_empty\(\)\s*\{\s*self\.tasks\.clear\(\);\s*\}/);
+    assert.match(
+      code,
+      /let __next = vec!\[UiTasksItem\s*\{[\s\S]*?if self\.tasks != __next\s*\{\s*self\.tasks = __next;\s*\}/,
+    );
 
     // Keyed struct & struct_list ops
     assert.match(
@@ -8061,7 +8064,10 @@ describe("@draki/iced-core codegen", () => {
     );
     assert.match(code, /\.meta\s*\.title = "Renamed"\.to_string\(\);/);
     assert.match(code, /__entry\.meta\.pinned = !__entry\.meta\.pinned;/);
-    assert.match(code, /self\.card\.insert\(v0, v1\);/);
+    assert.match(
+      code,
+      /if self\.card\.get\(&__k\) != Some\(&__next\)\s*\{\s*self\.card\.insert\(__k, __next\);\s*\}/,
+    );
 
     // Nested loop usage scanning kept `index` and `item` inside literal_struct push
     assert.match(code, /\.enumerate\(\)\.map\(\|\(index, item\)\|/);

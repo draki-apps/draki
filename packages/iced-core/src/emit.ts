@@ -40,7 +40,12 @@ import {
   type OutlinerParamSpec,
 } from "./emit/outline.ts";
 import { emitIrExpr } from "./emit/expr.ts";
-import { emitAsStrExpr, emitTextChildren, normalizeTextChildren } from "./emit/messages.ts";
+import {
+  emitAsStrExpr,
+  emitBoolExpr,
+  emitTextChildren,
+  normalizeTextChildren,
+} from "./emit/messages.ts";
 import { createIcedEmitHelpers } from "./emit/plugin_helpers.ts";
 import { assertIdent, escapeRustString, readString } from "./emit/primitives.ts";
 import { emitRichText } from "./emit/rich_text.ts";
@@ -250,6 +255,22 @@ function resolveTrackedNodeText(node: IrNode, ctx: EmitViewContext): TrackedIced
     return { kind: "dynamic", closure: `|| Some(${toTrackedTextStringExpr(inner)})` };
   }
   if (node.tag === "Input" && node.props.value) {
+    const secure = node.props.secure;
+    if (secure) {
+      if (secure.kind === "boolean") {
+        if (secure.value) return { kind: "none" };
+      } else {
+        const secureCond = emitBoolExpr(secure, ctx, "secure");
+        const valStrExpr =
+          node.props.value.kind === "string"
+            ? `${escapeRustString(node.props.value.value)}.to_string()`
+            : toTrackedTextStringExpr(emitAsStrExpr(node.props.value, ctx));
+        return {
+          kind: "dynamic",
+          closure: `|| if ${secureCond} { None } else { Some(${valStrExpr}) }`,
+        };
+      }
+    }
     if (node.props.value.kind === "string") {
       return { kind: "static", literal: escapeRustString(node.props.value.value) };
     }
@@ -259,4 +280,11 @@ function resolveTrackedNodeText(node: IrNode, ctx: EmitViewContext): TrackedIced
     };
   }
   return { kind: "none" };
+}
+
+export function emitTrackedNodeTextClosure(node: IrNode, ctx: EmitViewContext): string {
+  const info = resolveTrackedNodeText(node, ctx);
+  if (info.kind === "none") return "|| None";
+  if (info.kind === "static") return `|| Some(${info.literal}.to_string())`;
+  return info.closure;
 }
