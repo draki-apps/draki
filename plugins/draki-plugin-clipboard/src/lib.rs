@@ -22,6 +22,15 @@ pub use watcher::{ClipboardListener, ClipboardWatcher, DummyClipboardListener};
 /// Default polling interval used when clipboard watching is enabled.
 pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Maximum UTF-8 byte length permitted for clipboard text payloads (16 MiB).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum RGBA8 buffer byte length permitted for clipboard images (128 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum raw JSON payload byte length accepted for `clipboard` plugin events.
+pub const MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES: usize = MAX_CLIPBOARD_TEXT_BYTES + 4096;
+
 /// Cross-platform clipboard plugin with optional background change watching managed via RAII.
 pub struct ClipboardPlugin<B = SystemClipboard, L = DummyClipboardListener>
 where
@@ -115,18 +124,24 @@ where
     }
 
     pub fn read_text(&self) -> Result<String, ClipboardError> {
-        self.backend.read_text()
+        let text = self.backend.read_text()?;
+        backend::validate_clipboard_text_len(&text)?;
+        Ok(text)
     }
 
     pub fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        backend::validate_clipboard_text_len(text)?;
         self.backend.write_text(text)
     }
 
     pub fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
-        self.backend.read_image()
+        let image = self.backend.read_image()?;
+        image.validate()?;
+        Ok(image)
     }
 
     pub fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        image.validate()?;
         self.backend.write_image(image)
     }
 
@@ -187,6 +202,34 @@ where
         ) {
             return;
         }
+        if plugin_event.payload.len() > MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES {
+            let err_payload = format!(
+                "{{\"kind\":\"{}\",\"error\":\"clipboard event payload exceeds maximum allowed size ({MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES} bytes)\"}}",
+                json_escape_string(&plugin_event.kind)
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let handle = ctx.handle().clone();
+                if let Err(submit_err) = self.worker.submit(move || {
+                    let _ = handle.emit_plugin_event("clipboard", "error", err_payload);
+                }) {
+                    let fallback =
+                        draki_runtime::StructuredPluginError::new(submit_err.to_string())
+                            .with_kind(&plugin_event.kind)
+                            .to_json_string();
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event("clipboard", "error", fallback);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event("clipboard", "error", err_payload);
+            }
+            return;
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -233,12 +276,16 @@ fn dispatch_clipboard_command<B: ClipboardBackend + ?Sized>(
 ) {
     let outcome: Result<String, ClipboardError> = match kind {
         "read_text" => match backend.read_text() {
-            Ok(text) => Ok(format!("\"text\":\"{}\"", json_escape_string(&text))),
+            Ok(text) => backend::validate_clipboard_text_len(&text)
+                .map(|()| format!("\"text\":\"{}\"", json_escape_string(&text))),
             Err(ClipboardError::Empty) => Ok("\"text\":null".to_string()),
             Err(err) => Err(err),
         },
         "write_text" => parse_write_text_payload(raw)
-            .and_then(|text| backend.write_text(&text))
+            .and_then(|text| {
+                backend::validate_clipboard_text_len(&text)?;
+                backend.write_text(&text)
+            })
             .map(|()| "\"ok\":true".to_string()),
         "clear" => backend.clear().map(|()| "\"ok\":true".to_string()),
         _ => return,
@@ -255,7 +302,9 @@ fn dispatch_clipboard_command<B: ClipboardBackend + ?Sized>(
         ),
     };
     let mut payload = format!("{{{body}");
-    if let Some(correlation_id) = extract_plugin_correlation_id(raw) {
+    if raw.len() <= MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES
+        && let Some(correlation_id) = extract_plugin_correlation_id(raw)
+    {
         payload.push_str(",\"correlationId\":\"");
         payload.push_str(&json_escape_string(&correlation_id));
         payload.push('"');
@@ -267,6 +316,11 @@ fn dispatch_clipboard_command<B: ClipboardBackend + ?Sized>(
 /// Extracts the text from a `write_text` payload: a JSON string, or an object with a string
 /// `text` field (alongside an optional `correlationId`).
 fn parse_write_text_payload(raw: &str) -> Result<String, ClipboardError> {
+    if raw.len() > MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES {
+        return Err(ClipboardError::Backend(format!(
+            "clipboard event payload exceeds maximum allowed size ({MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES} bytes)"
+        )));
+    }
     let invalid = || {
         ClipboardError::Backend(
             "invalid `write_text` payload (expected a JSON string or {\"text\": string})"
@@ -378,10 +432,7 @@ mod tests {
         }
 
         fn err(&self) -> ClipboardError {
-            let kind = *self
-                .error_kind
-                .lock()
-                .expect("failing clipboard mutex poisoned");
+            let kind = *draki_runtime::lock_or_recover(&self.error_kind);
             match kind {
                 0 => ClipboardError::Occupied,
                 1 => ClipboardError::Unsupported("headless test".to_string()),
@@ -439,6 +490,35 @@ mod tests {
 
         clipboard.clear().expect("clear clipboard");
         assert!(matches!(clipboard.read_text(), Err(ClipboardError::Empty)));
+    }
+
+    #[test]
+    fn clipboard_enforces_max_text_image_and_event_payload_bounds() {
+        let clipboard = Arc::new(InMemoryClipboard::with_text("preserved"));
+        let plugin = ClipboardPlugin::new(Arc::clone(&clipboard));
+
+        let oversized_text = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(matches!(
+            plugin.write_text(&oversized_text),
+            Err(ClipboardError::Backend(ref msg)) if msg.contains("exceeds maximum allowed size")
+        ));
+        assert_eq!(plugin.read_text().unwrap(), "preserved");
+
+        // Image exceeding MAX_CLIPBOARD_IMAGE_BYTES (e.g. 8192 x 4097 x 4 = 134_250_496 > 128 MiB)
+        // is rejected before allocating or storing.
+        assert!(matches!(
+            ClipboardImage::new(8192, 4097, Vec::new()),
+            Err(ClipboardError::ImageSizeOverflow {
+                width: 8192,
+                height: 4097
+            })
+        ));
+
+        let oversized_event = format!("\"{}\"", "y".repeat(MAX_CLIPBOARD_EVENT_PAYLOAD_BYTES));
+        assert!(matches!(
+            parse_write_text_payload(&oversized_event),
+            Err(ClipboardError::Backend(ref msg)) if msg.contains("exceeds maximum allowed size")
+        ));
     }
 
     #[test]

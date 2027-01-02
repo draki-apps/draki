@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +10,14 @@ use draki_runtime::{
 };
 use url::Url;
 
-use crate::policy::{std_canonicalize, std_is_executable, std_is_symlink};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::policy::is_hard_denied_scheme;
+#[cfg(any(target_os = "windows", test))]
+use crate::policy::is_windows_explorer_switch;
+use crate::policy::{
+    std_canonicalize, std_is_executable, std_is_symlink, validate_local_path_hygiene,
+    validate_parsed_url_safety,
+};
 use crate::{AllowedSchemes, OpenerError};
 
 /// Default maximum number of opened URLs retained in [`WebOpener`]'s ring buffer.
@@ -142,8 +151,21 @@ impl SystemOpener {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn validate_system_launcher_url(url: &Url) -> Result<(), OpenerError> {
+    let scheme = url.scheme();
+    if is_hard_denied_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
+        return Err(OpenerError::BlockedScheme {
+            scheme: scheme.to_string(),
+            url: url.to_string(),
+        });
+    }
+    validate_parsed_url_safety(url, url.as_str())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl OpenerBackend for SystemOpener {
     fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
+        validate_system_launcher_url(url)?;
         if let Some(mock) = MockIoOpenerBackend::from_global() {
             return mock.open_url(url);
         }
@@ -154,6 +176,7 @@ impl OpenerBackend for SystemOpener {
     }
 
     fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
+        validate_local_path_hygiene(path)?;
         if let Some(mock) = MockIoOpenerBackend::from_global() {
             return mock.open_path(path);
         }
@@ -162,13 +185,15 @@ impl OpenerBackend for SystemOpener {
                 path: path.to_path_buf(),
             });
         }
-        open::that_detached(path).map_err(|err| OpenerError::ExecutionFailed {
+        let safe_target = sanitize_os_open_path_arg(path)?;
+        open::that_detached(&safe_target).map_err(|err| OpenerError::ExecutionFailed {
             target: path.display().to_string(),
             message: err.to_string(),
         })
     }
 
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
+        validate_local_path_hygiene(path)?;
         if let Some(mock) = MockIoOpenerBackend::from_global() {
             return mock.reveal_in_file_manager(path);
         }
@@ -182,20 +207,24 @@ impl OpenerBackend for SystemOpener {
         {
             use std::process::{Command, Stdio};
 
-            // Detach with `spawn` so revealing a file never blocks the UI thread on `open`.
-            Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg("--")
-                .arg(path)
+            let args = build_macos_open_args(path.as_os_str(), true)?;
+            // Detach and reap asynchronously so revealing a file neither blocks UI nor leaves zombies.
+            let mut child = Command::new("/usr/bin/open")
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map(|_| ())
                 .map_err(|err| OpenerError::ExecutionFailed {
                     target: path.display().to_string(),
                     message: err.to_string(),
-                })
+                })?;
+            let _ = std::thread::Builder::new()
+                .name("draki-opener-reap".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            Ok(())
         }
 
         #[cfg(target_os = "windows")]
@@ -235,7 +264,8 @@ impl OpenerBackend for SystemOpener {
                     _ => Path::new("."),
                 }
             };
-            open::that_detached(target_dir).map_err(|err| OpenerError::ExecutionFailed {
+            let safe_dir = sanitize_linux_xdg_open_arg(target_dir.as_os_str())?;
+            open::that_detached(&safe_dir).map_err(|err| OpenerError::ExecutionFailed {
                 target: target_dir.display().to_string(),
                 message: err.to_string(),
             })
@@ -367,6 +397,7 @@ impl WebOpener {
                 url: validated.to_string(),
             });
         }
+        validate_parsed_url_safety(validated, validated.as_str())?;
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -438,6 +469,122 @@ impl OpenerBackend for WebOpener {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn sanitize_os_open_path_arg(path: &Path) -> Result<OsString, OpenerError> {
+    validate_local_path_hygiene(path)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        sanitize_linux_xdg_open_arg(path.as_os_str())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Validate `/usr/bin/open -- <target>` invariants before delegating.
+        let _ = build_macos_open_args(path.as_os_str(), false)?;
+        Ok(path.as_os_str().to_os_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sanitize_windows_open_arg(path.as_os_str())
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        Ok(path.as_os_str().to_os_string())
+    }
+}
+
+/// Builds `/usr/bin/open` argv on macOS, always inserting `"--"` before the target and
+/// rejecting empty strings, control characters, NUL bytes, and dash-prefixed options.
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_open_args(target: &OsStr, reveal: bool) -> Result<Vec<OsString>, OpenerError> {
+    let lossy = target.to_string_lossy();
+    if target.is_empty() {
+        return Err(OpenerError::ExecutionFailed {
+            target: String::new(),
+            message: "macOS open target must not be empty".to_string(),
+        });
+    }
+    if lossy.chars().any(char::is_control) {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "macOS open target must not contain control characters or NUL".to_string(),
+        });
+    }
+    if lossy.starts_with('-') {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "macOS open target must not start with `-`".to_string(),
+        });
+    }
+    let mut args = Vec::with_capacity(if reveal { 3 } else { 2 });
+    if reveal {
+        args.push(OsString::from("-R"));
+    }
+    args.push(OsString::from("--"));
+    args.push(target.to_os_string());
+    Ok(args)
+}
+
+/// Validates and normalizes a Linux `xdg-open` / `gio open` target argument.
+///
+/// Because `xdg-open` and `gio open` do not accept `--` as an end-of-options separator,
+/// dash-prefixed arguments are rejected outright (or must be `./`-anchored paths), and
+/// control characters / NUL bytes are blocked.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn sanitize_linux_xdg_open_arg(target: &OsStr) -> Result<OsString, OpenerError> {
+    let lossy = target.to_string_lossy();
+    if target.is_empty() {
+        return Err(OpenerError::ExecutionFailed {
+            target: String::new(),
+            message: "xdg-open target must not be empty".to_string(),
+        });
+    }
+    if lossy.chars().any(char::is_control) {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "xdg-open target must not contain control characters or NUL".to_string(),
+        });
+    }
+    if lossy.starts_with('-') {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "xdg-open target must not start with `-`".to_string(),
+        });
+    }
+    Ok(target.to_os_string())
+}
+
+/// Validates a Windows launcher path argument, blocking control characters, NUL bytes,
+/// dash-leading flags, and `explorer.exe` option switches (`/select,`, `/root,`, `/e`, `/n`, `/separate`).
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_windows_open_arg(target: &OsStr) -> Result<OsString, OpenerError> {
+    let lossy = target.to_string_lossy();
+    if target.is_empty() {
+        return Err(OpenerError::ExecutionFailed {
+            target: String::new(),
+            message: "Windows open target must not be empty".to_string(),
+        });
+    }
+    if lossy.chars().any(char::is_control) {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "Windows open target must not contain control characters or NUL".to_string(),
+        });
+    }
+    if lossy.starts_with('-') || is_windows_explorer_switch(&lossy) {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "Windows open target must not be a CLI or Explorer option switch".to_string(),
+        });
+    }
+    if lossy.contains('"') {
+        return Err(OpenerError::ExecutionFailed {
+            target: lossy.into_owned(),
+            message: "Windows open target must not contain double quotes".to_string(),
+        });
+    }
+    Ok(target.to_os_string())
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn normalize_windows_explorer_path(raw: &str) -> String {
     let backslashed = raw.replace('/', "\\");
@@ -461,10 +608,23 @@ fn windows_explorer_program() -> std::path::PathBuf {
 
 #[cfg(any(target_os = "windows", test))]
 fn format_windows_explorer_select_arg(raw: &str) -> Result<String, OpenerError> {
-    if raw.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+    if raw.trim().is_empty() {
         return Err(OpenerError::ExecutionFailed {
             target: raw.to_string(),
-            message: "Windows Explorer path must not contain CR, LF, or NUL".to_string(),
+            message: "Windows Explorer path must not be empty".to_string(),
+        });
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(OpenerError::ExecutionFailed {
+            target: raw.to_string(),
+            message: "Windows Explorer path must not contain CR, LF, NUL, or control characters"
+                .to_string(),
+        });
+    }
+    if raw.trim_start().starts_with('-') || is_windows_explorer_switch(raw) {
+        return Err(OpenerError::ExecutionFailed {
+            target: raw.to_string(),
+            message: "Windows Explorer path must not be an option switch".to_string(),
         });
     }
     let normalized = normalize_windows_explorer_path(raw);
@@ -485,18 +645,24 @@ fn format_windows_explorer_select_arg(raw: &str) -> Result<String, OpenerError> 
 
 #[cfg(test)]
 mod tests {
-    use super::{format_windows_explorer_select_arg, normalize_windows_explorer_path};
-    use crate::OpenerError;
+    use std::ffi::{OsStr, OsString};
+
+    use super::{
+        SystemOpener, build_macos_open_args, format_windows_explorer_select_arg,
+        normalize_windows_explorer_path, sanitize_linux_xdg_open_arg, sanitize_windows_open_arg,
+    };
+    use crate::{OpenerBackend, OpenerError};
+    use url::Url;
 
     #[test]
     fn windows_explorer_path_normalizes_separators_and_strips_verbatim_prefixes() {
         assert_eq!(
-            normalize_windows_explorer_path("C:/Users/alice/report.txt"),
-            r"C:\Users\alice\report.txt"
+            normalize_windows_explorer_path("C:/Workspace/alice/report.txt"),
+            r"C:\Workspace\alice\report.txt"
         );
         assert_eq!(
-            normalize_windows_explorer_path(r"\\?\C:\Users\alice/report.txt"),
-            r"C:\Users\alice\report.txt"
+            normalize_windows_explorer_path(r"\\?\C:\Workspace\alice/report.txt"),
+            r"C:\Workspace\alice\report.txt"
         );
         assert_eq!(
             normalize_windows_explorer_path(r"\\?\UNC\fileserver\share/report.txt"),
@@ -505,16 +671,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_explorer_select_arg_quotes_spaces_and_commas_and_rejects_double_quotes() {
+    fn windows_explorer_select_arg_quotes_spaces_and_commas_and_rejects_injection() {
         assert_eq!(
-            format_windows_explorer_select_arg(r"C:\Users\alice\My Reports\Q1, Q2 summary.txt")
+            format_windows_explorer_select_arg(r"C:\Workspace\alice\My Reports\Q1, Q2 summary.txt")
                 .expect("spaces and commas must be formatted inside /select,\"...\""),
-            r#"/select,"C:\Users\alice\My Reports\Q1, Q2 summary.txt""#
+            r#"/select,"C:\Workspace\alice\My Reports\Q1, Q2 summary.txt""#
         );
         assert_eq!(
-            format_windows_explorer_select_arg(r"\\?\C:/Users/alice/A, B/file name.md")
+            format_windows_explorer_select_arg(r"\\?\C:/Workspace/alice/A, B/file name.md")
                 .expect("verbatim prefix with spaces and commas must normalize cleanly"),
-            r#"/select,"C:\Users\alice\A, B\file name.md""#
+            r#"/select,"C:\Workspace\alice\A, B\file name.md""#
         );
         assert_eq!(
             format_windows_explorer_select_arg(r"\\?\UNC\fileserver\shared docs/a, b.txt")
@@ -522,7 +688,7 @@ mod tests {
             r#"/select,"\\fileserver\shared docs\a, b.txt""#
         );
 
-        let quoted = r#"C:\Users\alice\bad"name.txt"#;
+        let quoted = r#"C:\Workspace\alice\bad"name.txt"#;
         let err = format_windows_explorer_select_arg(quoted)
             .expect_err("path containing double quotes must be rejected");
         assert!(matches!(
@@ -532,11 +698,15 @@ mod tests {
         ));
 
         for (raw, expected) in [
-            ("C:\\dir\\file\r.txt", "CR, LF, or NUL"),
-            ("C:\\dir\\file\n.txt", "CR, LF, or NUL"),
-            ("C:\\dir\\file\0.txt", "CR, LF, or NUL"),
+            ("C:\\dir\\file\r.txt", "CR, LF, NUL"),
+            ("C:\\dir\\file\n.txt", "CR, LF, NUL"),
+            ("C:\\dir\\file\0.txt", "CR, LF, NUL"),
+            ("C:\\dir\\file\x1b.txt", "control characters"),
             ("C:\\dir\\", "trailing separator"),
             ("C:/dir/", "trailing separator"),
+            ("-option", "option switch"),
+            ("/select,C:\\Windows\\System32\\calc.exe", "option switch"),
+            ("/root,C:\\Windows", "option switch"),
         ] {
             let err = format_windows_explorer_select_arg(raw)
                 .expect_err("unsafe explorer arguments must be rejected");
@@ -545,6 +715,94 @@ mod tests {
                 "expected `{expected}` for {raw:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn cross_os_open_arg_builders_block_option_and_control_char_injection() {
+        // macOS `open` always separates options with `--` and blocks `-` / control chars.
+        assert_eq!(
+            build_macos_open_args(OsStr::new("/tmp/My Report & Notes (1).pdf"), false).unwrap(),
+            vec![
+                OsString::from("--"),
+                OsString::from("/tmp/My Report & Notes (1).pdf"),
+            ]
+        );
+        assert_eq!(
+            build_macos_open_args(OsStr::new("/tmp/-dash-inside-dir.txt"), true).unwrap(),
+            vec![
+                OsString::from("-R"),
+                OsString::from("--"),
+                OsString::from("/tmp/-dash-inside-dir.txt"),
+            ]
+        );
+        for bad in [
+            "-aCalculator",
+            "--args",
+            "/tmp/bad\nfile",
+            "/tmp/bad\0file",
+            "",
+        ] {
+            assert!(
+                build_macos_open_args(OsStr::new(bad), false).is_err(),
+                "macOS builder must reject {bad:?}"
+            );
+        }
+
+        // Linux `xdg-open` rejects dash-leading options and control chars.
+        assert_eq!(
+            sanitize_linux_xdg_open_arg(OsStr::new("/tmp/report; echo pwned.txt")).unwrap(),
+            OsString::from("/tmp/report; echo pwned.txt")
+        );
+        for bad in [
+            "--help",
+            "-version",
+            "/tmp/bad\x07file",
+            "/tmp/bad\nfile",
+            "",
+        ] {
+            assert!(
+                sanitize_linux_xdg_open_arg(OsStr::new(bad)).is_err(),
+                "Linux xdg-open sanitizer must reject {bad:?}"
+            );
+        }
+
+        // Windows launcher sanitizer rejects quotes, Explorer switches, dash flags, and control chars.
+        assert_eq!(
+            sanitize_windows_open_arg(OsStr::new(r"C:\Workspace\docs\a & b %PATH%.txt")).unwrap(),
+            OsString::from(r"C:\Workspace\docs\a & b %PATH%.txt")
+        );
+        for bad in [
+            r#"C:\Workspace\bad"quote.txt"#,
+            "/select,C:\\Windows\\notepad.exe",
+            "/separate",
+            "-flag",
+            "C:\\Workspace\\bad\r\n.txt",
+            "",
+        ] {
+            assert!(
+                sanitize_windows_open_arg(OsStr::new(bad)).is_err(),
+                "Windows launcher sanitizer must reject {bad:?}"
+            );
+        }
+
+        // Direct SystemOpener calls also enforce scheme & option hygiene before spawning anything.
+        let sys = SystemOpener::new();
+        assert!(matches!(
+            sys.open_url(&Url::parse("javascript:alert(1)").unwrap()),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "javascript"
+        ));
+        assert!(matches!(
+            sys.open_url(&Url::parse("file:///etc/passwd").unwrap()),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "file"
+        ));
+        assert!(matches!(
+            sys.open_path(std::path::Path::new("-aCalculator")),
+            Err(OpenerError::ExecutionFailed { .. })
+        ));
+        assert!(matches!(
+            sys.reveal_in_file_manager(std::path::Path::new("--help")),
+            Err(OpenerError::ExecutionFailed { .. })
+        ));
     }
 }
 
@@ -649,6 +907,7 @@ impl MockIoOpenerBackend {
     }
 
     fn require_existing(&self, path: &Path) -> Result<String, OpenerError> {
+        validate_local_path_hygiene(path)?;
         let text = path.to_string_lossy().into_owned();
         if Self::matches_virtual_table(|candidate| self.hub.opener_path_exists(candidate), &text) {
             Ok(text)

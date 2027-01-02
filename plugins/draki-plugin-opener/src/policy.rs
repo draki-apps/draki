@@ -8,6 +8,16 @@ use crate::{OpenerBackend, OpenerError};
 /// Default URL schemes permitted when opening external links.
 pub const DEFAULT_ALLOWED_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
+/// Unsafe URL schemes that are unconditionally blocked across all opener backends,
+/// even if a caller attempts to add them to [`AllowedSchemes`].
+pub const HARD_DENIED_URL_SCHEMES: &[&str] = &["javascript", "vbscript", "data"];
+
+/// Maximum byte length accepted for a raw URL passed to [`AllowedSchemes::validate_url`].
+pub const MAX_URL_BYTES: usize = 8 * 1024;
+
+/// Maximum byte length accepted for a local filesystem path passed to [`PathPolicy`].
+pub const MAX_PATH_BYTES: usize = 4 * 1024;
+
 /// Configurable allowlist preventing unsafe URL schemes (such as `javascript:` or `file:`)
 /// from being passed to system launchers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,36 +63,207 @@ impl AllowedSchemes {
     }
 
     pub fn is_allowed(&self, scheme: &str) -> bool {
-        normalize_scheme(scheme).is_some_and(|normalized| self.schemes.contains(&normalized))
+        normalize_scheme(scheme).is_some_and(|normalized| {
+            !is_hard_denied_scheme(&normalized) && self.schemes.contains(&normalized)
+        })
     }
 
     pub fn schemes(&self) -> impl Iterator<Item = &str> {
-        self.schemes.iter().map(String::as_str)
+        self.schemes
+            .iter()
+            .map(String::as_str)
+            .filter(|scheme| !is_hard_denied_scheme(scheme))
     }
 
-    /// Parses `raw_url` and enforces that its scheme is explicitly present in this allowlist.
+    /// Parses `raw_url` and enforces bounds, control-character hygiene, hard unsafe-scheme
+    /// blocking, and explicit allowlist membership.
     pub fn validate_url(&self, raw_url: &str) -> Result<Url, OpenerError> {
+        if raw_url.len() > MAX_URL_BYTES
+            || raw_url.chars().any(char::is_control)
+            || raw_url.trim_start().starts_with('-')
+        {
+            return Err(OpenerError::InvalidUrl {
+                url: raw_url.to_string(),
+                source: url::ParseError::InvalidDomainCharacter,
+            });
+        }
+
         let parsed = Url::parse(raw_url).map_err(|source| OpenerError::InvalidUrl {
             url: raw_url.to_string(),
             source,
         })?;
+
         let scheme = parsed.scheme();
-        if !self.is_allowed(scheme) {
+        if is_hard_denied_scheme(scheme) || !self.is_allowed(scheme) {
             return Err(OpenerError::BlockedScheme {
                 scheme: scheme.to_string(),
                 url: raw_url.to_string(),
             });
         }
+
+        validate_parsed_url_safety(&parsed, raw_url)?;
         Ok(parsed)
+    }
+}
+
+pub(crate) fn is_hard_denied_scheme(scheme: &str) -> bool {
+    HARD_DENIED_URL_SCHEMES
+        .iter()
+        .any(|denied| denied.eq_ignore_ascii_case(scheme))
+}
+
+pub(crate) fn validate_parsed_url_safety(parsed: &Url, raw_url: &str) -> Result<(), OpenerError> {
+    let serialized = parsed.as_str();
+    if serialized.len() > MAX_URL_BYTES
+        || serialized.starts_with('-')
+        || serialized
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '`'))
+        || contains_percent_encoded_byte(serialized, 0x00)
+    {
+        return Err(OpenerError::InvalidUrl {
+            url: raw_url.to_string(),
+            source: url::ParseError::InvalidDomainCharacter,
+        });
+    }
+
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host_str().is_none_or(str::is_empty) {
+                return Err(OpenerError::InvalidUrl {
+                    url: raw_url.to_string(),
+                    source: url::ParseError::EmptyHost,
+                });
+            }
+        }
+        "mailto" => {
+            let recipient = parsed.path();
+            if recipient.trim().is_empty()
+                || recipient.starts_with('-')
+                || contains_percent_encoded_byte(recipient, 0x0a)
+                || contains_percent_encoded_byte(recipient, 0x0d)
+            {
+                return Err(OpenerError::InvalidUrl {
+                    url: raw_url.to_string(),
+                    source: url::ParseError::InvalidDomainCharacter,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn contains_percent_encoded_byte(haystack: &str, target: u8) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut idx = 0;
+    while idx + 2 < bytes.len() {
+        if bytes[idx] == b'%'
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+            && ((hi << 4) | lo) == target
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
 fn normalize_scheme(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(':');
-    if trimmed.is_empty() {
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if is_hard_denied_scheme(&lowered) {
+        return None;
+    }
+    Some(lowered)
+}
+
+/// Validates a local path string for control characters, NUL bytes, length bounds, and
+/// leading `-` CLI option injection before touching the filesystem or spawning a launcher.
+///
+/// Empty paths (`""`) pass this lexical pre-check so [`crate::OpenerPlugin::open_path`] reports
+/// [`OpenerError::PathNotFound`] consistently across platforms.
+pub(crate) fn validate_local_path_hygiene(path: &Path) -> Result<(), OpenerError> {
+    let raw_os = path.as_os_str();
+    if raw_os.is_empty() {
+        return Ok(());
+    }
+    if raw_os.len() > MAX_PATH_BYTES {
+        return Err(OpenerError::ExecutionFailed {
+            target: path.display().to_string(),
+            message: format!("path exceeds maximum allowed length of {MAX_PATH_BYTES} bytes"),
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = raw_os.as_bytes();
+        if bytes.contains(&0) {
+            return Err(OpenerError::ExecutionFailed {
+                target: path.display().to_string(),
+                message: "path must not contain NUL bytes".to_string(),
+            });
+        }
+        if bytes.first() == Some(&b'-') {
+            return Err(OpenerError::ExecutionFailed {
+                target: path.display().to_string(),
+                message: "leading `-` option-like paths are blocked to prevent argument injection"
+                    .to_string(),
+            });
+        }
+    }
+
+    let lossy = path.to_string_lossy();
+    if lossy.chars().any(char::is_control) {
+        return Err(OpenerError::ExecutionFailed {
+            target: path.display().to_string(),
+            message: "path must not contain control characters or NUL bytes".to_string(),
+        });
+    }
+    if lossy.starts_with('-') || (lossy.trim_start().starts_with('-') && !path.is_absolute()) {
+        return Err(OpenerError::ExecutionFailed {
+            target: path.display().to_string(),
+            message: "leading `-` option-like paths are blocked to prevent argument injection"
+                .to_string(),
+        });
+    }
+    if is_windows_explorer_switch(&lossy) {
+        return Err(OpenerError::ExecutionFailed {
+            target: path.display().to_string(),
+            message: "Windows Explorer command switches are not valid paths".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn is_windows_explorer_switch(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(lower.as_str(), "/e" | "/n" | "/separate")
+        || lower.starts_with("/select,")
+        || lower.starts_with("/select ")
+        || lower.starts_with("/root,")
+        || lower.starts_with("/root ")
 }
 
 /// File extensions blocked by [`PathPolicy`] unless executable opens are explicitly enabled.
@@ -191,6 +372,8 @@ impl PathPolicy {
     }
 
     fn validate_with(&self, path: &Path, fs: &dyn FsProbe) -> Result<(), OpenerError> {
+        validate_local_path_hygiene(path)?;
+
         if !self.allow_executables && path_has_blocked_executable_extension(path) {
             return Err(OpenerError::BlockedExecutable {
                 path: path.to_path_buf(),
@@ -335,13 +518,106 @@ fn path_has_blocked_executable_extension(path: &Path) -> bool {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn hard_denied_schemes_and_control_char_urls_are_always_rejected() {
+        let policy = AllowedSchemes::default()
+            .allow("javascript")
+            .allow("vbscript")
+            .allow("data");
+        assert!(!policy.is_allowed("javascript"));
+        assert!(!policy.is_allowed("vbscript"));
+        assert!(!policy.is_allowed("data"));
+
+        for (raw, expected) in [
+            ("javascript:alert(1)", "javascript"),
+            ("vbscript:msgbox(1)", "vbscript"),
+            ("data:text/html,<script>alert(1)</script>", "data"),
+        ] {
+            assert!(matches!(
+                policy.validate_url(raw),
+                Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == expected
+            ));
+        }
+
+        let base = "https://draki.dev";
+        for suffix in [
+            "/\n--injected",
+            "/\r--injected",
+            "/\t--injected",
+            "/\0evil",
+            "/%00evil",
+        ] {
+            let candidate = format!("{base}{suffix}");
+            assert!(
+                matches!(
+                    policy.validate_url(&candidate),
+                    Err(OpenerError::InvalidUrl { .. })
+                ),
+                "expected InvalidUrl for {candidate:?}"
+            );
+        }
+
+        for invalid in [
+            "mailto:support@draki.dev%00--flag",
+            "mailto:support@draki.dev%0d%0aBcc:a@b.com",
+            "mailto:-option@draki.dev",
+            "mailto:\" --gpu-launcher=calc@draki.dev",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_url(invalid),
+                    Err(OpenerError::InvalidUrl { .. })
+                ),
+                "expected InvalidUrl for {invalid:?}"
+            );
+        }
+
+        let dash_prefixed = format!("-{base}");
+        assert!(matches!(
+            policy.validate_url(&dash_prefixed),
+            Err(OpenerError::InvalidUrl { .. })
+        ));
+
+        let oversized = format!("{base}/{}", "a".repeat(MAX_URL_BYTES));
+        assert!(matches!(
+            policy.validate_url(&oversized),
+            Err(OpenerError::InvalidUrl { .. })
+        ));
+    }
+
+    #[test]
+    fn path_hygiene_rejects_control_chars_leading_dashes_and_explorer_switches() {
+        let policy = PathPolicy::new();
+        for bad in [
+            "-rf",
+            "--load-modules=/tmp/evil.so",
+            " --help",
+            "/tmp/evil\0name.txt",
+            "/tmp/evil\nname.txt",
+            "/tmp/evil\rname.txt",
+            "/select,C:\\Windows\\System32\\calc.exe",
+            "/root,C:\\Windows",
+            "/separate",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate(Path::new(bad)),
+                    Err(OpenerError::ExecutionFailed { .. })
+                ),
+                "expected ExecutionFailed for unsafe path {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlink_to_executable_cannot_bypass_path_policy() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let target = tmp.path().join("evil.sh");
         std::fs::write(&target, "#!/bin/sh\necho hi\n").unwrap();

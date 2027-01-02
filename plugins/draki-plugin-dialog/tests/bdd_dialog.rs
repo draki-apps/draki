@@ -10,7 +10,7 @@ use draki_plugin_dialog::{
 };
 use draki_runtime::{
     AppCommand, AppLifecycle, BootContext, CommandReceiver, CommandTryRecvError, DrakiPlugin,
-    EngineKind, PluginError, PluginEvent, SystemEvent, TargetPlatform,
+    EngineKind, PluginError, PluginEvent, SystemEvent, TargetPlatform, lock_or_recover,
 };
 
 #[derive(Default)]
@@ -31,37 +31,37 @@ struct MockDialogBackend {
 
 impl MockDialogBackend {
     fn set_next_file(&self, path: Option<PathBuf>) {
-        self.state.lock().expect("mock dialog mutex").next_file = path;
+        lock_or_recover(&self.state).next_file = path;
     }
 
     fn set_next_files(&self, paths: Option<Vec<PathBuf>>) {
-        self.state.lock().expect("mock dialog mutex").next_files = paths;
+        lock_or_recover(&self.state).next_files = paths;
     }
 
     fn set_next_folder(&self, path: Option<PathBuf>) {
-        self.state.lock().expect("mock dialog mutex").next_folder = path;
+        lock_or_recover(&self.state).next_folder = path;
     }
 
     fn set_next_save(&self, path: Option<PathBuf>) {
-        self.state.lock().expect("mock dialog mutex").next_save = path;
+        lock_or_recover(&self.state).next_save = path;
     }
 
     fn set_next_message(&self, result: MessageDialogResult) {
-        self.state.lock().expect("mock dialog mutex").next_message = Some(result);
+        lock_or_recover(&self.state).next_message = Some(result);
     }
 
     fn set_next_error(&self, error: Option<&str>) {
-        self.state.lock().expect("mock dialog mutex").next_error = error.map(str::to_string);
+        lock_or_recover(&self.state).next_error = error.map(str::to_string);
     }
 
     fn invocations(&self) -> usize {
-        self.state.lock().expect("mock dialog mutex").invocations
+        lock_or_recover(&self.state).invocations
     }
 }
 
 impl DialogBackend for MockDialogBackend {
     fn pick_file(&self, _options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-        let mut guard = self.state.lock().expect("mock dialog mutex");
+        let mut guard = lock_or_recover(&self.state);
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
             return Err(DialogError::Backend(msg));
@@ -73,7 +73,7 @@ impl DialogBackend for MockDialogBackend {
         &self,
         _options: &FileDialogOptions,
     ) -> Result<Option<Vec<PathBuf>>, DialogError> {
-        let mut guard = self.state.lock().expect("mock dialog mutex");
+        let mut guard = lock_or_recover(&self.state);
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
             return Err(DialogError::Backend(msg));
@@ -82,7 +82,7 @@ impl DialogBackend for MockDialogBackend {
     }
 
     fn pick_folder(&self, _options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-        let mut guard = self.state.lock().expect("mock dialog mutex");
+        let mut guard = lock_or_recover(&self.state);
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
             return Err(DialogError::Backend(msg));
@@ -91,7 +91,7 @@ impl DialogBackend for MockDialogBackend {
     }
 
     fn save_file(&self, _options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-        let mut guard = self.state.lock().expect("mock dialog mutex");
+        let mut guard = lock_or_recover(&self.state);
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
             return Err(DialogError::Backend(msg));
@@ -100,7 +100,7 @@ impl DialogBackend for MockDialogBackend {
     }
 
     fn message(&self, _options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
-        let mut guard = self.state.lock().expect("mock dialog mutex");
+        let mut guard = lock_or_recover(&self.state);
         guard.invocations += 1;
         if let Some(msg) = guard.next_error.clone() {
             return Err(DialogError::Backend(msg));
@@ -573,15 +573,11 @@ fn execute_step(world: &mut DialogWorld, step: &Step) {
         let captured = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&captured);
         host.on_boot(move |ctx| {
-            *slot.lock().expect("ctx mutex") = Some(ctx.clone());
+            *lock_or_recover(&slot) = Some(ctx.clone());
             Ok(())
         });
         host.boot().expect("boot host");
-        let ctx = captured
-            .lock()
-            .expect("ctx mutex")
-            .take()
-            .expect("boot ctx");
+        let ctx = lock_or_recover(&captured).take().expect("boot ctx");
         let mut plugin = DialogPlugin::new(Arc::clone(&mock));
         plugin.on_boot(&ctx).expect("boot dialog plugin");
 

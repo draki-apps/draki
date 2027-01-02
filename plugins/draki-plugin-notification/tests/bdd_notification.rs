@@ -20,23 +20,20 @@ struct MockNotificationBackend {
 
 impl MockNotificationBackend {
     fn set_fail(&self, msg: Option<&str>) {
-        *self.fail_message.lock().expect("mock notify mutex") = msg.map(str::to_string);
+        *draki_runtime::lock_or_recover(&self.fail_message) = msg.map(str::to_string);
     }
 
     fn delivered(&self) -> Vec<NotificationRequest> {
-        self.delivered.lock().expect("mock notify mutex").clone()
+        draki_runtime::lock_or_recover(&self.delivered).clone()
     }
 }
 
 impl NotificationBackend for MockNotificationBackend {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
-        if let Some(msg) = self.fail_message.lock().expect("mock notify mutex").clone() {
+        if let Some(msg) = draki_runtime::lock_or_recover(&self.fail_message).clone() {
             return Err(NotificationError::DeliveryFailed(msg));
         }
-        self.delivered
-            .lock()
-            .expect("mock notify mutex")
-            .push(request.clone());
+        draki_runtime::lock_or_recover(&self.delivered).push(request.clone());
         Ok(())
     }
 }

@@ -14,6 +14,7 @@ use draki_runtime::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use ipc::MAX_UNIX_SOCKET_PATH_BYTES;
 pub use web::{
     DEFAULT_WEB_FORWARDED_CAPACITY, DEFAULT_WEB_LEASE_TTL_MS, WEB_CHANNEL_PREFIX, WebInstanceLease,
     WebSingleInstanceCoordinator, WebSingleInstanceGuard, web_lease_renewal_interval_ms,
@@ -24,6 +25,24 @@ pub const PLUGIN_NAME: &str = "single-instance";
 
 /// [`draki_runtime::PluginEvent::kind`] emitted when a secondary instance forwards its launch info.
 pub const EVENT_SECOND_INSTANCE: &str = "second-instance";
+
+/// Maximum serialized byte size of an IPC second-instance payload frame (64 KiB).
+pub const MAX_IPC_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `argv` entries permitted in a forwarded [`SecondInstancePayload`].
+pub const MAX_PAYLOAD_ARGS: usize = 256;
+
+/// Maximum UTF-8 byte length permitted for a single forwarded `argv` entry.
+pub const MAX_PAYLOAD_ARG_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 byte length permitted for a forwarded `cwd` string.
+pub const MAX_PAYLOAD_CWD_BYTES: usize = 8 * 1024;
+
+/// Required local Win32 Named Pipe namespace prefix (`\\.\pipe\`).
+pub const WINDOWS_NAMED_PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// Maximum character length allowed by Win32 `CreateNamedPipeW` (`256`).
+pub const MAX_WINDOWS_NAMED_PIPE_CHARS: usize = 256;
 
 const SIMULATE_SECOND_INSTANCE_KIND: &str = "simulate_second_instance";
 
@@ -119,13 +138,77 @@ impl SecondInstancePayload {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let args = std::env::args().collect();
+            let args = std::env::args()
+                .take(MAX_PAYLOAD_ARGS)
+                .map(|arg| truncate_utf8_without_nul(arg, MAX_PAYLOAD_ARG_BYTES))
+                .collect();
             let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| {
+                    truncate_utf8_without_nul(
+                        p.to_string_lossy().into_owned(),
+                        MAX_PAYLOAD_CWD_BYTES,
+                    )
+                })
                 .unwrap_or_default();
             Self { args, cwd }
         }
     }
+
+    /// Validates `argv` count, per-argument byte length, `cwd` byte length, and NUL-byte absence.
+    pub fn validate(&self) -> Result<(), SingleInstanceError> {
+        if self.args.len() > MAX_PAYLOAD_ARGS {
+            return Err(SingleInstanceError::IpcFailed {
+                message: format!(
+                    "second-instance argv count ({}) exceeds maximum size of {MAX_PAYLOAD_ARGS}",
+                    self.args.len()
+                ),
+            });
+        }
+        for arg in &self.args {
+            if arg.len() > MAX_PAYLOAD_ARG_BYTES {
+                return Err(SingleInstanceError::IpcFailed {
+                    message: format!(
+                        "second-instance argument exceeds maximum size of {MAX_PAYLOAD_ARG_BYTES} bytes"
+                    ),
+                });
+            }
+            if arg.contains('\0') {
+                return Err(SingleInstanceError::IpcFailed {
+                    message: "second-instance argument must not contain NUL bytes".to_string(),
+                });
+            }
+        }
+        if self.cwd.len() > MAX_PAYLOAD_CWD_BYTES {
+            return Err(SingleInstanceError::IpcFailed {
+                message: format!(
+                    "second-instance cwd exceeds maximum size of {MAX_PAYLOAD_CWD_BYTES} bytes"
+                ),
+            });
+        }
+        if self.cwd.contains('\0') {
+            return Err(SingleInstanceError::IpcFailed {
+                message: "second-instance cwd must not contain NUL bytes".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn truncate_utf8_without_nul(raw: String, max_bytes: usize) -> String {
+    let cleaned = if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw
+    };
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_string()
 }
 
 /// Outcome status of a single-instance acquisition attempt.
@@ -177,6 +260,7 @@ impl SingleInstanceConfig {
     pub fn new(app_id: impl Into<String>) -> Result<Self, SingleInstanceError> {
         let app_id = app_id.into();
         validate_app_id(&app_id)?;
+        let _ = windows_named_pipe_path(&app_id)?;
         Ok(Self {
             app_id,
             socket_dir: None,
@@ -228,6 +312,18 @@ pub fn validate_app_id(app_id: &str) -> Result<(), SingleInstanceError> {
         app_id: app_id.to_string(),
         reason,
     })
+}
+
+/// Computes and validates the canonical Windows Named Pipe path (`\\.\pipe\draki-<hash>-<app_id>`)
+/// for `app_id`.
+pub fn windows_named_pipe_path(app_id: &str) -> Result<String, SingleInstanceError> {
+    ipc::windows_named_pipe_for_app_id(app_id)
+}
+
+/// Validates an explicit Windows Named Pipe path (`\\.\pipe\<name>`) against Win32 kernel
+/// naming rules, length bounds (`<= 256` chars), separator restrictions, and reserved DOS names.
+pub fn validate_windows_named_pipe(pipe_path: &str) -> Result<(), SingleInstanceError> {
+    ipc::validate_windows_named_pipe_path(pipe_path)
 }
 
 /// RAII owner of the single-instance IPC socket/lock and background listener thread.
@@ -401,6 +497,13 @@ impl DrakiPlugin for SingleInstancePlugin {
             })
         });
         if let Some(backend) = backend {
+            config
+                .payload()
+                .validate()
+                .map_err(|err| PluginError::InitFailed {
+                    plugin: PLUGIN_NAME,
+                    message: err.to_string(),
+                })?;
             let acquired = backend.acquire(config.app_id());
             if acquired {
                 self.mock_guard = Some(MockBackendGuard {
@@ -472,7 +575,13 @@ impl DrakiPlugin for SingleInstancePlugin {
         let Some(hub) = draki_runtime::mock_io::global_hub() else {
             return;
         };
+        if plugin_event.payload.len() > MAX_IPC_PAYLOAD_BYTES {
+            return;
+        }
         let payload = parse_simulated_second_instance(&plugin_event.payload);
+        if payload.validate().is_err() {
+            return;
+        }
         let Ok(canonical_json) = serde_json::to_string(&payload) else {
             return;
         };
@@ -601,6 +710,46 @@ mod tests {
     }
 
     #[test]
+    fn payload_validation_enforces_argv_count_arg_bytes_cwd_bytes_and_nul_rejection() {
+        let too_many_args = SecondInstancePayload::new(
+            (0..=MAX_PAYLOAD_ARGS).map(|i| format!("arg-{i}")).collect(),
+            "/tmp",
+        );
+        assert!(matches!(
+            too_many_args.validate(),
+            Err(SingleInstanceError::IpcFailed { ref message }) if message.contains("argv count")
+        ));
+
+        let arg_too_big =
+            SecondInstancePayload::new(vec!["a".repeat(MAX_PAYLOAD_ARG_BYTES + 1)], "/tmp");
+        assert!(matches!(
+            arg_too_big.validate(),
+            Err(SingleInstanceError::IpcFailed { ref message }) if message.contains("exceeds maximum size")
+        ));
+
+        let cwd_too_big = SecondInstancePayload::new(
+            vec!["draki".to_string()],
+            "c".repeat(MAX_PAYLOAD_CWD_BYTES + 1),
+        );
+        assert!(matches!(
+            cwd_too_big.validate(),
+            Err(SingleInstanceError::IpcFailed { ref message }) if message.contains("cwd exceeds maximum size")
+        ));
+
+        let nul_arg = SecondInstancePayload::new(vec!["bad\0arg".to_string()], "/tmp");
+        assert!(matches!(
+            nul_arg.validate(),
+            Err(SingleInstanceError::IpcFailed { ref message }) if message.contains("NUL")
+        ));
+
+        let nul_cwd = SecondInstancePayload::new(vec!["ok".to_string()], "/tmp\0evil");
+        assert!(matches!(
+            nul_cwd.validate(),
+            Err(SingleInstanceError::IpcFailed { ref message }) if message.contains("NUL")
+        ));
+    }
+
+    #[test]
     fn primary_receives_forwarded_payload_and_cleans_up_on_drop() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let primary_host = test_lifecycle("dev.draki.e2e");
@@ -714,7 +863,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn recovers_from_stale_unix_socket_and_ignores_corrupt_peer_messages() {
+    fn recovers_from_stale_unix_socket_and_ignores_corrupt_or_flooding_peer_messages() {
         use std::io::{Read, Write};
         use std::net::Shutdown;
         use std::os::unix::net::{UnixListener, UnixStream};
@@ -759,6 +908,23 @@ mod tests {
             );
         }
 
+        // Send an oversized > 64 KiB JSON payload from a malicious local peer; listener must drop it cleanly.
+        {
+            let mut flooder = UnixStream::connect(guard.endpoint_path()).expect("connect flooder");
+            flooder
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            let flood_json = format!(
+                "{{\"args\":[\"{}\"],\"cwd\":\"/\"}}\n",
+                "x".repeat(MAX_IPC_PAYLOAD_BYTES + 1024)
+            );
+            let _ = flooder.write_all(flood_json.as_bytes());
+            let _ = flooder.shutdown(Shutdown::Write);
+            let mut ack = String::new();
+            let bytes = flooder.read_to_string(&mut ack).unwrap_or(0);
+            assert_eq!(bytes, 0, "oversized peer frame must never receive ACK");
+        }
+
         let valid_payload = SecondInstancePayload::new(
             vec!["draki".to_string(), "draki://ok".to_string()],
             "/valid",
@@ -771,7 +937,7 @@ mod tests {
             host.handle(),
             Arc::new(DummySecondInstanceListener),
         )
-        .expect("valid secondary must still forward after corrupt message");
+        .expect("valid secondary must still forward after corrupt/flooding messages");
         assert_eq!(outcome.status(), SingleInstanceStatus::SecondaryForwarded);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2))
@@ -1051,8 +1217,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let host = test_lifecycle("dev.draki.limits");
 
-        // Oversized payload (> 64 KiB) fails before binding or connecting.
-        let huge_payload = SecondInstancePayload::new(vec!["a".repeat(70 * 1024)], "/tmp");
+        // Oversized payload (> 64 KiB across args) fails before binding or connecting.
+        let huge_payload =
+            SecondInstancePayload::new((0..6).map(|_| "a".repeat(12 * 1024)).collect(), "/tmp");
         let huge_cfg = SingleInstanceConfig::new("dev.draki.limits")
             .unwrap()
             .with_socket_dir(dir.path())

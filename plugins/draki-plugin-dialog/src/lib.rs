@@ -20,8 +20,11 @@ pub use backend::{
 };
 pub use error::DialogError;
 pub use options::{
-    FileDialogOptions, FileFilter, MessageButtons, MessageDialogOptions, MessageDialogResult,
-    MessageLevel,
+    FileDialogOptions, FileFilter, MAX_DIALOG_BUTTON_LABEL_BYTES, MAX_DIALOG_DESCRIPTION_BYTES,
+    MAX_DIALOG_EVENT_PAYLOAD_BYTES, MAX_DIALOG_FILE_NAME_BYTES, MAX_DIALOG_FILTERS,
+    MAX_DIALOG_TITLE_BYTES, MAX_EXTENSION_BYTES, MAX_EXTENSIONS_PER_FILTER, MAX_FILTER_NAME_BYTES,
+    MessageButtons, MessageDialogOptions, MessageDialogResult, MessageLevel,
+    sanitize_dialog_multiline, sanitize_dialog_single_line,
 };
 
 /// Cross-platform dialog plugin with runtime filter validation and `AppHandle` result dispatch.
@@ -99,7 +102,8 @@ impl<B: DialogBackend> DialogPlugin<B> {
         &self,
         options: &MessageDialogOptions,
     ) -> Result<MessageDialogResult, DialogError> {
-        let result = self.backend.message(options)?;
+        let validated = options.validated()?;
+        let result = self.backend.message(&validated)?;
         self.emit_if_attached("message_result", &result)?;
         Ok(result)
     }
@@ -153,7 +157,8 @@ impl<B: DialogBackend> DialogPlugin<B> {
         handle: &AppHandle,
         options: &MessageDialogOptions,
     ) -> Result<MessageDialogResult, DialogError> {
-        let result = self.backend.message(options)?;
+        let validated = options.validated()?;
+        let result = self.backend.message(&validated)?;
         emit_result(handle, "message_result", &result)?;
         Ok(result)
     }
@@ -178,6 +183,15 @@ fn execute_dialog_command<B: DialogBackend>(
     kind: &str,
     payload: &str,
 ) {
+    if payload.len() > MAX_DIALOG_EVENT_PAYLOAD_BYTES {
+        let err = DialogError::Backend(format!(
+            "dialog event payload exceeds maximum length ({} > {MAX_DIALOG_EVENT_PAYLOAD_BYTES} bytes)",
+            payload.len()
+        ));
+        let _ = handle.emit_plugin_event("dialog", "error", err.to_string());
+        return;
+    }
+
     let outcome: Result<(), DialogError> = match kind {
         "pick_file" => serde_json::from_str::<FileDialogOptions>(payload)
             .map_err(DialogError::from)
@@ -209,8 +223,9 @@ fn execute_dialog_command<B: DialogBackend>(
             }),
         "message" => serde_json::from_str::<MessageDialogOptions>(payload)
             .map_err(DialogError::from)
-            .and_then(|opts| {
-                let res = backend.message_offloaded(&opts)?;
+            .and_then(|opts| opts.validated())
+            .and_then(|validated| {
+                let res = backend.message_offloaded(&validated)?;
                 emit_result(handle, "message_result", &res)
             }),
         _ => return,
@@ -253,6 +268,30 @@ impl<B: DialogBackend + 'static> DrakiPlugin for DialogPlugin<B> {
             return;
         }
 
+        if plugin_event.payload.len() > MAX_DIALOG_EVENT_PAYLOAD_BYTES {
+            let err_msg = DialogError::Backend(format!(
+                "dialog event payload exceeds maximum length ({} > {MAX_DIALOG_EVENT_PAYLOAD_BYTES} bytes)",
+                plugin_event.payload.len()
+            ))
+            .to_string();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let handle = ctx.handle().clone();
+                if let Err(submit_err) = self.worker.submit(move || {
+                    let _ = handle.emit_plugin_event("dialog", "error", err_msg);
+                }) {
+                    let _ =
+                        ctx.handle()
+                            .emit_plugin_event("dialog", "error", submit_err.to_string());
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = ctx.handle().emit_plugin_event("dialog", "error", err_msg);
+            }
+            return;
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             let backend = Arc::clone(&self.backend);
@@ -292,7 +331,7 @@ mod tests {
 
     use draki_runtime::{
         ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, CommandTryRecvError, DESKTOP_TARGETS,
-        EngineKind, NATIVE_GUI_ENGINES, PluginEvent,
+        EngineKind, NATIVE_GUI_ENGINES, PluginEvent, lock_or_recover,
     };
 
     use super::*;
@@ -316,49 +355,41 @@ mod tests {
 
     impl MockDialogBackend {
         fn set_next_file(&self, path: Option<PathBuf>) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_file = path;
+            lock_or_recover(&self.state).next_file = path;
         }
 
         fn set_next_files(&self, paths: Option<Vec<PathBuf>>) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_files = paths;
+            lock_or_recover(&self.state).next_files = paths;
         }
 
         fn set_next_folder(&self, path: Option<PathBuf>) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_folder = path;
+            lock_or_recover(&self.state).next_folder = path;
         }
 
         fn set_next_save(&self, path: Option<PathBuf>) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_save = path;
+            lock_or_recover(&self.state).next_save = path;
         }
 
         fn set_next_message(&self, result: MessageDialogResult) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_message = Some(result);
+            lock_or_recover(&self.state).next_message = Some(result);
         }
 
         fn set_next_error(&self, error: Option<&str>) {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.next_error = error.map(str::to_string);
+            lock_or_recover(&self.state).next_error = error.map(str::to_string);
         }
 
         fn recorded_file_options(&self) -> Vec<FileDialogOptions> {
-            let guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.seen_file_options.clone()
+            lock_or_recover(&self.state).seen_file_options.clone()
         }
 
         fn recorded_message_options(&self) -> Vec<MessageDialogOptions> {
-            let guard = self.state.lock().expect("mock dialog mutex poisoned");
-            guard.seen_message_options.clone()
+            lock_or_recover(&self.state).seen_message_options.clone()
         }
     }
 
     impl DialogBackend for MockDialogBackend {
         fn pick_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.seen_file_options.push(options.clone());
             if let Some(msg) = guard.next_error.clone() {
                 return Err(DialogError::Backend(msg));
@@ -370,7 +401,7 @@ mod tests {
             &self,
             options: &FileDialogOptions,
         ) -> Result<Option<Vec<PathBuf>>, DialogError> {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.seen_file_options.push(options.clone());
             if let Some(msg) = guard.next_error.clone() {
                 return Err(DialogError::Backend(msg));
@@ -379,7 +410,7 @@ mod tests {
         }
 
         fn pick_folder(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.seen_file_options.push(options.clone());
             if let Some(msg) = guard.next_error.clone() {
                 return Err(DialogError::Backend(msg));
@@ -388,7 +419,7 @@ mod tests {
         }
 
         fn save_file(&self, options: &FileDialogOptions) -> Result<Option<PathBuf>, DialogError> {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.seen_file_options.push(options.clone());
             if let Some(msg) = guard.next_error.clone() {
                 return Err(DialogError::Backend(msg));
@@ -400,7 +431,7 @@ mod tests {
             &self,
             options: &MessageDialogOptions,
         ) -> Result<MessageDialogResult, DialogError> {
-            let mut guard = self.state.lock().expect("mock dialog mutex poisoned");
+            let mut guard = lock_or_recover(&self.state);
             guard.seen_message_options.push(options.clone());
             if let Some(msg) = guard.next_error.clone() {
                 return Err(DialogError::Backend(msg));
@@ -429,6 +460,10 @@ mod tests {
             FileFilter::new("   ", ["rs"]),
             Err(DialogError::EmptyFilterName)
         ));
+        assert!(matches!(
+            FileFilter::new("\t\n\x07", ["rs"]),
+            Err(DialogError::EmptyFilterName)
+        ));
         for bad_name in ["\0", "Docs\0evil", "\0Docs"] {
             assert!(
                 matches!(
@@ -444,8 +479,28 @@ mod tests {
         ));
 
         for bad_ext in [
-            "", "   ", "...", "rs.", "tar..gz", "*.rs", "foo/bar", "foo\\bar", "tar gz", "\0",
-            "rs\0", ".\0md",
+            "",
+            "   ",
+            "...",
+            "rs.",
+            "tar..gz",
+            "*.rs",
+            "r?s",
+            "txt;*.exe",
+            "c:exe",
+            "a,b",
+            "a|b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "foo/bar",
+            "foo\\bar",
+            "tar gz",
+            "rs\nexe",
+            "rs\x1b",
+            "\0",
+            "rs\0",
+            ".\0md",
         ] {
             assert!(
                 matches!(
@@ -455,9 +510,146 @@ mod tests {
                         ref extension,
                     }) if filter == "Strict" && extension == bad_ext
                 ),
-                "expected InvalidExtension for `{bad_ext}`"
+                "expected InvalidExtension for `{bad_ext:?}`"
             );
         }
+    }
+
+    #[test]
+    fn sanitizes_control_chars_and_enforces_bounds_across_file_and_message_dialogs() {
+        // 1. Filter names and dialog titles sanitize newlines, tabs, and ANSI/C0 controls.
+        let filter = FileFilter::new("  Rust\r\nSource\x1b[31m\tFiles  ", [".rs"])
+            .expect("filter name with control chars must sanitize");
+        assert_eq!(filter.name, "Rust Source[31m Files");
+
+        let opts = FileDialogOptions::new()
+            .title("Open\r\nProject\x07\tFile")
+            .directory("/tmp/workspace")
+            .file_name("report.json")
+            .add_filter(filter)
+            .validated()
+            .expect("valid file dialog options");
+        assert_eq!(opts.title.as_deref(), Some("Open Project File"));
+
+        // 2. Reject path traversal, separators, control chars, and bounds violations in FileDialogOptions.
+        for bad_file_name in [
+            "../evil.txt",
+            "sub/evil.txt",
+            r"sub\evil.txt",
+            "bad\0.txt",
+            "bad\n.txt",
+            "..",
+            ".",
+        ] {
+            assert!(
+                matches!(
+                    FileDialogOptions::new()
+                        .file_name(bad_file_name)
+                        .validated(),
+                    Err(DialogError::Backend(_))
+                ),
+                "bad file_name `{bad_file_name:?}` must be rejected"
+            );
+        }
+        assert!(matches!(
+            FileDialogOptions::new()
+                .directory("/tmp/bad\0dir")
+                .validated(),
+            Err(DialogError::Backend(_))
+        ));
+        assert!(matches!(
+            FileDialogOptions::new()
+                .directory("/tmp/bad\ndir")
+                .validated(),
+            Err(DialogError::Backend(_))
+        ));
+        assert!(matches!(
+            FileDialogOptions::new()
+                .title("T".repeat(MAX_DIALOG_TITLE_BYTES + 1))
+                .validated(),
+            Err(DialogError::Backend(ref msg)) if msg.contains("title exceeds maximum length")
+        ));
+        assert!(matches!(
+            FileDialogOptions::new()
+                .file_name("f".repeat(MAX_DIALOG_FILE_NAME_BYTES + 1))
+                .validated(),
+            Err(DialogError::Backend(ref msg)) if msg.contains("file_name exceeds maximum length")
+        ));
+        assert!(matches!(
+            FileFilter::new("N".repeat(MAX_FILTER_NAME_BYTES + 1), ["txt"]),
+            Err(DialogError::Backend(ref msg)) if msg.contains("filter name exceeds maximum length")
+        ));
+        assert!(matches!(
+            FileFilter::new("LongExt", ["e".repeat(MAX_EXTENSION_BYTES + 1)]),
+            Err(DialogError::InvalidExtension { .. })
+        ));
+        let too_many_exts: Vec<String> = (0..=MAX_EXTENSIONS_PER_FILTER)
+            .map(|idx| format!("ext{idx}"))
+            .collect();
+        assert!(matches!(
+            FileFilter::new("TooManyExts", &too_many_exts),
+            Err(DialogError::Backend(ref msg)) if msg.contains("exceeds maximum extension count")
+        ));
+        let mut too_many_filters = FileDialogOptions::new();
+        for idx in 0..=MAX_DIALOG_FILTERS {
+            too_many_filters = too_many_filters.add_filter(FileFilter {
+                name: format!("F{idx}"),
+                extensions: vec!["txt".to_string()],
+            });
+        }
+        assert!(matches!(
+            too_many_filters.validated(),
+            Err(DialogError::Backend(ref msg)) if msg.contains("exceeds maximum filter count")
+        ));
+
+        // 3. MessageDialogOptions sanitizes single-line titles/buttons, preserves clean multiline
+        // descriptions while stripping control chars, and rejects NUL/oversized fields.
+        let msg = MessageDialogOptions::new()
+            .title("Confirm\r\nSave\x1b")
+            .description("Line 1\r\nLine 2\x07\x1b!")
+            .buttons(MessageButtons::OkCancelCustom(
+                "Save\nNow\x07".to_string(),
+                "Cancel\tLater".to_string(),
+            ))
+            .validated()
+            .expect("valid message dialog options");
+        assert_eq!(msg.title, "Confirm Save");
+        assert_eq!(msg.description, "Line 1\nLine 2!");
+        assert_eq!(
+            msg.buttons,
+            MessageButtons::OkCancelCustom("Save Now".to_string(), "Cancel Later".to_string())
+        );
+
+        let mock = Arc::new(MockDialogBackend::default());
+        let plugin = DialogPlugin::new(Arc::clone(&mock));
+        assert!(matches!(
+            plugin.message(&MessageDialogOptions::new().title("Bad\0Title")),
+            Err(DialogError::Backend(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            plugin.message(&MessageDialogOptions::new().description("Bad\0Desc")),
+            Err(DialogError::Backend(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            plugin.message(
+                &MessageDialogOptions::new()
+                    .buttons(MessageButtons::OkCustom("Bad\0Btn".to_string()))
+            ),
+            Err(DialogError::Backend(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            plugin.message(
+                &MessageDialogOptions::new()
+                    .description("D".repeat(MAX_DIALOG_DESCRIPTION_BYTES + 1))
+            ),
+            Err(DialogError::Backend(ref msg)) if msg.contains("description exceeds maximum length")
+        ));
+        assert!(matches!(
+            plugin.message(&MessageDialogOptions::new().buttons(MessageButtons::OkCustom(
+                "B".repeat(MAX_DIALOG_BUTTON_LABEL_BYTES + 1)
+            ))),
+            Err(DialogError::Backend(ref msg)) if msg.contains("button label exceeds maximum length")
+        ));
     }
 
     #[test]
@@ -672,7 +864,8 @@ mod tests {
         let mut events = recv_dialog_events(5);
         let backend_calls_before_errors = mock.recorded_file_options().len();
 
-        // Malformed JSON and invalid filter payloads must emit `"error"` without calling backend.
+        // Malformed JSON, oversized payload, and invalid filter payloads must emit `"error"`
+        // without calling backend.
         host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
             "dialog",
             "pick_file",
@@ -689,7 +882,12 @@ mod tests {
             "pick_file",
             bad_filter_payload,
         )));
-        events.extend(recv_dialog_events(2));
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            "dialog",
+            "pick_file",
+            "x".repeat(MAX_DIALOG_EVENT_PAYLOAD_BYTES + 1),
+        )));
+        events.extend(recv_dialog_events(3));
         assert_eq!(
             mock.recorded_file_options().len(),
             backend_calls_before_errors
@@ -718,7 +916,7 @@ mod tests {
         events.extend(recv_dialog_events(1));
         assert_eq!(rx.try_recv(), Err(CommandTryRecvError::Empty));
 
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 9);
         assert!(events.iter().all(|ev| ev.plugin == "dialog"));
 
         assert_eq!(events[0].kind, "pick_file_result");
@@ -770,9 +968,16 @@ mod tests {
 
         assert_eq!(events[7].kind, "error");
         assert!(
-            events[7].payload.contains("xdg-portal crashed"),
+            events[7].payload.contains("exceeds maximum length"),
             "unexpected payload: {}",
             events[7].payload
+        );
+
+        assert_eq!(events[8].kind, "error");
+        assert!(
+            events[8].payload.contains("xdg-portal crashed"),
+            "unexpected payload: {}",
+            events[8].payload
         );
     }
 
@@ -792,15 +997,11 @@ mod tests {
         let booted_ctx = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&booted_ctx);
         host.on_boot(move |ctx| {
-            *slot.lock().expect("ctx mutex poisoned") = Some(ctx.clone());
+            *lock_or_recover(&slot) = Some(ctx.clone());
             Ok(())
         });
         host.boot().expect("boot host");
-        let ctx = booted_ctx
-            .lock()
-            .expect("ctx mutex poisoned")
-            .take()
-            .unwrap();
+        let ctx = lock_or_recover(&booted_ctx).take().unwrap();
 
         let mut plugin = DialogPlugin::new(Arc::clone(&mock));
         plugin.on_boot(&ctx).expect("boot dialog plugin");
@@ -973,7 +1174,7 @@ mod tests {
                 _options: &FileDialogOptions,
             ) -> Result<Option<PathBuf>, DialogError> {
                 let _ = self.entered_tx.send(());
-                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                let _ = lock_or_recover(&self.release_rx).recv();
                 Ok(Some(PathBuf::from("/mock/unblocked.txt")))
             }
 

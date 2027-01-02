@@ -34,6 +34,15 @@ pub const EVENT_QUERY_RESULT: &str = "query_result";
 /// Outgoing [`draki_runtime::PluginEvent::kind`] emitted when an event-driven backend call fails.
 pub const EVENT_ERROR: &str = "error";
 
+/// Maximum UTF-8 byte length permitted for an autostart application identifier.
+pub const MAX_APP_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 byte length permitted for an autostart executable path.
+pub const MAX_EXECUTABLE_PATH_BYTES: usize = 4096;
+/// Maximum number of startup arguments permitted in [`AutostartConfig`].
+pub const MAX_ARGS_COUNT: usize = 128;
+/// Maximum UTF-8 byte length permitted for a single startup argument.
+pub const MAX_ARG_BYTES: usize = 4096;
+
 /// Errors produced when validating autostart configuration or invoking an OS backend.
 #[derive(Debug, Error)]
 pub enum AutostartError {
@@ -81,6 +90,11 @@ impl AutostartConfig {
     }
 
     pub fn with_arg(mut self, arg: impl Into<String>) -> Result<Self, AutostartError> {
+        if self.args.len() >= MAX_ARGS_COUNT {
+            return Err(AutostartError::InvalidArg {
+                reason: format!("launch arguments exceed maximum count of {MAX_ARGS_COUNT}"),
+            });
+        }
         let arg = arg.into();
         validate_arg(&arg)?;
         self.args.push(arg);
@@ -92,14 +106,17 @@ impl AutostartConfig {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let validated = args
-            .into_iter()
-            .map(|arg| {
-                let arg = arg.into();
-                validate_arg(&arg)?;
-                Ok(arg)
-            })
-            .collect::<Result<Vec<String>, AutostartError>>()?;
+        let mut validated = Vec::new();
+        for arg in args {
+            if validated.len() >= MAX_ARGS_COUNT {
+                return Err(AutostartError::InvalidArg {
+                    reason: format!("launch arguments exceed maximum count of {MAX_ARGS_COUNT}"),
+                });
+            }
+            let arg = arg.into();
+            validate_arg(&arg)?;
+            validated.push(arg);
+        }
         self.args = validated;
         Ok(self)
     }
@@ -108,6 +125,11 @@ impl AutostartConfig {
     pub fn validate(&self) -> Result<(), AutostartError> {
         validate_app_name(&self.app_name)?;
         validate_executable_path(&self.app_path)?;
+        if self.args.len() > MAX_ARGS_COUNT {
+            return Err(AutostartError::InvalidArg {
+                reason: format!("launch arguments exceed maximum count of {MAX_ARGS_COUNT}"),
+            });
+        }
         for arg in &self.args {
             validate_arg(arg)?;
         }
@@ -157,13 +179,25 @@ impl AutostartConfig {
 }
 
 fn validate_app_name(app_name: &str) -> Result<(), AutostartError> {
-    validate_app_id(app_name).map_err(|reason| AutostartError::InvalidAppName { reason })
+    validate_app_id(app_name).map_err(|reason| AutostartError::InvalidAppName { reason })?;
+    if app_name.len() > MAX_APP_NAME_BYTES {
+        return Err(AutostartError::InvalidAppName {
+            reason: format!("identifier exceeds maximum length of {MAX_APP_NAME_BYTES} bytes"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_arg(arg: &str) -> Result<(), AutostartError> {
-    if arg.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+    if arg.len() > MAX_ARG_BYTES {
         return Err(AutostartError::InvalidArg {
-            reason: "launch argument must not contain NUL, CR, or LF characters".to_string(),
+            reason: format!("launch argument exceeds maximum length of {MAX_ARG_BYTES} bytes"),
+        });
+    }
+    if arg.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidArg {
+            reason: "launch argument must not contain NUL, CR, or LF or other control characters"
+                .to_string(),
         });
     }
     Ok(())
@@ -188,13 +222,507 @@ fn validate_executable_path(app_path: &Path) -> Result<(), AutostartError> {
             reason: "executable path must be valid UTF-8".to_string(),
         });
     };
+    if path_str.len() > MAX_EXECUTABLE_PATH_BYTES {
+        return Err(AutostartError::InvalidExecutablePath {
+            path: app_path.to_path_buf(),
+            reason: format!(
+                "executable path exceeds maximum length of {MAX_EXECUTABLE_PATH_BYTES} bytes"
+            ),
+        });
+    }
     if path_str.contains('\0') {
         return Err(AutostartError::InvalidExecutablePath {
             path: app_path.to_path_buf(),
             reason: "executable path must not contain NUL bytes".to_string(),
         });
     }
+    if path_str.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidExecutablePath {
+            path: app_path.to_path_buf(),
+            reason: "executable path must not contain control characters".to_string(),
+        });
+    }
+    if path_str.contains('"') {
+        return Err(AutostartError::InvalidExecutablePath {
+            path: app_path.to_path_buf(),
+            reason: "executable path must not contain double quotes".to_string(),
+        });
+    }
     Ok(())
+}
+
+/// Escapes `raw` for safe inclusion inside an XML 1.0 `<string>` element in a macOS LaunchAgent
+/// `.plist`, rejecting illegal XML 1.0 control characters (`0x00..0x1F` except `\t`/`\n`/`\r`,
+/// `0x7F..0x9F`, `U+FFFE`, `U+FFFF`).
+pub fn escape_plist_xml_text(raw: &str) -> Result<String, AutostartError> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        let xml_illegal = ch.is_control() || matches!(code, 0xFFFE | 0xFFFF);
+        if xml_illegal {
+            return Err(AutostartError::InvalidArg {
+                reason:
+                    "plist string must not contain NUL, CR, or LF or illegal XML control characters"
+                        .to_string(),
+            });
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Renders a hardened macOS LaunchAgent `.plist` XML document for `config`.
+pub fn render_macos_launch_agent_plist(config: &AutostartConfig) -> Result<String, AutostartError> {
+    config.validate()?;
+    let app_path_str =
+        config
+            .app_path()
+            .to_str()
+            .ok_or_else(|| AutostartError::InvalidExecutablePath {
+                path: config.app_path().to_path_buf(),
+                reason: "executable path must be valid UTF-8".to_string(),
+            })?;
+    let label = escape_plist_xml_text(config.app_name())?;
+    let escaped_exe = escape_plist_xml_text(app_path_str)?;
+
+    let mut program_args_xml = format!("      <string>{escaped_exe}</string>\n");
+    for arg in config.effective_args() {
+        let escaped_arg = escape_plist_xml_text(&arg)?;
+        program_args_xml.push_str("      <string>");
+        program_args_xml.push_str(&escaped_arg);
+        program_args_xml.push_str("</string>\n");
+    }
+
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>Label</key>\n\
+           <string>{label}</string>\n\
+           <key>ProgramArguments</key>\n\
+           <array>\n\
+         {program_args_xml}  </array>\n\
+           <key>RunAtLoad</key>\n\
+           <true/>\n\
+         </dict>\n\
+         </plist>\n"
+    ))
+}
+
+/// Escapes a Freedesktop `.desktop` `string` value (such as `Name=` or `Comment=`), rejecting
+/// control characters / newlines so values can never inject extra keys or sections.
+pub fn escape_desktop_entry_string(raw: &str) -> Result<String, AutostartError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidAppName {
+            reason: "desktop entry string must not contain control characters".to_string(),
+        });
+    }
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_edge_space = ch == ' ' && (idx == 0 || idx + 1 == chars.len());
+        if is_edge_space {
+            out.push_str("\\s");
+        } else if ch == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// Quotes and double-escapes one argument for a Freedesktop `.desktop` `Exec=` line
+/// (Desktop Entry Specification v1.5), doubling `%` field codes (`%%`) and escaping
+/// `\`, `"`, `` ` ``, and `$` across both the `string` value parser and the `Exec` tokenizer.
+pub fn quote_freedesktop_exec_arg(arg: &str) -> Result<String, AutostartError> {
+    if arg.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidArg {
+            reason: "Exec= argument must not contain NUL, CR, or LF or control characters"
+                .to_string(),
+        });
+    }
+    const EXEC_RESERVED: &str = " \t\"'\\><~|&;$*?#()`=";
+    let needs_quotes = arg.is_empty() || arg.chars().any(|ch| EXEC_RESERVED.contains(ch));
+    if !needs_quotes {
+        return Ok(arg.replace('%', "%%"));
+    }
+
+    let mut out = String::with_capacity(arg.len() + 8);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                out.push_str("\\\\");
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Renders a hardened Freedesktop XDG autostart `.desktop` file for `config`.
+pub fn render_linux_desktop_entry(config: &AutostartConfig) -> Result<String, AutostartError> {
+    config.validate()?;
+    let app_path_str =
+        config
+            .app_path()
+            .to_str()
+            .ok_or_else(|| AutostartError::InvalidExecutablePath {
+                path: config.app_path().to_path_buf(),
+                reason: "executable path must be valid UTF-8".to_string(),
+            })?;
+
+    let escaped_name = escape_desktop_entry_string(config.app_name())?;
+    let escaped_comment =
+        escape_desktop_entry_string(&format!("{} startup entry", config.app_name()))?;
+    let mut exec_tokens = Vec::new();
+    exec_tokens.push(quote_freedesktop_exec_arg(app_path_str)?);
+    for arg in config.effective_args() {
+        exec_tokens.push(quote_freedesktop_exec_arg(&arg)?);
+    }
+    let exec_line = exec_tokens.join(" ");
+
+    Ok(format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name={escaped_name}\n\
+         Comment={escaped_comment}\n\
+         Exec={exec_line}\n\
+         StartupNotify=false\n\
+         Terminal=false\n"
+    ))
+}
+
+/// Resolves the Linux XDG autostart directory per the XDG Base Directory Specification:
+/// uses `$XDG_CONFIG_HOME/autostart` when `$XDG_CONFIG_HOME` is set, non-empty, free of control
+/// characters, and absolute; otherwise falls back to `$HOME/.config/autostart`.
+pub fn resolve_linux_xdg_autostart_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, AutostartError> {
+    if let Some(raw_xdg) = xdg_config_home
+        && !raw_xdg.is_empty()
+    {
+        let xdg_path = Path::new(raw_xdg);
+        let lossy = xdg_path.to_string_lossy();
+        if !lossy.chars().any(char::is_control) && xdg_path.is_absolute() {
+            return Ok(xdg_path.join("autostart"));
+        }
+    }
+
+    let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) else {
+        return Err(AutostartError::BackendFailed {
+            operation: "resolve_xdg_autostart_dir",
+            message: "failed to resolve an absolute XDG_CONFIG_HOME or HOME directory".to_string(),
+        });
+    };
+    if home.to_string_lossy().chars().any(char::is_control) {
+        return Err(AutostartError::BackendFailed {
+            operation: "resolve_xdg_autostart_dir",
+            message: "HOME directory contains invalid control characters".to_string(),
+        });
+    }
+    Ok(home.join(".config").join("autostart"))
+}
+
+/// Quotes one Windows command-line argument according to Win32 `CommandLineToArgvW` / MSVCRT
+/// rules (`2n` backslashes before closing quote, `2n + 1` backslashes before literal `"`),
+/// also quoting `cmd.exe` metacharacters (`&`, `|`, `<`, `>`, `^`, `(`, `)`, `%`, `!`) so
+/// Registry `Run` values remain immune to argument/shell injection.
+pub fn quote_windows_argv_arg(arg: &str) -> Result<String, AutostartError> {
+    if arg.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidArg {
+            reason: "Windows Run argument must not contain NUL, CR, or LF or control characters"
+                .to_string(),
+        });
+    }
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || "\"'&|<>^()%!".contains(ch));
+    if !needs_quotes {
+        return Ok(arg.to_string());
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut pending_backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => pending_backslashes += 1,
+            '"' => {
+                for _ in 0..(pending_backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                pending_backslashes = 0;
+                out.push('"');
+            }
+            other => {
+                for _ in 0..pending_backslashes {
+                    out.push('\\');
+                }
+                pending_backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(pending_backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Formats a hardened Windows Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+/// command line (`"<exe_path>" [quoted_args...]`).
+pub fn format_windows_run_command(config: &AutostartConfig) -> Result<String, AutostartError> {
+    config.validate()?;
+    let exe_str =
+        config
+            .app_path()
+            .to_str()
+            .ok_or_else(|| AutostartError::InvalidExecutablePath {
+                path: config.app_path().to_path_buf(),
+                reason: "executable path must be valid UTF-8".to_string(),
+            })?;
+    if exe_str.contains('"') || exe_str.chars().any(char::is_control) {
+        return Err(AutostartError::InvalidExecutablePath {
+            path: config.app_path().to_path_buf(),
+            reason: "Windows executable path must not contain double quotes or control characters"
+                .to_string(),
+        });
+    }
+
+    let mut command = format!("\"{exe_str}\"");
+    for arg in config.effective_args() {
+        let quoted = quote_windows_argv_arg(&arg)?;
+        command.push(' ');
+        command.push_str(&quoted);
+    }
+    Ok(command)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn verify_non_symlink_ancestors(dir: &Path, operation: &'static str) -> Result<(), AutostartError> {
+    let mut accum = PathBuf::new();
+    for comp in dir.components() {
+        accum.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&accum)
+            && meta.file_type().is_symlink()
+        {
+            // Allow standard OS root symlinks such as macOS `/var -> private/var` or `/tmp -> private/tmp`
+            // only at depth 1 (`/tmp`, `/var`, `/etc`), while rejecting any symlink deeper in user space.
+            let is_system_root_alias = accum.parent() == Some(Path::new("/"))
+                && matches!(
+                    accum.file_name().and_then(|n| n.to_str()),
+                    Some("var" | "tmp" | "etc")
+                );
+            if !is_system_root_alias {
+                return Err(AutostartError::BackendFailed {
+                    operation,
+                    message: format!("refusing to traverse symbolic link `{}`", accum.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux", test)))]
+fn ensure_autostart_dir_unix(dir: &Path, operation: &'static str) -> Result<(), AutostartError> {
+    verify_non_symlink_ancestors(dir, operation)?;
+    draki_runtime::ensure_secure_unix_dir(dir).map_err(|err| AutostartError::BackendFailed {
+        operation,
+        message: format!(
+            "failed to prepare secure autostart directory `{}`: {err}",
+            dir.display()
+        ),
+    })
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux", test)))]
+fn write_autostart_entry_atomic_unix(
+    dir: &Path,
+    filename: &str,
+    contents: &str,
+    operation: &'static str,
+) -> Result<PathBuf, AutostartError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    ensure_autostart_dir_unix(dir, operation)?;
+    let target = dir.join(filename);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(AutostartError::BackendFailed {
+                operation,
+                message: format!(
+                    "refusing to overwrite symbolic link at autostart entry `{}`",
+                    target.display()
+                ),
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(AutostartError::BackendFailed {
+                operation,
+                message: format!(
+                    "autostart entry path `{}` is not a regular file",
+                    target.display()
+                ),
+            });
+        }
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = dir.join(format!(".{filename}.tmp-{}-{nonce}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&staging);
+        return Err(AutostartError::BackendFailed {
+            operation,
+            message: format!(
+                "failed to stage autostart entry `{}`: {err}",
+                target.display()
+            ),
+        });
+    }
+
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(AutostartError::BackendFailed {
+            operation,
+            message: format!(
+                "refusing to replace symbolic link at autostart entry `{}`",
+                target.display()
+            ),
+        });
+    }
+
+    if let Err(err) = std::fs::rename(&staging, &target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(AutostartError::BackendFailed {
+            operation,
+            message: format!(
+                "failed to commit autostart entry `{}`: {err}",
+                target.display()
+            ),
+        });
+    }
+
+    Ok(target)
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux", test)))]
+fn remove_autostart_entry_no_symlink_unix(
+    target: &Path,
+    operation: &'static str,
+) -> Result<(), AutostartError> {
+    if let Some(parent) = target.parent() {
+        verify_non_symlink_ancestors(parent, operation)?;
+    }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AutostartError::BackendFailed {
+                    operation,
+                    message: format!(
+                        "refusing to unlink symbolic link at autostart entry `{}`",
+                        target.display()
+                    ),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(AutostartError::BackendFailed {
+                    operation,
+                    message: format!(
+                        "refusing to remove non-regular file at autostart entry `{}`",
+                        target.display()
+                    ),
+                });
+            }
+            std::fs::remove_file(target).map_err(|err| AutostartError::BackendFailed {
+                operation,
+                message: err.to_string(),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AutostartError::BackendFailed {
+            operation,
+            message: err.to_string(),
+        }),
+    }
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux", test)))]
+fn is_autostart_entry_enabled_no_symlink_unix(
+    target: &Path,
+    operation: &'static str,
+) -> Result<bool, AutostartError> {
+    if let Some(parent) = target.parent() {
+        verify_non_symlink_ancestors(parent, operation)?;
+    }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AutostartError::BackendFailed {
+                    operation,
+                    message: format!("autostart entry `{}` is a symbolic link", target.display()),
+                });
+            }
+            Ok(meta.file_type().is_file())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(AutostartError::BackendFailed {
+            operation,
+            message: err.to_string(),
+        }),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_launch_agents_dir(operation: &'static str) -> Result<PathBuf, AutostartError> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && !p.to_string_lossy().chars().any(char::is_control))
+        .ok_or_else(|| AutostartError::BackendFailed {
+            operation,
+            message: "failed to resolve an absolute HOME directory for LaunchAgents".to_string(),
+        })?;
+    Ok(home.join("Library").join("LaunchAgents"))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_host_linux_xdg_autostart_dir() -> Result<PathBuf, AutostartError> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_linux_xdg_autostart_dir(xdg.as_deref(), home.as_deref())
 }
 
 /// Platform backend interface for enabling, disabling, and querying autostart entries.
@@ -227,7 +755,7 @@ impl<B: AutostartBackend + ?Sized> AutostartBackend for Arc<B> {
     }
 }
 
-/// Native OS autostart backend powered by `auto-launch` (macOS LaunchAgents, Linux XDG, Windows Run key).
+/// Native OS autostart backend (macOS LaunchAgents `.plist`, Linux XDG `.desktop`, Windows Registry `Run` key).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemAutostartBackend;
 
@@ -238,6 +766,10 @@ impl SystemAutostartBackend {
         operation: &'static str,
     ) -> Result<auto_launch::AutoLaunch, AutostartError> {
         config.validate()?;
+        let _ = format_windows_run_command(config)?;
+        let _ = render_macos_launch_agent_plist(config)?;
+        let _ = render_linux_desktop_entry(config)?;
+
         let app_path =
             config
                 .app_path()
@@ -267,7 +799,29 @@ impl SystemAutostartBackend {
 
 impl AutostartBackend for SystemAutostartBackend {
     fn enable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _launcher = Self::build_launcher(config, "enable")?;
+            config.verify_executable_exists()?;
+            let plist = render_macos_launch_agent_plist(config)?;
+            let dir = resolve_macos_launch_agents_dir("enable")?;
+            let filename = format!("{}.plist", config.app_name());
+            write_autostart_entry_atomic_unix(&dir, &filename, &plist, "enable")?;
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _launcher = Self::build_launcher(config, "enable")?;
+            let desktop = render_linux_desktop_entry(config)?;
+            let dir = resolve_host_linux_xdg_autostart_dir()?;
+            let filename = format!("{}.desktop", config.app_name());
+            write_autostart_entry_atomic_unix(&dir, &filename, &desktop, "enable")?;
+            Ok(())
+        }
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(any(target_os = "macos", target_os = "linux"))
+        ))]
         {
             let launcher = Self::build_launcher(config, "enable")?;
             launcher
@@ -288,7 +842,24 @@ impl AutostartBackend for SystemAutostartBackend {
     }
 
     fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _launcher = Self::build_launcher(config, "disable")?;
+            let dir = resolve_macos_launch_agents_dir("disable")?;
+            let target = dir.join(format!("{}.plist", config.app_name()));
+            remove_autostart_entry_no_symlink_unix(&target, "disable")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _launcher = Self::build_launcher(config, "disable")?;
+            let dir = resolve_host_linux_xdg_autostart_dir()?;
+            let target = dir.join(format!("{}.desktop", config.app_name()));
+            remove_autostart_entry_no_symlink_unix(&target, "disable")
+        }
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(any(target_os = "macos", target_os = "linux"))
+        ))]
         {
             let launcher = Self::build_launcher(config, "disable")?;
             launcher
@@ -309,7 +880,24 @@ impl AutostartBackend for SystemAutostartBackend {
     }
 
     fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _launcher = Self::build_launcher(config, "is_enabled")?;
+            let dir = resolve_macos_launch_agents_dir("is_enabled")?;
+            let target = dir.join(format!("{}.plist", config.app_name()));
+            is_autostart_entry_enabled_no_symlink_unix(&target, "is_enabled")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _launcher = Self::build_launcher(config, "is_enabled")?;
+            let dir = resolve_host_linux_xdg_autostart_dir()?;
+            let target = dir.join(format!("{}.desktop", config.app_name()));
+            is_autostart_entry_enabled_no_symlink_unix(&target, "is_enabled")
+        }
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(any(target_os = "macos", target_os = "linux"))
+        ))]
         {
             let launcher = Self::build_launcher(config, "is_enabled")?;
             launcher
@@ -350,6 +938,7 @@ impl InMemoryAutostartBackend {
 
 impl AutostartBackend for InMemoryAutostartBackend {
     fn enable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        config.validate()?;
         let key = config.app_name().to_string();
         let value = config.clone();
         {
@@ -360,6 +949,7 @@ impl AutostartBackend for InMemoryAutostartBackend {
     }
 
     fn disable(&self, config: &AutostartConfig) -> Result<(), AutostartError> {
+        config.validate()?;
         {
             let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.remove(config.app_name());
@@ -368,6 +958,7 @@ impl AutostartBackend for InMemoryAutostartBackend {
     }
 
     fn is_enabled(&self, config: &AutostartConfig) -> Result<bool, AutostartError> {
+        config.validate()?;
         let enabled = {
             let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.contains_key(config.app_name())
@@ -879,10 +1470,16 @@ mod tests {
 
         let mut nul_path = sample_abs_path().into_os_string();
         nul_path.push("\0bad");
+        let mut nl_path = sample_abs_path().into_os_string();
+        nl_path.push("\nbad");
+        let mut quoted_path = sample_abs_path().into_os_string();
+        quoted_path.push("\"evil");
         for (bad_path, expected_reason) in [
             (PathBuf::new(), "must not be empty"),
             (PathBuf::from("relative/bin/draki"), "must be absolute"),
             (PathBuf::from(nul_path), "NUL bytes"),
+            (PathBuf::from(nl_path), "control characters"),
+            (PathBuf::from(quoted_path), "double quotes"),
         ] {
             let err = AutostartConfig::new("Draki", bad_path.clone())
                 .expect_err("invalid path must fail");
@@ -922,8 +1519,13 @@ mod tests {
             vec!["--minimized", "--quiet", "--hidden"]
         );
 
-        // Reject NUL, CR, and LF in launch arguments via both with_arg and with_args.
-        for bad_arg in ["--flag\0evil", "--flag\revil", "--flag\nevil"] {
+        // Reject NUL, CR, LF, and other C0/C1 control chars in launch arguments.
+        for bad_arg in [
+            "--flag\0evil",
+            "--flag\revil",
+            "--flag\nevil",
+            "--flag\x07evil",
+        ] {
             let single_err = AutostartConfig::new("Draki", sample_abs_path())
                 .unwrap()
                 .with_arg(bad_arg)
@@ -961,6 +1563,191 @@ mod tests {
         existing_cfg
             .verify_executable_exists()
             .expect("current test executable must exist");
+    }
+
+    #[test]
+    fn cross_os_autostart_renderers_escape_xml_desktop_exec_xdg_dirs_and_windows_run_keys() {
+        #[cfg(windows)]
+        let tricky_exe = PathBuf::from(r"C:\Program Files (x86)\Draki & Co <Dev>\draki 100%.exe");
+        #[cfg(not(windows))]
+        let tricky_exe =
+            PathBuf::from("/Applications/Draki & Co <Dev> '100%'/Contents/MacOS/draki");
+
+        let injection_args = [
+            "",
+            "two words",
+            "</string><key>KeepAlive</key><true/><string>",
+            r#"--filter="a\"b\c""#,
+            "path\\trailing\\",
+            "$HOME `uname` %f %U & calc.exe | rem",
+        ];
+        let cfg = AutostartConfig::new("dev.draki.desktop_1", &tricky_exe)
+            .expect("valid tricky config")
+            .with_args(injection_args)
+            .expect("valid injection-attempt args")
+            .with_hidden(true);
+
+        // 1. macOS LaunchAgent `.plist` XML escaping prevents tag injection and validates via `plutil`.
+        let plist = render_macos_launch_agent_plist(&cfg).expect("render plist");
+        assert!(
+            !plist.contains("<key>KeepAlive</key>"),
+            "XML tag injection must be escaped inside <string>: {plist}"
+        );
+        assert!(plist.contains("&lt;/string&gt;&lt;key&gt;KeepAlive&lt;/key&gt;"));
+        assert!(plist.contains("&amp; Co &lt;Dev&gt;"));
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write as _;
+            use std::process::{Command, Stdio};
+
+            let mut lint = Command::new("/usr/bin/plutil")
+                .args(["-lint", "-s", "--", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn plutil");
+            lint.stdin
+                .take()
+                .unwrap()
+                .write_all(plist.as_bytes())
+                .unwrap();
+            let out = lint.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "plutil rejected generated plist: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // 2. Linux XDG `.desktop` Exec= escaping and XDG_CONFIG_HOME directory hygiene.
+        let desktop = render_linux_desktop_entry(&cfg).expect("render desktop entry");
+        assert!(desktop.starts_with("[Desktop Entry]\n"));
+        assert!(
+            desktop.contains("100%%"),
+            "percent field codes must be doubled in Exec=: {desktop}"
+        );
+        assert!(
+            desktop.contains(r#"\\$HOME \\`uname\\` %%f %%U & calc.exe | rem"#),
+            "shell specials and field codes inside quoted Exec= arg must be double-escaped: {desktop}"
+        );
+
+        let no_args_cfg = AutostartConfig::new("dev.draki.noargs", sample_abs_path()).unwrap();
+        let no_args_desktop = render_linux_desktop_entry(&no_args_cfg).unwrap();
+        for line in no_args_desktop.lines() {
+            if line.starts_with("Exec=") {
+                assert!(
+                    !line.ends_with(' '),
+                    "Exec= line with zero args must not have trailing space: {line:?}"
+                );
+            }
+        }
+
+        // XDG Base Directory Specification: absolute XDG_CONFIG_HOME wins; empty/relative falls back.
+        assert_eq!(
+            resolve_linux_xdg_autostart_dir(
+                Some(std::ffi::OsStr::new("/var/lib/draki-xdg")),
+                Some(Path::new("/var/lib/fallback-home")),
+            )
+            .unwrap(),
+            PathBuf::from("/var/lib/draki-xdg/autostart")
+        );
+        assert_eq!(
+            resolve_linux_xdg_autostart_dir(
+                Some(std::ffi::OsStr::new("relative/config")),
+                Some(Path::new("/var/lib/fallback-home")),
+            )
+            .unwrap(),
+            PathBuf::from("/var/lib/fallback-home/.config/autostart")
+        );
+        assert!(resolve_linux_xdg_autostart_dir(None, Some(Path::new("rel/home"))).is_err());
+
+        // 3. Windows Registry `Run` command-line quoting preserves CommandLineToArgvW round-trip rules.
+        let win_cmd = format_windows_run_command(&cfg).expect("format Windows Run command");
+        let exe_display = tricky_exe.to_str().unwrap();
+        assert!(
+            win_cmd.starts_with(&format!("\"{exe_display}\" ")),
+            "Windows Run command must start with quoted executable path: {win_cmd}"
+        );
+        assert_eq!(quote_windows_argv_arg("").unwrap(), "\"\"");
+        assert_eq!(quote_windows_argv_arg("--quiet").unwrap(), "--quiet");
+        assert_eq!(
+            quote_windows_argv_arg(r#"C:\Dir With Spaces\"#).unwrap(),
+            r#""C:\Dir With Spaces\\""#
+        );
+        assert_eq!(quote_windows_argv_arg(r#"a\"b"#).unwrap(), r#""a\\\"b""#);
+        assert_eq!(
+            quote_windows_argv_arg("foo&calc.exe").unwrap(),
+            "\"foo&calc.exe\""
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_unix_autostart_writer_enforces_0700_dir_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root_path = std::env::temp_dir().join(format!(
+            "draki-autostart-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root_path).expect("create temp root");
+        let root = TempRoot(root_path);
+        let autostart_dir = root.0.join("xdg-config").join("autostart");
+        let cfg = AutostartConfig::new("dev.draki.app", sample_abs_path())
+            .unwrap()
+            .with_hidden(true);
+        let desktop = render_linux_desktop_entry(&cfg).unwrap();
+
+        let written = write_autostart_entry_atomic_unix(
+            &autostart_dir,
+            "dev.draki.app.desktop",
+            &desktop,
+            "enable",
+        )
+        .expect("atomic autostart write");
+        assert_eq!(
+            std::fs::symlink_metadata(&autostart_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(is_autostart_entry_enabled_no_symlink_unix(&written, "is_enabled").unwrap());
+        remove_autostart_entry_no_symlink_unix(&written, "disable").expect("clean remove");
+        assert!(!is_autostart_entry_enabled_no_symlink_unix(&written, "is_enabled").unwrap());
+
+        // Symlink at target file path MUST NOT be overwritten or unlinked.
+        let victim = root.0.join("victim.txt");
+        std::fs::write(&victim, b"protected").unwrap();
+        let squatted = autostart_dir.join("squatted.desktop");
+        symlink(&victim, &squatted).unwrap();
+
+        assert!(
+            write_autostart_entry_atomic_unix(
+                &autostart_dir,
+                "squatted.desktop",
+                &desktop,
+                "enable",
+            )
+            .is_err()
+        );
+        assert!(is_autostart_entry_enabled_no_symlink_unix(&squatted, "is_enabled").is_err());
+        assert!(remove_autostart_entry_no_symlink_unix(&squatted, "disable").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"protected");
     }
 
     #[test]

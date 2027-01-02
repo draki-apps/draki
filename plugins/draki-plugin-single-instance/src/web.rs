@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{EVENT_SECOND_INSTANCE, PLUGIN_NAME};
-use crate::{SecondInstanceListener, SecondInstancePayload, SingleInstanceError, validate_app_id};
+use crate::{
+    MAX_IPC_PAYLOAD_BYTES, SecondInstanceListener, SecondInstancePayload, SingleInstanceError,
+    validate_app_id,
+};
 
 /// Default browser tab lease duration in milliseconds.
 pub const DEFAULT_WEB_LEASE_TTL_MS: u64 = 15_000;
@@ -28,7 +31,7 @@ pub const DEFAULT_WEB_FORWARDED_CAPACITY: usize = 256;
 pub const WEB_CHANNEL_PREFIX: &str = "draki:single-instance:";
 
 const WEB_LEASE_KEY_SUFFIX: &str = ":lease";
-const MAX_WEB_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_WEB_PAYLOAD_BYTES: usize = MAX_IPC_PAYLOAD_BYTES;
 const MIN_WEB_LEASE_RENEWAL_INTERVAL_MS: u64 = 1_000;
 
 static NEXT_WEB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -161,7 +164,10 @@ mod wasm_channel {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    use super::{WebSingleInstanceCoordinator, current_time_ms, web_lease_renewal_interval_ms};
+    use super::{
+        MAX_WEB_PAYLOAD_BYTES, WebSingleInstanceCoordinator, current_time_ms,
+        web_lease_renewal_interval_ms,
+    };
     use crate::{
         EVENT_SECOND_INSTANCE, PLUGIN_NAME, SecondInstanceListener, SecondInstancePayload,
         SingleInstanceError,
@@ -230,9 +236,15 @@ mod wasm_channel {
                 let Some(raw) = event.data().as_string() else {
                     return;
                 };
+                if raw.len() > MAX_WEB_PAYLOAD_BYTES {
+                    return;
+                }
                 let Ok(payload) = serde_json::from_str::<SecondInstancePayload>(&raw) else {
                     return;
                 };
+                if payload.validate().is_err() {
+                    return;
+                }
                 if let Ok(canonical) = serde_json::to_string(&payload) {
                     let _ = handle.emit_plugin_event(PLUGIN_NAME, EVENT_SECOND_INSTANCE, canonical);
                 }
@@ -383,10 +395,7 @@ impl WebSingleInstanceCoordinator {
     pub fn with_forwarded_capacity(self, max_forwarded: usize) -> Self {
         let cap = max_forwarded.max(1);
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web single-instance coordinator mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             guard.max_forwarded_payloads = cap;
             while guard.forwarded_payloads.len() > cap {
                 guard.forwarded_payloads.pop_front();
@@ -426,10 +435,7 @@ impl WebSingleInstanceCoordinator {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self
-                .state
-                .lock()
-                .expect("web single-instance coordinator mutex poisoned");
+            let guard = draki_runtime::lock_or_recover(&self.state);
             Ok(guard.lease.clone())
         }
     }
@@ -525,10 +531,7 @@ impl WebSingleInstanceCoordinator {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let target_to_notify = {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .expect("web single-instance coordinator mutex poisoned");
+                let mut guard = draki_runtime::lock_or_recover(&self.state);
 
                 if let Some(existing) = &guard.lease
                     && existing.expires_at_ms > now_ms
@@ -611,10 +614,7 @@ impl WebSingleInstanceCoordinator {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut guard = self
-                .state
-                .lock()
-                .expect("web single-instance coordinator mutex poisoned");
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             match &guard.lease {
                 Some(existing) if existing.instance_id == instance_id => {
                     guard.lease = Some(renewed);
@@ -627,17 +627,12 @@ impl WebSingleInstanceCoordinator {
 
     /// Releases the active tab lease only if it is still owned by `instance_id`.
     pub fn release_lease(&self, instance_id: &str) -> Result<bool, SingleInstanceError> {
-        self.release_lease_inner(instance_id, false)
+        self.release_lease_inner(instance_id)
     }
 
-    fn release_lease_inner(
-        &self,
-        instance_id: &str,
-        is_drop: bool,
-    ) -> Result<bool, SingleInstanceError> {
+    fn release_lease_inner(&self, instance_id: &str) -> Result<bool, SingleInstanceError> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = is_drop;
             let Some(existing) = self.current_lease()? else {
                 return Ok(false);
             };
@@ -655,13 +650,7 @@ impl WebSingleInstanceCoordinator {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut guard = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(_) if is_drop && std::thread::panicking() => return Ok(false),
-                Err(poisoned) => {
-                    panic!("web single-instance coordinator mutex poisoned: {poisoned}")
-                }
-            };
+            let mut guard = draki_runtime::lock_or_recover(&self.state);
             let owns_lease = guard
                 .lease
                 .as_ref()
@@ -684,10 +673,7 @@ impl WebSingleInstanceCoordinator {
     /// Returns a bounded snapshot of forwarded payloads observed in native deterministic tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn forwarded_payloads(&self) -> Vec<SecondInstancePayload> {
-        let guard = self
-            .state
-            .lock()
-            .expect("web single-instance coordinator mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.state);
         guard.forwarded_payloads.iter().cloned().collect()
     }
 }
@@ -721,13 +707,12 @@ impl Drop for WebSingleInstanceGuard {
         if let Some(handle_id) = self.channel_handle_id.take() {
             wasm_channel::close_primary_channel(handle_id);
         }
-        let _ = self
-            .coordinator
-            .release_lease_inner(&self.instance_id, true);
+        let _ = self.coordinator.release_lease_inner(&self.instance_id);
     }
 }
 
 fn serialize_web_payload(payload: &SecondInstancePayload) -> Result<String, SingleInstanceError> {
+    payload.validate()?;
     let encoded = serde_json::to_string(payload).map_err(|err| SingleInstanceError::IpcFailed {
         message: format!("failed to serialize payload: {err}"),
     })?;

@@ -56,30 +56,31 @@ impl NativeNotificationBackend {
 impl NotificationBackend for NativeNotificationBackend {
     #[cfg(not(target_arch = "wasm32"))]
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+        let clean = request.sanitized()?;
         // Under `DRAKI_MOCK_IO=1` (or an installed scoped/process hub) never touch D-Bus,
         // Windows toast, or macOS UNUserNotificationCenter.
         if let Some(mock) = MockIoNotificationBackend::from_global() {
-            return mock.send(request);
+            return mock.send(&clean);
         }
         let mut notif = notify_rust::Notification::new();
-        notif.summary(request.title());
+        notif.summary(clean.title());
 
-        if let Some(body) = request.body() {
+        if let Some(body) = clean.body() {
             notif.body(body);
         }
-        if let Some(subtitle) = request.subtitle() {
+        if let Some(subtitle) = clean.subtitle() {
             notif.subtitle(subtitle);
         }
-        if let Some(sound) = request.sound() {
+        if let Some(sound) = clean.sound() {
             notif.sound_name(sound);
         }
-        if let Some(timeout_ms) = request.timeout_ms() {
+        if let Some(timeout_ms) = clean.timeout_ms() {
             notif.timeout(notify_rust::Timeout::Milliseconds(timeout_ms));
         }
 
         #[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
         {
-            let urgency = match request.urgency() {
+            let urgency = match clean.urgency() {
                 NotificationUrgency::Low => notify_rust::Urgency::Low,
                 NotificationUrgency::Normal => notify_rust::Urgency::Normal,
                 NotificationUrgency::Critical => notify_rust::Urgency::Critical,
@@ -94,7 +95,8 @@ impl NotificationBackend for NativeNotificationBackend {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn send(&self, _request: &NotificationRequest) -> Result<(), NotificationError> {
+    fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+        request.validate()?;
         Err(NotificationError::UnsupportedPlatform)
     }
 
@@ -153,7 +155,7 @@ impl WebNotificationBackend {
 
 impl NotificationBackend for WebNotificationBackend {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
-        request.validate()?;
+        let clean = request.sanitized()?;
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -172,10 +174,10 @@ impl NotificationBackend for WebNotificationBackend {
                 ));
             }
             let options = web_sys::NotificationOptions::new();
-            if let Some(body) = request.body() {
+            if let Some(body) = clean.body() {
                 options.set_body(body);
             }
-            web_sys::Notification::new_with_options(request.title(), &options).map_err(|_| {
+            web_sys::Notification::new_with_options(clean.title(), &options).map_err(|_| {
                 NotificationError::DeliveryFailed(
                     "failed to create browser Notification instance".to_string(),
                 )
@@ -186,7 +188,7 @@ impl NotificationBackend for WebNotificationBackend {
         while guard.len() >= self.max_delivered {
             guard.pop_front();
         }
-        guard.push_back(request.clone());
+        guard.push_back(clean);
         Ok(())
     }
 
@@ -226,18 +228,19 @@ impl MockIoNotificationBackend {
 
 impl NotificationBackend for MockIoNotificationBackend {
     fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
-        let urgency = match request.urgency() {
+        let clean = request.sanitized()?;
+        let urgency = match clean.urgency() {
             NotificationUrgency::Low => "low",
             NotificationUrgency::Normal => "normal",
             NotificationUrgency::Critical => "critical",
         };
         self.hub
             .notification_send(MockNotificationEntry {
-                title: request.title().to_string(),
-                body: request.body().map(str::to_string),
-                subtitle: request.subtitle().map(str::to_string),
-                sound: request.sound().map(str::to_string),
-                timeout_ms: request.timeout_ms(),
+                title: clean.title().to_string(),
+                body: clean.body().map(str::to_string),
+                subtitle: clean.subtitle().map(str::to_string),
+                sound: clean.sound().map(str::to_string),
+                timeout_ms: clean.timeout_ms(),
                 urgency: Some(urgency.to_string()),
             })
             .map_err(NotificationError::DeliveryFailed)

@@ -218,10 +218,11 @@ impl NativeDialogBackend {
         &self,
         options: &MessageDialogOptions,
     ) -> Result<MessageDialogResult, DialogError> {
+        let validated = options.validated()?;
         if let Some(mock) = MockIoDialogBackend::from_global() {
-            return mock.message(options);
+            return mock.message(&validated);
         }
-        let dialog = build_async_message_dialog(options);
+        let dialog = build_async_message_dialog(&validated);
         Ok(map_rfd_message_result(dialog.show().await))
     }
 
@@ -272,8 +273,9 @@ impl NativeDialogBackend {
     #[cfg(target_arch = "wasm32")]
     pub async fn message_async(
         &self,
-        _options: &MessageDialogOptions,
+        options: &MessageDialogOptions,
     ) -> Result<MessageDialogResult, DialogError> {
+        options.validated()?;
         Err(DialogError::Unsupported(
             "native async message dialog requires a desktop target".to_string(),
         ))
@@ -431,11 +433,12 @@ impl DialogBackend for NativeDialogBackend {
     }
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        let validated = options.validated()?;
         if let Some(mock) = MockIoDialogBackend::from_global() {
-            return mock.message(options);
+            return mock.message(&validated);
         }
         Ok(map_rfd_message_result(
-            build_sync_message_dialog(options).show(),
+            build_sync_message_dialog(&validated).show(),
         ))
     }
 
@@ -513,7 +516,8 @@ impl DialogBackend for NativeDialogBackend {
         ))
     }
 
-    fn message(&self, _options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+    fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        options.validated()?;
         Err(DialogError::Unsupported(
             "synchronous message dialogs are unavailable on wasm32".to_string(),
         ))
@@ -626,12 +630,14 @@ impl DialogBackend for WebDialogBackend {
     }
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        let validated = options.validated()?;
+
         #[cfg(target_arch = "wasm32")]
         let result = {
             let window = web_sys::window()
                 .ok_or_else(|| DialogError::Backend("browser window is unavailable".to_string()))?;
-            let text = format_web_dialog_message(options);
-            match &options.buttons {
+            let text = format_web_dialog_message(&validated);
+            match &validated.buttons {
                 MessageButtons::Ok => {
                     window
                         .alert_with_message(&text)
@@ -700,7 +706,7 @@ impl DialogBackend for WebDialogBackend {
         #[cfg(not(target_arch = "wasm32"))]
         let result = {
             let confirmed = self.default_confirm;
-            match &options.buttons {
+            match &validated.buttons {
                 MessageButtons::Ok => MessageDialogResult::Ok,
                 MessageButtons::OkCustom(label) => MessageDialogResult::Custom(label.clone()),
                 MessageButtons::OkCancel => {
@@ -741,7 +747,7 @@ impl DialogBackend for WebDialogBackend {
             }
         };
 
-        self.record_history(options);
+        self.record_history(&validated);
         Ok(result)
     }
 
@@ -931,9 +937,10 @@ impl DialogBackend for MockIoDialogBackend {
     }
 
     fn message(&self, options: &MessageDialogOptions) -> Result<MessageDialogResult, DialogError> {
+        let validated = options.validated()?;
         let choice = self
             .hub
-            .dialog_message(&options.title, &options.description);
+            .dialog_message(&validated.title, &validated.description);
         Ok(map_mock_message_choice(&choice))
     }
 

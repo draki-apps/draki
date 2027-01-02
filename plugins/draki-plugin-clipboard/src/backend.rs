@@ -5,7 +5,17 @@ use draki_runtime::{
     ALL_ENGINES, ALL_TARGETS, DESKTOP_ENGINES, DESKTOP_TARGETS, EngineKind, TargetPlatform,
 };
 
-use crate::ClipboardError;
+use crate::{ClipboardError, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES};
+
+pub(crate) fn validate_clipboard_text_len(text: &str) -> Result<(), ClipboardError> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(ClipboardError::Backend(format!(
+            "clipboard text length ({} bytes) exceeds maximum allowed size ({MAX_CLIPBOARD_TEXT_BYTES} bytes)",
+            text.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Validated RGBA8 image payload exchanged with a [`ClipboardBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +26,7 @@ pub struct ClipboardImage {
 }
 
 impl ClipboardImage {
-    /// Creates an RGBA8 clipboard image after verifying dimensions and exact buffer length.
+    /// Creates an RGBA8 clipboard image after verifying dimensions, byte cap, and exact buffer length.
     pub fn new(width: usize, height: usize, rgba: Vec<u8>) -> Result<Self, ClipboardError> {
         let image = Self {
             width,
@@ -27,7 +37,7 @@ impl ClipboardImage {
         Ok(image)
     }
 
-    /// Validates non-zero dimensions and that `rgba.len() == width * height * 4`.
+    /// Validates non-zero dimensions, `MAX_CLIPBOARD_IMAGE_BYTES` bound, and `rgba.len() == width * height * 4`.
     pub fn validate(&self) -> Result<(), ClipboardError> {
         if self.width == 0 || self.height == 0 {
             return Err(ClipboardError::ZeroImageDimensions {
@@ -39,6 +49,7 @@ impl ClipboardImage {
             .width
             .checked_mul(self.height)
             .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|&bytes| bytes <= MAX_CLIPBOARD_IMAGE_BYTES)
             .ok_or(ClipboardError::ImageSizeOverflow {
                 width: self.width,
                 height: self.height,
@@ -145,33 +156,31 @@ impl InMemoryClipboard {
 
 impl ClipboardBackend for InMemoryClipboard {
     fn read_text(&self) -> Result<String, ClipboardError> {
-        let guard = self
-            .slot
-            .lock()
-            .expect("in-memory clipboard mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.slot);
         match &*guard {
-            ClipboardSlot::Text(text) => Ok(text.clone()),
+            ClipboardSlot::Text(text) => {
+                validate_clipboard_text_len(text)?;
+                Ok(text.clone())
+            }
             ClipboardSlot::Empty | ClipboardSlot::Image(_) => Err(ClipboardError::Empty),
         }
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        validate_clipboard_text_len(text)?;
         let owned = text.to_owned();
-        let mut guard = self
-            .slot
-            .lock()
-            .expect("in-memory clipboard mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.slot);
         *guard = ClipboardSlot::Text(owned);
         Ok(())
     }
 
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
-        let guard = self
-            .slot
-            .lock()
-            .expect("in-memory clipboard mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.slot);
         match &*guard {
-            ClipboardSlot::Image(img) => Ok(img.clone()),
+            ClipboardSlot::Image(img) => {
+                img.validate()?;
+                Ok(img.clone())
+            }
             ClipboardSlot::Empty | ClipboardSlot::Text(_) => Err(ClipboardError::Empty),
         }
     }
@@ -179,19 +188,13 @@ impl ClipboardBackend for InMemoryClipboard {
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
         image.validate()?;
         let cloned = image.clone();
-        let mut guard = self
-            .slot
-            .lock()
-            .expect("in-memory clipboard mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.slot);
         *guard = ClipboardSlot::Image(cloned);
         Ok(())
     }
 
     fn clear(&self) -> Result<(), ClipboardError> {
-        let mut guard = self
-            .slot
-            .lock()
-            .expect("in-memory clipboard mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.slot);
         *guard = ClipboardSlot::Empty;
         Ok(())
     }
@@ -254,6 +257,7 @@ impl ClipboardBackend for WebClipboard {
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        validate_clipboard_text_len(text)?;
         #[cfg(target_arch = "wasm32")]
         mirror_browser_clipboard_text(text)?;
         self.buffer.write_text(text)
@@ -311,9 +315,7 @@ impl MockIoClipboardBackend {
     }
 
     fn image_slot(&self) -> std::sync::MutexGuard<'_, Option<ClipboardImage>> {
-        self.image
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        draki_runtime::lock_or_recover(&self.image)
     }
 }
 
@@ -323,18 +325,22 @@ impl ClipboardBackend for MockIoClipboardBackend {
         if text.is_empty() {
             Err(ClipboardError::Empty)
         } else {
+            validate_clipboard_text_len(&text)?;
             Ok(text)
         }
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        validate_clipboard_text_len(text)?;
         *self.image_slot() = None;
         self.hub.clipboard_write(text);
         Ok(())
     }
 
     fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
-        self.image_slot().clone().ok_or(ClipboardError::Empty)
+        let img = self.image_slot().clone().ok_or(ClipboardError::Empty)?;
+        img.validate()?;
+        Ok(img)
     }
 
     fn write_image(&self, image: &ClipboardImage) -> Result<(), ClipboardError> {
@@ -355,6 +361,7 @@ impl ClipboardBackend for MockIoClipboardBackend {
         if snapshot.text.is_empty() {
             Err(ClipboardError::Empty)
         } else {
+            validate_clipboard_text_len(&snapshot.text)?;
             Ok(snapshot.text)
         }
     }
@@ -425,13 +432,18 @@ impl ClipboardBackend for SystemClipboard {
         match &self.inner {
             SystemClipboardInner::Mock(mock) => mock.read_text(),
             SystemClipboardInner::Os(os) => {
-                let mut guard = draki_runtime::lock_or_recover(os);
-                guard.get_text().map_err(map_arboard_error)
+                let text = {
+                    let mut guard = draki_runtime::lock_or_recover(os);
+                    guard.get_text().map_err(map_arboard_error)?
+                };
+                validate_clipboard_text_len(&text)?;
+                Ok(text)
             }
         }
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        validate_clipboard_text_len(text)?;
         match &self.inner {
             SystemClipboardInner::Mock(mock) => mock.write_text(text),
             SystemClipboardInner::Os(os) => {
@@ -449,6 +461,23 @@ impl ClipboardBackend for SystemClipboard {
                     let mut guard = draki_runtime::lock_or_recover(os);
                     guard.get_image().map_err(map_arboard_error)?
                 };
+                let expected = image
+                    .width
+                    .checked_mul(image.height)
+                    .and_then(|p| p.checked_mul(4))
+                    .filter(|&bytes| bytes <= MAX_CLIPBOARD_IMAGE_BYTES)
+                    .ok_or(ClipboardError::ImageSizeOverflow {
+                        width: image.width,
+                        height: image.height,
+                    })?;
+                if image.bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES || image.bytes.len() != expected {
+                    return Err(ClipboardError::InvalidImageBuffer {
+                        width: image.width,
+                        height: image.height,
+                        actual_bytes: image.bytes.len(),
+                        expected_bytes: expected,
+                    });
+                }
                 ClipboardImage::new(image.width, image.height, image.bytes.into_owned())
             }
         }
@@ -508,6 +537,7 @@ impl ClipboardBackend for SystemClipboard {
     }
 
     fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        validate_clipboard_text_len(text)?;
         if let SystemClipboardInner::Mock(mock) = &self.inner {
             return mock.write_text(text);
         }

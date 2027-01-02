@@ -15,7 +15,8 @@ pub use backend::{
 };
 pub use error::OpenerError;
 pub use policy::{
-    AllowedSchemes, BLOCKED_EXECUTABLE_EXTENSIONS, DEFAULT_ALLOWED_SCHEMES, PathPolicy,
+    AllowedSchemes, BLOCKED_EXECUTABLE_EXTENSIONS, DEFAULT_ALLOWED_SCHEMES,
+    HARD_DENIED_URL_SCHEMES, MAX_PATH_BYTES, MAX_URL_BYTES, PathPolicy,
 };
 
 /// Cross-platform opener plugin enforcing URL scheme allowlists and local path existence checks.
@@ -108,17 +109,27 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
     }
 
     /// Validates `raw_url` against [`AllowedSchemes`] before delegating to the backend.
+    ///
+    /// `javascript:`, `vbscript:`, and `data:` are unconditionally rejected. `file://` URLs are
+    /// rejected by default (`BlockedScheme`), always rejected on web backends, and—when `file` is
+    /// explicitly allowed on a desktop backend—converted to a local path and validated through
+    /// [`PathPolicy`] before opening via `open_path`.
     pub fn open_url(&self, raw_url: &str) -> Result<(), OpenerError> {
-        open_url_with(&*self.backend, &self.allowed_schemes, raw_url)
+        open_url_with(
+            &*self.backend,
+            &self.allowed_schemes,
+            &self.path_policy,
+            raw_url,
+        )
     }
 
-    /// Verifies that `path` exists on disk (when the backend supports local paths) before
+    /// Verifies that `path` passes hygiene, existence, and [`PathPolicy`] checks before
     /// delegating to the backend.
     pub fn open_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         open_path_with(&*self.backend, &self.path_policy, path.as_ref())
     }
 
-    /// Verifies that `path` exists on disk (when the backend supports local paths) before
+    /// Verifies that `path` passes hygiene, existence, and [`PathPolicy`] checks before
     /// revealing it in the OS file manager.
     pub fn reveal_path(&self, path: impl AsRef<Path>) -> Result<(), OpenerError> {
         reveal_path_with(&*self.backend, &self.path_policy, path.as_ref())
@@ -128,10 +139,60 @@ impl<B: OpenerBackend> OpenerPlugin<B> {
 fn open_url_with<B: OpenerBackend>(
     backend: &B,
     allowed_schemes: &AllowedSchemes,
+    path_policy: &PathPolicy,
     raw_url: &str,
 ) -> Result<(), OpenerError> {
     let parsed = allowed_schemes.validate_url(raw_url)?;
+    if parsed.scheme().eq_ignore_ascii_case("file") {
+        if !backend.supports_local_paths() {
+            return Err(OpenerError::BlockedScheme {
+                scheme: "file".to_string(),
+                url: raw_url.to_string(),
+            });
+        }
+        let file_path = extract_validated_file_url_path(&parsed, raw_url)?;
+        return open_path_with(backend, path_policy, &file_path);
+    }
     backend.open_url_validated(&parsed)
+}
+
+fn extract_validated_file_url_path(
+    parsed: &url::Url,
+    raw_url: &str,
+) -> Result<PathBuf, OpenerError> {
+    // Reject remote UNC/SMB authority (`file://attacker.example/share/payload`) so `file://`
+    // cannot coerce outbound network authentication or bypass local `PathPolicy` roots.
+    if let Some(host) = parsed.host_str()
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        return Err(OpenerError::InvalidUrl {
+            url: raw_url.to_string(),
+            source: url::ParseError::InvalidDomainCharacter,
+        });
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OpenerError::InvalidUrl {
+            url: raw_url.to_string(),
+            source: url::ParseError::InvalidDomainCharacter,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        parsed.to_file_path().map_err(|()| OpenerError::InvalidUrl {
+            url: raw_url.to_string(),
+            source: url::ParseError::InvalidDomainCharacter,
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(OpenerError::BlockedScheme {
+            scheme: "file".to_string(),
+            url: raw_url.to_string(),
+        })
+    }
 }
 
 fn prepare_local_path_with<B: OpenerBackend>(
@@ -142,7 +203,8 @@ fn prepare_local_path_with<B: OpenerBackend>(
     if !backend.supports_local_paths() {
         return Ok(());
     }
-    if !backend.path_exists(path) {
+    policy::validate_local_path_hygiene(path)?;
+    if path.as_os_str().is_empty() || !backend.path_exists(path) {
         return Err(OpenerError::PathNotFound {
             path: path.to_path_buf(),
         });
@@ -178,7 +240,7 @@ fn execute_opener_command<B: OpenerBackend>(
     handle: &draki_runtime::AppHandle,
 ) {
     let result = match kind {
-        "open_url" => open_url_with(backend, allowed_schemes, payload),
+        "open_url" => open_url_with(backend, allowed_schemes, path_policy, payload),
         "open_path" => open_path_with(backend, path_policy, Path::new(payload)),
         "reveal_path" => reveal_path_with(backend, path_policy, Path::new(payload)),
         _ => return,
@@ -296,20 +358,15 @@ mod tests {
 
     impl MockOpenerBackend {
         fn actions(&self) -> Vec<RecordedAction> {
-            let guard = self.actions.lock().expect("mock opener mutex poisoned");
-            guard.clone()
+            draki_runtime::lock_or_recover(&self.actions).clone()
         }
 
         fn set_next_error(&self, error: Option<&str>) {
-            let mut guard = self.next_error.lock().expect("mock opener mutex poisoned");
-            *guard = error.map(str::to_string);
+            *draki_runtime::lock_or_recover(&self.next_error) = error.map(str::to_string);
         }
 
         fn check_error(&self, target: String) -> Result<(), OpenerError> {
-            let maybe_err = {
-                let guard = self.next_error.lock().expect("mock opener mutex poisoned");
-                guard.clone()
-            };
+            let maybe_err = draki_runtime::lock_or_recover(&self.next_error).clone();
             if let Some(message) = maybe_err {
                 return Err(OpenerError::ExecutionFailed { target, message });
             }
@@ -320,22 +377,22 @@ mod tests {
     impl OpenerBackend for MockOpenerBackend {
         fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
             self.check_error(url.to_string())?;
-            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
-            guard.push(RecordedAction::Url(url.to_string()));
+            draki_runtime::lock_or_recover(&self.actions)
+                .push(RecordedAction::Url(url.to_string()));
             Ok(())
         }
 
         fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
             self.check_error(path.display().to_string())?;
-            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
-            guard.push(RecordedAction::Path(path.to_path_buf()));
+            draki_runtime::lock_or_recover(&self.actions)
+                .push(RecordedAction::Path(path.to_path_buf()));
             Ok(())
         }
 
         fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
             self.check_error(path.display().to_string())?;
-            let mut guard = self.actions.lock().expect("mock opener mutex poisoned");
-            guard.push(RecordedAction::Reveal(path.to_path_buf()));
+            draki_runtime::lock_or_recover(&self.actions)
+                .push(RecordedAction::Reveal(path.to_path_buf()));
             Ok(())
         }
     }
@@ -422,6 +479,116 @@ mod tests {
             custom_plugin.open_url("mailto:a@b.com"),
             Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "mailto"
         ));
+    }
+
+    #[test]
+    fn file_url_requires_opt_in_and_enforces_full_path_policy_validation() {
+        let allowed_dir = TempDir::new().expect("allowed temp dir");
+        let outside_dir = TempDir::new().expect("outside temp dir");
+        let safe_doc = allowed_dir.path().join("guide.txt");
+        let evil_script = allowed_dir.path().join("payload.sh");
+        let outside_doc = outside_dir.path().join("secret.txt");
+        fs::write(&safe_doc, "safe").unwrap();
+        fs::write(&evil_script, "#!/bin/sh\n").unwrap();
+        fs::write(&outside_doc, "secret").unwrap();
+
+        let safe_url = Url::from_file_path(&safe_doc).unwrap().to_string();
+        let script_url = Url::from_file_path(&evil_script).unwrap().to_string();
+        let outside_url = Url::from_file_path(&outside_doc).unwrap().to_string();
+
+        let mock = Arc::new(MockOpenerBackend::default());
+
+        // 1. Default policy rejects file:// URLs with BlockedScheme.
+        let default_plugin = OpenerPlugin::new(Arc::clone(&mock));
+        assert!(matches!(
+            default_plugin.open_url(&safe_url),
+            Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == "file"
+        ));
+
+        // 2. Desktop opt-in routes file:// through PathPolicy + open_path, blocking scripts,
+        //    outside-root files, remote SMB hosts, and query/fragment smuggling.
+        let desktop_file_plugin = OpenerPlugin::new(Arc::clone(&mock))
+            .allow_scheme("file")
+            .with_allowed_roots([allowed_dir.path()]);
+
+        assert!(matches!(
+            desktop_file_plugin.open_url(&script_url),
+            Err(OpenerError::BlockedExecutable { .. })
+        ));
+        assert!(matches!(
+            desktop_file_plugin.open_url(&outside_url),
+            Err(OpenerError::OutsideAllowedRoot { .. })
+        ));
+        assert!(matches!(
+            desktop_file_plugin.open_url("file://attacker.example/share/note.txt"),
+            Err(OpenerError::InvalidUrl { .. })
+        ));
+        assert!(matches!(
+            desktop_file_plugin.open_url(&format!("{safe_url}? launch=1")),
+            Err(OpenerError::InvalidUrl { .. })
+        ));
+        assert!(mock.actions().is_empty());
+
+        desktop_file_plugin
+            .open_url(&safe_url)
+            .expect("path-validated file:// inside allowed root must open cleanly");
+        assert_eq!(mock.actions(), vec![RecordedAction::Path(safe_doc)]);
+
+        // 3. Hard-denied schemes remain blocked on desktop even if caller calls allow_scheme.
+        let desktop_unsafe_attempt = OpenerPlugin::new(Arc::clone(&mock))
+            .allow_scheme("javascript")
+            .allow_scheme("data")
+            .allow_scheme("vbscript");
+        for (raw, scheme_name) in [
+            ("javascript:alert(1)", "javascript"),
+            ("data:text/html,<h1>x</h1>", "data"),
+            ("vbscript:msgbox(1)", "vbscript"),
+        ] {
+            assert!(matches!(
+                desktop_unsafe_attempt.open_url(raw),
+                Err(OpenerError::BlockedScheme { ref scheme, .. }) if scheme == scheme_name
+            ));
+        }
+    }
+
+    #[test]
+    fn open_path_and_reveal_path_reject_option_injection_and_control_chars_even_if_file_exists() {
+        let dir = TempDir::new().expect("tempdir");
+        let dash_file = Path::new("-rf");
+        let mock = Arc::new(MockOpenerBackend::default());
+        let plugin = OpenerPlugin::new(Arc::clone(&mock));
+
+        for bad in [
+            dash_file,
+            Path::new("--help"),
+            Path::new("/tmp/bad\0path.txt"),
+            Path::new("/tmp/bad\npath.txt"),
+            Path::new("/select,C:\\Windows\\System32\\calc.exe"),
+        ] {
+            assert!(
+                matches!(
+                    plugin.open_path(bad),
+                    Err(OpenerError::ExecutionFailed { .. })
+                ),
+                "open_path must reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    plugin.reveal_path(bad),
+                    Err(OpenerError::ExecutionFailed { .. })
+                ),
+                "reveal_path must reject {bad:?}"
+            );
+        }
+
+        // A file inside an existing directory whose filename starts with `-` is safe when
+        // addressed via its full path (starts with `/`, not `-`).
+        let nested_dash = dir.path().join("-notes.txt");
+        fs::write(&nested_dash, "ok").unwrap();
+        plugin
+            .open_path(&nested_dash)
+            .expect("absolute path to dash-named file inside dir is safe");
+        assert_eq!(mock.actions(), vec![RecordedAction::Path(nested_dash)]);
     }
 
     #[test]

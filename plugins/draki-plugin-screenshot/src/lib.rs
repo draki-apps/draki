@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use draki_runtime::PluginTaskWorker;
-use draki_runtime::mock_io::{self, MockIoHub};
+#[cfg(not(target_arch = "wasm32"))]
+use draki_runtime::mock_io;
+use draki_runtime::mock_io::MockIoHub;
 use draki_runtime::{
     AppHandle, BootContext, DrakiPlugin, EngineKind, PluginBundleMetadata, SystemEvent,
     TargetPlatform,
@@ -35,6 +37,15 @@ pub const PLUGIN_NAME: &str = "screenshot";
 /// Default macOS `NSScreenCaptureUsageDescription` plist message.
 pub const DEFAULT_PERMISSION_REASON: &str =
     "This application captures screen content for screenshots.";
+
+/// Maximum permitted capture width or height in pixels (16,384 px).
+pub const MAX_CAPTURE_DIMENSION: u32 = 16_384;
+
+/// Maximum permitted raw RGBA buffer size in bytes (256 MiB).
+pub const MAX_CAPTURE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum permitted byte length for an event-dispatched screenshot output path payload.
+pub const MAX_OUTPUT_PATH_PAYLOAD_BYTES: usize = 4096;
 
 /// Typed errors returned by screenshot enumeration, capture, cropping, and encoding.
 #[derive(Debug, Error)]
@@ -279,6 +290,40 @@ impl Default for ScreenshotPlugin {
     }
 }
 
+/// RAII cleanup guard that deletes an uncommitted temporary or staging PNG file on error or drop,
+/// while refusing to unlink symlinks or directories.
+#[cfg(not(target_arch = "wasm32"))]
+struct TempPngGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempPngGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempPngGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Captures the primary mock display through `hub` and returns the reported location.
 ///
 /// Writes `<hub output dir>/screenshots/capture-NNNN.png` when the hub has an output directory,
@@ -290,15 +335,13 @@ fn capture_primary_via_mock_hub(hub: &MockIoHub) -> Result<String, ScreenshotErr
     let Some(output_dir) = hub.output_dir() else {
         return Ok(format!("mock://screenshots/{file_name}"));
     };
-    let png = CapturedImage::new(capture.width, capture.height, capture.rgba)?.to_png_bytes()?;
     let target = output_dir.join("screenshots").join(&file_name);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&target, &png)?;
-    target.to_str().map(str::to_string).ok_or_else(|| {
+    let path_text = target.to_str().map(str::to_string).ok_or_else(|| {
         ScreenshotError::InvalidOutputPath("screenshot path is not valid UTF-8".to_string())
-    })
+    })?;
+    let png = CapturedImage::new(capture.width, capture.height, capture.rgba)?.to_png_bytes()?;
+    write_png_no_symlink_follow(&target, false, &png)?;
+    Ok(path_text)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -368,15 +411,33 @@ fn ensure_secure_output_dir(dir: &Path) -> Result<PathBuf, ScreenshotError> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn validate_output_path_payload_len(raw_payload: &str) -> Result<(), ScreenshotError> {
+    if raw_payload.len() > MAX_OUTPUT_PATH_PAYLOAD_BYTES {
+        return Err(ScreenshotError::InvalidOutputPath(format!(
+            "output path payload exceeds maximum length ({} > {MAX_OUTPUT_PATH_PAYLOAD_BYTES} bytes)",
+            raw_payload.len()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_and_validate_output_path(
     allowed_dir: &Path,
     raw_payload: &str,
 ) -> Result<(PathBuf, bool), ScreenshotError> {
+    validate_output_path_payload_len(raw_payload)?;
     let canonical_base = ensure_secure_output_dir(allowed_dir)?;
 
     let trimmed = raw_payload.trim();
     if trimmed.is_empty() {
-        return Ok((next_temp_screenshot_path(&canonical_base), true));
+        let auto_path = next_temp_screenshot_path(&canonical_base);
+        if auto_path.to_str().is_none() {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path is not valid UTF-8".to_string(),
+            ));
+        }
+        return Ok((auto_path, true));
     }
 
     if trimmed.chars().any(char::is_control) {
@@ -480,6 +541,12 @@ fn resolve_and_validate_output_path(
         }
     }
 
+    if resolved.to_str().is_none() {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path is not valid UTF-8".to_string(),
+        ));
+    }
+
     Ok((resolved, false))
 }
 
@@ -514,57 +581,112 @@ fn ensure_output_parent(target_path: &Path) -> Result<(), ScreenshotError> {
     Ok(())
 }
 
-fn write_png_no_symlink_follow(
+#[cfg(not(target_arch = "wasm32"))]
+fn write_png_in_existing_parent(
     target_path: &Path,
+    effective_parent: &Path,
     is_auto: bool,
     png_bytes: &[u8],
 ) -> Result<(), ScreenshotError> {
-    ensure_output_parent(target_path)?;
     if is_auto {
-        let write_result = {
-            let mut file = create_new_private_file(target_path)?;
-            file.write_all(png_bytes).and_then(|()| file.flush())
-        };
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(target_path);
-            return Err(ScreenshotError::Io(err));
-        }
+        let mut file = create_new_private_file(target_path)?;
+        let mut guard = TempPngGuard::new(target_path.to_path_buf());
+        file.write_all(png_bytes)?;
+        file.flush()?;
+        drop(file);
+        guard.disarm();
         return Ok(());
     }
 
-    let parent = target_path.parent().ok_or_else(|| {
-        ScreenshotError::InvalidOutputPath("output path missing parent directory".to_string())
-    })?;
-    let staging_path = next_staging_path(parent);
-    let staging_write_result = {
-        let mut staging = create_new_private_file(&staging_path)?;
-        staging.write_all(png_bytes).and_then(|()| staging.flush())
-    };
-    if let Err(err) = staging_write_result {
-        let _ = std::fs::remove_file(&staging_path);
-        return Err(ScreenshotError::Io(err));
-    }
+    let staging_path = next_staging_path(effective_parent);
+    let mut staging = create_new_private_file(&staging_path)?;
+    let mut guard = TempPngGuard::new(staging_path.clone());
+    staging.write_all(png_bytes)?;
+    staging.flush()?;
+    drop(staging);
 
     if let Ok(meta) = std::fs::symlink_metadata(target_path) {
         if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&staging_path);
             return Err(ScreenshotError::InvalidOutputPath(
                 "output path must not be a symlink".to_string(),
             ));
         }
         if meta.is_dir() {
-            let _ = std::fs::remove_file(&staging_path);
             return Err(ScreenshotError::InvalidOutputPath(
                 "output path must be a file, not a directory".to_string(),
             ));
         }
     }
 
-    if let Err(err) = std::fs::rename(&staging_path, target_path) {
-        let _ = std::fs::remove_file(&staging_path);
-        return Err(ScreenshotError::Io(err));
-    }
+    std::fs::rename(&staging_path, target_path)?;
+    guard.disarm();
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_png_atomic_existing_parent(
+    target_path: &Path,
+    png_bytes: &[u8],
+) -> Result<(), ScreenshotError> {
+    if target_path.as_os_str().is_empty() {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must not be empty".to_string(),
+        ));
+    }
+    let raw_parent = target_path.parent().ok_or_else(|| {
+        ScreenshotError::InvalidOutputPath("output path missing parent directory".to_string())
+    })?;
+    let effective_parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+
+    let parent_meta = std::fs::symlink_metadata(effective_parent)?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(ScreenshotError::InvalidOutputPath(
+            "output path must not traverse a symlink".to_string(),
+        ));
+    }
+    if !parent_meta.is_dir() {
+        return Err(ScreenshotError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "parent path is not a directory",
+        )));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must not be a symlink".to_string(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(ScreenshotError::InvalidOutputPath(
+                "output path must be a file, not a directory".to_string(),
+            ));
+        }
+    }
+
+    write_png_in_existing_parent(target_path, effective_parent, false, png_bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_png_no_symlink_follow(
+    target_path: &Path,
+    is_auto: bool,
+    png_bytes: &[u8],
+) -> Result<(), ScreenshotError> {
+    ensure_output_parent(target_path)?;
+    let raw_parent = target_path.parent().ok_or_else(|| {
+        ScreenshotError::InvalidOutputPath("output path missing parent directory".to_string())
+    })?;
+    let effective_parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    write_png_in_existing_parent(target_path, effective_parent, is_auto, png_bytes)
 }
 
 impl DrakiPlugin for ScreenshotPlugin {
@@ -598,10 +720,37 @@ impl DrakiPlugin for ScreenshotPlugin {
             return;
         }
 
-        let use_in_memory = cfg!(target_arch = "wasm32") || !ctx.target().is_desktop();
+        if plugin_event.payload.len() > MAX_OUTPUT_PATH_PAYLOAD_BYTES {
+            let err_msg = ScreenshotError::InvalidOutputPath(format!(
+                "output path payload exceeds maximum length ({} > {MAX_OUTPUT_PATH_PAYLOAD_BYTES} bytes)",
+                plugin_event.payload.len()
+            ))
+            .to_string();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let handle = ctx.handle().clone();
+                if let Err(submit_err) = self.worker.submit(move || {
+                    let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err_msg);
+                }) {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        submit_err.to_string(),
+                    );
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "error", err_msg);
+            }
+            return;
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let use_in_memory = !ctx.target().is_desktop();
             let client = self.client.clone();
             let handle = ctx.handle().clone();
             let mock_hub = self.mock_hub.clone();
@@ -673,6 +822,11 @@ fn execute_capture_primary(
     allowed_dir: &Path,
     payload: &str,
 ) {
+    if let Err(err) = validate_output_path_payload_len(payload) {
+        let _ = handle.emit_plugin_event(PLUGIN_NAME, "error", err.to_string());
+        return;
+    }
+
     if use_in_memory {
         execute_in_memory_capture_primary(client, handle);
         return;
@@ -699,6 +853,17 @@ fn execute_capture_primary(
         }
     };
 
+    // Verify UTF-8 serializability BEFORE writing any PNG bytes to disk so non-UTF-8 paths
+    // can never leave orphaned screenshot files behind.
+    let Some(path_text) = target_path.to_str().map(str::to_string) else {
+        let _ = handle.emit_plugin_event(
+            PLUGIN_NAME,
+            "error",
+            "failed to serialize screenshot path: path is not valid UTF-8",
+        );
+        return;
+    };
+
     let write_result = client
         .capture_primary()
         .and_then(|captured| captured.to_png_bytes())
@@ -706,15 +871,7 @@ fn execute_capture_primary(
 
     match write_result {
         Ok(()) => {
-            let Some(path_text) = target_path.to_str() else {
-                let _ = handle.emit_plugin_event(
-                    PLUGIN_NAME,
-                    "error",
-                    "failed to serialize screenshot path: path is not valid UTF-8",
-                );
-                return;
-            };
-            let serialized = format!("\"{}\"", draki_runtime::json_escape_string(path_text));
+            let serialized = format!("\"{}\"", draki_runtime::json_escape_string(&path_text));
             let _ = handle.emit_plugin_event(PLUGIN_NAME, "captured", serialized);
         }
         Err(err) => {
@@ -838,6 +995,18 @@ mod tests {
             CapturedImage::new(u32::MAX, u32::MAX, Vec::new()),
             Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("overflow")
         ));
+        assert!(matches!(
+            CapturedImage::new(MAX_CAPTURE_DIMENSION + 1, 1, Vec::new()),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("exceeds maximum allowed bounds")
+        ));
+        assert!(matches!(
+            CapturedImage::new(1, MAX_CAPTURE_DIMENSION + 1, Vec::new()),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("exceeds maximum allowed bounds")
+        ));
+        assert!(matches!(
+            CapturedImage::new(MAX_CAPTURE_DIMENSION, 4097, Vec::new()),
+            Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("exceeds maximum allowed bounds")
+        ));
 
         let mut corrupted = original;
         corrupted.rgba.pop();
@@ -852,6 +1021,100 @@ mod tests {
         assert!(matches!(
             corrupted.crop(0, 0, 1, 1),
             Err(ScreenshotError::CaptureFailed(ref msg)) if msg.contains("mismatch")
+        ));
+    }
+
+    #[test]
+    fn raii_temp_png_guard_and_atomic_save_leave_zero_orphaned_pngs_on_failure() {
+        let dir = unique_temp_dir("raii-cleanup");
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 1. Armed TempPngGuard removes uncommitted temp PNG on drop.
+        let armed_temp = dir.join("uncommitted.png");
+        std::fs::write(&armed_temp, b"partial-png").expect("create partial png");
+        {
+            let _guard = TempPngGuard::new(armed_temp.clone());
+            assert!(armed_temp.exists());
+        }
+        assert!(
+            !armed_temp.exists(),
+            "armed TempPngGuard must delete partial PNG on scope exit"
+        );
+
+        // 2. Disarmed TempPngGuard preserves committed PNG.
+        let committed = dir.join("committed.png");
+        std::fs::write(&committed, b"valid-png").expect("create committed png");
+        {
+            let mut guard = TempPngGuard::new(committed.clone());
+            guard.disarm();
+        }
+        assert!(committed.is_file());
+
+        // 3. save_png refuses directory targets and cleans up staging files.
+        let img = sample_image_4x3();
+        let dir_target = dir.join("subdir.png");
+        std::fs::create_dir(&dir_target).expect("create dir named subdir.png");
+        assert!(matches!(
+            img.save_png(&dir_target),
+            Err(ScreenshotError::InvalidOutputPath(ref msg)) if msg.contains("not a directory")
+        ));
+        assert!(matches!(
+            img.save_png(""),
+            Err(ScreenshotError::InvalidOutputPath(ref msg)) if msg.contains("empty")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // TempPngGuard must never unlink a symlink or its target.
+            let outside_target = dir.join("sentinel.png");
+            std::fs::write(&outside_target, b"keep-me").expect("write sentinel");
+            let sym_guard_path = dir.join("symlink-guard.png");
+            symlink(&outside_target, &sym_guard_path).expect("create symlink");
+            {
+                let _guard = TempPngGuard::new(sym_guard_path.clone());
+            }
+            assert!(
+                std::fs::symlink_metadata(&sym_guard_path)
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink(),
+                "TempPngGuard must not unlink symlinks"
+            );
+            assert_eq!(std::fs::read(&outside_target).unwrap(), b"keep-me");
+
+            // save_png refuses symlink target without touching target and leaves zero staging files.
+            assert!(matches!(
+                img.save_png(&sym_guard_path),
+                Err(ScreenshotError::InvalidOutputPath(ref msg)) if msg.contains("symlink")
+            ));
+            assert_eq!(std::fs::read(&outside_target).unwrap(), b"keep-me");
+        }
+
+        // Verify zero orphaned `.draki-screenshot-tmp-*` files exist in `dir`.
+        let orphans: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".draki-screenshot-tmp-"))
+            })
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "expected zero orphaned staging PNGs, found {orphans:?}"
+        );
+
+        // 4. Oversized event payload is rejected cleanly without touching disk.
+        let oversized = format!("{}.png", "a".repeat(MAX_OUTPUT_PATH_PAYLOAD_BYTES));
+        assert!(matches!(
+            resolve_and_validate_output_path(&dir, &oversized),
+            Err(ScreenshotError::InvalidOutputPath(ref msg)) if msg.contains("exceeds maximum length")
         ));
     }
 
@@ -1607,6 +1870,7 @@ mod tests {
 
         let outside_png = outside_dir.join("escaped.png");
         let nonexistent_external = outside_dir.join("missing_nested/deep/escaped.png");
+        let oversized_payload = format!("{}.png", "x".repeat(MAX_OUTPUT_PATH_PAYLOAD_BYTES));
         let rejected_payloads = [
             (
                 "../outside/escaped.png".to_string(),
@@ -1628,6 +1892,7 @@ mod tests {
             ("payload.txt".to_string(), ".png"),
             ("no_extension".to_string(), ".png"),
             ("bad\0name.png".to_string(), "control characters"),
+            (oversized_payload, "exceeds maximum length"),
         ];
 
         for (payload, expected_substr) in rejected_payloads {

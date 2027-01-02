@@ -18,6 +18,18 @@ pub const PLUGIN_NAME: &str = "secret-store";
 /// Namespace prefix used by [`WebSessionSecretBackend`] inside browser `sessionStorage`.
 pub const WEB_SECRET_KEY_PREFIX: &str = "draki:secret:";
 
+/// Maximum UTF-8 byte length permitted for a secret-store `service` identifier.
+pub const MAX_SERVICE_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length permitted for a secret-store `key` (account) identifier.
+pub const MAX_KEY_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length permitted for a stored secret payload.
+pub const MAX_SECRET_BYTES: usize = 16 * 1024;
+
+/// Maximum raw JSON payload byte length accepted on the `secret-store` plugin event bus.
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = MAX_SECRET_BYTES * 2 + 1024;
+
 const REDACTED_TEXT: &str = "[REDACTED]";
 
 /// Errors produced when validating secret identifiers or interacting with a credential backend.
@@ -28,6 +40,11 @@ pub enum SecretStoreError {
 
     #[error("invalid secret key: {reason}")]
     InvalidKey { reason: String },
+
+    #[error(
+        "secret value length ({byte_len} bytes) exceeds maximum allowed size ({max_bytes} bytes)"
+    )]
+    SecretTooLarge { byte_len: usize, max_bytes: usize },
 
     #[error("secret `{key}` was not found in service `{service}`")]
     NotFound { service: String, key: String },
@@ -135,6 +152,9 @@ pub trait SecretBackend: Send + Sync {
         key: &str,
         value: &SecretValue,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         let previous = match self.get(service, key) {
             Ok(existing) => Some(existing),
             Err(SecretStoreError::NotFound { .. }) => None,
@@ -195,25 +215,217 @@ impl<B: SecretBackend + ?Sized> SecretBackend for Arc<B> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsKeyringBackend;
 
+/// Cross-OS platform diagnostic classification for normalizing macOS Keychain, Linux Secret
+/// Service (D-Bus), and Windows Credential Manager errors without leaking secrets.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlatformDiagnosticKind {
+    NotFound,
+    AccessDeniedOrLocked,
+    ServiceUnavailable,
+    Other,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn classify_platform_diagnostic(raw: &str) -> PlatformDiagnosticKind {
+    let lower = raw.to_ascii_lowercase();
+
+    // macOS Keychain: errSecItemNotFound (-25300)
+    // Windows Credential Manager: ERROR_NOT_FOUND (1168 / 0x80070490 / Element not found)
+    // Linux Secret Service: NoEntry / item does not exist
+    if lower.contains("errsecitemnotfound")
+        || lower.contains("-25300")
+        || lower.contains("0x80070490")
+        || lower.contains("os error 1168")
+        || lower.contains("element not found")
+        || lower.contains("credential not found")
+    {
+        return PlatformDiagnosticKind::NotFound;
+    }
+
+    // macOS Keychain: errSecInteractionNotAllowed (-25308), errSecAuthFailed (-25293), errSecUserCanceled (-128)
+    // Linux Secret Service: locked collection / IsLocked / Prompt dismissed
+    // Windows Credential Manager: ERROR_NO_SUCH_LOGON_SESSION (1312 / 0x80070520) / Access is denied (5 / 0x80070005)
+    if lower.contains("errsecinteractionnotallowed")
+        || lower.contains("-25308")
+        || lower.contains("errsecauthfailed")
+        || lower.contains("-25293")
+        || lower.contains("errsecusercanceled")
+        || lower.contains("locked collection")
+        || lower.contains("keychain is locked")
+        || lower.contains("prompt dismissed")
+        || lower.contains("0x80070520")
+        || lower.contains("os error 1312")
+        || lower.contains("no such logon session")
+        || lower.contains("0x80070005")
+        || lower.contains("access is denied")
+        || lower.contains("permission denied")
+    {
+        return PlatformDiagnosticKind::AccessDeniedOrLocked;
+    }
+
+    // Linux D-Bus / Secret Service daemon absent in headless environments
+    if lower.contains("org.freedesktop.dbus.error.serviceunknown")
+        || lower.contains("org.freedesktop.secrets")
+        || lower.contains("dbus")
+        || lower.contains("secret service")
+    {
+        return PlatformDiagnosticKind::ServiceUnavailable;
+    }
+
+    PlatformDiagnosticKind::Other
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn normalize_platform_failure(
+    operation: &'static str,
+    service: &str,
+    key: &str,
+    raw_message: &str,
+    is_storage_access: bool,
+    secret: Option<&SecretValue>,
+) -> SecretStoreError {
+    let scrubbed = sanitize_error_message(raw_message, secret);
+    let kind = classify_platform_diagnostic(&scrubbed);
+    match kind {
+        PlatformDiagnosticKind::NotFound => SecretStoreError::NotFound {
+            service: service.to_string(),
+            key: key.to_string(),
+        },
+        PlatformDiagnosticKind::AccessDeniedOrLocked => SecretStoreError::BackendFailed {
+            operation,
+            message: format!("credential store access denied or locked: {scrubbed}"),
+        },
+        PlatformDiagnosticKind::ServiceUnavailable => SecretStoreError::BackendFailed {
+            operation,
+            message: format!("credential store service unavailable: {scrubbed}"),
+        },
+        PlatformDiagnosticKind::Other if is_storage_access => SecretStoreError::BackendFailed {
+            operation,
+            message: format!("credential store access denied or locked: {scrubbed}"),
+        },
+        PlatformDiagnosticKind::Other => SecretStoreError::BackendFailed {
+            operation,
+            message: format!("platform credential store failure: {scrubbed}"),
+        },
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn normalize_too_long_error(
+    operation: &'static str,
+    attr: &str,
+    max_len: u32,
+    secret: Option<&SecretValue>,
+) -> SecretStoreError {
+    let lower = attr.to_ascii_lowercase();
+    if lower.contains("service") || lower.contains("target") {
+        SecretStoreError::InvalidService {
+            reason: format!("exceeds platform credential store limit of {max_len} bytes"),
+        }
+    } else if lower.contains("user") || lower.contains("account") || lower.contains("key") {
+        SecretStoreError::InvalidKey {
+            reason: format!("exceeds platform credential store limit of {max_len} bytes"),
+        }
+    } else if lower.contains("password") || lower.contains("secret") || lower.contains("blob") {
+        SecretStoreError::SecretTooLarge {
+            byte_len: secret.map_or((max_len as usize).saturating_add(1), SecretValue::len),
+            max_bytes: max_len as usize,
+        }
+    } else {
+        SecretStoreError::BackendFailed {
+            operation,
+            message: format!(
+                "credential attribute `{}` exceeds platform limit ({max_len} bytes)",
+                sanitize_error_message(attr, secret)
+            ),
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn normalize_invalid_attr_error(
+    operation: &'static str,
+    attr: &str,
+    reason: &str,
+    secret: Option<&SecretValue>,
+) -> SecretStoreError {
+    let clean_reason = sanitize_error_message(reason, secret);
+    let lower = attr.to_ascii_lowercase();
+    if lower.contains("service") || lower.contains("target") {
+        SecretStoreError::InvalidService {
+            reason: clean_reason,
+        }
+    } else if lower.contains("user") || lower.contains("account") || lower.contains("key") {
+        SecretStoreError::InvalidKey {
+            reason: clean_reason,
+        }
+    } else {
+        let clean_attr = sanitize_error_message(attr, secret);
+        SecretStoreError::BackendFailed {
+            operation,
+            message: format!("invalid credential attribute `{clean_attr}`: {clean_reason}"),
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn map_keyring_error(
     operation: &'static str,
     service: &str,
     key: &str,
     err: keyring::Error,
-    secret: Option<&str>,
+    secret: Option<&SecretValue>,
 ) -> SecretStoreError {
     match err {
         keyring::Error::NoEntry => SecretStoreError::NotFound {
             service: service.to_string(),
             key: key.to_string(),
         },
-        other => {
-            let mut message = other.to_string();
-            if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
-                message = message.replace(secret, "[redacted]");
+        keyring::Error::BadEncoding(mut raw_bytes) => {
+            // Immediately zeroize non-UTF-8 secret bytes and never include them in errors.
+            raw_bytes.zeroize();
+            SecretStoreError::BackendFailed {
+                operation,
+                message: "stored credential data is not valid UTF-8".to_string(),
             }
-            SecretStoreError::BackendFailed { operation, message }
+        }
+        keyring::Error::Ambiguous(items) => {
+            // Never call `err.to_string()` on `Ambiguous`, which formats `{items:?}`.
+            SecretStoreError::BackendFailed {
+                operation,
+                message: format!(
+                    "ambiguous credential entry ({} matching items)",
+                    items.len()
+                ),
+            }
+        }
+        keyring::Error::TooLong(attr, max_len) => {
+            normalize_too_long_error(operation, &attr, max_len, secret)
+        }
+        keyring::Error::Invalid(attr, reason) => {
+            normalize_invalid_attr_error(operation, &attr, &reason, secret)
+        }
+        keyring::Error::NoStorageAccess(platform_err) => {
+            let mut raw = Zeroizing::new(platform_err.to_string());
+            let mapped = normalize_platform_failure(operation, service, key, &raw, true, secret);
+            raw.zeroize();
+            mapped
+        }
+        keyring::Error::PlatformFailure(platform_err) => {
+            let mut raw = Zeroizing::new(platform_err.to_string());
+            let mapped = normalize_platform_failure(operation, service, key, &raw, false, secret);
+            raw.zeroize();
+            mapped
+        }
+        other => {
+            let mut raw = Zeroizing::new(other.to_string());
+            let scrubbed = sanitize_error_message(&raw, secret);
+            raw.zeroize();
+            SecretStoreError::BackendFailed {
+                operation,
+                message: scrubbed,
+            }
         }
     }
 }
@@ -225,18 +437,21 @@ fn os_keyring_lock() -> std::sync::MutexGuard<'static, ()> {
 
 impl OsKeyringBackend {
     fn get_unlocked(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
                 .map_err(|err| map_keyring_error("get", service, key, err, None))?;
-            entry
+            let secret = entry
                 .get_password()
                 .map(SecretValue::new)
-                .map_err(|err| map_keyring_error("get", service, key, err, None))
+                .map_err(|err| map_keyring_error("get", service, key, err, None))?;
+            validate_secret_value(&secret)?;
+            Ok(secret)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (service, key);
             Err(SecretStoreError::BackendFailed {
                 operation: "get",
                 message: "OS keyring is unsupported on wasm32".to_string(),
@@ -250,17 +465,20 @@ impl OsKeyringBackend {
         key: &str,
         value: &SecretValue,
     ) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
-                .map_err(|err| map_keyring_error("set", service, key, err, Some(value.expose())))?;
+                .map_err(|err| map_keyring_error("set", service, key, err, Some(value)))?;
             entry
                 .set_password(value.expose())
-                .map_err(|err| map_keyring_error("set", service, key, err, Some(value.expose())))
+                .map_err(|err| map_keyring_error("set", service, key, err, Some(value)))
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (service, key, value);
+            let _ = value;
             Err(SecretStoreError::BackendFailed {
                 operation: "set",
                 message: "OS keyring is unsupported on wasm32".to_string(),
@@ -269,6 +487,8 @@ impl OsKeyringBackend {
     }
 
     fn delete_unlocked(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let entry = keyring::Entry::new(service, key)
@@ -279,7 +499,6 @@ impl OsKeyringBackend {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (service, key);
             Err(SecretStoreError::BackendFailed {
                 operation: "delete",
                 message: "OS keyring is unsupported on wasm32".to_string(),
@@ -310,6 +529,9 @@ impl SecretBackend for OsKeyringBackend {
         key: &str,
         value: &SecretValue,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         let _guard = os_keyring_lock();
         let previous = match self.get_unlocked(service, key) {
             Ok(existing) => Some(existing),
@@ -421,9 +643,9 @@ fn browser_session_storage(operation: &'static str) -> Result<web_sys::Storage, 
     })?;
     window
         .session_storage()
-        .map_err(|err| SecretStoreError::BackendFailed {
+        .map_err(|_| SecretStoreError::BackendFailed {
             operation,
-            message: format!("failed to access window.sessionStorage: {err:?}"),
+            message: "failed to access window.sessionStorage".to_string(),
         })?
         .ok_or_else(|| SecretStoreError::BackendFailed {
             operation,
@@ -433,24 +655,30 @@ fn browser_session_storage(operation: &'static str) -> Result<web_sys::Storage, 
 
 impl SecretBackend for WebSessionSecretBackend {
     fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
         if self.use_session_storage {
             let result = (|| {
                 let storage = browser_session_storage("get")?;
-                let found = storage.get_item(&namespaced).map_err(|err| {
-                    SecretStoreError::BackendFailed {
-                        operation: "get",
-                        message: format!("sessionStorage.getItem failed: {err:?}"),
-                    }
-                })?;
-                found
-                    .map(SecretValue::new)
-                    .ok_or_else(|| SecretStoreError::NotFound {
-                        service: service.to_string(),
-                        key: key.to_string(),
-                    })
+                let found =
+                    storage
+                        .get_item(&namespaced)
+                        .map_err(|_| SecretStoreError::BackendFailed {
+                            operation: "get",
+                            message: "sessionStorage.getItem failed".to_string(),
+                        })?;
+                let secret =
+                    found
+                        .map(SecretValue::new)
+                        .ok_or_else(|| SecretStoreError::NotFound {
+                            service: service.to_string(),
+                            key: key.to_string(),
+                        })?;
+                validate_secret_value(&secret)?;
+                Ok(secret)
             })();
             namespaced.zeroize();
             return result;
@@ -468,6 +696,9 @@ impl SecretBackend for WebSessionSecretBackend {
     }
 
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
@@ -476,9 +707,12 @@ impl SecretBackend for WebSessionSecretBackend {
                 let storage = browser_session_storage("set")?;
                 let mut temp_value = value.expose().to_string();
                 let outcome = storage.set_item(&namespaced, &temp_value).map_err(|err| {
+                    let mut raw = Zeroizing::new(format!("{err:?}"));
+                    let scrubbed = sanitize_error_message(&raw, Some(value));
+                    raw.zeroize();
                     SecretStoreError::BackendFailed {
                         operation: "set",
-                        message: format!("sessionStorage.setItem failed: {err:?}"),
+                        message: format!("sessionStorage.setItem failed: {scrubbed}"),
                     }
                 });
                 temp_value.zeroize();
@@ -498,6 +732,8 @@ impl SecretBackend for WebSessionSecretBackend {
     }
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         let mut namespaced = Self::storage_key(service, key);
 
         #[cfg(target_arch = "wasm32")]
@@ -506,18 +742,18 @@ impl SecretBackend for WebSessionSecretBackend {
                 let storage = browser_session_storage("delete")?;
                 let len = storage
                     .length()
-                    .map_err(|err| SecretStoreError::BackendFailed {
+                    .map_err(|_| SecretStoreError::BackendFailed {
                         operation: "delete",
-                        message: format!("sessionStorage.length failed: {err:?}"),
+                        message: "sessionStorage.length failed".to_string(),
                     })?;
                 let mut found = false;
                 for index in 0..len {
                     let key_name =
                         storage
                             .key(index)
-                            .map_err(|err| SecretStoreError::BackendFailed {
+                            .map_err(|_| SecretStoreError::BackendFailed {
                                 operation: "delete",
-                                message: format!("sessionStorage.key failed: {err:?}"),
+                                message: "sessionStorage.key failed".to_string(),
                             })?;
                     if key_name.as_deref() == Some(namespaced.as_str()) {
                         found = true;
@@ -532,9 +768,9 @@ impl SecretBackend for WebSessionSecretBackend {
                 }
                 storage
                     .remove_item(&namespaced)
-                    .map_err(|err| SecretStoreError::BackendFailed {
+                    .map_err(|_| SecretStoreError::BackendFailed {
                         operation: "delete",
-                        message: format!("sessionStorage.removeItem failed: {err:?}"),
+                        message: "sessionStorage.removeItem failed".to_string(),
                     })
             })();
             namespaced.zeroize();
@@ -591,6 +827,8 @@ impl fmt::Debug for InMemorySecretBackend {
 
 impl SecretBackend for InMemorySecretBackend {
     fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         let found = {
             let guard = draki_runtime::lock_or_recover(&self.entries);
             guard.get(&(service.to_string(), key.to_string())).cloned()
@@ -602,6 +840,9 @@ impl SecretBackend for InMemorySecretBackend {
     }
 
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         let entry_key = (service.to_string(), key.to_string());
         let secret = value.clone();
         let _replaced = {
@@ -617,6 +858,9 @@ impl SecretBackend for InMemorySecretBackend {
         key: &str,
         value: &SecretValue,
     ) -> Result<Option<SecretValue>, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         let mut guard = draki_runtime::lock_or_recover(&self.entries);
         let entry_key = (service.to_string(), key.to_string());
         let previous = guard.get(&entry_key).cloned();
@@ -625,6 +869,8 @@ impl SecretBackend for InMemorySecretBackend {
     }
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         let removed = {
             let mut guard = draki_runtime::lock_or_recover(&self.entries);
             guard.remove(&(service.to_string(), key.to_string()))
@@ -642,30 +888,63 @@ impl SecretBackend for InMemorySecretBackend {
 
 fn validate_identifier(
     raw: &str,
-    build_err: impl FnOnce(&'static str) -> SecretStoreError,
+    max_bytes: usize,
+    build_err: impl FnOnce(String) -> SecretStoreError,
 ) -> Result<(), SecretStoreError> {
     if raw.trim().is_empty() {
-        return Err(build_err("must not be empty or whitespace-only"));
+        return Err(build_err(
+            "must not be empty or whitespace-only".to_string(),
+        ));
     }
     if raw != raw.trim() {
-        return Err(build_err("must not have leading or trailing whitespace"));
+        return Err(build_err(
+            "must not have leading or trailing whitespace".to_string(),
+        ));
     }
-    if raw.chars().any(char::is_control) {
-        return Err(build_err("must not contain control characters"));
+    if raw.bytes().contains(&0) || raw.chars().any(char::is_control) {
+        return Err(build_err(
+            "must not contain NUL bytes or control characters".to_string(),
+        ));
+    }
+    if raw.len() > max_bytes {
+        return Err(build_err(format!(
+            "exceeds maximum length of {max_bytes} bytes"
+        )));
     }
     Ok(())
 }
 
+trait ByteIterContains {
+    fn contains(&mut self, needle: &u8) -> bool;
+}
+
+impl<I: Iterator<Item = u8>> ByteIterContains for I {
+    fn contains(&mut self, needle: &u8) -> bool {
+        self.any(|b| b == *needle)
+    }
+}
+
 fn validate_service(service: &str) -> Result<(), SecretStoreError> {
-    validate_identifier(service, |reason| SecretStoreError::InvalidService {
-        reason: reason.to_string(),
+    validate_identifier(service, MAX_SERVICE_BYTES, |reason| {
+        SecretStoreError::InvalidService { reason }
     })
 }
 
 fn validate_key(key: &str) -> Result<(), SecretStoreError> {
-    validate_identifier(key, |reason| SecretStoreError::InvalidKey {
-        reason: reason.to_string(),
+    validate_identifier(key, MAX_KEY_BYTES, |reason| SecretStoreError::InvalidKey {
+        reason,
     })
+}
+
+fn validate_secret_value(value: &SecretValue) -> Result<(), SecretStoreError> {
+    let byte_len = value.len();
+    if byte_len > MAX_SECRET_BYTES {
+        return Err(SecretStoreError::SecretTooLarge {
+            byte_len,
+            max_bytes: MAX_SECRET_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Deterministic [`SecretBackend`] backed by [`draki_runtime::mock_io::MockIoHub`].
@@ -695,6 +974,8 @@ impl fmt::Debug for MockIoSecretBackend {
 
 impl SecretBackend for MockIoSecretBackend {
     fn get(&self, service: &str, key: &str) -> Result<SecretValue, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         self.hub
             .secret_get(service, key)
             .map(SecretValue::new)
@@ -705,11 +986,16 @@ impl SecretBackend for MockIoSecretBackend {
     }
 
     fn set(&self, service: &str, key: &str, value: &SecretValue) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
+        validate_secret_value(value)?;
         self.hub.secret_set(service, key, value.expose());
         Ok(())
     }
 
     fn delete(&self, service: &str, key: &str) -> Result<(), SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         if self.hub.secret_delete(service, key) {
             Ok(())
         } else {
@@ -721,6 +1007,8 @@ impl SecretBackend for MockIoSecretBackend {
     }
 
     fn has(&self, service: &str, key: &str) -> Result<bool, SecretStoreError> {
+        validate_service(service)?;
+        validate_key(key)?;
         Ok(self.hub.secret_has(service, key))
     }
 
@@ -813,7 +1101,8 @@ impl SecretBackend for SystemOrMockSecretBackend {
     }
 }
 
-/// Service-namespaced secret store facade enforcing identifier validation and secret redaction.
+/// Service-namespaced secret store facade enforcing identifier validation, payload bounds, and
+/// secret redaction.
 pub struct SecretStore<B: SecretBackend = SystemOrMockSecretBackend> {
     service: String,
     backend: B,
@@ -846,6 +1135,7 @@ impl<B: SecretBackend> SecretStore<B> {
     pub fn set(&self, key: &str, value: impl Into<SecretValue>) -> Result<(), SecretStoreError> {
         validate_key(key)?;
         let secret = value.into();
+        validate_secret_value(&secret)?;
         self.backend.set(&self.service, key, &secret)
     }
 
@@ -873,6 +1163,7 @@ impl<B: SecretBackend> SecretStore<B> {
     ) -> Result<Option<SecretValue>, SecretStoreError> {
         validate_key(key)?;
         let next = new_value.into();
+        validate_secret_value(&next)?;
         self.backend.rotate(&self.service, key, &next)
     }
 }
@@ -924,8 +1215,10 @@ impl<B: SecretBackend> SecretStorePlugin<B> {
         group: impl Into<String>,
     ) -> Result<Self, SecretStoreError> {
         let group = group.into();
-        validate_identifier(&group, |reason| SecretStoreError::InvalidService {
-            reason: format!("invalid keychain access group: {reason}"),
+        validate_identifier(&group, MAX_SERVICE_BYTES, |reason| {
+            SecretStoreError::InvalidService {
+                reason: format!("invalid keychain access group: {reason}"),
+            }
         })?;
         self.keychain_access_group = Some(group);
         Ok(self)
@@ -1244,6 +1537,9 @@ impl<'a> JsonCursor<'a> {
 }
 
 fn extract_correlation_id(payload: &str) -> Option<CorrelationId> {
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return None;
+    }
     let mut cursor = JsonCursor::new(payload.trim());
     if !cursor.consume_char('{') {
         return None;
@@ -1329,6 +1625,9 @@ fn format_error_reply(message: &str, correlation_id: Option<&CorrelationId>) -> 
 }
 
 fn parse_key_payload(payload: &str) -> Result<String, &'static str> {
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err("secret-store event payload exceeds maximum allowed size");
+    }
     let trimmed = payload.trim();
     if trimmed.starts_with('{') {
         let mut fields = JsonCursor::new(trimmed)
@@ -1354,6 +1653,9 @@ fn parse_key_payload(payload: &str) -> Result<String, &'static str> {
 }
 
 fn parse_set_payload(payload: &str) -> Result<(String, SecretValue), &'static str> {
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err("secret-store event payload exceeds maximum allowed size");
+    }
     let mut fields = JsonCursor::new(payload).parse_string_object().ok_or(
         "invalid secret-store `set` payload: expected JSON object with string `key` and `value` fields",
     )?;
@@ -1427,6 +1729,34 @@ impl<B: SecretBackend + 'static> DrakiPlugin for SecretStorePlugin<B> {
         if !matches!(plugin_event.kind.as_str(), "has" | "get" | "set" | "delete") {
             return;
         }
+        if plugin_event.payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let handle = ctx.handle().clone();
+                if let Err(submit_err) = self.worker.submit(move || {
+                    let _ = handle.emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        "secret-store event payload exceeds maximum allowed size",
+                    );
+                }) {
+                    let _ = ctx.handle().emit_plugin_event(
+                        PLUGIN_NAME,
+                        "error",
+                        submit_err.to_string(),
+                    );
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = ctx.handle().emit_plugin_event(
+                    PLUGIN_NAME,
+                    "error",
+                    "secret-store event payload exceeds maximum allowed size",
+                );
+            }
+            return;
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1477,6 +1807,15 @@ fn dispatch_secret_store_event<B: SecretBackend>(
     kind: &str,
     payload: &str,
 ) {
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        let _ = handle.emit_plugin_event(
+            PLUGIN_NAME,
+            "error",
+            "secret-store event payload exceeds maximum allowed size",
+        );
+        return;
+    }
+
     let correlation_id = extract_correlation_id(payload);
 
     match kind {
@@ -1728,8 +2067,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_whitespace_and_control_char_services_and_keys() {
+    fn rejects_empty_whitespace_control_char_and_oversized_identifiers_and_payloads() {
         let backend = Arc::new(InMemorySecretBackend::new());
+        let oversized_service = "s".repeat(MAX_SERVICE_BYTES + 1);
+        let oversized_key = "k".repeat(MAX_KEY_BYTES + 1);
 
         for bad_service in [
             "",
@@ -1738,15 +2079,31 @@ mod tests {
             "dev.draki ",
             "bad\nservice",
             "bad\0svc",
+            "bad\x1bservice",
+            oversized_service.as_str(),
         ] {
             let err = SecretStore::with_backend(bad_service, Arc::clone(&backend))
                 .err()
                 .expect("invalid service must fail");
             assert!(matches!(err, SecretStoreError::InvalidService { .. }));
+            // Direct backend calls also enforce service hygiene.
+            assert!(matches!(
+                backend.get(bad_service, "valid_key"),
+                Err(SecretStoreError::InvalidService { .. })
+            ));
         }
 
         let store = SecretStore::with_backend("dev.draki.app", Arc::clone(&backend)).unwrap();
-        for bad_key in ["", "   ", " key", "key ", "bad\rkey", "bad\0key"] {
+        for bad_key in [
+            "",
+            "   ",
+            " key",
+            "key ",
+            "bad\rkey",
+            "bad\0key",
+            "bad\x07key",
+            oversized_key.as_str(),
+        ] {
             assert!(matches!(
                 store.set(bad_key, "val"),
                 Err(SecretStoreError::InvalidKey { .. })
@@ -1767,6 +2124,187 @@ mod tests {
                 store.rotate(bad_key, "next"),
                 Err(SecretStoreError::InvalidKey { .. })
             ));
+            assert!(matches!(
+                backend.set("dev.draki.app", bad_key, &SecretValue::new("val")),
+                Err(SecretStoreError::InvalidKey { .. })
+            ));
+        }
+
+        // Exact boundary succeeds; MAX_SECRET_BYTES + 1 fails without leaking secret contents.
+        let exact_secret = "x".repeat(MAX_SECRET_BYTES);
+        store
+            .set("max_ok", exact_secret.as_str())
+            .expect("MAX_SECRET_BYTES secret must succeed");
+        assert_eq!(store.get("max_ok").unwrap().len(), MAX_SECRET_BYTES);
+
+        let secret_marker = "SENSITIVE_PAYLOAD_MARKER_DO_NOT_LEAK_";
+        let too_big_raw = format!("{secret_marker}{}", "y".repeat(MAX_SECRET_BYTES));
+        let err = store
+            .set("too_big", too_big_raw.as_str())
+            .expect_err("oversized secret must be rejected");
+        assert_eq!(
+            err,
+            SecretStoreError::SecretTooLarge {
+                byte_len: too_big_raw.len(),
+                max_bytes: MAX_SECRET_BYTES,
+            }
+        );
+        assert!(
+            !err.to_string().contains(secret_marker),
+            "SecretTooLarge display must never leak secret bytes"
+        );
+        assert!(matches!(
+            store.rotate("max_ok", too_big_raw.as_str()),
+            Err(SecretStoreError::SecretTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn cross_os_error_normalization_maps_macos_linux_windows_and_never_leaks_secrets() {
+        let secret = SecretValue::new("top-secret-credential-value-777");
+
+        // 1. NotFound normalization across macOS (-25300 / errSecItemNotFound) and Windows (0x80070490 / 1168).
+        for raw_not_found in [
+            "OSStatus -25300: errSecItemNotFound",
+            "Windows error 0x80070490: Element not found. (os error 1168)",
+            "Credential not found in native store",
+        ] {
+            assert_eq!(
+                normalize_platform_failure(
+                    "get",
+                    "dev.draki.app",
+                    "oauth",
+                    raw_not_found,
+                    false,
+                    Some(&secret),
+                ),
+                SecretStoreError::NotFound {
+                    service: "dev.draki.app".to_string(),
+                    key: "oauth".to_string(),
+                },
+                "expected NotFound for {raw_not_found:?}"
+            );
+        }
+
+        // 2. Locked / access-denied normalization across macOS Keychain, Linux Secret Service, and Windows Credential Manager.
+        for raw_locked in [
+            format!(
+                "errSecInteractionNotAllowed (-25308) while writing {}",
+                secret.expose()
+            ),
+            format!(
+                "Cannot create an item in a locked collection for payload {:?}",
+                secret.expose()
+            ),
+            "ERROR_NO_SUCH_LOGON_SESSION (0x80070520 / os error 1312)".to_string(),
+        ] {
+            let err = normalize_platform_failure(
+                "set",
+                "dev.draki.app",
+                "oauth",
+                &raw_locked,
+                false,
+                Some(&secret),
+            );
+            match err {
+                SecretStoreError::BackendFailed {
+                    operation: "set",
+                    message,
+                } => {
+                    assert!(
+                        message.starts_with("credential store access denied or locked:"),
+                        "unexpected normalized message: {message}"
+                    );
+                    assert!(
+                        !message.contains(secret.expose()),
+                        "secret leaked in normalized error: {message}"
+                    );
+                }
+                other => panic!("expected BackendFailed, got {other:?}"),
+            }
+        }
+
+        // 3. Headless Linux D-Bus / Secret Service unavailable normalization.
+        let dbus_err = normalize_platform_failure(
+            "get",
+            "dev.draki.app",
+            "oauth",
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.secrets was not provided",
+            false,
+            None,
+        );
+        assert!(matches!(
+            dbus_err,
+            SecretStoreError::BackendFailed {
+                operation: "get",
+                ref message,
+            } if message.starts_with("credential store service unavailable:")
+        ));
+
+        // 4. Keyring variants (BadEncoding, Ambiguous, TooLong, Invalid, NoEntry) never leak raw bytes or credential structs.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bad_enc = map_keyring_error(
+                "get",
+                "dev.draki.app",
+                "oauth",
+                keyring::Error::BadEncoding(vec![0xff, 0xfe, b's', b'e', b'c', b'r', b'e', b't']),
+                None,
+            );
+            assert_eq!(
+                bad_enc,
+                SecretStoreError::BackendFailed {
+                    operation: "get",
+                    message: "stored credential data is not valid UTF-8".to_string(),
+                }
+            );
+
+            let ambig = map_keyring_error(
+                "get",
+                "dev.draki.app",
+                "oauth",
+                keyring::Error::Ambiguous(Vec::new()),
+                None,
+            );
+            assert_eq!(
+                ambig,
+                SecretStoreError::BackendFailed {
+                    operation: "get",
+                    message: "ambiguous credential entry (0 matching items)".to_string(),
+                }
+            );
+
+            let win_blob_too_long = map_keyring_error(
+                "set",
+                "dev.draki.app",
+                "oauth",
+                keyring::Error::TooLong("password".to_string(), 2560),
+                Some(&secret),
+            );
+            assert_eq!(
+                win_blob_too_long,
+                SecretStoreError::SecretTooLarge {
+                    byte_len: secret.len(),
+                    max_bytes: 2560,
+                }
+            );
+
+            let invalid_user = map_keyring_error(
+                "set",
+                "dev.draki.app",
+                "oauth",
+                keyring::Error::Invalid(
+                    "username".to_string(),
+                    format!("rejected {}", secret.expose()),
+                ),
+                Some(&secret),
+            );
+            assert_eq!(
+                invalid_user,
+                SecretStoreError::InvalidKey {
+                    reason: "rejected [REDACTED]".to_string(),
+                }
+            );
         }
     }
 
@@ -2196,7 +2734,28 @@ mod tests {
             ))
         );
 
-        // 6. Reply events, unknown commands, and other plugins are ignored cleanly.
+        // 6. Oversized event payloads fail fast without leaking any secret text.
+        let huge_payload = format!(
+            r#"{{"key":"api_token","value":"NEVER_LEAK_{}"}}"#,
+            "z".repeat(MAX_EVENT_PAYLOAD_BYTES)
+        );
+        host.dispatch_event(&SystemEvent::Plugin(PluginEvent::new(
+            PLUGIN_NAME,
+            "set",
+            huge_payload,
+        )));
+        assert_eq!(
+            cmd_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            AppCommand::Plugin(PluginEvent::new(
+                PLUGIN_NAME,
+                "error",
+                "secret-store event payload exceeds maximum allowed size"
+            ))
+        );
+
+        // 7. Reply events, unknown commands, and other plugins are ignored cleanly.
         for (plugin, kind) in [
             (PLUGIN_NAME, "has_result"),
             (PLUGIN_NAME, "get_result"),

@@ -120,19 +120,13 @@ impl WebCanvasCaptureBackend {
     /// Replaces the fallback/test capture surface after validating RGBA buffer invariants.
     pub fn set_surface(&self, surface: CapturedImage) -> Result<(), ScreenshotError> {
         surface.validate()?;
-        let mut guard = self
-            .surface
-            .lock()
-            .expect("web canvas capture surface mutex poisoned");
+        let mut guard = draki_runtime::lock_or_recover(&self.surface);
         *guard = surface;
         Ok(())
     }
 
     fn surface_snapshot(&self) -> CapturedImage {
-        let guard = self
-            .surface
-            .lock()
-            .expect("web canvas capture surface mutex poisoned");
+        let guard = draki_runtime::lock_or_recover(&self.surface);
         guard.clone()
     }
 

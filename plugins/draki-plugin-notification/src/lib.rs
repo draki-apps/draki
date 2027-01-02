@@ -14,6 +14,21 @@ pub use backend::{
 /// Unique plugin identifier registered with [`draki_runtime::AppLifecycle`].
 pub const PLUGIN_NAME: &str = "notification";
 
+/// Maximum permitted raw JSON payload byte length for `"notification"` plugin events (64 KiB).
+pub const MAX_NOTIFICATION_EVENT_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted byte length for a notification title.
+pub const MAX_NOTIFICATION_TITLE_BYTES: usize = 512;
+
+/// Maximum permitted byte length for a notification subtitle.
+pub const MAX_NOTIFICATION_SUBTITLE_BYTES: usize = 512;
+
+/// Maximum permitted byte length for a notification body.
+pub const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
+
+/// Maximum permitted byte length for a notification sound identifier.
+pub const MAX_NOTIFICATION_SOUND_BYTES: usize = 256;
+
 /// Typed errors returned by notification validation, payload parsing, and delivery.
 #[derive(Debug, Error)]
 pub enum NotificationError {
@@ -28,6 +43,60 @@ pub enum NotificationError {
 
     #[error("invalid notification event payload: {0}")]
     InvalidPayload(String),
+}
+
+/// Sanitizes a single-line or body notification field by rejecting NUL bytes, enforcing `max_bytes`,
+/// collapsing line breaks (`\r\n`, `\r`, `\n`, `\t`, U+2028, U+2029) into single spaces, and
+/// stripping all remaining C0/C1 control characters (including ANSI escapes).
+pub fn sanitize_notification_text(
+    field_name: &str,
+    raw: &str,
+    max_bytes: usize,
+) -> Result<String, NotificationError> {
+    if raw.contains('\0') {
+        return Err(NotificationError::InvalidPayload(format!(
+            "notification {field_name} must not contain NUL bytes"
+        )));
+    }
+    if raw.len() > max_bytes {
+        return Err(NotificationError::InvalidPayload(format!(
+            "notification {field_name} exceeds maximum length ({} > {max_bytes} bytes)",
+            raw.len()
+        )));
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_notification_sound(raw: &str) -> Result<String, NotificationError> {
+    let cleaned = sanitize_notification_text("sound", raw, MAX_NOTIFICATION_SOUND_BYTES)?;
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(NotificationError::InvalidPayload(
+            "notification sound identifier must not be empty".to_string(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(NotificationError::InvalidPayload(
+            "notification sound identifier must not contain path separators or `..`".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Priority level hinted to the host OS notification daemon.
@@ -69,20 +138,60 @@ impl NotificationRequest {
         }
     }
 
-    /// Parses and validates a JSON-encoded [`NotificationRequest`] payload.
+    /// Parses, bounds-checks, and sanitizes a JSON-encoded [`NotificationRequest`] payload.
     pub fn from_json(raw: &str) -> Result<Self, NotificationError> {
+        if raw.len() > MAX_NOTIFICATION_EVENT_BYTES {
+            return Err(NotificationError::InvalidPayload(format!(
+                "notification event payload exceeds maximum length ({} > {MAX_NOTIFICATION_EVENT_BYTES} bytes)",
+                raw.len()
+            )));
+        }
         let parsed: Self = serde_json::from_str(raw)
             .map_err(|err| NotificationError::InvalidPayload(err.to_string()))?;
-        parsed.validate()?;
-        Ok(parsed)
+        parsed.sanitized()
     }
 
-    /// Ensures the notification satisfies all invariants (non-empty title).
-    pub fn validate(&self) -> Result<(), NotificationError> {
-        if self.title.trim().is_empty() {
+    /// Returns a validated and control-character-sanitized copy of this request.
+    pub fn sanitized(&self) -> Result<Self, NotificationError> {
+        let title = sanitize_notification_text("title", &self.title, MAX_NOTIFICATION_TITLE_BYTES)?;
+        if title.trim().is_empty() {
             return Err(NotificationError::EmptyTitle);
         }
-        Ok(())
+
+        let body = match &self.body {
+            Some(raw) => Some(sanitize_notification_text(
+                "body",
+                raw,
+                MAX_NOTIFICATION_BODY_BYTES,
+            )?),
+            None => None,
+        };
+        let subtitle = match &self.subtitle {
+            Some(raw) => Some(sanitize_notification_text(
+                "subtitle",
+                raw,
+                MAX_NOTIFICATION_SUBTITLE_BYTES,
+            )?),
+            None => None,
+        };
+        let sound = match &self.sound {
+            Some(raw) => Some(sanitize_notification_sound(raw)?),
+            None => None,
+        };
+
+        Ok(Self {
+            title,
+            body,
+            subtitle,
+            sound,
+            timeout_ms: self.timeout_ms,
+            urgency: self.urgency,
+        })
+    }
+
+    /// Ensures the notification satisfies all invariants (bounds, zero NULs, non-empty title).
+    pub fn validate(&self) -> Result<(), NotificationError> {
+        self.sanitized().map(|_| ())
     }
 
     pub fn title(&self) -> &str {
@@ -147,7 +256,7 @@ impl NotificationRequestBuilder {
         self
     }
 
-    /// Validates fields and returns a [`NotificationRequest`].
+    /// Validates, sanitizes control characters/newlines, and returns a [`NotificationRequest`].
     pub fn build(self) -> Result<NotificationRequest, NotificationError> {
         let req = NotificationRequest {
             title: self.title,
@@ -157,8 +266,7 @@ impl NotificationRequestBuilder {
             timeout_ms: self.timeout_ms,
             urgency: self.urgency,
         };
-        req.validate()?;
-        Ok(req)
+        req.sanitized()
     }
 }
 
@@ -200,10 +308,10 @@ impl<B: NotificationBackend> NotificationPlugin<B> {
         &self.backend
     }
 
-    /// Validates and sends a notification through the configured backend.
+    /// Validates, sanitizes, and sends a notification through the configured backend.
     pub fn send(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
-        request.validate()?;
-        self.backend.send(request)
+        let clean = request.sanitized()?;
+        self.backend.send(&clean)
     }
 }
 
@@ -239,6 +347,34 @@ impl<B: NotificationBackend + 'static> DrakiPlugin for NotificationPlugin<B> {
             return;
         }
 
+        if plugin_event.payload.len() > MAX_NOTIFICATION_EVENT_BYTES {
+            let err = NotificationError::InvalidPayload(format!(
+                "notification event payload exceeds maximum length ({} > {MAX_NOTIFICATION_EVENT_BYTES} bytes)",
+                plugin_event.payload.len()
+            ));
+            let fail_payload = serde_json::json!({ "error": err.to_string() }).to_string();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let handle = ctx.handle().clone();
+                if let Err(submit_err) = self.worker.submit(move || {
+                    let _ = handle.emit_plugin_event(PLUGIN_NAME, "failed", fail_payload);
+                }) {
+                    let fallback =
+                        serde_json::json!({ "error": submit_err.to_string() }).to_string();
+                    let _ = ctx
+                        .handle()
+                        .emit_plugin_event(PLUGIN_NAME, "failed", fallback);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = ctx
+                    .handle()
+                    .emit_plugin_event(PLUGIN_NAME, "failed", fail_payload);
+            }
+            return;
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             let backend = std::sync::Arc::clone(&self.backend);
@@ -266,10 +402,8 @@ fn deliver_notification_payload<B: NotificationBackend>(
     raw_payload: &str,
     handle: &draki_runtime::AppHandle,
 ) {
-    let outcome = NotificationRequest::from_json(raw_payload).and_then(|req| {
-        req.validate()?;
-        backend.send(&req).map(|()| req)
-    });
+    let outcome = NotificationRequest::from_json(raw_payload)
+        .and_then(|req| backend.send(&req).map(|()| req));
 
     match outcome {
         Ok(req) => {
@@ -288,7 +422,7 @@ mod tests {
     use super::*;
     use draki_runtime::{
         ALL_ENGINES, ALL_TARGETS, AppCommand, AppLifecycle, DESKTOP_ENGINES, DESKTOP_TARGETS,
-        EngineKind, PluginEvent,
+        EngineKind, PluginEvent, lock_or_recover,
     };
     use std::sync::{Arc, Mutex};
 
@@ -318,13 +452,7 @@ mod tests {
             if let Some(msg) = &self.fail_message {
                 return Err(NotificationError::DeliveryFailed(msg.clone()));
             }
-            {
-                let mut guard = self
-                    .delivered
-                    .lock()
-                    .expect("delivered notifications mutex poisoned");
-                guard.push(request.clone());
-            }
+            lock_or_recover(&self.delivered).push(request.clone());
             Ok(())
         }
     }
@@ -337,6 +465,10 @@ mod tests {
         ));
         assert!(matches!(
             NotificationRequest::builder("   \t\n  ").build(),
+            Err(NotificationError::EmptyTitle)
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("\x07\x1b").build(),
             Err(NotificationError::EmptyTitle)
         ));
 
@@ -376,6 +508,100 @@ mod tests {
         assert_eq!(req.sound(), Some("Ping"));
         assert_eq!(req.timeout_ms(), Some(5000));
         assert_eq!(req.urgency(), NotificationUrgency::Critical);
+    }
+
+    #[test]
+    fn sanitizes_control_chars_and_newlines_and_enforces_field_and_event_bounds() {
+        let req = NotificationRequest::builder("Build\r\nAlert\x1b[31m\tNow")
+            .subtitle("Workspace\nSub\x07title")
+            .body("Line1\r\nLine2\rLine3\u{2028}Line4\x08!")
+            .sound("  Ping\t ")
+            .build()
+            .expect("control chars and newlines must be sanitized cleanly");
+        assert_eq!(req.title(), "Build Alert[31m Now");
+        assert_eq!(req.subtitle(), Some("Workspace Subtitle"));
+        assert_eq!(req.body(), Some("Line1 Line2 Line3 Line4!"));
+        assert_eq!(req.sound(), Some("Ping"));
+
+        // Bypassing builder via raw serde deserialization is still sanitized before reaching backends.
+        let raw_deser: NotificationRequest = serde_json::from_str(
+            r#"{"title":"Header\nInjected\u001b","body":"Body\r\nLine2\u0007","subtitle":"Sub\t1"}"#,
+        )
+        .expect("raw serde parse");
+        let backend = Arc::new(MockNotificationBackend::ok());
+        let plugin = NotificationPlugin::with_backend(Arc::clone(&backend));
+        plugin
+            .send(&raw_deser)
+            .expect("plugin.send sanitizes raw struct");
+        let delivered = lock_or_recover(&backend.delivered);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title(), "Header Injected");
+        assert_eq!(delivered[0].body(), Some("Body Line2"));
+        assert_eq!(delivered[0].subtitle(), Some("Sub 1"));
+        drop(delivered);
+
+        // NUL bytes in any field must be rejected.
+        assert!(matches!(
+            NotificationRequest::builder("Bad\0Title").build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok").body("Bad\0Body").build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok")
+                .subtitle("Bad\0Sub")
+                .build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("NUL")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok").sound("Bad\0Sound").build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("NUL")
+        ));
+
+        // Sound traversal / empty sound identifiers must be rejected.
+        for bad_sound in ["", "   ", "../alert.wav", "sounds/ping", r"sounds\ping"] {
+            assert!(
+                matches!(
+                    NotificationRequest::builder("Ok").sound(bad_sound).build(),
+                    Err(NotificationError::InvalidPayload(_))
+                ),
+                "bad sound `{bad_sound}` must fail validation"
+            );
+        }
+
+        // Field and event byte bounds must be enforced.
+        assert!(matches!(
+            NotificationRequest::builder("T".repeat(MAX_NOTIFICATION_TITLE_BYTES + 1)).build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("title exceeds maximum length")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok")
+                .subtitle("S".repeat(MAX_NOTIFICATION_SUBTITLE_BYTES + 1))
+                .build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("subtitle exceeds maximum length")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok")
+                .body("B".repeat(MAX_NOTIFICATION_BODY_BYTES + 1))
+                .build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("body exceeds maximum length")
+        ));
+        assert!(matches!(
+            NotificationRequest::builder("Ok")
+                .sound("P".repeat(MAX_NOTIFICATION_SOUND_BYTES + 1))
+                .build(),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("sound exceeds maximum length")
+        ));
+        let oversized_json = format!(
+            r#"{{"title":"Ok","body":"{}"}}"#,
+            "x".repeat(MAX_NOTIFICATION_EVENT_BYTES)
+        );
+        assert!(matches!(
+            NotificationRequest::from_json(&oversized_json),
+            Err(NotificationError::InvalidPayload(ref msg)) if msg.contains("event payload exceeds maximum length")
+        ));
     }
 
     #[test]
@@ -516,7 +742,7 @@ mod tests {
             other => panic!("expected AppCommand::Plugin, got {other:?}"),
         }
 
-        let sent = draki_runtime::lock_or_recover(&delivered).clone();
+        let sent = lock_or_recover(&delivered).clone();
         assert_eq!(sent, vec![direct_req, event_req]);
 
         assert_eq!(
@@ -670,7 +896,7 @@ mod tests {
         impl NotificationBackend for GatedNotifyBackend {
             fn send(&self, _request: &NotificationRequest) -> Result<(), NotificationError> {
                 let _ = self.entered_tx.send(());
-                let _ = draki_runtime::lock_or_recover(&self.release_rx).recv();
+                let _ = lock_or_recover(&self.release_rx).recv();
                 Ok(())
             }
         }

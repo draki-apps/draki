@@ -28,15 +28,15 @@ struct MockOpenerBackend {
 
 impl MockOpenerBackend {
     fn actions(&self) -> Vec<RecordedAction> {
-        self.actions.lock().expect("mock opener mutex").clone()
+        draki_runtime::lock_or_recover(&self.actions).clone()
     }
 
     fn set_next_error(&self, error: Option<&str>) {
-        *self.next_error.lock().expect("mock opener mutex") = error.map(str::to_string);
+        *draki_runtime::lock_or_recover(&self.next_error) = error.map(str::to_string);
     }
 
     fn check_error(&self, target: String) -> Result<(), OpenerError> {
-        let maybe_err = self.next_error.lock().expect("mock opener mutex").clone();
+        let maybe_err = draki_runtime::lock_or_recover(&self.next_error).clone();
         if let Some(message) = maybe_err {
             return Err(OpenerError::ExecutionFailed { target, message });
         }
@@ -47,27 +47,20 @@ impl MockOpenerBackend {
 impl OpenerBackend for MockOpenerBackend {
     fn open_url(&self, url: &Url) -> Result<(), OpenerError> {
         self.check_error(url.to_string())?;
-        self.actions
-            .lock()
-            .expect("mock opener mutex")
-            .push(RecordedAction::Url(url.to_string()));
+        draki_runtime::lock_or_recover(&self.actions).push(RecordedAction::Url(url.to_string()));
         Ok(())
     }
 
     fn open_path(&self, path: &Path) -> Result<(), OpenerError> {
         self.check_error(path.display().to_string())?;
-        self.actions
-            .lock()
-            .expect("mock opener mutex")
+        draki_runtime::lock_or_recover(&self.actions)
             .push(RecordedAction::Path(path.to_path_buf()));
         Ok(())
     }
 
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), OpenerError> {
         self.check_error(path.display().to_string())?;
-        self.actions
-            .lock()
-            .expect("mock opener mutex")
+        draki_runtime::lock_or_recover(&self.actions)
             .push(RecordedAction::Reveal(path.to_path_buf()));
         Ok(())
     }

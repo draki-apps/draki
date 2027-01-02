@@ -6,7 +6,7 @@ use image::codecs::png::PngEncoder;
 use image::{ColorType, DynamicImage, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::ScreenshotError;
+use crate::{MAX_CAPTURE_DIMENSION, MAX_CAPTURE_RGBA_BYTES, ScreenshotError};
 
 /// Metadata describing an attached physical or virtual display monitor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ pub struct CapturedImage {
 }
 
 impl CapturedImage {
-    /// Creates a [`CapturedImage`] after verifying dimensions and RGBA byte length.
+    /// Creates a [`CapturedImage`] after verifying dimensions, max capture bounds, and RGBA byte length.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, ScreenshotError> {
         let expected = expected_rgba_len(width, height)?;
         if rgba.len() != expected {
@@ -102,7 +102,8 @@ impl CapturedImage {
         Ok(out.into_inner())
     }
 
-    /// Encodes this image as PNG and writes it to `path`.
+    /// Encodes this image as PNG and writes it atomically to `path` with RAII staging cleanup
+    /// so neither partial/orphaned PNG files nor symlink overwrites can occur.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), ScreenshotError> {
         let bytes = self.to_png_bytes()?;
         #[cfg(target_arch = "wasm32")]
@@ -114,8 +115,7 @@ impl CapturedImage {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            std::fs::write(path, bytes)?;
-            Ok(())
+            crate::save_png_atomic_existing_parent(path.as_ref(), &bytes)
         }
     }
 
@@ -164,12 +164,21 @@ fn expected_rgba_len(width: u32, height: u32) -> Result<usize, ScreenshotError> 
             "captured image dimensions must be non-zero, got {width}x{height}"
         )));
     }
-    (width as usize)
+    let bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| {
             ScreenshotError::CaptureFailed(format!(
                 "image dimensions {width}x{height} overflow RGBA buffer size"
             ))
-        })
+        })?;
+    if width > MAX_CAPTURE_DIMENSION
+        || height > MAX_CAPTURE_DIMENSION
+        || bytes > MAX_CAPTURE_RGBA_BYTES
+    {
+        return Err(ScreenshotError::CaptureFailed(format!(
+            "captured image {width}x{height} ({bytes} bytes) exceeds maximum allowed bounds ({MAX_CAPTURE_DIMENSION}px / {MAX_CAPTURE_RGBA_BYTES} bytes)"
+        )));
+    }
+    Ok(bytes)
 }
