@@ -122,6 +122,28 @@ class MultiWindowAppDriver(NativeAppDriver):
             f"got {last!r}"
         )
 
+    def focus_window(self, label: str, *, await_frame: bool = True) -> dict[str, Any]:
+        """Focus `label` via DevTools and confirm focus settles against async WM FocusIn races."""
+        res = super().focus_window(label, await_frame=await_frame)
+        if not await_frame:
+            return res
+        deadline = time.monotonic() + min(3.0, config.UI_TIMEOUT)
+        stable_hits = 0
+        next_retry = time.monotonic() + 0.16
+        while time.monotonic() < deadline:
+            if self.windows().focused_window == label:
+                stable_hits += 1
+                if stable_hits >= 2:
+                    return res
+            else:
+                stable_hits = 0
+                now = time.monotonic()
+                if now >= next_retry:
+                    res = super().focus_window(label, await_frame=False)
+                    next_retry = now + 0.25
+            time.sleep(0.06)
+        return res
+
     # ---- Pre-exit recording backup ----
 
     def _close_may_exit(self, label: str) -> bool:

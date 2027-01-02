@@ -13,7 +13,7 @@ use fstool::fs::hfs_plus::size_plan::HfsPlusSizePlan;
 use fstool::fs::hfs_plus::{FinderInfo, FormatOpts, HfsPlus, VolumeFinderInfo};
 
 use crate::error::{BundlerError, Result};
-use crate::paths::{ClassifiedPath, bundled_file_mode, classify_within, cmp_os_str_deterministic};
+use crate::paths::{ClassifiedPath, classify_within, cmp_os_str_deterministic};
 
 const BLOCK_SIZE: u64 = 4096;
 const MIN_VOLUME_BYTES: u64 = 4 * 1024 * 1024;
@@ -265,23 +265,8 @@ fn copy_dir_into_hfs<D: BlockDevice>(
 }
 
 fn file_mode_bits(meta: &fs::Metadata, host_path: &Path, hfs_path: &str) -> u16 {
-    #[cfg(unix)]
-    {
-        let _ = (host_path, hfs_path);
-        (bundled_file_mode(meta) & 0o7777) as u16
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        if hfs_path.contains("/Contents/MacOS/")
-            || crate::macos::app::inspect_macho_file(host_path)
-                .is_some_and(|info| info.is_executable)
-        {
-            0o755
-        } else {
-            0o644
-        }
-    }
+    (crate::macos::app::normalized_macos_bundle_file_mode(meta, host_path, hfs_path) & 0o7777)
+        as u16
 }
 
 fn derive_volume_identifier(seed: &str) -> u64 {

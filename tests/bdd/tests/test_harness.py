@@ -568,6 +568,32 @@ class HarnessUnitTests(unittest.TestCase):
         fake_platform.focus_window.assert_called_once_with("500")
         self.assertEqual(fake_platform.find_window.call_count, 2)
 
+        # 5. WindowsBackend.smooth_move nudges by 1px (clamping `tx == 0` inward to `+1`) before
+        #    re-targeting identical coordinates via real `_move_cursor_abs` -> Win32 I/O calls.
+        backend._user32.reset_mock()
+        backend._user32.GetSystemMetrics.side_effect = lambda idx: 1280 if idx == 0 else 800
+        backend._cursor_screen = (640, 410)
+        with mock.patch("draki_bdd.platform_backend.time.sleep"):
+            backend.smooth_move(640.0, 410.0, win=relocated)
+        self.assertEqual(
+            [c.args for c in backend._user32.SetCursorPos.call_args_list],
+            [(639, 410), (640, 410)],
+        )
+        self.assertEqual(backend._user32.SendInput.call_count, 2)
+        self.assertEqual(backend._cursor_screen, (640, 410))
+
+        backend._user32.SetCursorPos.reset_mock()
+        backend._user32.SendInput.reset_mock()
+        backend._cursor_screen = (0, 10)
+        with mock.patch("draki_bdd.platform_backend.time.sleep"):
+            backend.smooth_move(0.0, 10.0, win=relocated)
+        self.assertEqual(
+            [c.args for c in backend._user32.SetCursorPos.call_args_list],
+            [(1, 10), (0, 10)],
+        )
+        self.assertEqual(backend._user32.SendInput.call_count, 2)
+        self.assertEqual(backend._cursor_screen, (0, 10))
+
 
 if __name__ == "__main__":
     unittest.main()

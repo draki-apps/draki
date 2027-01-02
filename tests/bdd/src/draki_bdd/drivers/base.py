@@ -88,6 +88,15 @@ class BaseAppDriver(ABC):
             return items
         return [n for n in items if n.test_id == test_id]
 
+    def visible_node_texts(
+        self,
+        test_id: str,
+        *,
+        window_label: str | None = None,
+    ) -> list[str]:
+        self._ensure_alive()
+        return self.devtools.nodes().visible_texts_for(test_id, window_label=window_label)
+
     def windows(self) -> LiveWindowsResponse:
         self._ensure_alive()
         return self.devtools.windows()
@@ -238,9 +247,9 @@ class BaseAppDriver(ABC):
         deadline = time.monotonic() + timeout
         last_text: str | None = None
         while time.monotonic() < deadline:
-            matching = [n for n in self.nodes(test_id, window_label=window_label) if n.is_visible]
-            if len(matching) > nth:
-                last_text = matching[nth].text or ""
+            texts = self.visible_node_texts(test_id, window_label=window_label)
+            if len(texts) > nth:
+                last_text = texts[nth]
                 if (expected in last_text) if contains else (last_text == expected):
                     return last_text
             time.sleep(config.POLL_INTERVAL)
@@ -262,9 +271,9 @@ class BaseAppDriver(ABC):
         deadline = time.monotonic() + timeout
         last_text: str | None = None
         while time.monotonic() < deadline:
-            matching = [n for n in self.nodes(test_id, window_label=window_label) if n.is_visible]
-            if len(matching) > nth:
-                last_text = matching[nth].text or ""
+            texts = self.visible_node_texts(test_id, window_label=window_label)
+            if len(texts) > nth:
+                last_text = texts[nth]
                 if last_text != unexpected:
                     return last_text
             time.sleep(config.POLL_INTERVAL)

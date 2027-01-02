@@ -893,6 +893,11 @@ class WindowsBackend(PlatformBackend):
         tx, ty = self._to_screen(x, y, win)
         sx, sy = self._cursor_screen
         if abs(tx - sx) <= 2 and abs(ty - sy) <= 2:
+            # Emit a 1px nudge before re-targeting `(tx, ty)` so Win32 never coalesces
+            # repeat-coordinate moves after foreground SetWindowPos activation.
+            nudge_x = tx - 1 if tx > 0 else tx + 1
+            self._move_cursor_abs(nudge_x, ty)
+            time.sleep(0.01)
             self._move_cursor_abs(tx, ty)
             return
         step_sleep = duration / max(1, steps)

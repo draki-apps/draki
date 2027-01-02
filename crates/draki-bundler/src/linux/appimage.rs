@@ -287,22 +287,11 @@ fn append_appdir_path_sorted<W: io::Write>(
     }
 }
 
-#[cfg(unix)]
-fn normalized_file_mode(_tar_path: &str, meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o111 != 0 {
-        0o755
-    } else {
-        0o644
-    }
-}
-
-#[cfg(not(unix))]
-fn normalized_file_mode(tar_path: &str, _meta: &fs::Metadata) -> u32 {
+fn normalized_file_mode(tar_path: &str, meta: &fs::Metadata) -> u32 {
     if tar_path.ends_with("/AppRun") || tar_path.contains("/usr/bin/") {
         0o755
     } else {
-        0o644
+        crate::paths::bundled_file_mode(meta)
     }
 }
 

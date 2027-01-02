@@ -308,6 +308,7 @@ pub struct DrakiMotionState {
     last_tick: Option<iced::time::Instant>,
     pending_retarget: bool,
     unmount_reg: UnmountRegistration,
+    may_hold_child_focus: bool,
 }
 
 impl DrakiMotionState {
@@ -320,11 +321,13 @@ impl DrakiMotionState {
         {
             let _ = controller.tick(config, f32::INFINITY);
         }
+        let may_hold_child_focus = is_subtree_operable(&controller, config);
         Self {
             controller,
             last_tick: None,
             pending_retarget: false,
             unmount_reg: UnmountRegistration::default(),
+            may_hold_child_focus,
         }
     }
 
@@ -488,6 +491,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
     ) -> iced::advanced::layout::Node {
         let (eff_cfg, instant) = resolve_effective_config(self.config);
         let state = tree.state.downcast_mut::<DrakiMotionState>();
+        if is_subtree_operable(&state.controller, eff_cfg) {
+            state.may_hold_child_focus = true;
+        }
         if state.controller.set_active_when(eff_cfg, self.active_when) {
             if instant
                 && !draki_runtime::anim_debug::is_anim_paused()
@@ -505,7 +511,27 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             let _ = state.unmount_reg.sync(None, false);
         }
         if !mounted {
+            if state.may_hold_child_focus {
+                state.may_hold_child_focus = false;
+                let zero_limits =
+                    iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::ZERO);
+                let child_node = self.child.as_widget_mut().layout(
+                    &mut tree.children[0],
+                    renderer,
+                    &zero_limits,
+                );
+                let mut unfocus = UnfocusChildrenOp::default();
+                self.child.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    iced::advanced::Layout::new(&child_node),
+                    renderer,
+                    &mut unfocus,
+                );
+            }
             return iced::advanced::layout::Node::new(iced::Size::ZERO);
+        }
+        if is_subtree_operable(&state.controller, eff_cfg) {
+            state.may_hold_child_focus = true;
         }
 
         let pose = state.controller.current_pose();
@@ -565,11 +591,14 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
         let (eff_cfg, _) = resolve_effective_config(self.config);
-        let state = tree.state.downcast_ref::<DrakiMotionState>();
+        let state = tree.state.downcast_mut::<DrakiMotionState>();
         if !is_subtree_operable(&state.controller, eff_cfg) {
             return;
         }
-        let child_layout = layout.children().next().unwrap_or(layout);
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        state.may_hold_child_focus = true;
         self.child.as_widget_mut().operate(
             &mut tree.children[0],
             child_layout,
@@ -591,6 +620,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
     ) {
         let (eff_cfg, instant) = resolve_effective_config(self.config);
         let state = tree.state.downcast_mut::<DrakiMotionState>();
+        if is_subtree_operable(&state.controller, eff_cfg) {
+            state.may_hold_child_focus = true;
+        }
         let bounds = layout.bounds();
         let now = match event {
             iced::Event::Window(iced::window::Event::RedrawRequested(t)) => *t,
@@ -684,23 +716,31 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
             _ => {}
         }
 
-        let child_layout = layout.children().next().unwrap_or(layout);
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
         if !state.controller.is_mounted(eff_cfg) {
-            let mut unfocus = UnfocusChildrenOp::default();
-            self.child.as_widget_mut().operate(
-                &mut tree.children[0],
-                child_layout,
-                renderer,
-                &mut unfocus,
-            );
-            if unfocus.unfocused_any {
-                shell.request_redraw();
+            if state.may_hold_child_focus {
+                state.may_hold_child_focus = false;
+                let mut unfocus = UnfocusChildrenOp::default();
+                self.child.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    child_layout,
+                    renderer,
+                    &mut unfocus,
+                );
+                if unfocus.unfocused_any {
+                    shell.request_redraw();
+                }
             }
             return;
         }
 
         let interactive = is_subtree_operable(&state.controller, eff_cfg);
-        if !interactive {
+        if interactive {
+            state.may_hold_child_focus = true;
+        } else if state.may_hold_child_focus {
+            state.may_hold_child_focus = false;
             let mut unfocus = UnfocusChildrenOp::default();
             self.child.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -787,7 +827,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         }
         let pose = state.controller.current_pose();
         let flip = state.controller.layout_delta();
-        let child_layout = layout.children().next().unwrap_or(layout);
+        let Some(child_layout) = layout.children().next() else {
+            return iced::mouse::Interaction::None;
+        };
         if pose.is_transform_identity() && flip.is_identity() {
             self.child.as_widget().mouse_interaction(
                 &tree.children[0],
@@ -831,7 +873,9 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         }
 
         let bounds = layout.bounds();
-        let child_layout = layout.children().next().unwrap_or(layout);
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
         let flip = state.controller.layout_delta();
         let mut effective_style = *style;
         if pose.opacity < 0.999 {
@@ -893,7 +937,7 @@ impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
         }
         let pose = state.controller.current_pose();
         let flip = state.controller.layout_delta();
-        let child_layout = layout.children().next().unwrap_or(layout);
+        let child_layout = layout.children().next()?;
         self.child.as_widget_mut().overlay(
             &mut tree.children[0],
             child_layout,
@@ -1921,7 +1965,9 @@ mod tests {
         assert_eq!(reopened_summary.total, 1);
         assert_eq!(reopened_summary.focused, None);
 
-        // 4. Also exercise `unmount_on_exit: true` through full exit -> `!is_mounted`:
+        // 4. Also exercise `unmount_on_exit: true` wrapping a `Container` (whose `operate`/`update`
+        //    asserts `layout.children().next().is_some()`) both when booting unmounted and through
+        //    focused -> instant/animated unmount -> reopen:
         let unmount_cfg = MotionConfig {
             unmount_on_exit: true,
             ..modal_cfg
@@ -1930,8 +1976,32 @@ mod tests {
             let input = iced::widget::text_input("Search", "")
                 .id(Id::new("unmount-modal-input"))
                 .on_input(|s| s);
-            DrakiMotion::new(input, unmount_cfg, open).into()
+            DrakiMotion::new(iced::widget::container(input), unmount_cfg, open).into()
         };
+        let mut um_boot_closed = make_unmount_modal(false);
+        let mut um_boot_tree = Tree::new(&um_boot_closed);
+        let um_boot_node =
+            um_boot_closed
+                .as_widget_mut()
+                .layout(&mut um_boot_tree, &renderer, &limits);
+        assert_eq!(um_boot_node.size(), iced::Size::ZERO);
+        assert_eq!(
+            count_focusable(&mut um_boot_closed, &mut um_boot_tree, &um_boot_node).total,
+            0
+        );
+        let mut boot_sh = Shell::new(&mut msgs);
+        um_boot_closed.as_widget_mut().update(
+            &mut um_boot_tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(t0)),
+            Layout::new(&um_boot_node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut boot_sh,
+            &viewport,
+        );
+        drop(boot_sh);
+
         let mut um_open = make_unmount_modal(true);
         let mut um_tree = Tree::new(&um_open);
         let um_open_node = um_open
@@ -1964,6 +2034,78 @@ mod tests {
             Some(0)
         );
 
+        // Animated `unmount_on_exit`: while `Exiting`, `operate` skips child and `update` clears focus,
+        // then after exit finishes layout collapses to `Size::ZERO` and reopening starts unfocused.
+        let mut um_exiting = make_unmount_modal(false);
+        um_tree.diff(um_exiting.as_widget());
+        let um_exiting_node = um_exiting
+            .as_widget_mut()
+            .layout(&mut um_tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut um_exiting, &mut um_tree, &um_exiting_node).total,
+            0
+        );
+        for ms in [300u64, 550] {
+            let mut sh = Shell::new(&mut msgs);
+            um_exiting.as_widget_mut().update(
+                &mut um_tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    t0 + Duration::from_millis(ms),
+                )),
+                Layout::new(&um_exiting_node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut sh,
+                &viewport,
+            );
+        }
+        let um_unmounted_node = um_exiting
+            .as_widget_mut()
+            .layout(&mut um_tree, &renderer, &limits);
+        assert_eq!(um_unmounted_node.size(), iced::Size::ZERO);
+        assert_eq!(
+            count_focusable(&mut um_exiting, &mut um_tree, &um_unmounted_node).total,
+            0
+        );
+
+        let mut um_reopen_anim = make_unmount_modal(true);
+        um_tree.diff(um_reopen_anim.as_widget());
+        let um_reopen_anim_node =
+            um_reopen_anim
+                .as_widget_mut()
+                .layout(&mut um_tree, &renderer, &limits);
+        assert_eq!(
+            count_focusable(&mut um_reopen_anim, &mut um_tree, &um_reopen_anim_node).focused,
+            None
+        );
+        for ms in [600u64, 850] {
+            let mut sh = Shell::new(&mut msgs);
+            um_reopen_anim.as_widget_mut().update(
+                &mut um_tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    t0 + Duration::from_millis(ms),
+                )),
+                Layout::new(&um_reopen_anim_node),
+                iced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut sh,
+                &viewport,
+            );
+        }
+        let mut refocus_um = focusable::focus(Id::new("unmount-modal-input"));
+        um_reopen_anim.as_widget_mut().operate(
+            &mut um_tree,
+            Layout::new(&um_reopen_anim_node),
+            &renderer,
+            &mut refocus_um,
+        );
+        assert_eq!(
+            count_focusable(&mut um_reopen_anim, &mut um_tree, &um_reopen_anim_node).focused,
+            Some(0)
+        );
+
         // Under instant reduced motion, flipping `when = false` unmounts immediately and clears focus.
         set_reduced_motion_override(Some(true));
         let mut um_closed = make_unmount_modal(false);
@@ -1980,7 +2122,7 @@ mod tests {
         um_closed.as_widget_mut().update(
             &mut um_tree,
             &iced::Event::Window(iced::window::Event::RedrawRequested(
-                t0 + Duration::from_millis(500),
+                t0 + Duration::from_millis(900),
             )),
             Layout::new(&um_closed_node),
             iced::mouse::Cursor::Unavailable,

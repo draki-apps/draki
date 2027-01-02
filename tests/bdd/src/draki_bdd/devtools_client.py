@@ -75,6 +75,43 @@ class LiveNodesResponse:
             return list(self.nodes)
         return [n for n in self.nodes if n.window_label == window_label]
 
+    def resolved_text_at(self, root_idx: int) -> str:
+        """Return `nodes[root_idx].text` when present, or joined visible descendant text."""
+        root = self.nodes[root_idx]
+        if root.text is not None:
+            return root.text
+        total = len(self.nodes)
+        parts: list[str] = []
+        for idx, candidate in enumerate(self.nodes):
+            if idx == root_idx or candidate.window_label != root.window_label:
+                continue
+            if not candidate.is_visible or not candidate.text:
+                continue
+            cur = candidate.parent_idx
+            hops = 0
+            while cur is not None and 0 <= cur < total and hops <= total:
+                if cur == root_idx:
+                    parts.append(candidate.text)
+                    break
+                cur = self.nodes[cur].parent_idx
+                hops += 1
+        return " ".join(parts)
+
+    def visible_texts_for(
+        self,
+        test_id: str,
+        *,
+        window_label: str | None = None,
+    ) -> list[str]:
+        """Return resolved text strings for all visible nodes matching `test_id`."""
+        return [
+            self.resolved_text_at(idx)
+            for idx, node in enumerate(self.nodes)
+            if node.test_id == test_id
+            and (window_label is None or node.window_label == window_label)
+            and node.is_visible
+        ]
+
 
 @dataclass(frozen=True)
 class SourceLocation:

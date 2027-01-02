@@ -62,7 +62,7 @@ def _ensure_visible_in_scroll_area(app, test_id: str, *, nth: int = 0) -> None:
     if platform is None or refresh_window is None:
         return
 
-    probe_deadline = time.monotonic() + 0.35
+    probe_deadline = time.monotonic() + 0.55
     res = app.devtools.nodes()
     matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
     while len(matching) <= nth and time.monotonic() < probe_deadline:
@@ -110,7 +110,7 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
     if platform is None or refresh_window is None:
         return
 
-    probe_deadline = time.monotonic() + 0.35
+    probe_deadline = time.monotonic() + 0.55
     res = app.devtools.nodes()
     matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
     while len(matching) <= nth and time.monotonic() < probe_deadline:
@@ -131,7 +131,7 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
     if len(matching) > nth:
         node = matching[nth]
         cx, cy = node.center
-        if cx < pane_left or (56.0 <= cy <= vh - 84.0):
+        if cx < pane_left or (76.0 <= cy <= vh - 84.0):
             return
 
     sx = (pane_left + pane_right) / 2.0
@@ -155,7 +155,7 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
     for _ in range(6):
         if len(matching) > nth:
             cy = matching[nth].center[1]
-            if 56.0 <= cy <= vh - 84.0:
+            if 76.0 <= cy <= vh - 84.0:
                 _settle_after_scroll()
                 return
             direction = 1 if cy > vh - 84.0 else -1
@@ -176,7 +176,7 @@ def _ensure_scrollable_target_in_viewport(app, test_id: str, *, nth: int = 0) ->
         matching = [n for n in res.for_window(None) if n.test_id == test_id and n.is_visible]
         if len(matching) > nth:
             new_cy = matching[nth].center[1]
-            if 56.0 <= new_cy <= vh - 84.0:
+            if 76.0 <= new_cy <= vh - 84.0:
                 _settle_after_scroll()
                 return
             if prev_cy is not None and abs(new_cy - prev_cy) < 1.0 and 12.0 <= new_cy <= vh - 12.0:
@@ -372,9 +372,9 @@ def step_assert_percentage_between(context, test_id: str, low: int, high: int) -
     deadline = time.monotonic() + timeout
     last_text: str | None = None
     while time.monotonic() < deadline:
-        matching = [n for n in context.app.nodes(test_id) if n.is_visible]
-        if matching:
-            last_text = matching[0].text or ""
+        texts = context.app.visible_node_texts(test_id)
+        if texts:
+            last_text = texts[0]
             m = _PERCENT_RE.search(last_text)
             if m is not None:
                 pct = float(m.group(1))

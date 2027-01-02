@@ -1104,6 +1104,157 @@ class DriverAndDevToolsUnitTests(unittest.TestCase):
             self.assertEqual(captured_envs[0].get("DRAKI_CODEMAP"), str(sidecar))
             self.assertEqual(captured_envs[1].get("DRAKI_CODEMAP"), "/custom/override.json")
 
+    def test_descendant_container_text_resolution_and_multi_window_focus_settle(self) -> None:
+        # 1. Container wrapper (`text=None`) resolves visible descendant `<Text>` (including multi-hop)
+        #    via `parent_idx` while empty `<Input>` (`text=""`) short-circuits without leaking children
+        #    and invisible/other-window nodes are ignored.
+        nodes_res = LiveNodesResponse(
+            frame_seq=3,
+            viewport_width=1280.0,
+            viewport_height=800.0,
+            nodes=[
+                LiveNode(
+                    node_id="u:557",
+                    test_id="parity-motion-anchor-bottom",
+                    tag="Container",
+                    text=None,
+                    x=100.0,
+                    y=300.0,
+                    width=320.0,
+                    height=24.0,
+                    window_label="main",
+                    parent_idx=None,
+                ),
+                LiveNode(
+                    node_id="u:558",
+                    test_id=None,
+                    tag="Container",
+                    text=None,
+                    x=105.0,
+                    y=302.0,
+                    width=200.0,
+                    height=20.0,
+                    window_label="main",
+                    parent_idx=0,
+                ),
+                LiveNode(
+                    node_id="u:559",
+                    test_id=None,
+                    tag="Text",
+                    text="Anchor Bottom · VISIBLE",
+                    x=110.0,
+                    y=304.0,
+                    width=180.0,
+                    height=16.0,
+                    window_label="main",
+                    parent_idx=1,
+                ),
+                LiveNode(
+                    node_id="u:560",
+                    test_id=None,
+                    tag="Text",
+                    text="Hidden Ghost",
+                    x=110.0,
+                    y=304.0,
+                    width=0.0,
+                    height=0.0,
+                    window_label="main",
+                    parent_idx=0,
+                ),
+                LiveNode(
+                    node_id="u:561",
+                    test_id=None,
+                    tag="Text",
+                    text="Other Window Leak",
+                    x=110.0,
+                    y=304.0,
+                    width=120.0,
+                    height=16.0,
+                    window_label="inspector",
+                    parent_idx=0,
+                ),
+                LiveNode(
+                    node_id="u:562",
+                    test_id="empty-input",
+                    tag="Input",
+                    text="",
+                    x=100.0,
+                    y=340.0,
+                    width=200.0,
+                    height=28.0,
+                    window_label="main",
+                    parent_idx=None,
+                ),
+                LiveNode(
+                    node_id="u:563",
+                    test_id=None,
+                    tag="Text",
+                    text="Input Child Should Not Leak",
+                    x=104.0,
+                    y=344.0,
+                    width=120.0,
+                    height=16.0,
+                    window_label="main",
+                    parent_idx=5,
+                ),
+            ],
+        )
+        client = _StubDevToolsClient()
+        client._nodes = nodes_res
+        drv = _StubAppDriver(client)
+        self.assertEqual(
+            drv.wait_for_text("parity-motion-anchor-bottom", "Anchor Bottom · VISIBLE"),
+            "Anchor Bottom · VISIBLE",
+        )
+        self.assertEqual(drv.wait_for_text("empty-input", ""), "")
+
+        # 2. MultiWindowAppDriver.focus_window recovers when a late X11 FocusIn from `"notes"`
+        #    transiently overwrites `focused_window` after an initial `"inspector"` poll (resetting
+        #    `stable_hits` back to 0), and skips polling when `await_frame=False`.
+        observed_focus = iter(["inspector", "notes", "notes", "notes", "inspector", "inspector"])
+        windows_polls = 0
+
+        class _FlappingFocusClient(_StubDevToolsClient):
+            def windows(self) -> LiveWindowsResponse:
+                nonlocal windows_polls
+                windows_polls += 1
+                return LiveWindowsResponse(
+                    focused_window=next(observed_focus, "inspector"),
+                    windows=[],
+                )
+
+        clock = 0.0
+
+        def _advance_clock(dt: float) -> None:
+            nonlocal clock
+            clock += float(dt)
+
+        focus_client = _FlappingFocusClient(engine="iced")
+        mw = MultiWindowAppDriver(engine="iced", platform_backend=mock.MagicMock())
+        mw.client = focus_client  # type: ignore[assignment]
+        with (
+            mock.patch("draki_bdd.drivers.multi_window.time.sleep", side_effect=_advance_clock),
+            mock.patch("draki_bdd.drivers.base.time.sleep", side_effect=_advance_clock),
+            mock.patch(
+                "draki_bdd.drivers.multi_window.time.monotonic",
+                side_effect=lambda: clock,
+            ),
+        ):
+            res = mw.focus_window("inspector", await_frame=True)
+            self.assertEqual(res["engine"], "iced")
+            self.assertEqual(windows_polls, 6)
+            mw.focus_window("main", await_frame=False)
+            self.assertEqual(windows_polls, 6)
+
+        self.assertEqual(
+            focus_client.commands,
+            [
+                {"type": "focus_window", "label": "inspector", "await_frame": True},
+                {"type": "focus_window", "label": "inspector"},
+                {"type": "focus_window", "label": "main"},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

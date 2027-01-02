@@ -451,12 +451,39 @@ class NativeAppDriver(BaseAppDriver):
 
     _focus_and_refresh_window = focus_and_refresh_window
 
+    def _await_post_click_frame(self, before_seq: int | None) -> None:
+        if before_seq is None or self.client is None:
+            time.sleep(0.15)
+            return
+        time.sleep(0.05)
+        deadline = time.monotonic() + 0.85
+        while time.monotonic() < deadline:
+            try:
+                if self.client.nodes().frame_seq > before_seq:
+                    time.sleep(0.03)
+                    return
+            except Exception:
+                break
+            time.sleep(config.POLL_INTERVAL)
+
     def click(self, test_id: str, *, nth: int = 0, button: int = 1) -> LiveNode:
         node = self._wait_for_stable_node(test_id, nth=nth)
         win = self._focus_and_refresh_window()
+        before_seq: int | None = None
+        if self.client is not None:
+            try:
+                snap_nodes = self.client.nodes()
+                before_seq = snap_nodes.frame_seq
+                refreshed = [
+                    n for n in snap_nodes.for_window(None) if n.test_id == test_id and n.is_visible
+                ]
+                if len(refreshed) > nth:
+                    node = refreshed[nth]
+            except Exception:
+                pass
         cx, cy = node.center
         self.platform.click(cx, cy, button=button, win=win, client=self.client)
-        time.sleep(0.15)
+        self._await_post_click_frame(before_seq)
         return node
 
     def right_click(self, test_id: str, *, nth: int = 0) -> LiveNode:

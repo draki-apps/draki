@@ -166,7 +166,7 @@ fn append_app_path_sorted<W: io::Write>(
     root: &Path,
     stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    use crate::paths::{ClassifiedPath, bundled_file_mode, classify_within};
+    use crate::paths::{ClassifiedPath, classify_within};
 
     match classify_within(root, src, stack)? {
         ClassifiedPath::Symlink {
@@ -243,7 +243,11 @@ fn append_app_path_sorted<W: io::Write>(
             let len = opened_meta.len();
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(bundled_file_mode(&opened_meta));
+            header.set_mode(normalized_macos_bundle_file_mode(
+                &opened_meta,
+                src,
+                tar_path,
+            ));
             header.set_size(len);
             header.set_uid(0);
             header.set_gid(0);
@@ -252,6 +256,26 @@ fn append_app_path_sorted<W: io::Write>(
             tar.append_data(&mut header, tar_path, file.take(len))
                 .map_err(|err| BundlerError::io(tarball_path, err))
         }
+    }
+}
+
+/// Normalizes Unix permission bits for regular files inside a macOS `.app` bundle cross-platform:
+/// - Main and nested bundle executables under `.../Contents/MacOS/...` and `MH_EXECUTE` Mach-O
+///   binaries always normalize to `0o755` (including on Windows hosts where `fs::Metadata` lacks
+///   Unix mode bits, or when archiving a read-only `0o444` staging tree).
+/// - All other regular files normalize via [`crate::paths::bundled_file_mode`] (`0o755` if `+x` on
+///   Unix, otherwise `0o644`).
+pub(crate) fn normalized_macos_bundle_file_mode(
+    meta: &fs::Metadata,
+    host_path: &Path,
+    bundle_path: &str,
+) -> u32 {
+    if bundle_path.contains("/Contents/MacOS/")
+        || inspect_macho_file(host_path).is_some_and(|info| info.is_executable)
+    {
+        0o755
+    } else {
+        crate::paths::bundled_file_mode(meta)
     }
 }
 
@@ -1469,7 +1493,19 @@ mod tests {
 
         let app_dir = tmp.path().join("Sample.app");
         fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app_dir.join("Contents/Resources/bin")).unwrap();
+        fs::create_dir_all(app_dir.join("Contents/Frameworks")).unwrap();
         fs::write(app_dir.join("Contents/MacOS/sample"), b"bin").unwrap();
+        fs::write(
+            app_dir.join("Contents/Resources/bin/helper"),
+            synthetic_thin_macho_64_le(MH_EXECUTE),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("Contents/Frameworks/libdemo.dylib"),
+            synthetic_thin_macho_64_le(6),
+        )
+        .unwrap();
         fs::write(app_dir.join("Contents/Info.plist"), b"<plist/>").unwrap();
         fs::write(app_dir.join(".DS_Store"), b"junk").unwrap();
         fs::write(app_dir.join("Contents/._Info.plist"), b"appledouble").unwrap();
@@ -1479,24 +1515,34 @@ mod tests {
 
         let gz_bytes = fs::read(&tar_path).unwrap();
         let mut archive = tar::Archive::new(GzDecoder::new(Cursor::new(&gz_bytes)));
-        let names: Vec<String> = archive
-            .entries()
-            .unwrap()
-            .map(|e| {
-                e.unwrap()
-                    .path()
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
-        assert!(names.contains(&"Sample.app/Contents/MacOS/sample".to_string()));
-        assert!(names.contains(&"Sample.app/Contents/Info.plist".to_string()));
+        let mut modes = std::collections::BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+            let mode = entry.header().mode().unwrap() & 0o777;
+            modes.insert(name, mode);
+        }
+        assert_eq!(
+            modes.get("Sample.app/Contents/MacOS/sample"),
+            Some(&0o755),
+            "Contents/MacOS executable without Unix +x bit must still normalize to 0o755"
+        );
+        assert_eq!(
+            modes.get("Sample.app/Contents/Resources/bin/helper"),
+            Some(&0o755),
+            "MH_EXECUTE Mach-O helper without Unix +x bit must normalize to 0o755"
+        );
+        assert_eq!(
+            modes.get("Sample.app/Contents/Frameworks/libdemo.dylib"),
+            Some(&0o644),
+            "non-executable MH_DYLIB without Unix +x bit must remain 0o644"
+        );
+        assert_eq!(modes.get("Sample.app/Contents/Info.plist"), Some(&0o644));
         assert!(
-            !names
-                .iter()
+            !modes
+                .keys()
                 .any(|n| n.ends_with(".DS_Store") || n.contains("/._")),
-            "tarball must exclude .DS_Store and ._* sidecars: {names:?}"
+            "tarball must exclude .DS_Store and ._* sidecars: {modes:?}"
         );
     }
 }
